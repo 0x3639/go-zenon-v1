@@ -1,0 +1,574 @@
+package supervisor
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
+)
+
+// ApplyMomentumOptions controls header, block, ChangesHash, and consensus seal
+// verification during MomentumVM.ApplyMomentum.
+type ApplyMomentumOptions struct {
+	// NowUnix is the local wall-clock Unix timestamp (seconds) passed to
+	// verifier.VerifyMomentum when !SkipHeaderVerify and NowUnix > 0.
+	NowUnix uint64
+	// SealVerifier optionally validates the momentum producer / consensus seal
+	// via verifier.VerifyMomentumTransaction after ChangesHash matches.
+	SealVerifier engine.SealVerifier
+	// StoreLoader resolves historical canonical MomentumStores when ChainCache is nil.
+	StoreLoader verifier.MomentumStoreLoader
+	// Preverified carries optional Stage-2 stateless crypto verdicts.
+	Preverified *verifier.PreverifiedMomentum
+	// SkipHeaderVerify skips verifier.VerifyMomentum (e.g. caller already ran it).
+	SkipHeaderVerify bool
+	// SkipBlockVerify skips verifier.VerifyAccountBlock / VerifyAccountBlockTransaction
+	// for individual blocks in detailed.AccountBlocks.
+	SkipBlockVerify bool
+	// BuildChangesHash writes the computed Momentum.ChangesHash onto the returned
+	// transaction's Momentum copy instead of rejecting a mismatch against
+	// detailed.Momentum.ChangesHash (used by Pillar candidate synthesis).
+	BuildChangesHash bool
+}
+
+// MomentumVM executes a DetailedMomentum deterministically on top of its parent
+// MomentumStore, replaying every confirmed AccountBlock's stored patch (INCLUDING
+// per-account SetFrontier keys [0x00/0x01/0x02]) under [0x03]||addr||...,
+// updating [0x04] mailboxes & embedded FIFO sequencers, [0x05] confirmation
+// heights, [0x08] 32-byte ZNN balance mirrors, and [0x09] AccountHeaderProto,
+// and computing/verifying canonical Momentum.ChangesHash (EXCLUDING the
+// momentum's own top-level [0x00/0x01/0x02]; spec/03 §4.1–4.2, spec/04 §3.1).
+type MomentumVM struct {
+	supervisor *Supervisor
+}
+
+// NewMomentumVM constructs a stateless MomentumVM backed by sup (defaulting to
+// NewSupervisor(SupervisorConfig{}) if sup is nil).
+func NewMomentumVM(sup *Supervisor) *MomentumVM {
+	if sup == nil {
+		sup = NewSupervisor(SupervisorConfig{})
+	}
+	return &MomentumVM{supervisor: sup}
+}
+
+// Supervisor returns the underlying Supervisor.
+func (mvm *MomentumVM) Supervisor() *Supervisor { return mvm.supervisor }
+
+// ApplyMomentum executes detailed extending parentStore and returns the
+// verified *chain.MomentumTransaction (whose Changes patch is canonical
+// MomentumStore.MomentumChanges(), ready for MomentumPool.AddMomentumTransaction).
+func (mvm *MomentumVM) ApplyMomentum(
+	parentStore *chain.MomentumStore,
+	detailed *nom.DetailedMomentum,
+	opts ApplyMomentumOptions,
+) (*chain.MomentumTransaction, error) {
+	if detailed == nil || detailed.Momentum == nil {
+		return nil, vmerr.ErrMMissing
+	}
+	if parentStore == nil {
+		return nil, vmerr.InternalError(chain.ErrNilStore)
+	}
+
+	params := mvm.supervisor.Params()
+	m := detailed.Momentum
+
+	parentVctx := verifier.NewStoreContext(parentStore, nil, nil, params)
+	if opts.StoreLoader != nil {
+		parentVctx = parentVctx.WithMomentumStoreLoader(opts.StoreLoader)
+	}
+	if opts.Preverified != nil {
+		parentVctx = parentVctx.WithPreverifiedMomentum(opts.Preverified)
+	}
+
+	if !opts.SkipHeaderVerify {
+		nowUnix := opts.NowUnix
+		if nowUnix == 0 {
+			nowUnix = uint64(time.Now().Unix())
+		}
+		if err := verifier.VerifyMomentum(parentVctx, detailed, nowUnix); err != nil {
+			return nil, err
+		}
+	}
+
+	// Momentum-level staging overlay over immutable parentStore.
+	parentReader := &momentumStoreKVReader{ms: parentStore}
+	momOverlay := storage.NewFlatOverlay(parentReader, nil, nil)
+	momStore := chain.NewMomentumStoreOverlay(momOverlay, nil, nil)
+
+	// Per-account staging overlays allow multiple contiguous blocks for the same
+	// address within the same momentum while keeping global momentum state
+	// (mailboxes, confirmations, other accounts, sporks) strictly pinned at parentStore.
+	perAccountOverlays := make(map[types.Address]*storage.FlatOverlay)
+
+	contractReceiveRules := vmerr.ContractReceiveRulesActiveWithParams(params, m.Height)
+	executedBlocks := make([]*nom.AccountBlock, len(detailed.AccountBlocks))
+
+	for i, blk := range detailed.AccountBlocks {
+		if blk == nil {
+			return nil, vmerr.InternalError(nom.ErrNilAccountBlock)
+		}
+
+		// Build per-block verifier context: immutable parentStore for global state,
+		// with perAccountOverlays[blk.Address] overlaid ONLY for blk.Address if an
+		// earlier block in this same momentum already advanced blk.Address's chain.
+		evalStore := parentStore
+		if acctOv, exists := perAccountOverlays[blk.Address]; exists {
+			ovReader := &accountOverrideKVReader{
+				parent:      parentReader,
+				addrPrefix:  chain.AccountStorePrefix(blk.Address),
+				acctOverlay: acctOv,
+			}
+			evalStore = chain.NewMomentumStoreReader(ovReader, nil, nil, nil)
+		}
+
+		blockVctx := verifier.NewStoreContext(evalStore, nil, nil, params)
+		if opts.StoreLoader != nil {
+			blockVctx = blockVctx.WithMomentumStoreLoader(opts.StoreLoader)
+		}
+		if opts.Preverified != nil {
+			blockVctx = blockVctx.WithPreverifiedMomentum(opts.Preverified)
+		}
+
+		applyOpts := ApplyOptions{
+			StrictPoW:            false,
+			ContractReceiveRules: contractReceiveRules,
+			External:             true,
+			SkipVerify:           opts.SkipBlockVerify,
+			StoreLoader:          opts.StoreLoader,
+			MomentumStore:        parentStore,
+		}
+
+		tx, err := mvm.supervisor.ApplyBlock(blockVctx, blk, applyOpts)
+		if err != nil {
+			return nil, err
+		}
+
+		storedAccountPatch, err := buildStoredAccountPatch(tx.Block, tx.Changes)
+		if err != nil {
+			return nil, vmerr.InternalError(err)
+		}
+
+		// Advance perAccountOverlays[blk.Address] for any subsequent block of this
+		// address in the same momentum.
+		acctOv, exists := perAccountOverlays[blk.Address]
+		if !exists {
+			acctOv = storage.NewFlatOverlay(&accountStoreKVReader{as: parentStore.GetAccountStore(blk.Address)}, nil, nil)
+			perAccountOverlays[blk.Address] = acctOv
+		}
+		applyPatchToOverlay(acctOv, storedAccountPatch)
+
+		// Replay storedAccountPatch (including account SetFrontier [0x00/0x01/0x02])
+		// into momStore under [0x03]||addr||..., mirror [0x08] 32B ZNN balance,
+		// write [0x05] confirmation heights, [0x09] AccountHeaderProto, and update
+		// [0x04] mailboxes & embedded FIFO sequencers.
+		if err := momStore.ApplyAccountBlockCommit(tx.Block, storedAccountPatch, m.Height); err != nil {
+			if errors.Is(err, chain.ErrABFromBlockMissing) {
+				return nil, vmerr.ErrABFromBlockMissing
+			}
+			return nil, vmerr.InternalError(err)
+		}
+
+		executedBlocks[i] = tx.Block
+	}
+
+	// Canonical Momentum.ChangesHash EXCLUDES momentum's own [0x00/0x01/0x02]
+	// while INCLUDING all confirmed accounts' [0x03]||addr||[0x00/0x01/0x02] +
+	// account state + [0x04] + [0x05] + [0x08] + [0x09] (spec/03 §4.1).
+	momChanges := momStore.MomentumChanges()
+	computedChangesHash := momChanges.PatchHash()
+
+	outMom := m.Copy()
+	if opts.BuildChangesHash {
+		outMom.ChangesHash = computedChangesHash
+	} else if computedChangesHash != outMom.ChangesHash {
+		return nil, vmerr.ErrMChangesHashInvalid
+	}
+
+	outTx := &chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{
+			Momentum:      outMom,
+			AccountBlocks: executedBlocks,
+		},
+		Changes: momChanges,
+	}
+
+	if opts.SealVerifier != nil {
+		verifyMom := outMom
+		if !opts.BuildChangesHash {
+			// Preserve original detailed.Momentum pointer so Stage-2
+			// PreverifiedMomentum (pointer-bound to m) hits on MomentumStatic.
+			verifyMom = m
+		}
+		verifyTx := &chain.MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{
+				Momentum:      verifyMom,
+				AccountBlocks: executedBlocks,
+			},
+			Changes: momChanges,
+		}
+		if err := verifier.VerifyMomentumTransaction(parentVctx, verifyTx, opts.SealVerifier); err != nil {
+			return nil, err
+		}
+	}
+
+	return outTx, nil
+}
+
+// buildStoredAccountPatch clones changes and appends the 3 SetFrontier Put
+// mutations ([0x00], [0x01]||hash, [0x02]||be_u64(h)) for each DescendantBlock
+// in slice order and then for block itself (spec/03 §4.1 bullet 3).
+func buildStoredAccountPatch(block *nom.AccountBlock, changes *storage.Patch) (*storage.Patch, error) {
+	p := storage.NewPatch()
+	if changes != nil {
+		p = changes.Clone()
+	}
+
+	appendSetFrontier := func(b *nom.AccountBlock) error {
+		blkBytes, err := b.SerializeProto()
+		if err != nil {
+			return err
+		}
+		hhBytes := nom.SerializeHashHeightProto(b.Identifier())
+
+		var hashKey [1 + types.HashSize]byte
+		hashKey[0] = chain.PrefixHeightByHash
+		copy(hashKey[1:], b.Hash[:])
+
+		var heightVal [8]byte
+		binary.BigEndian.PutUint64(heightVal[:], b.Height)
+
+		var heightKey [9]byte
+		heightKey[0] = chain.PrefixEntryByHeight
+		copy(heightKey[1:9], heightVal[:])
+
+		p.Put([]byte{chain.KeyFrontierIdentifier}, hhBytes)
+		p.Put(hashKey[:], heightVal[:])
+		p.Put(heightKey[:], blkBytes)
+		return nil
+	}
+
+	for _, desc := range block.DescendantBlocks {
+		if desc == nil {
+			return nil, nom.ErrNilAccountBlock
+		}
+		if err := appendSetFrontier(desc); err != nil {
+			return nil, err
+		}
+	}
+	if err := appendSetFrontier(block); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func applyPatchToOverlay(ov *storage.FlatOverlay, patch *storage.Patch) {
+	if ov == nil || patch == nil {
+		return
+	}
+	for _, e := range patch.Entries() {
+		if e.Deleted {
+			ov.Delete(e.Key)
+		} else {
+			ov.Put(e.Key, e.Value)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Read-Only MomentumStore KVReader & Per-Account Override Adapter
+// -----------------------------------------------------------------------------
+
+// momentumStoreKVReader adapts any read-only *chain.MomentumStore into a
+// storage.KVReader covering all logical momentum prefixes [0x00]..[0x09].
+type momentumStoreKVReader struct {
+	ms *chain.MomentumStore
+}
+
+func (r *momentumStoreKVReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if r == nil || r.ms == nil || len(key) == 0 {
+		return nil, nopCloser{}, storage.ErrNotFound
+	}
+	switch key[0] {
+	case chain.KeyFrontierIdentifier:
+		if len(key) != 1 {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		hh, err := r.ms.Identifier()
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if hh.Height == 0 {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		return nom.SerializeHashHeightProto(hh), nopCloser{}, nil
+
+	case chain.PrefixHeightByHash:
+		if len(key) != 1+types.HashSize {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var h types.Hash
+		copy(h[:], key[1:])
+		m, err := r.ms.ByHash(h)
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if m == nil {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var val [8]byte
+		binary.BigEndian.PutUint64(val[:], m.Height)
+		return val[:], nopCloser{}, nil
+
+	case chain.PrefixEntryByHeight:
+		if len(key) != 9 {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		height := binary.BigEndian.Uint64(key[1:9])
+		m, err := r.ms.ByHeight(height)
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if m == nil {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		raw, err := m.SerializeProto()
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		return raw, nopCloser{}, nil
+
+	case chain.PrefixMomentumAccountStore:
+		if len(key) <= 1+types.AddressSize {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var addr types.Address
+		copy(addr[:], key[1:1+types.AddressSize])
+		ar := &accountStoreKVReader{as: r.ms.GetAccountStore(addr)}
+		return ar.Get(key[1+types.AddressSize:])
+
+	case chain.PrefixMomentumAccountMailbox:
+		if len(key) <= 1+types.AddressSize {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var addr types.Address
+		copy(addr[:], key[1:1+types.AddressSize])
+		return getMailboxKey(r.ms.GetAccountMailbox(addr), key[1+types.AddressSize:])
+
+	case chain.PrefixMomentumBlockConfHeight:
+		if len(key) != 1+types.HashSize {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var h types.Hash
+		copy(h[:], key[1:])
+		confH, ok, err := r.ms.GetBlockConfirmationHeight(h)
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if !ok {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var val [8]byte
+		binary.BigEndian.PutUint64(val[:], confH)
+		return val[:], nopCloser{}, nil
+
+	case chain.PrefixMomentumZnnBalance:
+		if len(key) != 1+types.AddressSize {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var addr types.Address
+		copy(addr[:], key[1:])
+		bal, err := r.ms.GetZnnBalance(addr)
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if bal.IsZero() {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		b32 := bal.ToBytes32()
+		return b32[:], nopCloser{}, nil
+
+	case chain.PrefixMomentumAccountHeaderByHash:
+		if len(key) != 1+types.HashSize {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var h types.Hash
+		copy(h[:], key[1:])
+		hdr, err := r.ms.GetAccountHeaderByHash(h)
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if hdr == nil {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		return nom.SerializeAccountHeaderProto(*hdr), nopCloser{}, nil
+
+	default:
+		return nil, nopCloser{}, storage.ErrNotFound
+	}
+}
+
+func getMailboxKey(mbox *chain.AccountMailbox, relKey []byte) ([]byte, io.Closer, error) {
+	if mbox == nil || len(relKey) == 0 {
+		return nil, nopCloser{}, storage.ErrNotFound
+	}
+	switch relKey[0] {
+	case chain.PrefixMailboxUnreceived:
+		if len(relKey) != 1+types.HashSize {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var h types.Hash
+		copy(h[:], relKey[1:])
+		ok, err := mbox.WasSentTo(h)
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if !ok {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		out := beOne
+		return out[:], nopCloser{}, nil
+
+	case chain.PrefixMailboxPending:
+		if len(relKey) != 1+types.HashSize {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var h types.Hash
+		copy(h[:], relKey[1:])
+		ok, err := mbox.IsPending(h)
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if !ok {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		out := beOne
+		return out[:], nopCloser{}, nil
+
+	case chain.PrefixMailboxReceivingBlock:
+		if len(relKey) != 1+types.HashSize {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var h types.Hash
+		copy(h[:], relKey[1:])
+		hdr, err := mbox.GetReceivingBlock(h)
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if hdr == nil {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		return nom.SerializeAccountHeaderProto(*hdr), nopCloser{}, nil
+
+	case chain.KeyMailboxSequencerNumInserted:
+		if len(relKey) != 1 {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		n, err := mbox.SequencerNumInserted()
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if n == 0 {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		var val [8]byte
+		binary.BigEndian.PutUint64(val[:], n)
+		return val[:], nopCloser{}, nil
+
+	case chain.PrefixMailboxSequencerHeader:
+		if len(relKey) != 9 {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		idx := binary.BigEndian.Uint64(relKey[1:9])
+		hdr, err := mbox.SequencerHeaderAt(idx)
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if hdr == nil {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		return nom.SerializeAccountHeaderProto(*hdr), nopCloser{}, nil
+
+	default:
+		return nil, nopCloser{}, storage.ErrNotFound
+	}
+}
+
+func (r *momentumStoreKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	if r == nil || r.ms == nil {
+		return emptyKVIterator{}, nil
+	}
+	if len(lower) >= 1+types.AddressSize && lower[0] == chain.PrefixMomentumAccountStore {
+		var addr types.Address
+		copy(addr[:], lower[1:1+types.AddressSize])
+		acctPref := chain.AccountStorePrefix(addr)
+		relLower := lower[1+types.AddressSize:]
+		var relUpper []byte
+		if len(upper) >= len(acctPref) && bytes.HasPrefix(upper, acctPref[:]) {
+			relUpper = upper[len(acctPref):]
+		}
+		ar := &accountStoreKVReader{as: r.ms.GetAccountStore(addr)}
+		inner, err := ar.NewIter(relLower, relUpper)
+		if err != nil {
+			return nil, err
+		}
+		return &prefixAddIterator{
+			inner:  inner,
+			prefix: acctPref[:],
+			lower:  append([]byte(nil), lower...),
+			upper:  append([]byte(nil), upper...),
+		}, nil
+	}
+	return emptyKVIterator{}, nil
+}
+
+// accountOverrideKVReader redirects reads under [0x03]||addr to an in-momentum
+// per-account FlatOverlay while delegating all other keys to immutable parent.
+type accountOverrideKVReader struct {
+	parent      storage.KVReader
+	addrPrefix  [1 + types.AddressSize]byte
+	acctOverlay *storage.FlatOverlay
+}
+
+func (r *accountOverrideKVReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if bytes.HasPrefix(key, r.addrPrefix[:]) {
+		val, ok, err := r.acctOverlay.Get(key[len(r.addrPrefix):])
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if !ok {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		return val, nopCloser{}, nil
+	}
+	return r.parent.Get(key)
+}
+
+func (r *accountOverrideKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	if bytes.HasPrefix(lower, r.addrPrefix[:]) {
+		relLower := lower[len(r.addrPrefix):]
+		var relUpper []byte
+		if len(upper) >= len(r.addrPrefix) && bytes.HasPrefix(upper, r.addrPrefix[:]) {
+			relUpper = upper[len(r.addrPrefix):]
+		}
+		inner, err := r.acctOverlay.NewIter(relLower, relUpper)
+		if err != nil {
+			return nil, err
+		}
+		return &prefixAddIterator{
+			inner:  inner,
+			prefix: r.addrPrefix[:],
+			lower:  append([]byte(nil), lower...),
+			upper:  append([]byte(nil), upper...),
+		}, nil
+	}
+	return r.parent.NewIter(lower, upper)
+}

@@ -1,0 +1,413 @@
+package supervisor
+
+import (
+	"fmt"
+
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
+)
+
+// SupervisorConfig configures a stateless Supervisor instance (OWNERSHIP.tsv line 18).
+type SupervisorConfig struct {
+	Registry   *ContractRegistry
+	Params     *common.ProtocolParams
+	EpochStats engine.EpochStatsProvider
+	ChainCache *cache.ChainCache
+}
+
+// ApplyOptions controls verification and execution flags for Supervisor.ApplyBlock
+// and Supervisor.VerifyAndApplyContractReceive.
+type ApplyOptions struct {
+	// StrictPoW enforces mempool PoW caps (true for external mempool admission,
+	// false for in-momentum verification with PR #346 legacy PoW support).
+	StrictPoW bool
+	// ContractReceiveRules enforces post-14,567,887 ContractReceive plasma and
+	// descendant verification rules (spec/05 §1.3, §3.2).
+	ContractReceiveRules bool
+	// External enforces post-execution hash re-check (postExecHash == preExecHash,
+	// rejecting dirty ABI padding / mutated block.Data with ErrABHashInvalid)
+	// and full AccountBlockTransaction verification.
+	External bool
+	// SkipVerify skips verifier.VerifyAccountBlock and VerifyAccountBlockTransaction
+	// when the caller has already run verification or is locally authoring blocks.
+	SkipVerify bool
+	// StoreLoader optionally supplies historical MomentumStore snapshots for
+	// plasma lookup when ChainCache is nil.
+	StoreLoader verifier.MomentumStoreLoader
+	// MomentumStore optionally pins the immutable parent MomentumStore snapshot
+	// used for global VM reads (baseline ChainPlasma, fused QSR, mailboxes,
+	// confirmations, sporks) independently of vctx's per-account staging overlay.
+	MomentumStore *chain.MomentumStore
+}
+
+// DefaultApplyOptions returns the strict standalone admission options for an
+// external account block (StrictPoW=true, ContractReceiveRules=true, External=true).
+func DefaultApplyOptions() ApplyOptions {
+	return ApplyOptions{
+		StrictPoW:            true,
+		ContractReceiveRules: true,
+		External:             true,
+	}
+}
+
+// Supervisor is the stateless Layer 6 VM dispatcher (OWNERSHIP.tsv line 18).
+// It owns no mutable state, recovers any VM/contract panic into vmerr.ErrVmRunPanic,
+// enforces canonical ABI repacking hash checks (PR #339), and classifies
+// external ContractReceive mismatches per Issue #239.
+type Supervisor struct {
+	vm         *VM
+	params     *common.ProtocolParams
+	epochStats engine.EpochStatsProvider
+	chainCache *cache.ChainCache
+}
+
+// NewSupervisor constructs a stateless Supervisor from cfg.
+func NewSupervisor(cfg SupervisorConfig) *Supervisor {
+	params := abi_common.ResolveParams(cfg.Params)
+	reg := cfg.Registry
+	if reg == nil {
+		reg = NewDefaultRegistry(params)
+	}
+	return &Supervisor{
+		vm:         NewVM(reg),
+		params:     params,
+		epochStats: cfg.EpochStats,
+		chainCache: cfg.ChainCache,
+	}
+}
+
+// VM returns the underlying stateless VM instance.
+func (s *Supervisor) VM() *VM { return s.vm }
+
+// Registry returns the immutable ContractRegistry.
+func (s *Supervisor) Registry() *ContractRegistry { return s.vm.Registry() }
+
+// Params returns the immutable ProtocolParams.
+func (s *Supervisor) Params() *common.ProtocolParams { return s.params }
+
+// runSafe executes fn and converts any panic into an error wrapping vmerr.ErrVmRunPanic.
+func runSafe(fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%w: %v", vmerr.ErrVmRunPanic, r)
+		}
+	}()
+	return fn()
+}
+
+// ApplyBlock verifies and executes a user or contract account block against vctx,
+// returning the executed AccountBlockTransaction (with canonical Changes and
+// ChangesHash) without mutating caller-owned stores.
+//
+// For external user blocks (opts.External == true):
+//  1. Runs verifier.VerifyAccountBlock (unless opts.SkipVerify).
+//  2. Executes EnoughPlasma + ApplySend / ApplyReceive inside panic recovery.
+//  3. Verifies postExecHash == preExecHash (rejecting dirty ABI scalar padding
+//     or pre-DP trailing bytes mutated by canonical repacking with ErrABHashInvalid).
+//  4. Runs verifier.VerifyAccountBlockTransaction (unless opts.SkipVerify).
+//
+// For ContractReceive blocks, delegates to VerifyAndApplyContractReceive.
+func (s *Supervisor) ApplyBlock(
+	vctx *verifier.Context,
+	block *nom.AccountBlock,
+	opts ApplyOptions,
+) (*chain.AccountBlockTransaction, error) {
+	if block == nil {
+		return nil, vmerr.InternalError(nom.ErrNilAccountBlock)
+	}
+	if vctx == nil {
+		return nil, vmerr.InternalError(chain.ErrNilStore)
+	}
+
+	if block.BlockType == nom.BlockTypeContractReceive {
+		return s.VerifyAndApplyContractReceive(vctx, block, opts)
+	}
+
+	work := block.Copy()
+	preExecHash := work.Hash
+
+	if !opts.SkipVerify {
+		if err := verifier.VerifyAccountBlock(vctx, block, opts.StrictPoW); err != nil {
+			return nil, err
+		}
+	}
+
+	frontierStore, releaseFrontier, err := vctx.FrontierStore()
+	if err != nil {
+		return nil, vmerr.InternalError(err)
+	}
+	defer releaseFrontier()
+
+	baseAS, releaseAS, err := vctx.AccountStoreAt(frontierStore, work.Address, work.Previous())
+	if err != nil {
+		return nil, vmerr.InternalError(err)
+	}
+	if baseAS == nil {
+		releaseAS()
+		return nil, vmerr.ErrABPreviousMissing
+	}
+	defer releaseAS()
+
+	vmMomStore := frontierStore
+	if opts.MomentumStore != nil {
+		vmMomStore = opts.MomentumStore
+	}
+	vmCtx := NewAccountVmContext(AccountVmContextConfig{
+		Address:          work.Address,
+		BaseAccountStore: baseAS,
+		MomentumStore:    vmMomStore,
+		Block:            work,
+		SporkHeight:      work.MomentumAcknowledged.Height,
+		Params:           s.effectiveParams(vctx),
+		EpochStats:       s.epochStats,
+		ChainCache:       s.chainCache,
+		StoreLoader:      s.effectiveStoreLoader(vctx, opts.StoreLoader),
+	})
+
+	execErr := runSafe(func() error {
+		if err := s.vm.EnoughPlasma(vmCtx, work); err != nil {
+			return err
+		}
+		switch work.BlockType {
+		case nom.BlockTypeUserSend:
+			return s.vm.ApplySend(vmCtx, work)
+		case nom.BlockTypeUserReceive:
+			return s.vm.ApplyReceive(vmCtx, work)
+		default:
+			return vmerr.ErrABTypeUnsupported
+		}
+	})
+	if execErr != nil {
+		return nil, execErr
+	}
+
+	changes := vmCtx.Changes()
+	work.ChangesHash = changes.PatchHash()
+	tx := &chain.AccountBlockTransaction{
+		Block:   work,
+		Changes: changes,
+	}
+
+	if opts.External {
+		// External block hash re-check (spec/05 §4 #2, PR #339): preserve
+		// ErrABHashMissing when Hash == ZeroHash, and reject dirty ABI scalar
+		// padding or pre-DP trailing bytes mutated by canonical repacking with
+		// ErrABHashInvalid (never fooled by a pre-repack PreverifiedBlock).
+		if preExecHash == types.ZeroHash {
+			return nil, vmerr.ErrABHashMissing
+		}
+		if work.ComputeHash() != preExecHash {
+			return nil, vmerr.ErrABHashInvalid
+		}
+		if !opts.SkipVerify {
+			// Verify original block pointer (preserving Stage-2 PreverifiedBlock hits
+			// when work.Data was unchanged) since work.ComputeHash() == preExecHash.
+			verifyTx := &chain.AccountBlockTransaction{
+				Block:   block,
+				Changes: changes,
+			}
+			if err := verifier.VerifyAccountBlockTransaction(vctx, verifyTx, opts.ContractReceiveRules, opts.StrictPoW); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return tx, nil
+}
+
+// GenerateContractReceive deterministically executes an embedded contract's
+// receive of fromBlockHash (at targetMA, defaulting to sendBlock's confirmation
+// momentum) inside panic recovery and returns the generated AccountBlockTransaction
+// plus any business-logic rollback cause.
+func (s *Supervisor) GenerateContractReceive(
+	vctx *verifier.Context,
+	contractAddr types.Address,
+	fromBlockHash types.Hash,
+	targetMA types.HashHeight,
+	storeLoader verifier.MomentumStoreLoader,
+) (tx *chain.AccountBlockTransaction, rollbackCause error, fatalErr error) {
+	if vctx == nil {
+		return nil, nil, vmerr.InternalError(chain.ErrNilStore)
+	}
+	if !types.IsEmbeddedAddress(contractAddr) {
+		return nil, nil, vmerr.ErrNotContractAddress
+	}
+
+	frontierStore, releaseFrontier, err := vctx.FrontierStore()
+	if err != nil {
+		return nil, nil, vmerr.InternalError(err)
+	}
+	defer releaseFrontier()
+
+	baseAS := frontierStore.GetAccountStore(contractAddr)
+	vmCtx := NewAccountVmContext(AccountVmContextConfig{
+		Address:          contractAddr,
+		BaseAccountStore: baseAS,
+		MomentumStore:    frontierStore,
+		SporkHeight:      targetMA.Height,
+		Params:           s.effectiveParams(vctx),
+		EpochStats:       s.epochStats,
+		ChainCache:       s.chainCache,
+		StoreLoader:      s.effectiveStoreLoader(vctx, storeLoader),
+	})
+
+	var genTx *chain.AccountBlockTransaction
+	var rbCause error
+	execErr := runSafe(func() error {
+		var fErr error
+		genTx, rbCause, fErr = s.vm.GenerateEmbeddedReceive(vmCtx, fromBlockHash, targetMA)
+		return fErr
+	})
+	if execErr != nil {
+		return nil, rbCause, execErr
+	}
+	return genTx, rbCause, nil
+}
+
+// VerifyAndApplyContractReceive verifies an external ContractReceive block by
+// running local GenerateEmbeddedReceive and comparing ChangesHash and Hash
+// against external (spec/05 §4 #6, Issue #239):
+//   - If local execution returns a fatal error (executionErr != nil, e.g. local
+//     DB fault, pre-spork stall, or VM panic): returns
+//     vmerr.AutoReceiveFailedGenerationMismatchError (IsValidationError == false).
+//   - If local execution succeeds (executionErr == nil) and ChangesHash differs:
+//     returns vmerr.AutoReceiveMismatchError wrapping ErrAutoReceiveChangesHashMismatch
+//     (IsValidationError == true).
+//   - If local execution succeeds and Hash differs: returns
+//     vmerr.AutoReceiveMismatchError wrapping ErrAutoReceiveHashMismatch
+//     (IsValidationError == true).
+func (s *Supervisor) VerifyAndApplyContractReceive(
+	vctx *verifier.Context,
+	external *nom.AccountBlock,
+	opts ApplyOptions,
+) (*chain.AccountBlockTransaction, error) {
+	if external == nil {
+		return nil, vmerr.InternalError(nom.ErrNilAccountBlock)
+	}
+	if vctx == nil {
+		return nil, vmerr.InternalError(chain.ErrNilStore)
+	}
+	if external.BlockType == nom.BlockTypeContractSend {
+		return nil, vmerr.ErrABTypeInvalidExternal
+	}
+	if external.BlockType != nom.BlockTypeContractReceive {
+		return nil, vmerr.ErrABTypeMustBeContract
+	}
+
+	if !opts.SkipVerify {
+		if err := verifier.VerifyAccountBlock(vctx, external, opts.StrictPoW); err != nil {
+			return nil, err
+		}
+	}
+
+	frontierStore, releaseFrontier, err := vctx.FrontierStore()
+	if err != nil {
+		return nil, vmerr.InternalError(err)
+	}
+	defer releaseFrontier()
+
+	// Anchor contract AccountStore strictly at d_0.Previous() when descendants
+	// are attached, else external.Previous() (matching verifier/account_block.go).
+	linkPrevHH := external.Previous()
+	if len(external.DescendantBlocks) > 0 {
+		first := external.DescendantBlocks[0]
+		if first == nil || first.Height == 0 {
+			return nil, vmerr.DescendantVerifyError(vmerr.ErrABMHeightMissing)
+		}
+		linkPrevHH = first.Previous()
+	}
+
+	baseAS, releaseAS, err := vctx.AccountStoreAt(frontierStore, external.Address, linkPrevHH)
+	if err != nil {
+		return nil, vmerr.InternalError(err)
+	}
+	if baseAS == nil {
+		releaseAS()
+		return nil, vmerr.ErrABPreviousMissing
+	}
+	defer releaseAS()
+
+	vmMomStore := frontierStore
+	if opts.MomentumStore != nil {
+		vmMomStore = opts.MomentumStore
+	}
+	vmCtx := NewAccountVmContext(AccountVmContextConfig{
+		Address:          external.Address,
+		BaseAccountStore: baseAS,
+		MomentumStore:    vmMomStore,
+		Block:            external.Copy(),
+		SporkHeight:      external.MomentumAcknowledged.Height,
+		Params:           s.effectiveParams(vctx),
+		EpochStats:       s.epochStats,
+		ChainCache:       s.chainCache,
+		StoreLoader:      s.effectiveStoreLoader(vctx, opts.StoreLoader),
+	})
+
+	var generated *chain.AccountBlockTransaction
+	execErr := runSafe(func() error {
+		var fErr error
+		generated, _, fErr = s.vm.GenerateEmbeddedReceive(vmCtx, external.FromBlockHash, external.MomentumAcknowledged)
+		return fErr
+	})
+	if execErr != nil {
+		// Issue #239: local generation failure MUST NOT be classified as a
+		// peer validation error so honest peers are never falsely penalized.
+		return nil, vmerr.NewAutoReceiveFailedGenerationMismatchError(vmerr.ErrAutoReceiveHashMismatch, execErr)
+	}
+	if generated == nil || generated.Block == nil {
+		return nil, vmerr.NewAutoReceiveFailedGenerationMismatchError(vmerr.ErrAutoReceiveHashMismatch, vmerr.ErrVerifierInternal)
+	}
+
+	if external.ChangesHash != generated.Block.ChangesHash {
+		return nil, vmerr.NewAutoReceiveMismatchError(
+			vmerr.ErrAutoReceiveChangesHashMismatch,
+			fmt.Sprintf("external=%s generated=%s", external.ChangesHash, generated.Block.ChangesHash),
+		)
+	}
+	if external.Hash != generated.Block.Hash {
+		return nil, vmerr.NewAutoReceiveMismatchError(
+			vmerr.ErrAutoReceiveHashMismatch,
+			fmt.Sprintf("external=%s generated=%s", external.Hash, generated.Block.Hash),
+		)
+	}
+
+	tx := &chain.AccountBlockTransaction{
+		Block:   external.Copy(),
+		Changes: generated.Changes,
+	}
+	if !opts.SkipVerify {
+		verifyTx := &chain.AccountBlockTransaction{
+			Block:   external,
+			Changes: generated.Changes,
+		}
+		if err := verifier.VerifyAccountBlockTransaction(vctx, verifyTx, opts.ContractReceiveRules, opts.StrictPoW); err != nil {
+			return nil, err
+		}
+	}
+
+	return tx, nil
+}
+
+func (s *Supervisor) effectiveParams(vctx *verifier.Context) *common.ProtocolParams {
+	if vctx != nil && vctx.Params() != nil {
+		return vctx.Params()
+	}
+	return s.params
+}
+
+func (s *Supervisor) effectiveStoreLoader(vctx *verifier.Context, explicit verifier.MomentumStoreLoader) verifier.MomentumStoreLoader {
+	if explicit != nil {
+		return explicit
+	}
+	if vctx != nil {
+		return vctx.MomentumStoreAt
+	}
+	return nil
+}

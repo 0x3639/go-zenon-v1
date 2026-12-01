@@ -411,6 +411,204 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             description="Ignore finalizedHeight in EffectiveMaxReorgDepth and return LegacyMaxReorgDepth unconditionally",
         ),
     ],
+    "ledger": [
+        NodeFault(
+            name="ledger-overspend-allowed",
+            suite="ledger",
+            file_rel="internal/vm/supervisor/vm.go",
+            replacements=(
+                (
+                    "\tif bal.Cmp(block.Amount) < 0 {\n"
+                    "\t\treturn vmerr.ErrInsufficientBalance\n"
+                    "\t}\n"
+                    "\treturn ctx.SubBalance(block.TokenStandard, block.Amount)",
+                    "\tif bal.Cmp(block.Amount) < 0 {\n"
+                    "\t\treturn ctx.GetAccountStore().SetBalance(block.TokenStandard, common.ZeroUint256())\n"
+                    "\t}\n"
+                    "\treturn ctx.SubBalance(block.TokenStandard, block.Amount)",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendLedger$",
+            description="Bypass ErrInsufficientBalance in VM.ApplyTransfer clamping balance to 0 and permitting overspend",
+        ),
+        NodeFault(
+            name="ledger-receive-twice-allowed",
+            suite="ledger",
+            file_rel="internal/vm/verifier/account_block.go",
+            replacements=(
+                (
+                    "\tif received {\n"
+                    "\t\treturn nil, vmerr.ErrABFromBlockAlreadyReceived\n"
+                    "\t}",
+                    "\tif false && received {\n"
+                    "\t\treturn nil, vmerr.ErrABFromBlockAlreadyReceived\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendLedger$",
+            description="Bypass IsReceived(FromBlockHash) guard in accountBlockVerifier.fromHash allowing double receive",
+        ),
+        NodeFault(
+            name="ledger-receiver-mismatch-allowed-post-gate",
+            suite="ledger",
+            file_rel="internal/vm/vmerr/gates.go",
+            replacements=(
+                (
+                    "func AllowReceiverMismatch(chainID, frontierHeight uint64) bool {\n"
+                    "\treturn chainID == 1 && frontierHeight < ReceiverMismatchEnforcementHeight\n"
+                    "}",
+                    "func AllowReceiverMismatch(chainID, frontierHeight uint64) bool {\n"
+                    "\t_, _ = chainID, frontierHeight\n"
+                    "\treturn true\n"
+                    "}",
+                ),
+                (
+                    "func AllowReceiverMismatchWithParams(params *common.ProtocolParams, frontierHeight uint64) bool {\n"
+                    "\tif params == nil {\n"
+                    "\t\treturn AllowReceiverMismatch(1, frontierHeight)\n"
+                    "\t}\n"
+                    "\treturn !params.IsReceiverMismatchEnforced(frontierHeight)\n"
+                    "}",
+                    "func AllowReceiverMismatchWithParams(params *common.ProtocolParams, frontierHeight uint64) bool {\n"
+                    "\t_, _ = params, frontierHeight\n"
+                    "\treturn true\n"
+                    "}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendLedger$",
+            description="Return true unconditionally in AllowReceiverMismatch/AllowReceiverMismatchWithParams allowing wrong addressee post-10,109,240",
+        ),
+        NodeFault(
+            name="ledger-embedded-refund-deposit-blocked",
+            suite="ledger",
+            file_rel="internal/vm/supervisor/vm.go",
+            replacements=(
+                (
+                    "\tif ctx.IsSporkActive(types.EmbeddedRefundSpork) &&\n"
+                    "\t\ttypes.IsEmbeddedAddress(sendBlock.Address) &&\n"
+                    "\t\tlen(sendBlock.Data) == 0 {",
+                    "\tif false && ctx.IsSporkActive(types.EmbeddedRefundSpork) &&\n"
+                    "\t\ttypes.IsEmbeddedAddress(sendBlock.Address) &&\n"
+                    "\t\tlen(sendBlock.Data) == 0 {",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendLedger$",
+            description="Disable Step 2 post-EmbeddedRefundSpork contract-to-contract empty-data deposit fast-path in GenerateEmbeddedReceive",
+        ),
+        NodeFault(
+            name="ledger-burn-recovery-height-off-by-one",
+            suite="ledger",
+            file_rel="internal/vm/verifier/recovery.go",
+            replacements=(
+                (
+                    "\treturn earliest, found, nil",
+                    "\tif found {\n"
+                    "\t\treturn earliest + 1, true, nil\n"
+                    "\t}\n"
+                    "\treturn earliest, found, nil",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendLedger$",
+            description="Return earliest + 1 instead of earliest in EmbeddedRefundRecoveryHeightWithChecker binary search",
+        ),
+    ],
+    "rewards": [
+        NodeFault(
+            name="sentinel-uptime-allows-exact-90pct",
+            suite="rewards",
+            file_rel="internal/vm/contracts/sentinel/sentinel.go",
+            replacements=(
+                (
+                    "\treturn epochDur*minUptimePct < activeDur*100",
+                    "\treturn epochDur*minUptimePct <= activeDur*100",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendRewards$",
+            description="Relax strict > 90% sentinel uptime check to >= 90% in IsEligibleForEpoch so exact 77,760s qualifies",
+        ),
+        NodeFault(
+            name="pillar-zero-backer-drops-togive",
+            suite="rewards",
+            file_rel="internal/vm/contracts/pillar/update.go",
+            replacements=(
+                (
+                    "\t\tif backersTotalBig.Sign() == 0 {\n"
+                    "\t\t\tpillarShareBig.Add(pillarShareBig, toGiveBig)",
+                    "\t\tif backersTotalBig.Sign() == 0 {\n"
+                    "\t\t\t_ = toGiveBig",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendRewards$",
+            description="Drop zero-backer fallback crediting toGive to RewardWithdrawAddress in settlePillarEpoch",
+        ),
+        NodeFault(
+            name="pillar-epoch-terms-overwrites-unsettled",
+            suite="rewards",
+            file_rel="internal/vm/contracts/pillar/pillar.go",
+            replacements=(
+                (
+                    "\treturn SavePillarEpochTerms(ctx, &PillarEpochTerms{\n"
+                    "\t\tName:                         info.Name,\n"
+                    "\t\tEffectiveEpoch:               currentEpoch + 1,\n"
+                    "\t\tGiveBlockRewardPercentage:    newGiveBlock,\n"
+                    "\t\tGiveDelegateRewardPercentage: newGiveDelegate,\n"
+                    "\t})",
+                    "\treturn SavePillarEpochTerms(ctx, &PillarEpochTerms{\n"
+                    "\t\tName:                         info.Name,\n"
+                    "\t\tEffectiveEpoch:               currentEpoch,\n"
+                    "\t\tGiveBlockRewardPercentage:    newGiveBlock,\n"
+                    "\t\tGiveDelegateRewardPercentage: newGiveDelegate,\n"
+                    "\t})",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendRewards$",
+            description="Set EffectiveEpoch = currentEpoch instead of currentEpoch + 1 in recordUpdatedEpochTerms overwriting unsettled epoch",
+        ),
+        NodeFault(
+            name="collect-reward-keeps-deposit",
+            suite="rewards",
+            file_rel="internal/vm/abi_common/methods.go",
+            replacements=(
+                (
+                    "\tif err := DeleteRewardDeposit(ctx, sendBlock.Address); err != nil {\n"
+                    "\t\treturn nil, err\n"
+                    "\t}",
+                    "\t// fault: omit DeleteRewardDeposit so [0x80] remains claimable",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendRewards$",
+            description="Omit DeleteRewardDeposit in CollectRewardMethod.ReceiveBlock allowing repeated double claims",
+        ),
+        NodeFault(
+            name="stake-update-ignores-50-cap",
+            suite="rewards",
+            file_rel="internal/vm/contracts/stake/stake.go",
+            replacements=(
+                (
+                    "\tmaxEpochs := math.MaxInt32\n"
+                    "\tif isDP {\n"
+                    "\t\tmaxEpochs = resolved.Config().MaxRewardEpochsPerCall\n"
+                    "\t}",
+                    "\tmaxEpochs := math.MaxInt32\n"
+                    "\tif false && isDP {\n"
+                    "\t\tmaxEpochs = resolved.Config().MaxRewardEpochsPerCall\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendRewards$",
+            description="Bypass post-DynamicPlasmaSpork MaxRewardEpochsPerCall (50) epoch cap in Stake.UpdateMethod.ReceiveBlock",
+        ),
+    ],
 }
 
 
