@@ -1,0 +1,945 @@
+package protocol
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
+)
+
+// StatusHandshakeTimeout is the simultaneous StatusMsg exchange deadline (spec/08 §2.1).
+const StatusHandshakeTimeout = 5 * time.Second
+
+// ProtocolManager sentinel errors.
+var (
+	ErrManagerNotConfigured = errors.New("protocol: MomentumPool and MomentumVM are required")
+	ErrPeerQuarantined      = errors.New("protocol: peer is quarantined")
+	ErrStatusTimeout        = errors.New("protocol: status handshake timeout")
+	ErrStatusMismatch       = errors.New("protocol: status handshake mismatch")
+	ErrDuplicatePeer        = errors.New("protocol: peer already registered")
+)
+
+// ProtocolPeer wraps a live p2p.Peer + p2p.MsgReadWriter with its per-peer
+// RequestBudget, BroadcastQueue, head tracking, and TaskGroup-owned writer.
+type ProtocolPeer struct {
+	peer   p2p.Peer
+	rw     p2p.MsgReadWriter
+	budget *RequestBudget
+	queue  *BroadcastQueue
+
+	headMu     sync.RWMutex
+	headHash   types.Hash
+	headHeight uint64
+
+	writeMu sync.Mutex
+}
+
+// NewProtocolPeer constructs a ProtocolPeer with fresh RequestBudget & BroadcastQueue.
+func NewProtocolPeer(peer p2p.Peer, rw p2p.MsgReadWriter, clk common.Clock) *ProtocolPeer {
+	return &ProtocolPeer{
+		peer:   peer,
+		rw:     rw,
+		budget: NewRequestBudget(BudgetConfig{Clock: clk}),
+		queue:  NewBroadcastQueue(BroadcastQueueMaxMsgs, BroadcastQueueMaxBytes),
+	}
+}
+
+// ID returns the remote peer's NodeID.
+func (pp *ProtocolPeer) ID() p2p.NodeID { return pp.peer.ID() }
+
+// Head returns the peer's latest advertised (Hash, Height).
+func (pp *ProtocolPeer) Head() (types.Hash, uint64) {
+	pp.headMu.RLock()
+	h, ht := pp.headHash, pp.headHeight
+	pp.headMu.RUnlock()
+	return h, ht
+}
+
+// SetHead updates the peer's advertised head when height >= current headHeight.
+func (pp *ProtocolPeer) SetHead(hash types.Hash, height uint64) {
+	pp.headMu.Lock()
+	if height >= pp.headHeight {
+		pp.headHash = hash
+		pp.headHeight = height
+	}
+	pp.headMu.Unlock()
+}
+
+// Budget returns the peer's RequestBudget.
+func (pp *ProtocolPeer) Budget() *RequestBudget { return pp.budget }
+
+// Queue returns the peer's BroadcastQueue.
+func (pp *ProtocolPeer) Queue() *BroadcastQueue { return pp.queue }
+
+// Disconnect disconnects the underlying p2p.Peer with reason.
+func (pp *ProtocolPeer) Disconnect(reason p2p.DiscReason) {
+	pp.queue.Close()
+	pp.peer.Disconnect(reason)
+}
+
+func (pp *ProtocolPeer) writeMsg(code uint64, payload []byte) error {
+	if len(payload) > MaxMessageSize {
+		return ErrMsgTooLarge
+	}
+	pp.writeMu.Lock()
+	defer pp.writeMu.Unlock()
+	return pp.rw.WriteMsg(p2p.Msg{
+		Code:    code,
+		Size:    uint32(len(payload)),
+		Payload: payload,
+	})
+}
+
+// RequestHashesFromNumber sends GetBlockHashesFromNumberMsg (0x18).
+func (pp *ProtocolPeer) RequestHashesFromNumber(from uint64, count uint64) error {
+	if count > MaxHashFetch {
+		count = MaxHashFetch
+	}
+	return pp.writeMsg(GetBlockHashesFromNumberMsg, EncodeGetBlockHashesFromNumberMsg(GetBlockHashesFromNumberData{
+		Number: from,
+		Amount: count,
+	}))
+}
+
+// RequestHashes sends GetBlockHashesMsg (0x13).
+func (pp *ProtocolPeer) RequestHashes(origin types.Hash, count uint64) error {
+	if count > MaxHashFetch {
+		count = MaxHashFetch
+	}
+	return pp.writeMsg(GetBlockHashesMsg, EncodeGetBlockHashesMsg(GetBlockHashesData{
+		Origin: origin,
+		Amount: count,
+	}))
+}
+
+// RequestBlocks sends GetBlocksMsg (0x15).
+func (pp *ProtocolPeer) RequestBlocks(hashes []types.Hash) error {
+	if len(hashes) > MaxBlockFetch {
+		hashes = hashes[:MaxBlockFetch]
+	}
+	payload, err := EncodeHashListMsg(hashes)
+	if err != nil {
+		return err
+	}
+	return pp.writeMsg(GetBlocksMsg, payload)
+}
+
+func (pp *ProtocolPeer) runWriter(ctx context.Context) {
+	for {
+		for {
+			msg, ok := pp.queue.Pop()
+			if !ok {
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if err := pp.writeMsg(msg.Code, msg.Payload); err != nil {
+				return
+			}
+		}
+		if pp.queue.IsClosed() {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-pp.queue.Notify():
+		}
+	}
+}
+
+// Compile-time check that *ProtocolPeer implements SyncPeer.
+var _ SyncPeer = (*ProtocolPeer)(nil)
+
+// ManagerConfig configures a ProtocolManager.
+type ManagerConfig struct {
+	MomentumPool       *chain.MomentumPool
+	NomStore           *storage.VersionedStore // optional: enables coalesced Stage-4 BatchCommitter
+	HotCache           *storage.HotStateCache  // optional: retained for config compatibility (updated strictly by VersionedStore under opMu/L1)
+	AccountPool        *chain.AccountPool      // optional: defaults to MomentumPool.AccountPool()
+	Supervisor         *supervisor.Supervisor  // optional: defaults to MomentumVM.Supervisor()
+	MomentumVM         *supervisor.MomentumVM
+	SealVerifier       engine.SealVerifier // optional
+	Params             *common.ProtocolParams
+	GenesisHash        types.Hash // optional: loaded from MomentumPool height 1 if zero
+	MinPeers           int
+	StatusTimeout      time.Duration
+	Clock              common.Clock
+	OnMomentumImported func(m *nom.Momentum)
+}
+
+// ProtocolManager owns Zenon's "eth"/61 P2P subprotocol handler, peer set,
+// RequestBudget enforcement, BroadcastQueue gossip, ReorgManager, Downloader,
+// Fetcher, Stage 1..4 Pipeline, and GossipMempoolV1 (spec/08 §2.1–§2.2,
+// OWNERSHIP.tsv).
+type ProtocolManager struct {
+	mp            *chain.MomentumPool
+	ap            *chain.AccountPool
+	sup           *supervisor.Supervisor
+	mvm           *supervisor.MomentumVM
+	params        *common.ProtocolParams
+	genesisHash   types.Hash
+	statusTimeout time.Duration
+	clock         common.Clock
+
+	pipe       *pipeline.Pipeline
+	reorg      *ReorgManager
+	downloader *Downloader
+	fetcher    *Fetcher
+	mempool    *GossipMempoolV1
+
+	peerSetMu sync.RWMutex // lock rank L3
+	peers     map[p2p.NodeID]*ProtocolPeer
+
+	tgMu sync.Mutex
+	tg   *common.TaskGroup
+}
+
+// NewProtocolManager constructs a fully wired ProtocolManager.
+func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
+	if cfg.MomentumPool == nil || cfg.MomentumVM == nil {
+		return nil, ErrManagerNotConfigured
+	}
+	sup := cfg.Supervisor
+	if sup == nil {
+		sup = cfg.MomentumVM.Supervisor()
+	}
+	ap := cfg.AccountPool
+	if ap == nil {
+		ap = cfg.MomentumPool.AccountPool()
+	}
+	params := cfg.Params
+	if params == nil && sup != nil {
+		params = sup.Params()
+	}
+	if params == nil {
+		params = common.AlphanetParams()
+	}
+	clk := cfg.Clock
+	if clk == nil {
+		clk = common.RealClock{}
+	}
+	statusTO := cfg.StatusTimeout
+	if statusTO <= 0 {
+		statusTO = StatusHandshakeTimeout
+	}
+
+	genHash := cfg.GenesisHash
+	if genHash == types.ZeroHash {
+		ms, release := cfg.MomentumPool.GetFrontierMomentumStore()
+		if ms != nil {
+			if m1, err := ms.ByHeight(1); err == nil && m1 != nil {
+				genHash = m1.Hash
+			}
+			release()
+		}
+	}
+
+	pipe, err := pipeline.New(pipeline.Config{
+		MomentumPool:        cfg.MomentumPool,
+		NomStore:            cfg.NomStore,
+		HotCache:            cfg.HotCache,
+		MomentumVM:          cfg.MomentumVM,
+		SealVerifier:        cfg.SealVerifier,
+		Params:              params,
+		Clock:               clk,
+		OnMomentumCommitted: cfg.OnMomentumImported,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	reorg, err := NewReorgManager(ReorgConfig{
+		MomentumPool: cfg.MomentumPool,
+		NomStore:     cfg.NomStore,
+		AccountPool:  ap,
+		MomentumVM:   cfg.MomentumVM,
+		SealVerifier: cfg.SealVerifier,
+		Pipeline:     pipe,
+		Params:       params,
+		Clock:        clk,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	pm := &ProtocolManager{
+		mp:            cfg.MomentumPool,
+		ap:            ap,
+		sup:           sup,
+		mvm:           cfg.MomentumVM,
+		params:        params,
+		genesisHash:   genHash,
+		statusTimeout: statusTO,
+		clock:         clk,
+		pipe:          pipe,
+		reorg:         reorg,
+		peers:         make(map[p2p.NodeID]*ProtocolPeer, 16),
+	}
+
+	pm.downloader = NewDownloader(DownloaderConfig{
+		CurrentHead: pm.currentHead,
+		HasMomentum: pm.hasMomentum,
+		ImportBatch: reorg.ApplyBatch,
+		Quarantine:  reorg.Quarantine(),
+		MinPeers:    cfg.MinPeers,
+		OnDropPeer:  pm.dropPeer,
+		Clock:       clk,
+	})
+
+	pm.fetcher = NewFetcher(FetcherConfig{
+		IsSynced: func() bool {
+			return pm.downloader.SyncInfo().State == SyncStateSyncDone
+		},
+		CurrentHead: pm.currentHead,
+		HasMomentum: pm.hasMomentum,
+		RequestBlocks: func(peerID p2p.NodeID, hashes []types.Hash) error {
+			p := pm.getPeer(peerID)
+			if p == nil {
+				return errors.New("protocol: peer not found")
+			}
+			return p.RequestBlocks(hashes)
+		},
+		ImportBlock: func(ctx context.Context, origin p2p.NodeID, dm *nom.DetailedMomentum) error {
+			outcome, err := reorg.ApplyBatch(ctx, origin, []*nom.DetailedMomentum{dm})
+			if outcome.Imported > 0 {
+				pm.downloader.MarkCanonicalProgress(outcome.NewHeight)
+			}
+			return err
+		},
+		DropPeer: pm.dropPeer,
+		OnImported: func(dm *nom.DetailedMomentum) {
+			pm.BroadcastMomentum(dm, true)
+		},
+		Clock: clk,
+	})
+
+	pm.mempool = NewGossipMempoolV1(ap, pm.AdmitAccountBlock, pm.BroadcastTxs)
+	return pm, nil
+}
+
+// Protocol returns the p2p.Protocol descriptor for "eth"/61 (Length 16).
+func (pm *ProtocolManager) Protocol() p2p.Protocol {
+	return p2p.Protocol{
+		Name:    ProtocolName,
+		Version: ProtocolVersion,
+		Length:  ProtocolLength,
+		Run:     pm.HandlePeer,
+	}
+}
+
+// Start launches Pipeline, Downloader, and Fetcher under a parent TaskGroup.
+func (pm *ProtocolManager) Start(ctx context.Context) error {
+	pm.tgMu.Lock()
+	defer pm.tgMu.Unlock()
+	if pm.tg != nil {
+		return nil
+	}
+	tg := common.NewTaskGroup(ctx)
+	if err := pm.pipe.Start(tg.Context()); err != nil {
+		tg.Stop()
+		return err
+	}
+	pm.downloader.Start(tg.Context())
+	pm.fetcher.Start(tg.Context())
+	pm.tg = tg
+	return nil
+}
+
+// Stop shuts down ProtocolManager, disconnects active peers, and joins all
+// Pipeline, Downloader, Fetcher, and per-peer writer goroutines cleanly.
+func (pm *ProtocolManager) Stop() {
+	pm.tgMu.Lock()
+	tg := pm.tg
+	pm.tg = nil
+	pm.tgMu.Unlock()
+
+	// Disconnect active peers outside peerSetMu.
+	for _, p := range pm.snapshotPeers() {
+		p.Disconnect(p2p.DiscQuitting)
+	}
+
+	pm.fetcher.Stop()
+	pm.downloader.Stop()
+	pm.pipe.Stop()
+	if tg != nil {
+		tg.Stop()
+	}
+}
+
+// Pipeline returns the manager's 4-stage sync Pipeline.
+func (pm *ProtocolManager) Pipeline() *pipeline.Pipeline { return pm.pipe }
+
+// ReorgManager returns the manager's ReorgManager.
+func (pm *ProtocolManager) ReorgManager() *ReorgManager { return pm.reorg }
+
+// Downloader returns the manager's Downloader.
+func (pm *ProtocolManager) Downloader() *Downloader { return pm.downloader }
+
+// Fetcher returns the manager's Fetcher.
+func (pm *ProtocolManager) Fetcher() *Fetcher { return pm.fetcher }
+
+// Mempool returns the manager's GossipMempoolV1 (engine.MempoolDisseminator).
+func (pm *ProtocolManager) Mempool() *GossipMempoolV1 { return pm.mempool }
+
+// SyncInfo returns live sync progress matching stats.syncInfo.
+func (pm *ProtocolManager) SyncInfo() SyncInfo { return pm.downloader.SyncInfo() }
+
+// ReadyToProduce reports whether Pillar production may proceed (synced or >= 60s stall).
+func (pm *ProtocolManager) ReadyToProduce() bool { return pm.downloader.ReadyToProduce() }
+
+func (pm *ProtocolManager) currentHead() (types.Hash, uint64) {
+	return pm.mp.Hash(), pm.mp.Height()
+}
+
+func (pm *ProtocolManager) hasMomentum(h types.Hash) bool {
+	if h == types.ZeroHash {
+		return false
+	}
+	ms, release := pm.mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return false
+	}
+	defer release()
+	m, err := ms.ByHash(h)
+	return err == nil && m != nil
+}
+
+func (pm *ProtocolManager) getPeer(id p2p.NodeID) *ProtocolPeer {
+	pm.peerSetMu.RLock()
+	p := pm.peers[id]
+	pm.peerSetMu.RUnlock()
+	return p
+}
+
+func (pm *ProtocolManager) snapshotPeers() []*ProtocolPeer {
+	pm.peerSetMu.RLock()
+	out := make([]*ProtocolPeer, 0, len(pm.peers))
+	for _, p := range pm.peers {
+		out = append(out, p)
+	}
+	pm.peerSetMu.RUnlock()
+	return out
+}
+
+func (pm *ProtocolManager) dropPeer(id p2p.NodeID, reason p2p.DiscReason) {
+	p := pm.getPeer(id)
+	if p != nil {
+		p.Disconnect(reason)
+	}
+}
+
+// PeerCount returns the number of active handshaked "eth"/61 peers.
+func (pm *ProtocolManager) PeerCount() int {
+	pm.peerSetMu.RLock()
+	n := len(pm.peers)
+	pm.peerSetMu.RUnlock()
+	return n
+}
+
+func (pm *ProtocolManager) baseContext() context.Context {
+	pm.tgMu.Lock()
+	tg := pm.tg
+	pm.tgMu.Unlock()
+	if tg != nil {
+		return tg.Context()
+	}
+	return context.Background()
+}
+
+// HandlePeer runs the "eth"/61 subprotocol session for peer over rw.
+func (pm *ProtocolManager) HandlePeer(peer p2p.Peer, rw p2p.MsgReadWriter) error {
+	if peer == nil || rw == nil {
+		return p2p.DiscProtocolError
+	}
+	if pm.reorg.Quarantine().IsQuarantined(peer.ID()) {
+		peer.Disconnect(p2p.DiscUselessPeer)
+		return p2p.DiscUselessPeer
+	}
+
+	pp := NewProtocolPeer(peer, rw, pm.clock)
+
+	// Simultaneous StatusMsg (0x10) exchange with 5s timeout (spec/08 §2.1).
+	remoteStatus, err := pm.exchangeStatus(pp)
+	if err != nil {
+		var disc p2p.DiscReason
+		if errors.As(err, &disc) {
+			peer.Disconnect(disc)
+			return disc
+		}
+		peer.Disconnect(p2p.DiscProtocolError)
+		return err
+	}
+	pp.SetHead(remoteStatus.CurrentBlock, remoteStatus.TD)
+
+	// Register peer in peerSet.
+	pm.peerSetMu.Lock()
+	if _, dup := pm.peers[peer.ID()]; dup {
+		pm.peerSetMu.Unlock()
+		peer.Disconnect(p2p.DiscAlreadyConnected)
+		return p2p.DiscAlreadyConnected
+	}
+	pm.peers[peer.ID()] = pp
+	pm.peerSetMu.Unlock()
+
+	pm.downloader.RegisterPeer(pp)
+
+	// Spawn per-peer dedicated broadcast writer owned by a local TaskGroup so
+	// HandlePeer ALWAYS drains and joins it before returning (zero leaks!).
+	peerTG := common.NewTaskGroup(pm.baseContext())
+	peerTG.Go(pp.runWriter)
+
+	defer func() {
+		pp.queue.Close()
+		peerTG.Stop()
+		pm.downloader.UnregisterPeer(peer.ID())
+		pm.peerSetMu.Lock()
+		delete(pm.peers, peer.ID())
+		pm.peerSetMu.Unlock()
+	}()
+
+	for {
+		msg, err := rw.ReadMsg()
+		if err != nil {
+			return err
+		}
+		if int(msg.Size) > MaxMessageSize || len(msg.Payload) > MaxMessageSize {
+			peer.Disconnect(p2p.DiscProtocolError)
+			return p2p.DiscProtocolError
+		}
+		if err := pm.handleMessage(peerTG.Context(), pp, msg); err != nil {
+			var disc p2p.DiscReason
+			if errors.As(err, &disc) {
+				peer.Disconnect(disc)
+				return disc
+			}
+			peer.Disconnect(p2p.DiscSubprotocolError)
+			return err
+		}
+	}
+}
+
+func (pm *ProtocolManager) exchangeStatus(pp *ProtocolPeer) (StatusData, error) {
+	headHash, headHeight := pm.currentHead()
+	genHash := pm.genesisHash
+	if genHash == types.ZeroHash && headHeight >= 1 {
+		ms, rel := pm.mp.GetFrontierMomentumStore()
+		if ms != nil {
+			if m1, err := ms.ByHeight(1); err == nil && m1 != nil {
+				genHash = m1.Hash
+			}
+			rel()
+		}
+	}
+
+	localStatus := StatusData{
+		ProtocolVersion: uint32(ProtocolVersion),
+		NetworkID:       uint32(pm.params.ChainIdentifier()),
+		TD:              headHeight,
+		CurrentBlock:    headHash,
+		GenesisBlock:    genHash,
+	}
+	localPayload := EncodeStatusMsg(localStatus)
+
+	ctx, cancel := context.WithTimeout(pm.baseContext(), pm.statusTimeout)
+	defer cancel()
+
+	tg := common.NewTaskGroup(ctx)
+	sendErrCh := make(chan error, 1)
+	recvCh := make(chan struct {
+		status StatusData
+		err    error
+	}, 1)
+
+	tg.Go(func(_ context.Context) {
+		sendErrCh <- pp.writeMsg(StatusMsg, localPayload)
+	})
+	tg.Go(func(_ context.Context) {
+		msg, err := pp.rw.ReadMsg()
+		if err != nil {
+			recvCh <- struct {
+				status StatusData
+				err    error
+			}{err: err}
+			return
+		}
+		if msg.Code != StatusMsg || int(msg.Size) > MaxMessageSize || len(msg.Payload) > MaxMessageSize {
+			recvCh <- struct {
+				status StatusData
+				err    error
+			}{err: p2p.DiscProtocolError}
+			return
+		}
+		st, err := DecodeStatusMsg(msg.Payload)
+		recvCh <- struct {
+			status StatusData
+			err    error
+		}{status: st, err: err}
+	})
+
+	var (
+		sendDone bool
+		recvDone bool
+		sendErr  error
+		remote   StatusData
+		recvErr  error
+	)
+	for !sendDone || !recvDone {
+		select {
+		case <-ctx.Done():
+			pp.peer.Disconnect(p2p.DiscReadTimeout)
+			tg.Stop()
+			return StatusData{}, p2p.DiscReadTimeout
+		case sendErr = <-sendErrCh:
+			sendDone = true
+			if sendErr != nil {
+				pp.peer.Disconnect(p2p.DiscNetworkError)
+				tg.Stop()
+				return StatusData{}, sendErr
+			}
+		case r := <-recvCh:
+			recvDone = true
+			remote, recvErr = r.status, r.err
+			if recvErr != nil {
+				var disc p2p.DiscReason
+				if errors.As(recvErr, &disc) {
+					pp.peer.Disconnect(disc)
+				} else {
+					pp.peer.Disconnect(p2p.DiscProtocolError)
+				}
+				tg.Stop()
+				return StatusData{}, recvErr
+			}
+		}
+	}
+	tg.Stop()
+
+	if remote.ProtocolVersion != uint32(ProtocolVersion) {
+		return StatusData{}, p2p.DiscIncompatibleVersion
+	}
+	if remote.NetworkID != localStatus.NetworkID {
+		return StatusData{}, p2p.DiscProtocolError
+	}
+	if localStatus.GenesisBlock != types.ZeroHash && remote.GenesisBlock != localStatus.GenesisBlock {
+		return StatusData{}, p2p.DiscProtocolError
+	}
+	return remote, nil
+}
+
+func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, msg p2p.Msg) error {
+	switch msg.Code {
+	case StatusMsg:
+		return p2p.DiscProtocolError
+
+	case NewBlockHashesMsg:
+		hashes, err := DecodeHashListMsgStrict(msg.Payload, MaxHashFetch)
+		if err != nil {
+			return p2p.DiscProtocolError
+		}
+		for _, h := range hashes {
+			pp.queue.MarkKnownBlock(h)
+		}
+		pm.fetcher.Notify(pp.ID(), hashes)
+		return nil
+
+	case TxMsg:
+		blocks, err := DecodeTxMsg(msg.Payload)
+		if err != nil {
+			return p2p.DiscProtocolError
+		}
+		var accepted []*nom.AccountBlock
+		for _, blk := range blocks {
+			if blk == nil {
+				continue
+			}
+			pp.queue.MarkKnownTx(blk.Hash)
+			if !pm.shouldAcceptGossipTx(blk) {
+				continue
+			}
+			if err := pm.AdmitAccountBlock(ctx, blk); err == nil {
+				accepted = append(accepted, blk)
+			}
+		}
+		if len(accepted) > 0 {
+			pm.BroadcastTxs(accepted)
+		}
+		return nil
+
+	case GetBlockHashesMsg:
+		q, err := DecodeGetBlockHashesMsg(msg.Payload)
+		if err != nil {
+			return p2p.DiscProtocolError
+		}
+		amount := q.Amount
+		if amount > MaxHashFetch {
+			amount = MaxHashFetch
+		}
+		ms, release := pm.mp.GetFrontierMomentumStore()
+		if ms == nil {
+			return p2p.DiscQuitting
+		}
+		hashes, err := CollectBlockHashesBackward(ms, q.Origin, amount)
+		release()
+		if err != nil {
+			return err
+		}
+		if err := pp.budget.ChargeGetBlockHashes(amount, uint64(len(hashes))); err != nil {
+			return p2p.DiscUselessPeer
+		}
+		payload, err := EncodeHashListMsg(hashes)
+		if err != nil {
+			return err
+		}
+		return pp.writeMsg(BlockHashesMsg, payload)
+
+	case BlockHashesMsg:
+		hashes, err := DecodeHashListMsgStrict(msg.Payload, MaxHashFetch)
+		if err != nil {
+			return p2p.DiscProtocolError
+		}
+		pm.downloader.DeliverHashes(pp.ID(), hashes)
+		return nil
+
+	case GetBlocksMsg:
+		hashes, err := DecodeHashListMsg(msg.Payload, MaxBlockFetch)
+		if err != nil {
+			return p2p.DiscProtocolError
+		}
+		ms, release := pm.mp.GetFrontierMomentumStore()
+		if ms == nil {
+			return p2p.DiscQuitting
+		}
+		payload, _, uniqueCount, missCount, err := BuildBlocksResponse(ms, hashes)
+		release()
+		if err != nil {
+			return err
+		}
+		if err := pp.budget.ChargeGetBlocks(uniqueCount, missCount, uint64(len(payload))); err != nil {
+			return p2p.DiscUselessPeer
+		}
+		return pp.writeMsg(BlocksMsg, payload)
+
+	case BlocksMsg:
+		items, err := DecodeBlocksMsg(msg.Payload)
+		if err != nil {
+			return p2p.DiscProtocolError
+		}
+		delivered := pm.downloader.DeliverBlocks(pp.ID(), items)
+		if delivered == 0 {
+			for _, dm := range items {
+				if dm != nil && dm.Momentum != nil {
+					pp.queue.MarkKnownBlock(dm.Momentum.Hash)
+					pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
+					_, _ = pm.fetcher.Enqueue(pp.ID(), dm)
+				}
+			}
+		}
+		return nil
+
+	case NewBlockMsg:
+		nb, err := DecodeNewBlockMsg(msg.Payload)
+		if err != nil {
+			return p2p.DiscProtocolError
+		}
+		if nb.Momentum == nil {
+			return p2p.DiscProtocolError
+		}
+		pp.queue.MarkKnownBlock(nb.Momentum.Hash)
+		pp.SetHead(nb.Momentum.Hash, nb.Momentum.Height)
+		dm := &nom.DetailedMomentum{
+			Momentum:      nb.Momentum,
+			AccountBlocks: nb.AccountBlocks,
+		}
+		_, _ = pm.fetcher.Enqueue(pp.ID(), dm)
+		return nil
+
+	case GetBlockHashesFromNumberMsg:
+		q, err := DecodeGetBlockHashesFromNumberMsg(msg.Payload)
+		if err != nil {
+			return p2p.DiscProtocolError
+		}
+		amount := q.Amount
+		if amount > MaxHashFetch {
+			amount = MaxHashFetch
+		}
+		ms, release := pm.mp.GetFrontierMomentumStore()
+		if ms == nil {
+			return p2p.DiscQuitting
+		}
+		hashes, err := CollectBlockHashesAscending(ms, q.Number, amount)
+		release()
+		if err != nil {
+			return err
+		}
+		if err := pp.budget.ChargeGetBlockHashes(amount, uint64(len(hashes))); err != nil {
+			return p2p.DiscUselessPeer
+		}
+		payload, err := EncodeHashListMsg(hashes)
+		if err != nil {
+			return err
+		}
+		return pp.writeMsg(BlockHashesMsg, payload)
+
+	default:
+		return p2p.DiscProtocolError
+	}
+}
+
+// shouldAcceptGossipTx applies the exact spec/08 §2.1 TxMsg admission filters:
+//  1. Skip ContractSend (blockType == 4),
+//  2. Skip blocks already committed in MomentumStore,
+//  3. Skip embedded contract blocks with frontier.Height - MA.Height >= 360.
+func (pm *ProtocolManager) shouldAcceptGossipTx(blk *nom.AccountBlock) bool {
+	if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
+		return false
+	}
+	ms, release := pm.mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return false
+	}
+	defer release()
+
+	if hdr, err := ms.GetAccountHeaderByHash(blk.Hash); err == nil && hdr != nil {
+		return false
+	}
+	if types.IsEmbeddedAddress(blk.Address) {
+		frontierH := pm.mp.Height()
+		if IsFarEmbeddedAck(frontierH, blk.MomentumAcknowledged.Height) {
+			return false
+		}
+	}
+	return true
+}
+
+// AdmitAccountBlock verifies and inserts a single AccountBlock into AccountPool
+// via Supervisor.ApplyBlock.
+func (pm *ProtocolManager) AdmitAccountBlock(_ context.Context, blk *nom.AccountBlock) error {
+	if blk == nil {
+		return ErrNilBlock
+	}
+	if pm.ap == nil || pm.sup == nil {
+		return fmt.Errorf("protocol: AccountPool and Supervisor required for tx admission")
+	}
+	ms, release := pm.mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return chain.ErrMomentumPoolClosed
+	}
+	defer release()
+
+	vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
+	tx, err := pm.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
+		StrictPoW:     true,
+		External:      true,
+		MomentumStore: ms,
+		StoreLoader:   pm.mp.GetMomentumStoreAt,
+	})
+	if err != nil {
+		return err
+	}
+	var (
+		isDP   bool
+		pF, pW uint64 = pow.MinResourcePrice, pow.MinResourcePrice
+	)
+	if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
+		isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
+		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
+	}
+	return pm.ap.AddAccountBlockTransaction(tx, isDP, pF, pW)
+}
+
+// BroadcastMomentum propagates dm across connected peers that do not yet know
+// dm.Momentum.Hash (spec/08 §2.2):
+//   - propagate == true: sends NewBlockMsg (0x17) to min(N, 10+floor(sqrt(N-10)))
+//     peers and NewBlockHashesMsg (0x11) to the remaining peers.
+//   - propagate == false: sends NewBlockHashesMsg (0x11) to all eligible peers.
+//
+// Overflow drops silently WITHOUT marking dm.Momentum.Hash known on that peer.
+func (pm *ProtocolManager) BroadcastMomentum(dm *nom.DetailedMomentum, propagate bool) {
+	if dm == nil || dm.Momentum == nil {
+		return
+	}
+	mHash := dm.Momentum.Hash
+	peers := pm.snapshotPeers()
+	eligible := make([]*ProtocolPeer, 0, len(peers))
+	for _, p := range peers {
+		if !p.queue.KnownBlocks().Has(mHash) {
+			eligible = append(eligible, p)
+		}
+	}
+	if len(eligible) == 0 {
+		return
+	}
+
+	hashPayload, err := EncodeHashListMsg([]types.Hash{mHash})
+	if err != nil {
+		return
+	}
+
+	if !propagate {
+		for _, p := range eligible {
+			p.queue.EnqueueMomentum(NewBlockHashesMsg, mHash, hashPayload)
+		}
+		return
+	}
+
+	fullPayload, err := EncodeNewBlockMsg(NewBlockData{
+		Momentum:      dm.Momentum,
+		AccountBlocks: dm.AccountBlocks,
+	})
+	if err != nil {
+		return
+	}
+
+	fullPeers, hashPeers := SelectMomentumBroadcastTargets(eligible)
+	for _, p := range fullPeers {
+		p.queue.EnqueueMomentum(NewBlockMsg, mHash, fullPayload)
+	}
+	for _, p := range hashPeers {
+		p.queue.EnqueueMomentum(NewBlockHashesMsg, mHash, hashPayload)
+	}
+}
+
+// BroadcastTxs propagates blocks via TxMsg (0x12) to peers that do not yet know
+// them, disconnecting any peer hitting ErrTxQueueOverflow with DiscUselessPeer
+// (spec/08 §2.2, OWNERSHIP.tsv).
+func (pm *ProtocolManager) BroadcastTxs(blocks []*nom.AccountBlock) {
+	if len(blocks) == 0 {
+		return
+	}
+	peers := pm.snapshotPeers()
+	for _, p := range peers {
+		var toSend []*nom.AccountBlock
+		var hashes []types.Hash
+		for _, blk := range blocks {
+			if blk == nil || p.queue.KnownTxs().Has(blk.Hash) {
+				continue
+			}
+			toSend = append(toSend, blk)
+			hashes = append(hashes, blk.Hash)
+		}
+		if len(toSend) == 0 {
+			continue
+		}
+		payload, err := EncodeTxMsg(toSend)
+		if err != nil {
+			continue
+		}
+		if err := p.queue.EnqueueTx(hashes, payload); errors.Is(err, ErrTxQueueOverflow) {
+			p.Disconnect(p2p.DiscUselessPeer)
+		}
+	}
+}

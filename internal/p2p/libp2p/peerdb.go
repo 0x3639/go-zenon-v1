@@ -1,0 +1,544 @@
+package libp2p
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+)
+
+// PeerDB constants matching spec/08 §1.3 and spec/09 §3.7.
+const (
+	PeerDBSchemaVersion   = 1
+	PeerDBDefaultMaxPeers = 2000
+	PeerDBMaxFailCount    = 16
+	PeerDBTenureThreshold = 24 * time.Hour
+
+	DialBackoffBase   = 5 * time.Second
+	DialBackoffMax    = 5 * time.Minute
+	DialBackoffJitter = 0.30
+)
+
+var peerDBPrefix = []byte("p:")
+
+// PeerRecord is the persistent JSON record stored per peer.ID in PeerDB (spec/08 §1.3).
+type PeerRecord struct {
+	Version   int      `json:"v"`
+	Addrs     []string `json:"addrs"`
+	LastSeen  int64    `json:"lastSeen"`
+	FailCount int      `json:"failCount"`
+	FirstSeen int64    `json:"firstSeen"`
+	Origin    string   `json:"origin"`
+}
+
+// PeerEntry pairs a peer.ID with its PeerRecord for Seeds and diagnostics.
+type PeerEntry struct {
+	ID     peer.ID
+	Record PeerRecord
+}
+
+// PeerDBConfig configures a libp2p PeerDB instance.
+type PeerDBConfig struct {
+	Engine     storage.KVEngine
+	Clock      common.Clock
+	MaxRecords int
+}
+
+// PeerDB persists discovered libp2p peers with two-tier Eclipse-resistant eviction
+// (spec/08 §1.3, spec/09 §3.7) and round-robin origin seed selection.
+type PeerDB struct {
+	mu         sync.RWMutex
+	engine     storage.KVEngine
+	clock      common.Clock
+	maxRecords int
+	records    map[peer.ID]PeerRecord
+	closed     bool
+}
+
+// NewPeerDB opens or creates a PeerDB over cfg.Engine (or an in-memory engine if nil).
+func NewPeerDB(cfg PeerDBConfig) (*PeerDB, error) {
+	eng := cfg.Engine
+	if eng == nil {
+		eng = storage.NewMemEngine()
+	}
+	clk := cfg.Clock
+	if clk == nil {
+		clk = common.NewRealClock()
+	}
+	maxRec := cfg.MaxRecords
+	if maxRec <= 0 {
+		maxRec = PeerDBDefaultMaxPeers
+	}
+	db := &PeerDB{
+		engine:     eng,
+		clock:      clk,
+		maxRecords: maxRec,
+		records:    make(map[peer.ID]PeerRecord),
+	}
+	if err := db.loadLocked(); err != nil {
+		return nil, err
+	}
+	return db, nil
+}
+
+func peerDBKey(id peer.ID) []byte {
+	s := id.String()
+	k := make([]byte, len(peerDBPrefix)+len(s))
+	copy(k, peerDBPrefix)
+	copy(k[len(peerDBPrefix):], s)
+	return k
+}
+
+func (db *PeerDB) loadLocked() error {
+	upper := storage.PrefixUpperBound(peerDBPrefix)
+	iter, err := db.engine.NewIter(peerDBPrefix, upper)
+	if err != nil {
+		return fmt.Errorf("libp2p peerdb: creating iterator: %w", err)
+	}
+	defer func() { _ = iter.Close() }()
+
+	for iter.First(); iter.Valid(); iter.Next() {
+		k := iter.Key()
+		if len(k) <= len(peerDBPrefix) {
+			continue
+		}
+		pidStr := string(k[len(peerDBPrefix):])
+		pid, err := peer.Decode(pidStr)
+		if err != nil {
+			continue
+		}
+		var rec PeerRecord
+		if err := json.Unmarshal(iter.Value(), &rec); err != nil {
+			continue
+		}
+		if rec.Version != PeerDBSchemaVersion {
+			continue
+		}
+		if rec.Origin == "" {
+			rec.Origin = OriginUnobserved
+		}
+		if rec.FailCount > PeerDBMaxFailCount {
+			rec.FailCount = PeerDBMaxFailCount
+		}
+		db.records[pid] = rec
+	}
+	if err := iter.Error(); err != nil {
+		return fmt.Errorf("libp2p peerdb: iterating records: %w", err)
+	}
+	return nil
+}
+
+func (db *PeerDB) persistRecordLocked(id peer.ID, rec PeerRecord) error {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	batch := db.engine.NewBatch()
+	defer func() { _ = batch.Close() }()
+	if err := batch.Set(peerDBKey(id), raw); err != nil {
+		return err
+	}
+	return batch.Commit(false)
+}
+
+func (db *PeerDB) deleteRecordLocked(id peer.ID) error {
+	batch := db.engine.NewBatch()
+	defer func() { _ = batch.Close() }()
+	if err := batch.Delete(peerDBKey(id)); err != nil {
+		return err
+	}
+	return batch.Commit(false)
+}
+
+// Len returns the number of peer records currently stored.
+func (db *PeerDB) Len() int {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return len(db.records)
+}
+
+// Get returns the PeerRecord for id if present.
+func (db *PeerDB) Get(id peer.ID) (PeerRecord, bool) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	rec, ok := db.records[id]
+	if !ok {
+		return PeerRecord{}, false
+	}
+	rec.Addrs = append([]string(nil), rec.Addrs...)
+	return rec, true
+}
+
+// Upsert inserts or updates a peer record. If inserting a new peer would exceed
+// maxRecords, the two-tier eviction policy selects and evicts one victim first
+// (spec/08 §1.3, spec/09 §3.7):
+//   - Tier 1: If any newcomer exists (now - firstSeen < 24h), evict the youngest
+//     newcomer (largest firstSeen; never evicting any established >= 24h peer).
+//   - Tier 2: When all peers are established (>= 24h), evict the oldest-seen
+//     (smallest lastSeen) peer from the largest origin group.
+func (db *PeerDB) Upsert(id peer.ID, addrs []string, origin string) (evicted peer.ID, didEvict bool, err error) {
+	if id == "" {
+		return "", false, errors.New("libp2p peerdb: empty peer ID")
+	}
+	if origin == "" {
+		origin = OriginUnobserved
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return "", false, storage.ErrClosed
+	}
+
+	now := db.clock.Now().UTC()
+	nowSec := now.Unix()
+
+	if existing, ok := db.records[id]; ok {
+		existing.Version = PeerDBSchemaVersion
+		existing.LastSeen = nowSec
+		existing.FailCount = 0
+		if len(addrs) > 0 {
+			existing.Addrs = dedupStrings(addrs)
+		}
+		if origin != OriginUnobserved || existing.Origin == "" {
+			existing.Origin = origin
+		}
+		if err := db.persistRecordLocked(id, existing); err != nil {
+			return "", false, err
+		}
+		db.records[id] = existing
+		return "", false, nil
+	}
+
+	// Capacity full: select and evict victim according to two-tier policy.
+	if len(db.records) >= db.maxRecords {
+		victim, ok := db.selectEvictionVictimLocked(now)
+		if ok {
+			if err := db.deleteRecordLocked(victim); err != nil {
+				return "", false, err
+			}
+			delete(db.records, victim)
+			evicted = victim
+			didEvict = true
+		}
+	}
+
+	rec := PeerRecord{
+		Version:   PeerDBSchemaVersion,
+		Addrs:     dedupStrings(addrs),
+		LastSeen:  nowSec,
+		FailCount: 0,
+		FirstSeen: nowSec,
+		Origin:    origin,
+	}
+	if err := db.persistRecordLocked(id, rec); err != nil {
+		return evicted, didEvict, err
+	}
+	db.records[id] = rec
+	return evicted, didEvict, nil
+}
+
+// UpsertAt inserts or updates a peer with explicit firstSeen/lastSeen timestamps
+// (used for deterministic testing and recovery).
+func (db *PeerDB) UpsertAt(id peer.ID, addrs []string, origin string, firstSeen, lastSeen time.Time) (peer.ID, bool, error) {
+	if id == "" {
+		return "", false, errors.New("libp2p peerdb: empty peer ID")
+	}
+	if origin == "" {
+		origin = OriginUnobserved
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return "", false, storage.ErrClosed
+	}
+
+	var evicted peer.ID
+	var didEvict bool
+	if _, exists := db.records[id]; !exists && len(db.records) >= db.maxRecords {
+		victim, ok := db.selectEvictionVictimLocked(db.clock.Now().UTC())
+		if ok {
+			if err := db.deleteRecordLocked(victim); err != nil {
+				return "", false, err
+			}
+			delete(db.records, victim)
+			evicted = victim
+			didEvict = true
+		}
+	}
+
+	rec := PeerRecord{
+		Version:   PeerDBSchemaVersion,
+		Addrs:     dedupStrings(addrs),
+		LastSeen:  lastSeen.UTC().Unix(),
+		FailCount: 0,
+		FirstSeen: firstSeen.UTC().Unix(),
+		Origin:    origin,
+	}
+	if err := db.persistRecordLocked(id, rec); err != nil {
+		return evicted, didEvict, err
+	}
+	db.records[id] = rec
+	return evicted, didEvict, nil
+}
+
+// SelectEvictionVictim returns the peer.ID that would be evicted at time now
+// without mutating PeerDB.
+func (db *PeerDB) SelectEvictionVictim(now time.Time) (peer.ID, bool) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return db.selectEvictionVictimLocked(now.UTC())
+}
+
+func (db *PeerDB) selectEvictionVictimLocked(now time.Time) (peer.ID, bool) {
+	if len(db.records) == 0 {
+		return "", false
+	}
+	nowSec := now.Unix()
+	tenureSec := int64(PeerDBTenureThreshold / time.Second)
+
+	// Tier 1: Look for newcomers (now - firstSeen < 24h).
+	// Evict the YOUNGEST newcomer (largest firstSeen; ties broken by largest lastSeen, then peer.ID).
+	var (
+		hasNewcomer bool
+		youngestID  peer.ID
+		youngestRec PeerRecord
+	)
+	for id, rec := range db.records {
+		age := nowSec - rec.FirstSeen
+		if age < tenureSec {
+			if !hasNewcomer ||
+				rec.FirstSeen > youngestRec.FirstSeen ||
+				(rec.FirstSeen == youngestRec.FirstSeen && rec.LastSeen > youngestRec.LastSeen) ||
+				(rec.FirstSeen == youngestRec.FirstSeen && rec.LastSeen == youngestRec.LastSeen && id.String() > youngestID.String()) {
+				hasNewcomer = true
+				youngestID = id
+				youngestRec = rec
+			}
+		}
+	}
+	if hasNewcomer {
+		return youngestID, true
+	}
+
+	// Tier 2: All peers are established (>= 24h).
+	// Count peers per origin group and evict the oldest-seen peer from the largest origin group.
+	originCounts := make(map[string]int, len(db.records))
+	maxCount := 0
+	for _, rec := range db.records {
+		orig := rec.Origin
+		if orig == "" {
+			orig = OriginUnobserved
+		}
+		c := originCounts[orig] + 1
+		originCounts[orig] = c
+		if c > maxCount {
+			maxCount = c
+		}
+	}
+
+	var (
+		hasVictim bool
+		victimID  peer.ID
+		victimRec PeerRecord
+	)
+	for id, rec := range db.records {
+		orig := rec.Origin
+		if orig == "" {
+			orig = OriginUnobserved
+		}
+		if originCounts[orig] != maxCount {
+			continue
+		}
+		if !hasVictim ||
+			rec.LastSeen < victimRec.LastSeen ||
+			(rec.LastSeen == victimRec.LastSeen && rec.FirstSeen < victimRec.FirstSeen) ||
+			(rec.LastSeen == victimRec.LastSeen && rec.FirstSeen == victimRec.FirstSeen && id.String() < victimID.String()) {
+			hasVictim = true
+			victimID = id
+			victimRec = rec
+		}
+	}
+	return victimID, hasVictim
+}
+
+// RecordDialFailure increments id's FailCount (capped at PeerDBMaxFailCount = 16).
+func (db *PeerDB) RecordDialFailure(id peer.ID) (int, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return 0, storage.ErrClosed
+	}
+	rec, ok := db.records[id]
+	if !ok {
+		return 0, storage.ErrNotFound
+	}
+	if rec.FailCount < PeerDBMaxFailCount {
+		rec.FailCount++
+	}
+	if err := db.persistRecordLocked(id, rec); err != nil {
+		return 0, err
+	}
+	db.records[id] = rec
+	return rec.FailCount, nil
+}
+
+// Delete removes id from PeerDB.
+func (db *PeerDB) Delete(id peer.ID) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return storage.ErrClosed
+	}
+	if _, ok := db.records[id]; !ok {
+		return nil
+	}
+	if err := db.deleteRecordLocked(id); err != nil {
+		return err
+	}
+	delete(db.records, id)
+	return nil
+}
+
+// Seeds selects up to n peers round-robin across origin groups so dial seeds
+// maximize network diversity (spec/08 §1.3).
+func (db *PeerDB) Seeds(n int) []PeerEntry {
+	if n <= 0 {
+		return nil
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if len(db.records) == 0 {
+		return nil
+	}
+
+	byOrigin := make(map[string][]PeerEntry)
+	for id, rec := range db.records {
+		orig := rec.Origin
+		if orig == "" {
+			orig = OriginUnobserved
+		}
+		recCopy := rec
+		recCopy.Addrs = append([]string(nil), rec.Addrs...)
+		byOrigin[orig] = append(byOrigin[orig], PeerEntry{ID: id, Record: recCopy})
+	}
+
+	origins := make([]string, 0, len(byOrigin))
+	for orig, list := range byOrigin {
+		origins = append(origins, orig)
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].Record.FailCount != list[j].Record.FailCount {
+				return list[i].Record.FailCount < list[j].Record.FailCount
+			}
+			if list[i].Record.LastSeen != list[j].Record.LastSeen {
+				return list[i].Record.LastSeen > list[j].Record.LastSeen
+			}
+			return list[i].ID.String() < list[j].ID.String()
+		})
+		byOrigin[orig] = list
+	}
+	sort.Strings(origins)
+
+	out := make([]PeerEntry, 0, min(n, len(db.records)))
+	cursors := make([]int, len(origins))
+	for len(out) < n {
+		progressed := false
+		for i, orig := range origins {
+			list := byOrigin[orig]
+			if cursors[i] >= len(list) {
+				continue
+			}
+			out = append(out, list[cursors[i]])
+			cursors[i]++
+			progressed = true
+			if len(out) >= n {
+				break
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return out
+}
+
+// DialBackoff computes exponential dial backoff in [5s..5m] with ±30% jitter
+// controlled by jitterUnit in [-1, +1] (spec/08 §1.3).
+func DialBackoff(failCount int, jitterUnit float64) time.Duration {
+	if failCount <= 0 {
+		return 0
+	}
+	if failCount > PeerDBMaxFailCount {
+		failCount = PeerDBMaxFailCount
+	}
+	if jitterUnit < -1 {
+		jitterUnit = -1
+	}
+	if jitterUnit > 1 {
+		jitterUnit = 1
+	}
+	base := DialBackoffBase
+	for i := 1; i < failCount; i++ {
+		if base >= DialBackoffMax/2 {
+			base = DialBackoffMax
+			break
+		}
+		base *= 2
+	}
+	if base > DialBackoffMax {
+		base = DialBackoffMax
+	}
+	factor := 1.0 + DialBackoffJitter*jitterUnit
+	return time.Duration(math.Round(float64(base) * factor))
+}
+
+// RandomDialBackoff computes exponential dial backoff in [5s..5m] with cryptographic ±30% jitter.
+func RandomDialBackoff(failCount int) time.Duration {
+	if failCount <= 0 {
+		return 0
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return DialBackoff(failCount, 0)
+	}
+	// Map uint64 uniformly to [-1.0, +1.0]
+	u := (float64(binary.BigEndian.Uint64(b[:]))/float64(math.MaxUint64))*2.0 - 1.0
+	return DialBackoff(failCount, u)
+}
+
+// Close marks PeerDB closed.
+func (db *PeerDB) Close() error {
+	db.mu.Lock()
+	db.closed = true
+	db.mu.Unlock()
+	return nil
+}
+
+func dedupStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}

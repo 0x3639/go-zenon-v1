@@ -385,57 +385,118 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 	return histMS, view.Release, nil
 }
 
+// CoalescedMomentumItem holds one staged momentum and its complete frontier
+// state patch (including Store Version Keys) for MomentumPool.CommitCoalescedBatch.
+type CoalescedMomentumItem struct {
+	Detailed  *nom.DetailedMomentum
+	FullPatch *storage.Patch
+}
+
+// DeferredChainEvents captures MomentumPool and AccountPool listener
+// notifications produced while L1 AcquireInsert() is held so callers can
+// invoke Notify() strictly AFTER releasing L1 (Unlock-Before-Callback Law,
+// spec/02 §6) and discard tentative side-chain notifications if a reorg rolls back.
+type DeferredChainEvents struct {
+	mp        *MomentumPool
+	deleted   []*nom.Momentum
+	inserted  []*nom.Momentum
+	apBatches []accountDeletionBatch
+}
+
+// Append merges other's captured events into d. Safe on nil receiver or argument.
+func (d *DeferredChainEvents) Append(other *DeferredChainEvents) {
+	if d == nil || other == nil {
+		return
+	}
+	if d.mp == nil {
+		d.mp = other.mp
+	}
+	d.deleted = append(d.deleted, other.deleted...)
+	d.apBatches = append(d.apBatches, other.apBatches...)
+	d.inserted = append(d.inserted, other.inserted...)
+}
+
+// Notify delivers all captured DeleteMomentum, AccountPool deletion, and
+// InsertMomentum notifications in order. Callers MUST NOT hold opMu or L1
+// AcquireInsert(). Safe on nil receiver.
+func (d *DeferredChainEvents) Notify() {
+	if d == nil || d.mp == nil {
+		return
+	}
+	for _, m := range d.deleted {
+		d.mp.notifyDelete(m)
+	}
+	if d.mp.accountPool != nil && len(d.apBatches) > 0 {
+		d.mp.accountPool.notifyDeletionBatches(d.apBatches)
+	}
+	for _, m := range d.inserted {
+		d.mp.notifyInsert(m)
+	}
+}
+
 // AddMomentumTransaction commits tx atomically at height == Height() + 1,
 // updates SporkIndex, enforces fail-closed GotAllActiveSporksImplemented
 // (immediately Pop()-ing back to h-1 on any unknown active spork; spec/04 §3.2),
 // updates TimestampIndex and ChainCache, reconciles AccountPool, and notifies
 // InsertMomentum listeners outside all locks.
 func (mp *MomentumPool) AddMomentumTransaction(tx *MomentumTransaction) error {
+	ev, err := mp.AddMomentumTransactionDeferred(tx)
+	if err != nil {
+		return err
+	}
+	ev.Notify()
+	return nil
+}
+
+// AddMomentumTransactionDeferred performs the exact same atomic state commit as
+// AddMomentumTransaction under opMu, returning DeferredChainEvents so callers
+// holding L1 AcquireInsert() can fire listeners strictly after ReleaseInsert().
+func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) (*DeferredChainEvents, error) {
 	if tx == nil || tx.Detailed == nil || tx.Detailed.Momentum == nil {
-		return ErrNilMomentumTransaction
+		return nil, ErrNilMomentumTransaction
 	}
 	m := tx.Detailed.Momentum.Copy()
 	if m.Height == 0 {
-		return ErrInvalidHeight
+		return nil, ErrInvalidHeight
 	}
 
 	fullPatch, err := ensureMomentumFrontierPatch(m, tx.Changes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	mp.opMu.Lock()
 	if mp.closed.Load() {
 		mp.opMu.Unlock()
-		return ErrMomentumPoolClosed
+		return nil, ErrMomentumPoolClosed
 	}
 
 	curFrontier := mp.nomStore.Frontier()
 	curH := curFrontier.Height
 	if m.Height != curH+1 {
 		mp.opMu.Unlock()
-		return fmt.Errorf("%w: momentum height %d, want %d", storage.ErrHeightMismatch, m.Height, curH+1)
+		return nil, fmt.Errorf("%w: momentum height %d, want %d", storage.ErrHeightMismatch, m.Height, curH+1)
 	}
 	if m.PreviousHash != curFrontier.Hash {
 		mp.opMu.Unlock()
-		return fmt.Errorf("%w: momentum previous hash %s != frontier hash %s", storage.ErrHeightMismatch, m.PreviousHash, curFrontier.Hash)
+		return nil, fmt.Errorf("%w: momentum previous hash %s != frontier hash %s", storage.ErrHeightMismatch, m.PreviousHash, curFrontier.Hash)
 	}
 
 	if err := mp.nomStore.Add(m.Height, m.Hash, fullPatch); err != nil {
 		mp.opMu.Unlock()
-		return err
+		return nil, err
 	}
 
 	if err := mp.sporkIdx.ApplyPatch(m.Height, fullPatch); err != nil {
 		rbErr := mp.rollbackNomAndIndexesLocked(curH)
 		mp.opMu.Unlock()
-		return joinRollbackErr(err, rbErr)
+		return nil, joinRollbackErr(err, rbErr)
 	}
 
 	if err := mp.delegIdx.ApplyPatch(m.Height, fullPatch); err != nil {
 		rbErr := mp.rollbackNomAndIndexesLocked(curH)
 		mp.opMu.Unlock()
-		return joinRollbackErr(err, rbErr)
+		return nil, joinRollbackErr(err, rbErr)
 	}
 
 	// Fail-closed unknown spork guard (spec/02 §7, spec/04 §3.2):
@@ -445,20 +506,20 @@ func (mp *MomentumPool) AddMomentumTransaction(tx *MomentumTransaction) error {
 		rbErr := mp.rollbackNomAndIndexesLocked(curH)
 		mp.opMu.Unlock()
 		orig := fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, m.Height, unknownID)
-		return joinRollbackErr(orig, rbErr)
+		return nil, joinRollbackErr(orig, rbErr)
 	}
 
 	if err := mp.timeIdx.Append(m.Height, m.TimestampUnix); err != nil {
 		rbErr := mp.rollbackNomAndIndexesLocked(curH)
 		mp.opMu.Unlock()
-		return joinRollbackErr(err, rbErr)
+		return nil, joinRollbackErr(err, rbErr)
 	}
 
 	if mp.chainCache != nil {
 		if err := mp.chainCache.Add(m.Height, m.Hash, fullPatch); err != nil {
 			rbErr := mp.rollbackNomAndIndexesLocked(curH)
 			mp.opMu.Unlock()
-			return joinRollbackErr(err, rbErr)
+			return nil, joinRollbackErr(err, rbErr)
 		}
 	}
 
@@ -469,13 +530,113 @@ func (mp *MomentumPool) AddMomentumTransaction(tx *MomentumTransaction) error {
 
 	mp.opMu.Unlock()
 
-	// Unlock-Before-Callback Law (spec/02 §6): invoke ALL AccountPool and
-	// MomentumPool listeners strictly outside opMu and ap.mu!
-	if mp.accountPool != nil && len(apBatches) > 0 {
-		mp.accountPool.notifyDeletionBatches(apBatches)
+	return &DeferredChainEvents{
+		mp:        mp,
+		inserted:  []*nom.Momentum{m},
+		apBatches: apBatches,
+	}, nil
+}
+
+// CommitCoalescedBatch atomically commits a staged VersionedStore.BatchCommitter
+// and updates SporkIndex, DelegationIndex, TimestampIndex, ChainCache, and
+// AccountPool strictly under opMu (serializing cleanly with GetMomentumStoreAt
+// and Close), returning DeferredChainEvents so callers invoke Notify() outside
+// both opMu and L1 AcquireInsert() (Unlock-Before-Callback Law, spec/02 §6).
+func (mp *MomentumPool) CommitCoalescedBatch(
+	bc *storage.BatchCommitter,
+	items []CoalescedMomentumItem,
+) (*DeferredChainEvents, error) {
+	if len(items) == 0 {
+		return nil, nil
 	}
-	mp.notifyInsert(m)
-	return nil
+	if bc == nil {
+		return nil, ErrNilMomentumTransaction
+	}
+	if bc.Len() != len(items) {
+		return nil, fmt.Errorf("%w: coalesced batch length %d != staged %d", storage.ErrHeightMismatch, len(items), bc.Len())
+	}
+	for i, item := range items {
+		if item.Detailed == nil || item.Detailed.Momentum == nil {
+			return nil, ErrNilMomentumTransaction
+		}
+		m := item.Detailed.Momentum
+		if m.Height == 0 {
+			return nil, ErrInvalidHeight
+		}
+		if i > 0 {
+			prev := items[i-1].Detailed.Momentum
+			if m.Height != prev.Height+1 || m.PreviousHash != prev.Hash {
+				return nil, fmt.Errorf("%w: coalesced item %d does not extend %d", storage.ErrHeightMismatch, i, i-1)
+			}
+		}
+	}
+
+	mp.opMu.Lock()
+	if mp.closed.Load() {
+		mp.opMu.Unlock()
+		return nil, ErrMomentumPoolClosed
+	}
+
+	curFrontier := mp.nomStore.Frontier()
+	first := items[0].Detailed.Momentum
+	if first.Height != curFrontier.Height+1 || first.PreviousHash != curFrontier.Hash {
+		mp.opMu.Unlock()
+		return nil, fmt.Errorf("%w: coalesced batch starts at (%d,%s), frontier (%d,%s)",
+			storage.ErrHeightMismatch, first.Height, first.PreviousHash, curFrontier.Height, curFrontier.Hash)
+	}
+
+	if err := bc.Commit(); err != nil {
+		mp.opMu.Unlock()
+		return nil, err
+	}
+
+	inserted := make([]*nom.Momentum, 0, len(items))
+	var allBlocks []*nom.AccountBlock
+	for _, item := range items {
+		m := item.Detailed.Momentum
+		if err := mp.sporkIdx.ApplyPatch(m.Height, item.FullPatch); err != nil {
+			mp.opMu.Unlock()
+			return nil, errors.Join(ErrCanonicalStateUncertain, err)
+		}
+		if ok, unknownID := mp.sporkIdx.GotAllActiveSporksImplemented(m.Height); !ok {
+			popErr := mp.nomStore.PopTo(curFrontier.Height)
+			syncErr := mp.syncIndexesAfterPopLocked(curFrontier.Height)
+			mp.opMu.Unlock()
+			orig := fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, m.Height, unknownID)
+			return nil, joinRollbackErr(orig, errors.Join(popErr, syncErr))
+		}
+		if err := mp.delegIdx.ApplyPatch(m.Height, item.FullPatch); err != nil {
+			mp.opMu.Unlock()
+			return nil, errors.Join(ErrCanonicalStateUncertain, err)
+		}
+		if err := mp.timeIdx.Append(m.Height, m.TimestampUnix); err != nil {
+			mp.opMu.Unlock()
+			return nil, errors.Join(ErrCanonicalStateUncertain, err)
+		}
+		if mp.chainCache != nil {
+			if err := mp.chainCache.Add(m.Height, m.Hash, item.FullPatch); err != nil {
+				mp.opMu.Unlock()
+				return nil, errors.Join(ErrCanonicalStateUncertain, err)
+			}
+		}
+		if len(item.Detailed.AccountBlocks) > 0 {
+			allBlocks = append(allBlocks, item.Detailed.AccountBlocks...)
+		}
+		inserted = append(inserted, m.Copy())
+	}
+
+	var apBatches []accountDeletionBatch
+	if mp.accountPool != nil && len(allBlocks) > 0 {
+		apBatches = mp.accountPool.reconcileMomentumCommitted(allBlocks)
+	}
+
+	mp.opMu.Unlock()
+
+	return &DeferredChainEvents{
+		mp:        mp,
+		inserted:  inserted,
+		apBatches: apBatches,
+	}, nil
 }
 
 func joinRollbackErr(origErr, rbErr error) error {
@@ -547,20 +708,33 @@ func (mp *MomentumPool) Pop() error {
 // TimestampIndex, and ChainCache, and notifying DeleteMomentum listeners in
 // descending height order outside all locks.
 func (mp *MomentumPool) RollbackTo(targetHeight uint64) error {
+	ev, err := mp.RollbackToDeferred(targetHeight)
+	if err != nil {
+		return err
+	}
+	ev.Notify()
+	return nil
+}
+
+// RollbackToDeferred performs the exact same canonical rollback as RollbackTo
+// under opMu, returning DeferredChainEvents so callers holding L1 AcquireInsert()
+// can fire listeners strictly after ReleaseInsert() or discard them if the
+// rollback is subsequently reversed.
+func (mp *MomentumPool) RollbackToDeferred(targetHeight uint64) (*DeferredChainEvents, error) {
 	mp.opMu.Lock()
 	if mp.closed.Load() {
 		mp.opMu.Unlock()
-		return ErrMomentumPoolClosed
+		return nil, ErrMomentumPoolClosed
 	}
 
 	curH := mp.nomStore.Height()
 	if targetHeight >= curH {
 		mp.opMu.Unlock()
-		return nil
+		return nil, nil
 	}
 	if targetHeight < mp.nomStore.FinalizedHeight() {
 		mp.opMu.Unlock()
-		return storage.ErrBelowFinalizedHeight
+		return nil, storage.ErrBelowFinalizedHeight
 	}
 
 	popped := make([]*nom.Momentum, 0, curH-targetHeight)
@@ -568,26 +742,26 @@ func (mp *MomentumPool) RollbackTo(targetHeight uint64) error {
 		m, err := mp.loadMomentumAtLocked(h)
 		if err != nil {
 			mp.opMu.Unlock()
-			return err
+			return nil, err
 		}
 		popped = append(popped, m)
 	}
 
 	if err := mp.nomStore.PopTo(targetHeight); err != nil {
 		mp.opMu.Unlock()
-		return err
+		return nil, err
 	}
 
 	if err := mp.syncIndexesAfterPopLocked(targetHeight); err != nil {
 		mp.opMu.Unlock()
-		return errors.Join(ErrCanonicalStateUncertain, err)
+		return nil, errors.Join(ErrCanonicalStateUncertain, err)
 	}
 	mp.opMu.Unlock()
 
-	for _, m := range popped {
-		mp.notifyDelete(m)
-	}
-	return nil
+	return &DeferredChainEvents{
+		mp:      mp,
+		deleted: popped,
+	}, nil
 }
 
 func (mp *MomentumPool) loadMomentumAtLocked(height uint64) (*nom.Momentum, error) {

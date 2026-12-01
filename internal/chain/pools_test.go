@@ -1322,3 +1322,170 @@ func TestMomentumPoolDelegationIndexLifecycleRollbackSporkAndRestart(t *testing.
 			mpRestart.DelegationIndex().Height(), mpRestart.DelegationIndex().ActivePillarCount(), mpRestart.DelegationIndex().BackerCount())
 	}
 }
+
+type insertLockProbeChainListener struct {
+	mp       *MomentumPool
+	mu       sync.Mutex
+	inserted []uint64
+	deleted  []uint64
+}
+
+func (l *insertLockProbeChainListener) InsertMomentum(m *nom.Momentum) {
+	// Proves L1 AcquireInsert() is NOT held inside the callback (would deadlock if held!).
+	l.mp.AcquireInsert()
+	l.mp.ReleaseInsert()
+	l.mu.Lock()
+	l.inserted = append(l.inserted, m.Height)
+	l.mu.Unlock()
+}
+
+func (l *insertLockProbeChainListener) DeleteMomentum(m *nom.Momentum) {
+	l.mp.AcquireInsert()
+	l.mp.ReleaseInsert()
+	l.mu.Lock()
+	l.deleted = append(l.deleted, m.Height)
+	l.mu.Unlock()
+}
+
+func TestMomentumPoolCommitCoalescedBatchAndDeferredEvents(t *testing.T) {
+	nomEng := storage.NewMemEngine()
+	defer nomEng.Close()
+	nomStore, err := storage.NewVersionedStore(nomEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	ap := NewAccountPool(nomStore)
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:    nomStore,
+		AccountPool: ap,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	l := &insertLockProbeChainListener{mp: mp}
+	mp.RegisterListener(l)
+
+	// Commit genesis height 1 via AddMomentumTransactionDeferred while holding L1.
+	m1 := makeMomentum(1, 1000, types.ZeroHash, types.ZeroHash)
+	mp.AcquireInsert()
+	ev1, err := mp.AddMomentumTransactionDeferred(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m1},
+		Changes:  storage.NewPatch(),
+	})
+	if err != nil {
+		mp.ReleaseInsert()
+		t.Fatalf("AddMomentumTransactionDeferred(1): %v", err)
+	}
+	// Listener MUST NOT have fired yet while L1 is held!
+	l.mu.Lock()
+	if len(l.inserted) != 0 {
+		l.mu.Unlock()
+		mp.ReleaseInsert()
+		t.Fatalf("InsertMomentum fired before Notify/ReleaseInsert: %v", l.inserted)
+	}
+	l.mu.Unlock()
+	mp.ReleaseInsert()
+	ev1.Notify()
+
+	// Seed an uncommitted block in AccountPool and confirm it via CommitCoalescedBatch(2..4).
+	alice := testUserAddr(10)
+	bob := testUserAddr(11)
+	b1 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m1.Identifier(), 21_000, 0, 21_000, 21_000, 1)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: b1}, true, 1000, 1000); err != nil {
+		t.Fatalf("AddAccountBlockTransaction: %v", err)
+	}
+	apListener := &historicalQueryAccountListener{mp: mp, histHH: m1.Identifier()}
+	ap.RegisterListener(apListener)
+
+	mp.AcquireInsert()
+	bc, err := nomStore.NewBatchCommitter()
+	if err != nil {
+		mp.ReleaseInsert()
+		t.Fatalf("NewBatchCommitter: %v", err)
+	}
+	var items []CoalescedMomentumItem
+	prev := m1.Hash
+	for h := uint64(2); h <= 4; h++ {
+		m := makeMomentum(h, 1000+h*10, prev, types.ZeroHash)
+		var blocks []*nom.AccountBlock
+		if h == 3 {
+			blocks = []*nom.AccountBlock{b1}
+		}
+		fp, err := ensureMomentumFrontierPatch(m, storage.NewPatch())
+		if err != nil {
+			bc.Abort()
+			mp.ReleaseInsert()
+			t.Fatalf("ensureMomentumFrontierPatch(%d): %v", h, err)
+		}
+		if err := bc.Stage(h, m.Hash, fp); err != nil {
+			bc.Abort()
+			mp.ReleaseInsert()
+			t.Fatalf("bc.Stage(%d): %v", h, err)
+		}
+		items = append(items, CoalescedMomentumItem{
+			Detailed:  &nom.DetailedMomentum{Momentum: m, AccountBlocks: blocks},
+			FullPatch: fp,
+		})
+		prev = m.Hash
+	}
+
+	evBatch, err := mp.CommitCoalescedBatch(bc, items)
+	if err != nil {
+		mp.ReleaseInsert()
+		t.Fatalf("CommitCoalescedBatch: %v", err)
+	}
+	// ZERO callbacks fired while L1 is held!
+	if apListener.deleted.Load() != 0 {
+		mp.ReleaseInsert()
+		t.Fatalf("AccountPool listener fired while L1 held")
+	}
+	mp.ReleaseInsert()
+
+	// Fire deferred callbacks strictly outside L1 & opMu.
+	evBatch.Notify()
+
+	if mp.Height() != 4 || ap.HasUncommittedBlocks(alice) {
+		t.Fatalf("post CommitCoalescedBatch: height=%d hasUncommitted=%v", mp.Height(), ap.HasUncommittedBlocks(alice))
+	}
+	if apListener.deleted.Load() != 1 || !apListener.verified.Load() {
+		t.Fatalf("apListener deleted=%d verified=%v, want (1, true)", apListener.deleted.Load(), apListener.verified.Load())
+	}
+	l.mu.Lock()
+	wantIns := []uint64{1, 2, 3, 4}
+	if len(l.inserted) != len(wantIns) {
+		l.mu.Unlock()
+		t.Fatalf("inserted = %v, want %v", l.inserted, wantIns)
+	}
+	for i := range wantIns {
+		if l.inserted[i] != wantIns[i] {
+			l.mu.Unlock()
+			t.Fatalf("inserted = %v, want %v", l.inserted, wantIns)
+		}
+	}
+	l.mu.Unlock()
+
+	// Deferred rollback while holding L1 -> fires descending deletes ONLY after Notify!
+	mp.AcquireInsert()
+	evDel, err := mp.RollbackToDeferred(2)
+	if err != nil {
+		mp.ReleaseInsert()
+		t.Fatalf("RollbackToDeferred: %v", err)
+	}
+	l.mu.Lock()
+	if len(l.deleted) != 0 {
+		l.mu.Unlock()
+		mp.ReleaseInsert()
+		t.Fatalf("DeleteMomentum fired before Notify")
+	}
+	l.mu.Unlock()
+	mp.ReleaseInsert()
+
+	evDel.Notify()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.deleted) != 2 || l.deleted[0] != 4 || l.deleted[1] != 3 {
+		t.Fatalf("deleted = %v, want [4 3]", l.deleted)
+	}
+}

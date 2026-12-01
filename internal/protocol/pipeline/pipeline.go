@@ -1,0 +1,1598 @@
+// Package pipeline implements Zenon's 4-stage multi-core sync pipeline
+// (spec/02 §4.2, spec/09 §3.7, OWNERSHIP.tsv):
+//
+//   - Stage 1: Pipelined batch feeder splitting incoming DetailedMomentums into
+//     chunks of up to MaxBatchSize (256) momentums.
+//   - Stage 2: Parallel stateless pre-verification worker pool (GOMAXPROCS
+//     workers, zero DB locks) computing structural correspondence, Momentum hash
+//     and Ed25519 verdicts, and AccountBlock hash/Ed25519/PoW verdicts,
+//     attaching them to each item WITHOUT aborting out-of-order so Stage 4
+//     evaluates all checks in 100% identical error precedence to serial import.
+//   - Stage 3: Parallel MVCC FrontierView state prefetcher (4..8 reader
+//     goroutines) concurrently loading touched account frontiers, balances,
+//     mailboxes, and referenced FromBlockHash send blocks into a batch-scoped,
+//     (anchorHeight, anchorHash)-tagged ReadAheadCache without mutating shared
+//     HotStateCache outside L1 AcquireInsert().
+//   - Stage 4: Deterministic single-writer state execution under
+//     MomentumPool.AcquireInsert(), running Supervisor + MomentumVM over an
+//     in-memory staging FlatOverlay and coalesced MomentumPool.CommitCoalescedBatch
+//     group commits (up to 256 momentums per KVBatch under opMu), flushing
+//     immediately at any spork activation boundary, halting fail-closed at
+//     enforcementHeight - 1 if an unimplemented spork activates, and delivering
+//     all ChainEventListener/AccountPool/OnMomentumCommitted callbacks strictly
+//     outside both opMu and L1 AcquireInsert().
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"runtime"
+	"sync"
+
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
+)
+
+// Pipeline sizing defaults (spec/02 §4.2, OWNERSHIP.tsv).
+const (
+	DefaultMaxBatchSize    = 256
+	MinPrefetchWorkers     = 4
+	DefaultPrefetchWorkers = 8
+	MaxPrefetchWorkers     = 8
+	defaultStreamQueueCap  = 4
+)
+
+// Pipeline sentinel errors.
+var (
+	ErrNilPipelineConfig = errors.New("pipeline: MomentumPool and MomentumVM are required")
+	ErrPipelineStopped   = errors.New("pipeline: stopped")
+	ErrPipelineRunning   = errors.New("pipeline: already started")
+)
+
+// Config configures a 4-stage sync Pipeline.
+type Config struct {
+	// MomentumPool is required; Stage 4 acquires AcquireInsert() per chunk.
+	MomentumPool *chain.MomentumPool
+	// NomStore is optional. When provided (matching MomentumPool's underlying
+	// VersionedStore), Stage 4 stages up to MaxBatchSize heights in a single
+	// coalesced BatchCommitter KVBatch. When nil, Stage 4 commits each height
+	// via MomentumPool.AddMomentumTransaction.
+	NomStore *storage.VersionedStore
+	// HotCache is optional and retained for config compatibility; Stage 3
+	// NEVER mutates HotStateCache outside L1 AcquireInsert() (OWNERSHIP.tsv:9),
+	// leaving HotStateCache updates solely to VersionedStore's atomic
+	// commit/pop seqlock under opMu.
+	HotCache *storage.HotStateCache
+	// MomentumVM is required for deterministic state transition execution.
+	MomentumVM *supervisor.MomentumVM
+	// SealVerifier optionally verifies producer / consensus seals in Stage 4.
+	SealVerifier engine.SealVerifier
+	// Params overrides MomentumVM.Supervisor().Params() when non-nil.
+	Params *common.ProtocolParams
+	// Clock supplies local wall-clock time for verifier.VerifyMomentum.
+	Clock common.Clock
+	// MaxBatchSize caps momentums per Stage-1/Stage-4 coalesced chunk (default 256).
+	MaxBatchSize int
+	// PreverifyWorkers sets Stage-2 parallelism (default GOMAXPROCS).
+	PreverifyWorkers int
+	// PrefetchWorkers sets Stage-3 MVCC reader parallelism (clamped [4, 8], default 8).
+	PrefetchWorkers int
+	// OnMomentumCommitted is optionally invoked strictly outside opMu and L1
+	// AcquireInsert() for each committed momentum (on both coalesced and direct paths).
+	OnMomentumCommitted func(m *nom.Momentum)
+}
+
+// ImportOptions tunes per-batch execution behavior.
+type ImportOptions struct {
+	// NowUnix overrides Clock.Now().Unix() when > 0 so deterministic tests can
+	// compare serial and pipelined runs with identical wall-clock timestamps.
+	NowUnix uint64
+	// SkipInsertLock indicates the caller already holds MomentumPool.AcquireInsert()
+	// (e.g., ReorgManager coordinating rollback + side-chain import atomically).
+	// When true, all ChainEventListener, AccountPool, and OnMomentumCommitted
+	// notifications are deferred into ImportResult.DeferredNotify so the caller
+	// fires them strictly after ReleaseInsert() (or discards them on rollback).
+	SkipInsertLock bool
+	// AtomicChunk guarantees all-or-nothing chunk execution: if any momentum in
+	// the chunk fails (even after an intermediate spork-boundary flush), the
+	// chunk is rolled back cleanly to its pre-chunk height and zero callbacks
+	// fire. Default (false) commits the valid prefix before the failing
+	// momentum, matching serial one-by-one import bit-for-bit.
+	AtomicChunk bool
+}
+
+// ImportResult summarizes a completed or partially completed batch import.
+type ImportResult struct {
+	Imported         int
+	LastHeight       uint64
+	LastHash         types.Hash
+	FirstFailedIndex int // -1 if all momentums succeeded
+	PreverifiedCount int
+	PrefetchedKeys   int
+	CoalescedCommits int
+	// DeferredNotify is populated when ImportOptions.SkipInsertLock is true and
+	// delivers all MomentumPool ChainEventListener, AccountPool, and
+	// OnMomentumCommitted callbacks. Callers MUST invoke it strictly after
+	// releasing L1 AcquireInsert() (or discard it if the batch is rolled back).
+	DeferredNotify func()
+}
+
+// -----------------------------------------------------------------------------
+// Stage 2: Parallel Stateless Pre-Verification (Zero DB Locks)
+// -----------------------------------------------------------------------------
+
+// PreverifiedDetailed binds Stage-2 stateless cryptographic and structural
+// verdicts to an exact *nom.DetailedMomentum without mutating it or aborting
+// out-of-order (spec/02 §4.2, spec/09 §3.7).
+type PreverifiedDetailed struct {
+	Detailed    *nom.DetailedMomentum
+	Preverified *verifier.PreverifiedMomentum
+	StructErr   error
+}
+
+// ValidateStructuralCorrespondence verifies 1:1 bijection between
+// Momentum.Content headers and DetailedMomentum.AccountBlocks (detecting nil
+// entries, length mismatches, duplicate headers, and mismatched headers).
+func ValidateStructuralCorrespondence(dm *nom.DetailedMomentum) error {
+	if dm == nil || dm.Momentum == nil {
+		return vmerr.ErrMMissing
+	}
+	m := dm.Momentum
+	if len(m.Content) != len(dm.AccountBlocks) {
+		return fmt.Errorf("%w: content headers (%d) != account blocks (%d)",
+			vmerr.ErrMHashInvalid, len(m.Content), len(dm.AccountBlocks))
+	}
+	if len(m.Content) == 0 {
+		return nil
+	}
+	headerSet := make(map[types.AccountHeader]struct{}, len(m.Content))
+	for _, hdr := range m.Content {
+		if _, dup := headerSet[hdr]; dup {
+			return fmt.Errorf("%w: duplicate header in momentum content", vmerr.ErrMHashInvalid)
+		}
+		headerSet[hdr] = struct{}{}
+	}
+	for i, blk := range dm.AccountBlocks {
+		if blk == nil {
+			return fmt.Errorf("%w: nil account block at index %d", vmerr.ErrMHashInvalid, i)
+		}
+		hdr := blk.Header()
+		if _, ok := headerSet[hdr]; !ok {
+			return fmt.Errorf("%w: account block %d header missing from momentum content", vmerr.ErrMHashInvalid, i)
+		}
+		delete(headerSet, hdr)
+	}
+	return nil
+}
+
+// PreverifyDetailedMomentum executes Stage-2 stateless cryptographic checks on
+// dm outside all DB locks, attaching pointer-bound verdicts to Preverified.
+// Never aborts out-of-order: Stage 4 consults Preverified at the exact verifier
+// check step so error precedence matches serial verification 100%.
+func PreverifyDetailedMomentum(dm *nom.DetailedMomentum, params *common.ProtocolParams) *PreverifiedDetailed {
+	out := &PreverifiedDetailed{
+		Detailed:  dm,
+		StructErr: ValidateStructuralCorrespondence(dm),
+	}
+	if dm == nil || dm.Momentum == nil {
+		return out
+	}
+	if params == nil {
+		params = common.AlphanetParams()
+	}
+
+	pm := verifier.PreverifyMomentum(dm.Momentum)
+	if len(dm.AccountBlocks) > 0 {
+		pm.Blocks = make(map[*nom.AccountBlock]*verifier.PreverifiedBlock, len(dm.AccountBlocks))
+		contractRules := vmerr.ContractReceiveRulesActiveWithParams(params, dm.Momentum.Height)
+		// Iterative explicit stack guarantees O(1) Go stack depth up to MaxDescendantDepth.
+		stack := make([]*nom.AccountBlock, 0, len(dm.AccountBlocks))
+		for _, blk := range dm.AccountBlocks {
+			if blk != nil {
+				stack = append(stack, blk)
+			}
+		}
+		for len(stack) > 0 {
+			blk := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if _, seen := pm.Blocks[blk]; seen {
+				continue
+			}
+			// Pre-verify all non-ContractSend blocks, and also ContractSend descendants
+			// once post-14,567,887 contract receive rules enforce descendant hashes.
+			if blk.BlockType != nom.BlockTypeContractSend || contractRules {
+				pm.Blocks[blk] = verifier.PreverifyAccountBlock(blk)
+			}
+			if len(blk.DescendantBlocks) > 0 {
+				for _, desc := range blk.DescendantBlocks {
+					if desc != nil {
+						stack = append(stack, desc)
+					}
+				}
+			}
+		}
+	}
+	out.Preverified = pm
+	return out
+}
+
+// PreverifyBatch runs Stage-2 stateless pre-verification across up to workers
+// goroutines managed by a bounded common.TaskGroup (zero detached goroutines).
+func PreverifyBatch(
+	ctx context.Context,
+	batch []*nom.DetailedMomentum,
+	workers int,
+	params *common.ProtocolParams,
+) ([]*PreverifiedDetailed, error) {
+	if len(batch) == 0 {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if workers > len(batch) {
+		workers = len(batch)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	results := make([]*PreverifiedDetailed, len(batch))
+	if workers == 1 {
+		for i, dm := range batch {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			results[i] = PreverifyDetailedMomentum(dm, params)
+		}
+		return results, nil
+	}
+
+	jobs := make(chan int, len(batch))
+	for i := range batch {
+		jobs <- i
+	}
+	close(jobs)
+
+	tg, err := common.NewBoundedTaskGroup(ctx, workers)
+	if err != nil {
+		return nil, err
+	}
+	var doneWg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		doneWg.Add(1)
+		if !tg.Go(func(wctx context.Context) {
+			defer doneWg.Done()
+			for idx := range jobs {
+				if wctx.Err() != nil {
+					return
+				}
+				results[idx] = PreverifyDetailedMomentum(batch[idx], params)
+			}
+		}) {
+			doneWg.Done()
+		}
+	}
+	doneWg.Wait()
+	tg.Stop()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+// -----------------------------------------------------------------------------
+// Stage 3: Parallel MVCC FrontierView State Prefetcher (4..8 Reader Goroutines)
+// -----------------------------------------------------------------------------
+
+type prefetchEntry struct {
+	val   []byte
+	found bool
+}
+
+// ReadAheadCache is an immutable (post-Stage-3) batch-scoped state cache
+// populated concurrently from a pinned MVCC FrontierView snapshot.
+type ReadAheadCache struct {
+	anchorHeight uint64
+	anchorHash   types.Hash
+	entries      map[string]prefetchEntry
+}
+
+// Len returns the number of prefetched logical keys (both hits and negative hits).
+func (rc *ReadAheadCache) Len() int {
+	if rc == nil {
+		return 0
+	}
+	return len(rc.entries)
+}
+
+// Get checks whether logicalKey was prefetched.
+// Returns (val, found, cached): when cached is true and found is false, the key
+// is known absent in the anchored FrontierView (avoiding a disk miss).
+func (rc *ReadAheadCache) Get(logicalKey []byte) (val []byte, found bool, cached bool) {
+	if rc == nil || len(rc.entries) == 0 {
+		return nil, false, false
+	}
+	ent, ok := rc.entries[string(logicalKey)]
+	if !ok {
+		return nil, false, false
+	}
+	return ent.val, ent.found, true
+}
+
+func makeAccountFrontierKey(addr types.Address) []byte {
+	k := make([]byte, 1+types.AddressSize+1)
+	k[0] = chain.PrefixMomentumAccountStore
+	copy(k[1:], addr[:])
+	k[1+types.AddressSize] = chain.KeyFrontierIdentifier
+	return k
+}
+
+func makeAccountBalanceKey(addr types.Address, zts types.ZenonTokenStandard) []byte {
+	k := make([]byte, 1+types.AddressSize+1+types.ZTSSize)
+	k[0] = chain.PrefixMomentumAccountStore
+	copy(k[1:], addr[:])
+	k[1+types.AddressSize] = chain.PrefixAccountBalance
+	copy(k[1+types.AddressSize+1:], zts[:])
+	return k
+}
+
+func makeAccountEntryByHeightKey(addr types.Address, height uint64) []byte {
+	k := make([]byte, 1+types.AddressSize+1+8)
+	k[0] = chain.PrefixMomentumAccountStore
+	copy(k[1:], addr[:])
+	k[1+types.AddressSize] = chain.PrefixEntryByHeight
+	binary.BigEndian.PutUint64(k[1+types.AddressSize+1:], height)
+	return k
+}
+
+func makeAccountSeqCursorKey(addr types.Address) []byte {
+	k := make([]byte, 1+types.AddressSize+1)
+	k[0] = chain.PrefixMomentumAccountStore
+	copy(k[1:], addr[:])
+	k[1+types.AddressSize] = chain.KeyAccountSequencerCursor
+	return k
+}
+
+func makeZnnMirrorKey(addr types.Address) []byte {
+	k := make([]byte, 1+types.AddressSize)
+	k[0] = chain.PrefixMomentumZnnBalance
+	copy(k[1:], addr[:])
+	return k
+}
+
+func makeMailboxKey(addr types.Address, rel byte, hash types.Hash) []byte {
+	k := make([]byte, 1+types.AddressSize+1+types.HashSize)
+	k[0] = chain.PrefixMomentumAccountMailbox
+	copy(k[1:], addr[:])
+	k[1+types.AddressSize] = rel
+	copy(k[1+types.AddressSize+1:], hash[:])
+	return k
+}
+
+func makeMailboxSeqNumKey(addr types.Address) []byte {
+	k := make([]byte, 1+types.AddressSize+1)
+	k[0] = chain.PrefixMomentumAccountMailbox
+	copy(k[1:], addr[:])
+	k[1+types.AddressSize] = chain.KeyMailboxSequencerNumInserted
+	return k
+}
+
+func makeHeaderByHashKey(h types.Hash) []byte {
+	k := make([]byte, 1+types.HashSize)
+	k[0] = chain.PrefixMomentumAccountHeaderByHash
+	copy(k[1:], h[:])
+	return k
+}
+
+func makeConfHeightKey(h types.Hash) []byte {
+	k := make([]byte, 1+types.HashSize)
+	k[0] = chain.PrefixMomentumBlockConfHeight
+	copy(k[1:], h[:])
+	return k
+}
+
+func makePlasmaVarsKey() []byte {
+	k := make([]byte, 1+types.AddressSize+2)
+	k[0] = chain.PrefixMomentumAccountStore
+	copy(k[1:], types.PlasmaContract[:])
+	k[1+types.AddressSize] = chain.PrefixAccountContractStorage
+	k[1+types.AddressSize+1] = 0x03
+	return k
+}
+
+// PrefetchBatch executes Stage-3 parallel MVCC snapshot reads over view across
+// workers (4..8) goroutines managed by common.TaskGroup, loading touched
+// account frontiers, balances, mailboxes, and FromBlockHash send blocks into an
+// immutable (anchorHeight, anchorHash)-tagged ReadAheadCache.
+//
+// Strictly read-only: NEVER mutates shared HotStateCache outside L1
+// AcquireInsert() (OWNERSHIP.tsv:9), preventing stale cache poisoning across
+// concurrent commits or Pop() rollbacks.
+func PrefetchBatch(
+	ctx context.Context,
+	view *storage.FrontierView,
+	batch []*nom.DetailedMomentum,
+	workers int,
+) (*ReadAheadCache, error) {
+	if view == nil || len(batch) == 0 {
+		return &ReadAheadCache{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if workers < MinPrefetchWorkers {
+		workers = MinPrefetchWorkers
+	}
+	if workers > MaxPrefetchWorkers {
+		workers = MaxPrefetchWorkers
+	}
+
+	// Collect deduplicated primary keys from all blocks and descendants in batch.
+	keySet := make(map[string][]byte, len(batch)*8)
+	addKey := func(k []byte) {
+		ks := string(k)
+		if _, ok := keySet[ks]; !ok {
+			keySet[ks] = k
+		}
+	}
+
+	// Always warm momentum frontier identifier and Plasma variables.
+	addKey([]byte{chain.KeyFrontierIdentifier})
+	addKey(makePlasmaVarsKey())
+
+	fromHashes := make(map[types.Hash]struct{})
+	touchedAddrs := make(map[types.Address]struct{})
+
+	for _, dm := range batch {
+		if dm == nil {
+			continue
+		}
+		stack := make([]*nom.AccountBlock, 0, len(dm.AccountBlocks))
+		for _, blk := range dm.AccountBlocks {
+			if blk != nil {
+				stack = append(stack, blk)
+			}
+		}
+		for len(stack) > 0 {
+			blk := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+
+			if blk.Address != types.ZeroAddress {
+				touchedAddrs[blk.Address] = struct{}{}
+				addKey(makeAccountFrontierKey(blk.Address))
+				addKey(makeZnnMirrorKey(blk.Address))
+				if blk.TokenStandard != types.ZeroTokenStandard {
+					addKey(makeAccountBalanceKey(blk.Address, blk.TokenStandard))
+				}
+				if types.IsEmbeddedAddress(blk.Address) {
+					addKey(makeAccountSeqCursorKey(blk.Address))
+					addKey(makeMailboxSeqNumKey(blk.Address))
+				}
+			}
+			if blk.ToAddress != types.ZeroAddress {
+				touchedAddrs[blk.ToAddress] = struct{}{}
+				addKey(makeAccountFrontierKey(blk.ToAddress))
+				addKey(makeZnnMirrorKey(blk.ToAddress))
+				if blk.TokenStandard != types.ZeroTokenStandard {
+					addKey(makeAccountBalanceKey(blk.ToAddress, blk.TokenStandard))
+				}
+				if types.IsEmbeddedAddress(blk.ToAddress) {
+					addKey(makeMailboxSeqNumKey(blk.ToAddress))
+				}
+			}
+			if blk.FromBlockHash != types.ZeroHash {
+				fromHashes[blk.FromBlockHash] = struct{}{}
+				addKey(makeHeaderByHashKey(blk.FromBlockHash))
+				addKey(makeConfHeightKey(blk.FromBlockHash))
+				if blk.Address != types.ZeroAddress {
+					addKey(makeMailboxKey(blk.Address, chain.PrefixMailboxUnreceived, blk.FromBlockHash))
+					addKey(makeMailboxKey(blk.Address, chain.PrefixMailboxPending, blk.FromBlockHash))
+				}
+			}
+			for _, desc := range blk.DescendantBlocks {
+				if desc != nil {
+					stack = append(stack, desc)
+				}
+			}
+		}
+	}
+
+	keys := make([][]byte, 0, len(keySet))
+	for _, k := range keySet {
+		keys = append(keys, k)
+	}
+
+	entries := make(map[string]prefetchEntry, len(keys)+len(fromHashes)+len(touchedAddrs))
+	var (
+		mu             sync.Mutex
+		secondaryKeys  [][]byte
+		secondaryGuard = make(map[string]struct{})
+	)
+	addSecondary := func(k []byte) {
+		ks := string(k)
+		if _, dup := secondaryGuard[ks]; !dup {
+			secondaryGuard[ks] = struct{}{}
+			secondaryKeys = append(secondaryKeys, k)
+		}
+	}
+
+	readKeysParallel := func(target [][]byte, inspectSecondary bool) error {
+		if len(target) == 0 {
+			return nil
+		}
+		wCount := workers
+		if wCount > len(target) {
+			wCount = len(target)
+		}
+		jobs := make(chan []byte, len(target))
+		for _, k := range target {
+			jobs <- k
+		}
+		close(jobs)
+
+		tg, err := common.NewBoundedTaskGroup(ctx, wCount)
+		if err != nil {
+			return err
+		}
+		var doneWg sync.WaitGroup
+		for i := 0; i < wCount; i++ {
+			doneWg.Add(1)
+			if !tg.GoErr(func(wctx context.Context) error {
+				defer doneWg.Done()
+				for k := range jobs {
+					if err := wctx.Err(); err != nil {
+						return err
+					}
+					val, ok, err := view.GetBytes(k)
+					if err != nil {
+						return err
+					}
+					var followUp []byte
+					if inspectSecondary && ok {
+						// Follow account frontier -> frontier AccountBlock;
+						// follow [0x09]||fromHash AccountHeader -> sender's AccountBlock.
+						if len(k) == 1+types.AddressSize+1 && k[0] == chain.PrefixMomentumAccountStore && k[1+types.AddressSize] == chain.KeyFrontierIdentifier {
+							if hh, decErr := nom.DecodeHashHeightProto(val); decErr == nil && hh.Height > 0 {
+								var addr types.Address
+								copy(addr[:], k[1:1+types.AddressSize])
+								followUp = makeAccountEntryByHeightKey(addr, hh.Height)
+							}
+						} else if len(k) == 1+types.HashSize && k[0] == chain.PrefixMomentumAccountHeaderByHash {
+							if hdr, decErr := nom.DecodeAccountHeaderProto(val); decErr == nil && hdr.Height > 0 {
+								followUp = makeAccountEntryByHeightKey(hdr.Address, hdr.Height)
+							}
+						}
+					}
+					mu.Lock()
+					entries[string(k)] = prefetchEntry{val: val, found: ok}
+					if followUp != nil {
+						addSecondary(followUp)
+					}
+					mu.Unlock()
+				}
+				return nil
+			}) {
+				doneWg.Done()
+			}
+		}
+		doneWg.Wait()
+		tg.Stop()
+		if err := tg.Err(); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+
+	// Pass 1: primary frontiers, balances, mailboxes, and AccountHeaders.
+	if err := readKeysParallel(keys, true); err != nil {
+		return nil, err
+	}
+	// Pass 2: resolved frontier blocks and FromBlockHash send blocks.
+	if err := readKeysParallel(secondaryKeys, false); err != nil {
+		return nil, err
+	}
+
+	return &ReadAheadCache{
+		anchorHeight: view.Height,
+		anchorHash:   view.Hash,
+		entries:      entries,
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Stage 4: Deterministic Single-Writer Execution & Coalesced Group Commit
+// -----------------------------------------------------------------------------
+
+// Pipeline orchestrates Stages 1..4 for both synchronous batch import
+// (ImportBatch) and continuous streaming import (Start/Submit/Stop).
+type Pipeline struct {
+	mp               *chain.MomentumPool
+	nomStore         *storage.VersionedStore
+	hotCache         *storage.HotStateCache
+	mvm              *supervisor.MomentumVM
+	sealVerifier     engine.SealVerifier
+	params           *common.ProtocolParams
+	clock            common.Clock
+	maxBatchSize     int
+	preverifyWorkers int
+	prefetchWorkers  int
+	onCommitted      func(m *nom.Momentum)
+
+	mu     sync.Mutex
+	tg     *common.TaskGroup
+	stream chan streamRequest
+}
+
+type streamRequest struct {
+	batch []*nom.DetailedMomentum
+	opts  ImportOptions
+	reply chan streamResponse
+}
+
+type streamResponse struct {
+	res ImportResult
+	err error
+}
+
+// New constructs a 4-stage sync Pipeline.
+func New(cfg Config) (*Pipeline, error) {
+	if cfg.MomentumPool == nil || cfg.MomentumVM == nil {
+		return nil, ErrNilPipelineConfig
+	}
+	params := cfg.Params
+	if params == nil {
+		params = cfg.MomentumVM.Supervisor().Params()
+	}
+	if params == nil {
+		params = common.AlphanetParams()
+	}
+	clk := cfg.Clock
+	if clk == nil {
+		clk = common.RealClock{}
+	}
+	maxBatch := cfg.MaxBatchSize
+	if maxBatch <= 0 {
+		maxBatch = DefaultMaxBatchSize
+	}
+	preWorkers := cfg.PreverifyWorkers
+	if preWorkers <= 0 {
+		preWorkers = runtime.GOMAXPROCS(0)
+		if preWorkers < 1 {
+			preWorkers = 1
+		}
+	}
+	prefWorkers := cfg.PrefetchWorkers
+	if prefWorkers <= 0 {
+		prefWorkers = DefaultPrefetchWorkers
+	}
+	if prefWorkers < MinPrefetchWorkers {
+		prefWorkers = MinPrefetchWorkers
+	}
+	if prefWorkers > MaxPrefetchWorkers {
+		prefWorkers = MaxPrefetchWorkers
+	}
+
+	return &Pipeline{
+		mp:               cfg.MomentumPool,
+		nomStore:         cfg.NomStore,
+		hotCache:         cfg.HotCache,
+		mvm:              cfg.MomentumVM,
+		sealVerifier:     cfg.SealVerifier,
+		params:           params,
+		clock:            clk,
+		maxBatchSize:     maxBatch,
+		preverifyWorkers: preWorkers,
+		prefetchWorkers:  prefWorkers,
+		onCommitted:      cfg.OnMomentumCommitted,
+	}, nil
+}
+
+// Start launches the streaming Stage 1 -> Stage 2 -> Stage 3/4 actor goroutines
+// under a structured common.TaskGroup so Stop() drains all stages cleanly with
+// zero leaked goroutines.
+func (p *Pipeline) Start(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tg != nil {
+		return ErrPipelineRunning
+	}
+	tg := common.NewTaskGroup(ctx)
+	reqCh := make(chan streamRequest, defaultStreamQueueCap)
+
+	type preparedStream struct {
+		req streamRequest
+		pre []*PreverifiedDetailed
+		err error
+	}
+	stage2Out := make(chan preparedStream, defaultStreamQueueCap)
+
+	// Stage 1 -> Stage 2 worker: pre-verifies incoming batches concurrently
+	// ahead of Stage 4 while preserving FIFO delivery order into Stage 4.
+	tg.Go(func(sctx context.Context) {
+		defer close(stage2Out)
+		for {
+			select {
+			case <-sctx.Done():
+				return
+			case req, ok := <-reqCh:
+				if !ok {
+					return
+				}
+				pre, err := PreverifyBatch(sctx, req.batch, p.preverifyWorkers, p.params)
+				select {
+				case stage2Out <- preparedStream{req: req, pre: pre, err: err}:
+				case <-sctx.Done():
+					req.reply <- streamResponse{err: sctx.Err()}
+					return
+				}
+			}
+		}
+	})
+
+	// Stage 3 + Stage 4 single-writer actor: consumes pre-verified batches in
+	// strict order, prefetches each chunk, and executes deterministically.
+	tg.Go(func(sctx context.Context) {
+		for item := range stage2Out {
+			if item.err != nil {
+				item.req.reply <- streamResponse{err: item.err}
+				continue
+			}
+			res, err := p.executePreverifiedChunks(sctx, item.pre, item.req.opts)
+			item.req.reply <- streamResponse{res: res, err: err}
+		}
+	})
+
+	p.tg = tg
+	p.stream = reqCh
+	return nil
+}
+
+// Submit submits a batch into a running streaming Pipeline and awaits its
+// deterministic Stage-4 result (or ctx cancellation).
+func (p *Pipeline) Submit(ctx context.Context, batch []*nom.DetailedMomentum, opts ImportOptions) (ImportResult, error) {
+	p.mu.Lock()
+	tg := p.tg
+	reqCh := p.stream
+	p.mu.Unlock()
+
+	if tg == nil || reqCh == nil {
+		return p.ImportBatch(ctx, batch, opts)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	reply := make(chan streamResponse, 1)
+	req := streamRequest{batch: batch, opts: opts, reply: reply}
+	select {
+	case <-ctx.Done():
+		return ImportResult{FirstFailedIndex: -1}, ctx.Err()
+	case <-tg.Context().Done():
+		return ImportResult{FirstFailedIndex: -1}, ErrPipelineStopped
+	case reqCh <- req:
+	}
+
+	select {
+	case <-ctx.Done():
+		return ImportResult{FirstFailedIndex: -1}, ctx.Err()
+	case <-tg.Context().Done():
+		return ImportResult{FirstFailedIndex: -1}, ErrPipelineStopped
+	case resp := <-reply:
+		return resp.res, resp.err
+	}
+}
+
+// Stop cancels the pipeline context and blocks until all 4 stage goroutines
+// exit cleanly. Idempotent.
+func (p *Pipeline) Stop() {
+	p.mu.Lock()
+	tg := p.tg
+	p.tg = nil
+	p.stream = nil
+	p.mu.Unlock()
+
+	if tg != nil {
+		tg.Stop()
+	}
+}
+
+// ImportBatch executes all 4 pipeline stages over batch (chunked at
+// MaxBatchSize = 256): Stage 1 feeds chunks into Stage 2 parallel stateless
+// pre-verification while Stage 3 prefetches MVCC state and Stage 4 executes
+// deterministically and commits coalesced Pebble batches.
+func (p *Pipeline) ImportBatch(
+	ctx context.Context,
+	batch []*nom.DetailedMomentum,
+	opts ImportOptions,
+) (ImportResult, error) {
+	res := ImportResult{FirstFailedIndex: -1}
+	if len(batch) == 0 {
+		return res, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+
+	// Stage 1 -> Stage 2 pipelined chunk feeding under a structured TaskGroup:
+	// chunk k+1 pre-verifies in parallel while chunk k runs Stage 3 + Stage 4.
+	chunks := splitChunks(batch, p.maxBatchSize)
+	if len(chunks) == 1 {
+		pre, err := PreverifyBatch(ctx, chunks[0], p.preverifyWorkers, p.params)
+		if err != nil {
+			return res, err
+		}
+		return p.executePreverifiedChunks(ctx, pre, opts)
+	}
+
+	type preChunk struct {
+		offset int
+		items  []*PreverifiedDetailed
+		err    error
+	}
+
+	tg := common.NewTaskGroup(ctx)
+	ch := make(chan preChunk, 2)
+
+	tg.Go(func(sctx context.Context) {
+		defer close(ch)
+		offset := 0
+		for _, chunk := range chunks {
+			pre, err := PreverifyBatch(sctx, chunk, p.preverifyWorkers, p.params)
+			select {
+			case ch <- preChunk{offset: offset, items: pre, err: err}:
+			case <-sctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+			offset += len(chunk)
+		}
+	})
+
+	var firstErr error
+	var deferredNotifies []func()
+	for pc := range ch {
+		if pc.err != nil {
+			firstErr = pc.err
+			tg.Cancel()
+			break
+		}
+		chunkRes, err := p.executeSingleChunk(ctx, pc.items, opts)
+		res.Imported += chunkRes.Imported
+		res.PreverifiedCount += chunkRes.PreverifiedCount
+		res.PrefetchedKeys += chunkRes.PrefetchedKeys
+		res.CoalescedCommits += chunkRes.CoalescedCommits
+		if chunkRes.Imported > 0 {
+			res.LastHeight = chunkRes.LastHeight
+			res.LastHash = chunkRes.LastHash
+		}
+		if chunkRes.DeferredNotify != nil {
+			deferredNotifies = append(deferredNotifies, chunkRes.DeferredNotify)
+		}
+		if err != nil {
+			if chunkRes.FirstFailedIndex >= 0 {
+				res.FirstFailedIndex = pc.offset + chunkRes.FirstFailedIndex
+			}
+			firstErr = err
+			tg.Cancel()
+			break
+		}
+	}
+
+	// Drain any remaining producer work and await clean goroutine exit.
+	tg.Stop()
+	res.DeferredNotify = composeNotify(deferredNotifies)
+	return res, firstErr
+}
+
+// ImportSerial imports batch strictly serially (no Stage-2 parallel pool, no
+// Stage-3 prefetcher, no coalesced BatchCommitter), serving as the exact
+// reference oracle for differential equivalence tests.
+func (p *Pipeline) ImportSerial(
+	ctx context.Context,
+	batch []*nom.DetailedMomentum,
+	opts ImportOptions,
+) (ImportResult, error) {
+	res := ImportResult{FirstFailedIndex: -1}
+	if len(batch) == 0 {
+		return res, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	nowUnix := opts.NowUnix
+	if nowUnix == 0 {
+		nowUnix = uint64(p.clock.Now().Unix())
+	}
+
+	var deferredEvents chain.DeferredChainEvents
+	var committedMoms []*nom.Momentum
+	runLocked := func() error {
+		if !opts.SkipInsertLock {
+			p.mp.AcquireInsert()
+			defer p.mp.ReleaseInsert()
+		}
+
+		for i, dm := range batch {
+			if err := ctx.Err(); err != nil {
+				res.FirstFailedIndex = i
+				return err
+			}
+			ms, release := p.mp.GetFrontierMomentumStore()
+			if ms == nil {
+				res.FirstFailedIndex = i
+				return chain.ErrMomentumPoolClosed
+			}
+			applyOpts := supervisor.ApplyMomentumOptions{
+				NowUnix:      nowUnix,
+				SealVerifier: p.sealVerifier,
+				StoreLoader:  p.mp.GetMomentumStoreAt,
+			}
+			tx, err := p.mvm.ApplyMomentum(ms, dm, applyOpts)
+			release()
+			if err != nil {
+				res.FirstFailedIndex = i
+				return err
+			}
+			ev, err := p.mp.AddMomentumTransactionDeferred(tx)
+			if err != nil {
+				res.FirstFailedIndex = i
+				return err
+			}
+			deferredEvents.Append(ev)
+			committedMoms = append(committedMoms, tx.Detailed.Momentum.Copy())
+			res.Imported++
+			res.LastHeight = tx.Detailed.Momentum.Height
+			res.LastHash = tx.Detailed.Momentum.Hash
+		}
+		return nil
+	}
+
+	err := runLocked()
+	notifyFn := makeNotify(&deferredEvents, committedMoms, p.onCommitted)
+	if opts.SkipInsertLock {
+		res.DeferredNotify = notifyFn
+	} else if notifyFn != nil {
+		notifyFn()
+	}
+	return res, err
+}
+
+func makeNotify(ev *chain.DeferredChainEvents, moms []*nom.Momentum, onCommitted func(*nom.Momentum)) func() {
+	if ev == nil && (onCommitted == nil || len(moms) == 0) {
+		return nil
+	}
+	return func() {
+		if ev != nil {
+			ev.Notify()
+		}
+		if onCommitted != nil {
+			for _, m := range moms {
+				onCommitted(m)
+			}
+		}
+	}
+}
+
+func composeNotify(fns []func()) func() {
+	if len(fns) == 0 {
+		return nil
+	}
+	if len(fns) == 1 {
+		return fns[0]
+	}
+	return func() {
+		for _, fn := range fns {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+}
+
+func splitChunks(batch []*nom.DetailedMomentum, maxSize int) [][]*nom.DetailedMomentum {
+	if maxSize <= 0 {
+		maxSize = DefaultMaxBatchSize
+	}
+	var chunks [][]*nom.DetailedMomentum
+	for start := 0; start < len(batch); start += maxSize {
+		end := start + maxSize
+		if end > len(batch) {
+			end = len(batch)
+		}
+		chunks = append(chunks, batch[start:end])
+	}
+	return chunks
+}
+
+func (p *Pipeline) executePreverifiedChunks(
+	ctx context.Context,
+	pre []*PreverifiedDetailed,
+	opts ImportOptions,
+) (ImportResult, error) {
+	res := ImportResult{FirstFailedIndex: -1}
+	var deferredNotifies []func()
+	for start := 0; start < len(pre); start += p.maxBatchSize {
+		end := start + p.maxBatchSize
+		if end > len(pre) {
+			end = len(pre)
+		}
+		cRes, err := p.executeSingleChunk(ctx, pre[start:end], opts)
+		res.Imported += cRes.Imported
+		res.PreverifiedCount += cRes.PreverifiedCount
+		res.PrefetchedKeys += cRes.PrefetchedKeys
+		res.CoalescedCommits += cRes.CoalescedCommits
+		if cRes.Imported > 0 {
+			res.LastHeight = cRes.LastHeight
+			res.LastHash = cRes.LastHash
+		}
+		if cRes.DeferredNotify != nil {
+			deferredNotifies = append(deferredNotifies, cRes.DeferredNotify)
+		}
+		if err != nil {
+			if cRes.FirstFailedIndex >= 0 {
+				res.FirstFailedIndex = start + cRes.FirstFailedIndex
+			}
+			res.DeferredNotify = composeNotify(deferredNotifies)
+			return res, err
+		}
+	}
+	res.DeferredNotify = composeNotify(deferredNotifies)
+	return res, nil
+}
+
+func (p *Pipeline) executeSingleChunk(
+	ctx context.Context,
+	items []*PreverifiedDetailed,
+	opts ImportOptions,
+) (ImportResult, error) {
+	res := ImportResult{
+		FirstFailedIndex: -1,
+		PreverifiedCount: len(items),
+	}
+	if len(items) == 0 {
+		return res, nil
+	}
+
+	nowUnix := opts.NowUnix
+	if nowUnix == 0 {
+		nowUnix = uint64(p.clock.Now().Unix())
+	}
+
+	rawBatch := make([]*nom.DetailedMomentum, len(items))
+	for i, it := range items {
+		if it != nil {
+			rawBatch[i] = it.Detailed
+		}
+	}
+
+	// Stage 3: Parallel MVCC FrontierView prefetching OUTSIDE AcquireInsert.
+	// Strictly read-only: populates ONLY ReadAheadCache (never HotStateCache).
+	var readAhead *ReadAheadCache
+	if p.nomStore != nil {
+		prefView := p.nomStore.AcquireView()
+		if prefView != nil {
+			var err error
+			readAhead, err = PrefetchBatch(ctx, prefView, rawBatch, p.prefetchWorkers)
+			prefView.Release()
+			if err != nil {
+				return res, err
+			}
+			res.PrefetchedKeys = readAhead.Len()
+		}
+	}
+
+	// Stage 4: Deterministic single-writer execution.
+	if p.nomStore == nil {
+		return p.executeSingleWriterDirect(ctx, items, nowUnix, opts)
+	}
+	return p.executeCoalescedChunk(ctx, items, readAhead, nowUnix, opts)
+}
+
+func (p *Pipeline) executeSingleWriterDirect(
+	ctx context.Context,
+	items []*PreverifiedDetailed,
+	nowUnix uint64,
+	opts ImportOptions,
+) (ImportResult, error) {
+	res := ImportResult{
+		FirstFailedIndex: -1,
+		PreverifiedCount: len(items),
+	}
+
+	var deferredEvents chain.DeferredChainEvents
+	var committedMoms []*nom.Momentum
+
+	runLocked := func() error {
+		if !opts.SkipInsertLock {
+			p.mp.AcquireInsert()
+			defer p.mp.ReleaseInsert()
+		}
+
+		preChunkHeight := p.mp.Height()
+		handleErr := func(failIdx int, origErr error) error {
+			res.FirstFailedIndex = failIdx
+			if opts.AtomicChunk && p.mp.Height() > preChunkHeight {
+				_, rbErr := p.mp.RollbackToDeferred(preChunkHeight)
+				deferredEvents = chain.DeferredChainEvents{}
+				committedMoms = nil
+				res.Imported = 0
+				res.LastHeight = 0
+				res.LastHash = types.ZeroHash
+				if rbErr != nil {
+					return errors.Join(chain.ErrCanonicalStateUncertain, rbErr, origErr)
+				}
+			}
+			return origErr
+		}
+
+		for i, it := range items {
+			if err := ctx.Err(); err != nil {
+				return handleErr(i, err)
+			}
+			var dm *nom.DetailedMomentum
+			var pv *verifier.PreverifiedMomentum
+			if it != nil {
+				dm = it.Detailed
+				pv = it.Preverified
+			}
+			ms, release := p.mp.GetFrontierMomentumStore()
+			if ms == nil {
+				return handleErr(i, chain.ErrMomentumPoolClosed)
+			}
+			applyOpts := supervisor.ApplyMomentumOptions{
+				NowUnix:      nowUnix,
+				SealVerifier: p.sealVerifier,
+				StoreLoader:  p.mp.GetMomentumStoreAt,
+				Preverified:  pv,
+			}
+			tx, err := p.mvm.ApplyMomentum(ms, dm, applyOpts)
+			release()
+			if err != nil {
+				return handleErr(i, err)
+			}
+			ev, err := p.mp.AddMomentumTransactionDeferred(tx)
+			if err != nil {
+				return handleErr(i, err)
+			}
+			deferredEvents.Append(ev)
+			committedMoms = append(committedMoms, tx.Detailed.Momentum.Copy())
+			res.Imported++
+			res.LastHeight = tx.Detailed.Momentum.Height
+			res.LastHash = tx.Detailed.Momentum.Hash
+		}
+		return nil
+	}
+
+	err := runLocked()
+
+	// Unlock-Before-Callback Law (spec/02 §6): invoke listeners strictly outside
+	// opMu and L1 AcquireInsert() (or defer to caller when SkipInsertLock is true).
+	notifyFn := makeNotify(&deferredEvents, committedMoms, p.onCommitted)
+	if opts.SkipInsertLock {
+		res.DeferredNotify = notifyFn
+	} else if notifyFn != nil {
+		notifyFn()
+	}
+	return res, err
+}
+
+type stagedMomentumCommit struct {
+	mom       *nom.Momentum
+	detailed  *nom.DetailedMomentum
+	fullPatch *storage.Patch
+}
+
+func (p *Pipeline) executeCoalescedChunk(
+	ctx context.Context,
+	items []*PreverifiedDetailed,
+	readAhead *ReadAheadCache,
+	nowUnix uint64,
+	opts ImportOptions,
+) (ImportResult, error) {
+	res := ImportResult{
+		FirstFailedIndex: -1,
+		PreverifiedCount: len(items),
+		PrefetchedKeys:   readAhead.Len(),
+	}
+
+	var deferredEvents chain.DeferredChainEvents
+	var committedMoms []*nom.Momentum
+	runLocked := func() error {
+		if !opts.SkipInsertLock {
+			p.mp.AcquireInsert()
+			defer p.mp.ReleaseInsert()
+		}
+
+		preChunkHeight := p.mp.Height()
+
+		// Anchor a staging BatchCommitter and shadow SporkIndex at the current
+		// committed frontier. Whenever a spork boundary is hit mid-chunk, we
+		// flush immediately and reopen a fresh BatchCommitter on the new frontier.
+		var (
+			bc             *storage.BatchCommitter
+			baseView       *storage.FrontierView
+			stagingOv      *storage.FlatOverlay
+			stagedSporkIdx *chain.SporkIndex
+			staged         []stagedMomentumCommit
+			baseHeight     uint64
+			useReadAhead   = readAhead
+		)
+
+		closeStage := func() {
+			if bc != nil {
+				bc.Abort()
+				bc = nil
+			}
+			if baseView != nil {
+				baseView.Release()
+				baseView = nil
+			}
+			stagingOv = nil
+			stagedSporkIdx = nil
+			staged = nil
+		}
+		defer closeStage()
+
+		openStage := func() error {
+			closeStage()
+			var err error
+			bc, err = p.nomStore.NewBatchCommitter()
+			if err != nil {
+				return err
+			}
+			baseView = p.nomStore.AcquireView()
+			if baseView == nil {
+				bc.Abort()
+				bc = nil
+				return storage.ErrClosed
+			}
+			baseHeight = baseView.Height
+			var baseReader storage.KVReader = baseView
+			if useReadAhead != nil && useReadAhead.Len() > 0 &&
+				useReadAhead.anchorHeight == baseView.Height &&
+				useReadAhead.anchorHash == baseView.Hash {
+				baseReader = &readAheadKVReader{
+					cache: useReadAhead,
+					base:  baseView,
+				}
+			} else {
+				useReadAhead = nil
+			}
+			stagingOv = storage.NewFlatOverlay(baseReader, nil, nil)
+
+			stagedSporkIdx = chain.NewSporkIndex(p.params)
+			if baseView.Height > 0 {
+				if err := stagedSporkIdx.RebuildFromStore(baseView); err != nil {
+					closeStage()
+					return err
+				}
+			}
+			return nil
+		}
+
+		flushStage := func() error {
+			if len(staged) == 0 {
+				return nil
+			}
+			commitItems := make([]chain.CoalescedMomentumItem, len(staged))
+			for i, sc := range staged {
+				commitItems[i] = chain.CoalescedMomentumItem{
+					Detailed:  sc.detailed,
+					FullPatch: sc.fullPatch,
+				}
+			}
+			// CommitCoalescedBatch serializes bc.Commit() + index/cache/AccountPool
+			// reconciliation under MomentumPool.opMu and returns deferred events
+			// so ZERO callbacks fire under opMu or L1 AcquireInsert().
+			ev, err := p.mp.CommitCoalescedBatch(bc, commitItems)
+			if err != nil {
+				return err
+			}
+			res.CoalescedCommits++
+			deferredEvents.Append(ev)
+			for _, sc := range staged {
+				res.Imported++
+				res.LastHeight = sc.mom.Height
+				res.LastHash = sc.mom.Hash
+				committedMoms = append(committedMoms, sc.mom.Copy())
+			}
+
+			// Stale ReadAheadCache entries may be outdated after flush; subsequent
+			// sub-chunks read freshly from baseView.
+			useReadAhead = nil
+			closeStage()
+			return nil
+		}
+
+		handleChunkErr := func(failIdx int, origErr error) error {
+			res.FirstFailedIndex = failIdx
+			if !opts.AtomicChunk {
+				if flushErr := flushStage(); flushErr != nil {
+					return flushErr
+				}
+				return origErr
+			}
+			// AtomicChunk: abort uncommitted staging and roll back any earlier
+			// spork-boundary flushes in this chunk to preChunkHeight so zero
+			// partial heights or callbacks leak.
+			closeStage()
+			if p.mp.Height() > preChunkHeight {
+				_, rbErr := p.mp.RollbackToDeferred(preChunkHeight)
+				deferredEvents = chain.DeferredChainEvents{}
+				committedMoms = nil
+				res.Imported = 0
+				res.LastHeight = 0
+				res.LastHash = types.ZeroHash
+				if rbErr != nil {
+					return errors.Join(chain.ErrCanonicalStateUncertain, rbErr, origErr)
+				}
+			}
+			return origErr
+		}
+
+		// storeLoader resolves historical MomentumStores both at committed
+		// heights (<= baseHeight) AND at heights already staged in this chunk.
+		storeLoader := func(hh types.HashHeight) (*chain.MomentumStore, func(), error) {
+			if hh.Height == 0 || hh.Hash == types.ZeroHash {
+				return nil, func() {}, chain.ErrMomentumNotFound
+			}
+			if hh.Height <= baseHeight {
+				return p.mp.GetMomentumStoreAt(hh)
+			}
+			offset := int(hh.Height - baseHeight - 1)
+			if offset < 0 || offset >= len(staged) || staged[offset].mom.Hash != hh.Hash {
+				return nil, func() {}, chain.ErrMomentumNotFound
+			}
+			// Fast path: requesting the immediate staged tip reuses stagingOv directly.
+			if offset == len(staged)-1 {
+				return chain.NewMomentumStoreReader(&overlayKVReader{ov: stagingOv}, nil, stagedSporkIdx, nil), func() {}, nil
+			}
+			// Reconstruct exact intermediate staged height by applying staged[0..offset].
+			var baseR storage.KVReader = baseView
+			if useReadAhead != nil && useReadAhead.Len() > 0 {
+				baseR = &readAheadKVReader{cache: useReadAhead, base: baseView}
+			}
+			tmpOv := storage.NewFlatOverlay(baseR, nil, nil)
+			for j := 0; j <= offset; j++ {
+				applyPatchToOverlay(tmpOv, staged[j].fullPatch)
+			}
+			return chain.NewMomentumStoreReader(&overlayKVReader{ov: tmpOv}, nil, nil, nil), func() {}, nil
+		}
+
+		if err := openStage(); err != nil {
+			return err
+		}
+
+		for i, it := range items {
+			if err := ctx.Err(); err != nil {
+				return handleChunkErr(i, err)
+			}
+
+			var dm *nom.DetailedMomentum
+			var pv *verifier.PreverifiedMomentum
+			if it != nil {
+				dm = it.Detailed
+				pv = it.Preverified
+			}
+
+			// Build read-only view of current staged frontier (overlay over baseView).
+			parentMS := chain.NewMomentumStoreReader(&overlayKVReader{ov: stagingOv}, nil, stagedSporkIdx, nil)
+			applyOpts := supervisor.ApplyMomentumOptions{
+				NowUnix:      nowUnix,
+				SealVerifier: p.sealVerifier,
+				StoreLoader:  storeLoader,
+				Preverified:  pv,
+			}
+
+			tx, err := p.mvm.ApplyMomentum(parentMS, dm, applyOpts)
+			if err != nil {
+				return handleChunkErr(i, err)
+			}
+
+			m := tx.Detailed.Momentum
+			fullPatch, err := buildMomentumFrontierPatch(m, tx.Changes)
+			if err != nil {
+				return handleChunkErr(i, err)
+			}
+
+			// Evaluate spork mutations & fail-closed GotAllActiveSporksImplemented
+			// BEFORE staging m into BatchCommitter so any unknown spork halts cleanly
+			// at enforcementHeight - 1 without rolling back committed state!
+			sporkChanged := patchTouchesSporkContract(fullPatch)
+			if err := stagedSporkIdx.ApplyPatch(m.Height, fullPatch); err != nil {
+				return handleChunkErr(i, err)
+			}
+			if ok, unknownID := stagedSporkIdx.GotAllActiveSporksImplemented(m.Height); !ok {
+				// Rewind shadow spork index before flushing/rolling back preceding heights.
+				_ = stagedSporkIdx.RollbackTo(m.Height - 1)
+				return handleChunkErr(i, fmt.Errorf("%w: height=%d spork=%s", chain.ErrUnknownActiveSpork, m.Height, unknownID))
+			}
+
+			if err := bc.Stage(m.Height, m.Hash, fullPatch); err != nil {
+				return handleChunkErr(i, err)
+			}
+			applyPatchToOverlay(stagingOv, fullPatch)
+			staged = append(staged, stagedMomentumCommit{
+				mom:       m.Copy(),
+				detailed:  tx.Detailed,
+				fullPatch: fullPatch,
+			})
+
+			// Flush immediately at any spork activation or mutation boundary (spec/02 §4.2).
+			if sporkChanged || sporkBoundaryAt(stagedSporkIdx, m.Height) {
+				if err := flushStage(); err != nil {
+					return handleChunkErr(i, err)
+				}
+				if i+1 < len(items) {
+					if err := openStage(); err != nil {
+						return handleChunkErr(i+1, err)
+					}
+				}
+			}
+		}
+
+		return flushStage()
+	}
+
+	err := runLocked()
+
+	// Unlock-Before-Callback Law (spec/02 §6): invoke listeners strictly outside
+	// opMu and L1 AcquireInsert() (or return DeferredNotify when caller holds L1).
+	notifyFn := makeNotify(&deferredEvents, committedMoms, p.onCommitted)
+	if opts.SkipInsertLock {
+		res.DeferredNotify = notifyFn
+	} else if notifyFn != nil {
+		notifyFn()
+	}
+	return res, err
+}
+
+func buildMomentumFrontierPatch(m *nom.Momentum, changes *storage.Patch) (*storage.Patch, error) {
+	p := storage.NewPatch()
+	if changes != nil {
+		p = changes.Clone()
+	}
+	momBytes, err := m.SerializeProto()
+	if err != nil {
+		return nil, err
+	}
+	hhBytes := nom.SerializeHashHeightProto(m.Identifier())
+
+	var hashKey [1 + types.HashSize]byte
+	hashKey[0] = chain.PrefixHeightByHash
+	copy(hashKey[1:], m.Hash[:])
+
+	var heightVal [8]byte
+	binary.BigEndian.PutUint64(heightVal[:], m.Height)
+
+	var heightKey [9]byte
+	heightKey[0] = chain.PrefixEntryByHeight
+	copy(heightKey[1:9], heightVal[:])
+
+	p.Put([]byte{chain.KeyFrontierIdentifier}, hhBytes)
+	p.Put(hashKey[:], heightVal[:])
+	p.Put(heightKey[:], momBytes)
+	return p, nil
+}
+
+func applyPatchToOverlay(ov *storage.FlatOverlay, patch *storage.Patch) {
+	if ov == nil || patch == nil {
+		return
+	}
+	for _, e := range patch.Entries() {
+		if e.Deleted {
+			ov.Delete(e.Key)
+		} else {
+			ov.Put(e.Key, e.Value)
+		}
+	}
+}
+
+var sporkStoragePrefix = func() []byte {
+	k := make([]byte, 1+types.AddressSize+2)
+	k[0] = chain.PrefixMomentumAccountStore
+	copy(k[1:], types.SporkContract[:])
+	k[1+types.AddressSize] = chain.PrefixAccountContractStorage
+	k[1+types.AddressSize+1] = 0x01
+	return k
+}()
+
+func patchTouchesSporkContract(p *storage.Patch) bool {
+	if p == nil {
+		return false
+	}
+	for _, e := range p.Entries() {
+		if bytes.HasPrefix(e.Key, sporkStoragePrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func sporkBoundaryAt(idx *chain.SporkIndex, height uint64) bool {
+	if idx == nil {
+		return false
+	}
+	for _, rec := range idx.AllSporks() {
+		if rec.Activated && (rec.EnforcementHeight == height || rec.EnforcementHeight == height+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// -----------------------------------------------------------------------------
+// Read-Only KVReader Adapters for ReadAheadCache & Staging FlatOverlay
+// -----------------------------------------------------------------------------
+
+type nopCloser struct{}
+
+func (nopCloser) Close() error { return nil }
+
+var sharedNopCloser io.Closer = nopCloser{}
+
+type readAheadKVReader struct {
+	cache *ReadAheadCache
+	base  storage.KVReader
+}
+
+func (r *readAheadKVReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if r.cache != nil {
+		if val, found, cached := r.cache.Get(key); cached {
+			if !found {
+				return nil, sharedNopCloser, storage.ErrNotFound
+			}
+			return val, sharedNopCloser, nil
+		}
+	}
+	return r.base.Get(key)
+}
+
+func (r *readAheadKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	return r.base.NewIter(lower, upper)
+}
+
+type overlayKVReader struct {
+	ov *storage.FlatOverlay
+}
+
+func (r *overlayKVReader) Get(key []byte) ([]byte, io.Closer, error) {
+	val, ok, err := r.ov.Get(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !ok {
+		return nil, sharedNopCloser, storage.ErrNotFound
+	}
+	return val, sharedNopCloser, nil
+}
+
+func (r *overlayKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	return r.ov.NewIter(lower, upper)
+}

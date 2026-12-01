@@ -1,0 +1,323 @@
+package protocol
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+)
+
+// Fetcher admission & announcement bounds (spec/08 §2.1).
+const (
+	FetcherQueueCap             = 1024
+	FetcherMaxChildrenPerPeer   = 1
+	FetcherMaxAnnouncesPerPeer  = 256
+	FetcherAnnounceFetchTimeout = 5 * time.Second
+)
+
+// Fetcher sentinel errors.
+var (
+	ErrFetcherQueueFull      = errors.New("protocol: fetcher queue full")
+	ErrFetcherNotSynced      = errors.New("protocol: momentum rejected while syncing (not direct child of head)")
+	ErrFetcherChildCapPerPr  = errors.New("protocol: peer exceeded 1 child momentum per parent head limit")
+	ErrFetcherDuplicateBlock = errors.New("protocol: momentum already queued in fetcher")
+)
+
+type fetchedBlock struct {
+	origin p2p.NodeID
+	dm     *nom.DetailedMomentum
+}
+
+type peerHeadKey struct {
+	peer   p2p.NodeID
+	parent types.Hash
+}
+
+type announceEntry struct {
+	origin      p2p.NodeID
+	hash        types.Hash
+	announcedAt time.Time
+}
+
+// FetcherConfig configures a tip momentum Fetcher.
+type FetcherConfig struct {
+	// IsSynced reports whether the node is currently SyncDone.
+	IsSynced func() bool
+	// CurrentHead returns the current canonical frontier (Hash, Height).
+	CurrentHead func() (types.Hash, uint64)
+	// HasMomentum reports whether hash is already canonical locally.
+	HasMomentum func(h types.Hash) bool
+	// RequestBlocks asks peerID for the announced momentum hashes via GetBlocksMsg.
+	RequestBlocks func(peerID p2p.NodeID, hashes []types.Hash) error
+	// ImportBlock imports an admitted tip momentum (typically ReorgManager.ApplyBatch).
+	ImportBlock func(ctx context.Context, origin p2p.NodeID, dm *nom.DetailedMomentum) error
+	// DropPeer disconnects a peer on invalid momentum / protocol violation.
+	DropPeer func(peerID p2p.NodeID, reason p2p.DiscReason)
+	// OnImported is called outside locks when a tip momentum imports cleanly.
+	OnImported func(dm *nom.DetailedMomentum)
+	Clock      common.Clock
+}
+
+// Fetcher handles gossiped NewBlockMsg (0x17) admission and NewBlockHashesMsg
+// (0x11) announcement fetching (spec/08 §2.1):
+//   - NewBlockMsg is admitted ONLY when SyncDone OR direct child of current head.
+//   - At most 1 child momentum per (peer, parentHash) is queued at a time.
+//   - Total queued momentums are strictly capped at 1,024.
+//   - All background goroutines are owned by a common.TaskGroup.
+type Fetcher struct {
+	cfg   FetcherConfig
+	clock common.Clock
+
+	mu             sync.Mutex
+	queued         []fetchedBlock
+	queuedByHash   map[types.Hash]struct{}
+	peerHeadCounts map[peerHeadKey]int
+	announces      map[types.Hash]announceEntry
+	announcesByPr  map[p2p.NodeID]int
+	notify         chan struct{}
+
+	tgMu sync.Mutex
+	tg   *common.TaskGroup
+}
+
+// NewFetcher constructs a Fetcher.
+func NewFetcher(cfg FetcherConfig) *Fetcher {
+	clk := cfg.Clock
+	if clk == nil {
+		clk = common.RealClock{}
+	}
+	return &Fetcher{
+		cfg:            cfg,
+		clock:          clk,
+		queuedByHash:   make(map[types.Hash]struct{}, 64),
+		peerHeadCounts: make(map[peerHeadKey]int, 64),
+		announces:      make(map[types.Hash]announceEntry, 128),
+		announcesByPr:  make(map[p2p.NodeID]int, 32),
+		notify:         make(chan struct{}, 1),
+	}
+}
+
+// Start launches the Fetcher's import & announcement loop under common.TaskGroup.
+func (f *Fetcher) Start(ctx context.Context) {
+	f.tgMu.Lock()
+	defer f.tgMu.Unlock()
+	if f.tg != nil {
+		return
+	}
+	tg := common.NewTaskGroup(ctx)
+	tg.Go(f.loop)
+	f.tg = tg
+}
+
+// Stop cancels and joins the Fetcher's background goroutine cleanly. Idempotent.
+func (f *Fetcher) Stop() {
+	f.tgMu.Lock()
+	tg := f.tg
+	f.tg = nil
+	f.tgMu.Unlock()
+	if tg != nil {
+		tg.Stop()
+	}
+}
+
+func (f *Fetcher) signal() {
+	select {
+	case f.notify <- struct{}{}:
+	default:
+	}
+}
+
+// Enqueue admits a gossiped NewBlockMsg (0x17) DetailedMomentum if and only if:
+//  1. The node is SyncDone OR dm is a direct child of the current canonical head,
+//  2. The peer has not exceeded 1 child per parent head,
+//  3. Total queued momentums < FetcherQueueCap (1,024),
+//  4. Hash is not already queued or canonical.
+func (f *Fetcher) Enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum) (bool, error) {
+	if dm == nil || dm.Momentum == nil {
+		return false, ErrNilBlock
+	}
+	m := dm.Momentum
+	if f.cfg.HasMomentum != nil && f.cfg.HasMomentum(m.Hash) {
+		return false, nil
+	}
+
+	synced := f.cfg.IsSynced != nil && f.cfg.IsSynced()
+	isDirectChild := false
+	if f.cfg.CurrentHead != nil {
+		headHash, headHeight := f.cfg.CurrentHead()
+		if m.Height == headHeight+1 && m.PreviousHash == headHash {
+			isDirectChild = true
+		}
+	}
+	if !synced && !isDirectChild {
+		return false, ErrFetcherNotSynced
+	}
+
+	f.mu.Lock()
+	if _, dup := f.queuedByHash[m.Hash]; dup {
+		f.mu.Unlock()
+		return false, ErrFetcherDuplicateBlock
+	}
+	if len(f.queued) >= FetcherQueueCap {
+		f.mu.Unlock()
+		return false, ErrFetcherQueueFull
+	}
+	key := peerHeadKey{peer: origin, parent: m.PreviousHash}
+	if f.peerHeadCounts[key] >= FetcherMaxChildrenPerPeer {
+		f.mu.Unlock()
+		return false, ErrFetcherChildCapPerPr
+	}
+
+	f.queued = append(f.queued, fetchedBlock{origin: origin, dm: dm})
+	f.queuedByHash[m.Hash] = struct{}{}
+	f.peerHeadCounts[key]++
+	if ent, ok := f.announces[m.Hash]; ok {
+		delete(f.announces, m.Hash)
+		if f.announcesByPr[ent.origin] > 0 {
+			f.announcesByPr[ent.origin]--
+		}
+	}
+	f.mu.Unlock()
+
+	f.signal()
+	return true, nil
+}
+
+// Notify handles a NewBlockHashesMsg (0x11) announcement from peerID, fetching
+// unknown hashes via RequestBlocks subject to per-peer announcement caps.
+func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
+	if len(hashes) == 0 {
+		return 0
+	}
+	now := f.clock.Now()
+	var toFetch []types.Hash
+
+	f.mu.Lock()
+	for _, h := range hashes {
+		if h == types.ZeroHash {
+			continue
+		}
+		if f.cfg.HasMomentum != nil && f.cfg.HasMomentum(h) {
+			continue
+		}
+		if _, dup := f.queuedByHash[h]; dup {
+			continue
+		}
+		if _, dup := f.announces[h]; dup {
+			continue
+		}
+		if f.announcesByPr[peerID] >= FetcherMaxAnnouncesPerPeer {
+			break
+		}
+		f.announces[h] = announceEntry{origin: peerID, hash: h, announcedAt: now}
+		f.announcesByPr[peerID]++
+		toFetch = append(toFetch, h)
+	}
+	f.mu.Unlock()
+
+	if len(toFetch) > 0 && f.cfg.RequestBlocks != nil {
+		if err := f.cfg.RequestBlocks(peerID, toFetch); err != nil {
+			// Clear failed fetch attempts so another peer can announce them.
+			f.mu.Lock()
+			for _, h := range toFetch {
+				if ent, ok := f.announces[h]; ok && ent.origin == peerID {
+					delete(f.announces, h)
+					if f.announcesByPr[peerID] > 0 {
+						f.announcesByPr[peerID]--
+					}
+				}
+			}
+			f.mu.Unlock()
+			return 0
+		}
+	}
+	return len(toFetch)
+}
+
+// QueuedLen returns the number of momentums currently queued for import.
+func (f *Fetcher) QueuedLen() int {
+	f.mu.Lock()
+	n := len(f.queued)
+	f.mu.Unlock()
+	return n
+}
+
+func (f *Fetcher) popNext() (fetchedBlock, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.queued) == 0 {
+		return fetchedBlock{}, false
+	}
+	item := f.queued[0]
+	f.queued[0] = fetchedBlock{}
+	f.queued = f.queued[1:]
+	if len(f.queued) == 0 {
+		f.queued = nil
+	}
+	delete(f.queuedByHash, item.dm.Momentum.Hash)
+	key := peerHeadKey{peer: item.origin, parent: item.dm.Momentum.PreviousHash}
+	if f.peerHeadCounts[key] <= 1 {
+		delete(f.peerHeadCounts, key)
+	} else {
+		f.peerHeadCounts[key]--
+	}
+	return item, true
+}
+
+func (f *Fetcher) pruneExpiredAnnounces() {
+	now := f.clock.Now()
+	f.mu.Lock()
+	for h, ent := range f.announces {
+		if now.Sub(ent.announcedAt) >= FetcherAnnounceFetchTimeout {
+			delete(f.announces, h)
+			if f.announcesByPr[ent.origin] <= 1 {
+				delete(f.announcesByPr, ent.origin)
+			} else {
+				f.announcesByPr[ent.origin]--
+			}
+		}
+	}
+	f.mu.Unlock()
+}
+
+func (f *Fetcher) loop(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for {
+		for {
+			item, ok := f.popNext()
+			if !ok {
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if f.cfg.ImportBlock != nil {
+				err := f.cfg.ImportBlock(ctx, item.origin, item.dm)
+				if err != nil {
+					if rej, ok := IsSideChainRejected(err); ok && f.cfg.DropPeer != nil {
+						f.cfg.DropPeer(rej.OriginPeer, p2p.DiscUselessPeer)
+					}
+					continue
+				}
+			}
+			if f.cfg.OnImported != nil {
+				f.cfg.OnImported(item.dm)
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-f.notify:
+		case <-ticker.C:
+			f.pruneExpiredAnnounces()
+		}
+	}
+}

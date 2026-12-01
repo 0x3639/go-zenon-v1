@@ -1,0 +1,1055 @@
+package libp2p
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	golibp2p "github.com/libp2p/go-libp2p"
+	dht "github.com/libp2p/go-libp2p-kad-dht"
+	lp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	lp2pproto "github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
+	"github.com/libp2p/go-libp2p/p2p/net/connmgr"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	ma "github.com/multiformats/go-multiaddr"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
+	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+)
+
+// Modern libp2p Zenon transport protocol identifiers and limits (spec/08 §1.3, OWNERSHIP.tsv line 13).
+const (
+	EthStreamProtocolID lp2pproto.ID = "/znn/eth/1"
+	DHTProtocolPrefix   lp2pproto.ID = "/znn" // -> /znn/kad/1.0.0
+	DHTBucketSize                    = 16
+	PeerProtectionTag                = "zenon-peer"
+
+	HandshakePayloadCap  uint32 = 2057
+	InitialStreamBufSize        = 64 * 1024
+
+	StreamReadTimeout  = 30 * time.Second
+	StreamWriteTimeout = 20 * time.Second
+	StreamPingInterval = 15 * time.Second
+	discWriteTimeout   = 200 * time.Millisecond
+
+	libp2pWriteQueueSize = 64
+	libp2pReadQueueSize  = 64
+)
+
+var (
+	ErrLegacyEnodeSkipped = errors.New("libp2p: legacy enode:// address is not supported by libp2p backend")
+	ErrInvalidMultiaddr   = errors.New("libp2p: invalid multiaddr peer address")
+	ErrStreamPayloadCap   = errors.New("libp2p: stream payload exceeds maximum size")
+)
+
+// Secp256k1PrivKeyToLibp2p converts Zenon's shared 32-byte secp256k1 PrivateKey
+// into a go-libp2p Secp256k1 private key (producing an identity multihash peer.ID).
+func Secp256k1PrivKeyToLibp2p(k *p2p.PrivateKey) (lp2pcrypto.PrivKey, error) {
+	if k == nil {
+		return nil, p2p.ErrInvalidPrivateKey
+	}
+	scalar := k.Bytes()
+	defer clear(scalar[:])
+	return lp2pcrypto.UnmarshalSecp256k1PrivateKey(scalar[:])
+}
+
+// NodeIDFromPeerID extracts the 64-byte uncompressed secp256k1 NodeID directly
+// from a libp2p secp256k1 identity-multihash peer.ID (spec/08 §1.1, §1.3).
+func NodeIDFromPeerID(pid peer.ID) (p2p.NodeID, error) {
+	var id p2p.NodeID
+	pub, err := pid.ExtractPublicKey()
+	if err != nil {
+		return id, fmt.Errorf("libp2p: extracting public key from peer ID %s: %w", pid, err)
+	}
+	if pub.Type() != lp2pcrypto.Secp256k1 {
+		return id, fmt.Errorf("libp2p: unsupported peer key type %v (want Secp256k1)", pub.Type())
+	}
+	raw33, err := pub.Raw()
+	if err != nil {
+		return id, fmt.Errorf("libp2p: raw secp256k1 public key: %w", err)
+	}
+	pub65, err := crypto.DecompressPubkey(raw33)
+	if err != nil {
+		return id, fmt.Errorf("libp2p: decompressing peer secp256k1 pubkey: %w", err)
+	}
+	copy(id[:], pub65[1:65])
+	return id, nil
+}
+
+// WriteStreamFrame writes one /znn/eth/1 frame:
+// be_u32(msgCode) || be_u32(payloadLen <= maxCap) || raw_RLP (spec/08 §1.3).
+func WriteStreamFrame(w io.Writer, msg p2p.Msg, maxCap uint32) error {
+	if msg.Code > 0xffffffff {
+		return fmt.Errorf("libp2p: message code %d overflows uint32", msg.Code)
+	}
+	plen := uint64(len(msg.Payload))
+	if plen > uint64(maxCap) || plen > uint64(p2p.MaxMsgSize) {
+		return fmt.Errorf("%w: %d > %d", ErrStreamPayloadCap, plen, maxCap)
+	}
+	var hdr [8]byte
+	binary.BigEndian.PutUint32(hdr[0:4], uint32(msg.Code))
+	binary.BigEndian.PutUint32(hdr[4:8], uint32(plen))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(msg.Payload) > 0 {
+		if _, err := w.Write(msg.Payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readStreamFullDoubling(r io.Reader, n int) ([]byte, error) {
+	if n == 0 {
+		return nil, nil
+	}
+	initCap := n
+	if initCap > InitialStreamBufSize {
+		initCap = InitialStreamBufSize
+	}
+	buf := make([]byte, 0, initCap)
+	var chunk [InitialStreamBufSize]byte
+	for len(buf) < n {
+		want := n - len(buf)
+		if want > len(chunk) {
+			want = len(chunk)
+		}
+		got, err := r.Read(chunk[:want])
+		if got > 0 {
+			if cap(buf) < len(buf)+got {
+				nextCap := cap(buf) * 2
+				if nextCap < len(buf)+got {
+					nextCap = len(buf) + got
+				}
+				if nextCap > n {
+					nextCap = n
+				}
+				grown := make([]byte, len(buf), nextCap)
+				copy(grown, buf)
+				buf = grown
+			}
+			buf = append(buf, chunk[:got]...)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(buf) == n {
+				break
+			}
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
+// ReadStreamFrame reads one /znn/eth/1 frame enforcing maxCap before allocation.
+func ReadStreamFrame(r io.Reader, maxCap uint32) (p2p.Msg, error) {
+	var hdr [8]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return p2p.Msg{}, err
+	}
+	code := binary.BigEndian.Uint32(hdr[0:4])
+	plen := binary.BigEndian.Uint32(hdr[4:8])
+	if plen > maxCap || plen > p2p.MaxMsgSize {
+		return p2p.Msg{}, fmt.Errorf("%w: %d > %d", ErrStreamPayloadCap, plen, maxCap)
+	}
+	payload, err := readStreamFullDoubling(r, int(plen))
+	if err != nil {
+		return p2p.Msg{}, err
+	}
+	return p2p.Msg{
+		Code:       uint64(code),
+		Size:       plen,
+		Payload:    payload,
+		ReceivedAt: time.Now().UTC(),
+	}, nil
+}
+
+func listenAddrToMultiaddr(listenAddr string) (string, error) {
+	if strings.HasPrefix(listenAddr, "/") {
+		return listenAddr, nil
+	}
+	hostStr, portStr, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "", fmt.Errorf("libp2p: invalid listen address %q: %w", listenAddr, err)
+	}
+	if _, err := strconv.ParseUint(portStr, 10, 16); err != nil {
+		return "", fmt.Errorf("libp2p: invalid listen port %q: %w", portStr, err)
+	}
+	if hostStr == "" {
+		hostStr = p2p.DefaultListenHost
+	}
+	ip := net.ParseIP(hostStr)
+	if ip == nil {
+		return "", fmt.Errorf("libp2p: listen host %q must be a literal IP", hostStr)
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return fmt.Sprintf("/ip4/%s/tcp/%s", ip4.String(), portStr), nil
+	}
+	return fmt.Sprintf("/ip6/%s/tcp/%s", ip.String(), portStr), nil
+}
+
+// ServerConfig configures a Modern Libp2pServer (spec/08 §1.3).
+type ServerConfig struct {
+	Key                      *p2p.PrivateKey
+	Name                     string
+	ListenAddr               string
+	Protocols                []p2p.Protocol
+	BootstrapPeers           []string
+	MinConnectedPeers        int
+	MaxPeers                 int
+	NATPortMap               bool
+	PeerDBEngine             storage.KVEngine
+	PeerDBMaxRecords         int
+	DisableDHT               bool
+	EnforceLoopbackOriginCap bool // Testing toggle: apply per-origin cap even to loopback peers
+	Clock                    common.Clock
+	Logger                   common.Logger
+}
+
+// Libp2pServer implements p2p.Server over go-libp2p (TCP + Noise XX + Yamux + Kademlia DHT + /znn/eth/1).
+type Libp2pServer struct {
+	cfg                 ServerConfig
+	selfID              p2p.NodeID
+	caps                []p2p.Cap
+	clock               common.Clock
+	logger              common.Logger
+	maxInbound          int
+	maxInboundPerOrigin int
+	inboundSem          chan struct{}
+
+	mu           sync.RWMutex
+	host         host.Host
+	kdht         *dht.IpfsDHT
+	peerDB       *PeerDB
+	bootstrapIDs map[peer.ID]struct{}
+	peers        map[p2p.NodeID]*libp2pPeer
+	originCounts map[string]int
+	started      bool
+	stopped      bool
+	tg           *common.TaskGroup
+	peerWG       sync.WaitGroup
+}
+
+// NewServer constructs a Libp2pServer ready to Start.
+func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
+	if cfg.Key == nil {
+		return nil, p2p.ErrInvalidPrivateKey
+	}
+	if cfg.Name == "" {
+		cfg.Name = p2p.DefaultNodeName
+	}
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = fmt.Sprintf("%s:%d", p2p.DefaultListenHost, p2p.DefaultListenPort)
+	}
+	if cfg.MaxPeers <= 0 {
+		cfg.MaxPeers = p2p.DefaultMaxPeers
+	}
+	if cfg.MinConnectedPeers <= 0 {
+		cfg.MinConnectedPeers = p2p.DefaultMinConnectedPeers
+	}
+	clock := cfg.Clock
+	if clock == nil {
+		clock = common.NewRealClock()
+	}
+
+	caps := make([]p2p.Cap, 0, len(cfg.Protocols))
+	for _, proto := range cfg.Protocols {
+		caps = append(caps, p2p.Cap{Name: proto.Name, Version: proto.Version})
+	}
+	if len(caps) == 0 {
+		caps = []p2p.Cap{{Name: "eth", Version: 61}}
+	}
+
+	maxIn := MaxInbound(cfg.MinConnectedPeers, cfg.MaxPeers)
+	if maxIn < 1 {
+		maxIn = 1
+	}
+	maxPerOrigin := MaxInboundPerOrigin(maxIn)
+
+	return &Libp2pServer{
+		cfg:                 cfg,
+		selfID:              cfg.Key.NodeID(),
+		caps:                caps,
+		clock:               clock,
+		logger:              cfg.Logger,
+		maxInbound:          maxIn,
+		maxInboundPerOrigin: maxPerOrigin,
+		inboundSem:          make(chan struct{}, maxIn),
+		bootstrapIDs:        make(map[peer.ID]struct{}),
+		peers:               make(map[p2p.NodeID]*libp2pPeer),
+		originCounts:        make(map[string]int),
+	}, nil
+}
+
+// Start creates the libp2p Host (TCP + Noise XX + Yamux), starts Kademlia Server DHT
+// (/znn/kad/1.0.0), registers /znn/eth/1, and dials valid bootstrap peers.
+func (s *Libp2pServer) Start(ctx context.Context) error {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return p2p.ErrServerRunning
+	}
+	if s.stopped {
+		s.mu.Unlock()
+		return p2p.ErrServerStopped
+	}
+
+	lp2pKey, err := Secp256k1PrivKeyToLibp2p(s.cfg.Key)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	listenMA, err := listenAddrToMultiaddr(s.cfg.ListenAddr)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+
+	lowWater := s.cfg.MaxPeers
+	hiWater := s.cfg.MaxPeers + 32
+	cm, err := connmgr.NewConnManager(lowWater, hiWater, connmgr.WithGracePeriod(30*time.Second))
+	if err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("libp2p: connmgr: %w", err)
+	}
+
+	opts := []golibp2p.Option{
+		golibp2p.Identity(lp2pKey),
+		golibp2p.ListenAddrStrings(listenMA),
+		golibp2p.NoTransports,
+		golibp2p.Transport(tcp.NewTCPTransport),
+		golibp2p.Security(noise.ID, noise.New),
+		golibp2p.Muxer("/yamux/1.0.0", yamux.DefaultTransport),
+		golibp2p.ConnectionManager(cm),
+		golibp2p.DisableRelay(),
+	}
+	if s.cfg.NATPortMap {
+		opts = append(opts, golibp2p.NATPortMap())
+	}
+
+	h, err := golibp2p.New(opts...)
+	if err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("libp2p: creating host: %w", err)
+	}
+
+	peerDB, err := NewPeerDB(PeerDBConfig{
+		Engine:     s.cfg.PeerDBEngine,
+		Clock:      s.clock,
+		MaxRecords: s.cfg.PeerDBMaxRecords,
+	})
+	if err != nil {
+		_ = h.Close()
+		s.mu.Unlock()
+		return err
+	}
+
+	// Parse bootstrap peers: legacy "enode://..." entries warn and skip without aborting boot!
+	var bootstrapInfos []peer.AddrInfo
+	for _, raw := range s.cfg.BootstrapPeers {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "enode://") {
+			if s.logger != nil {
+				s.logger.Warn("libp2p: skipping legacy enode bootstrap entry", "addr", trimmed)
+			}
+			continue
+		}
+		ai, err := peer.AddrInfoFromString(trimmed)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("libp2p: ignoring invalid bootstrap multiaddr", "addr", trimmed, "err", err)
+			}
+			continue
+		}
+		if ai.ID == h.ID() {
+			continue
+		}
+		s.bootstrapIDs[ai.ID] = struct{}{}
+		bootstrapInfos = append(bootstrapInfos, *ai)
+	}
+
+	var kdht *dht.IpfsDHT
+	if !s.cfg.DisableDHT {
+		dhtOpts := []dht.Option{
+			dht.ProtocolPrefix(DHTProtocolPrefix),
+			dht.Mode(dht.ModeServer),
+			dht.BucketSize(DHTBucketSize),
+			dht.DisableProviders(),
+			dht.DisableValues(),
+		}
+		if len(bootstrapInfos) > 0 {
+			dhtOpts = append(dhtOpts, dht.BootstrapPeers(bootstrapInfos...))
+		}
+		kdht, err = dht.New(h, dhtOpts...)
+		if err != nil {
+			_ = peerDB.Close()
+			_ = h.Close()
+			s.mu.Unlock()
+			return fmt.Errorf("libp2p: creating Kademlia DHT: %w", err)
+		}
+	}
+
+	s.host = h
+	s.kdht = kdht
+	s.peerDB = peerDB
+	s.started = true
+	s.tg = common.NewTaskGroup(ctx)
+	s.mu.Unlock()
+
+	h.SetStreamHandler(EthStreamProtocolID, s.handleInboundStream)
+
+	if kdht != nil {
+		s.tg.Go(func(bctx context.Context) {
+			_ = kdht.Bootstrap(bctx)
+		})
+	}
+
+	for _, ai := range bootstrapInfos {
+		info := ai
+		s.tg.Go(func(dctx context.Context) {
+			_ = s.dialAddrInfo(dctx, info)
+		})
+	}
+
+	// Dial persisted PeerDB seeds round-robin across origin groups.
+	for _, seed := range peerDB.Seeds(s.cfg.MinConnectedPeers) {
+		seedEntry := seed
+		s.tg.Go(func(dctx context.Context) {
+			addrs := make([]ma.Multiaddr, 0, len(seedEntry.Record.Addrs))
+			for _, a := range seedEntry.Record.Addrs {
+				if parsed, err := ma.NewMultiaddr(a); err == nil {
+					addrs = append(addrs, parsed)
+				}
+			}
+			if len(addrs) > 0 {
+				_ = s.dialAddrInfo(dctx, peer.AddrInfo{ID: seedEntry.ID, Addrs: addrs})
+			}
+		})
+	}
+
+	return nil
+}
+
+// Stop disconnects all peers, unprotects streams, closes DHT & libp2p host, and joins all goroutines.
+func (s *Libp2pServer) Stop() error {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return nil
+	}
+	s.stopped = true
+	h := s.host
+	kdht := s.kdht
+	peerDB := s.peerDB
+	tg := s.tg
+	activePeers := make([]*libp2pPeer, 0, len(s.peers))
+	for _, p := range s.peers {
+		activePeers = append(activePeers, p)
+	}
+	s.mu.Unlock()
+
+	if h != nil {
+		h.RemoveStreamHandler(EthStreamProtocolID)
+	}
+	for _, p := range activePeers {
+		p.Disconnect(p2p.DiscQuitting)
+	}
+	if tg != nil {
+		tg.Stop()
+	}
+	s.peerWG.Wait()
+	if kdht != nil {
+		_ = kdht.Close()
+	}
+	if h != nil {
+		_ = h.Close()
+	}
+	if peerDB != nil {
+		_ = peerDB.Close()
+	}
+	return nil
+}
+
+// SelfID returns this node's 64-byte secp256k1 NodeID.
+func (s *Libp2pServer) SelfID() p2p.NodeID {
+	return s.selfID
+}
+
+// PeerID returns the libp2p peer.ID (empty before Start).
+func (s *Libp2pServer) PeerID() peer.ID {
+	s.mu.RLock()
+	h := s.host
+	s.mu.RUnlock()
+	if h == nil {
+		return ""
+	}
+	return h.ID()
+}
+
+// Host returns the underlying go-libp2p Host (nil before Start).
+func (s *Libp2pServer) Host() host.Host {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.host
+}
+
+// PeerDB returns the underlying PeerDB (nil before Start).
+func (s *Libp2pServer) PeerDB() *PeerDB {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.peerDB
+}
+
+// ListenAddr returns the first bound TCP multiaddr (or host:port string) once started.
+func (s *Libp2pServer) ListenAddr() string {
+	s.mu.RLock()
+	h := s.host
+	s.mu.RUnlock()
+	if h == nil {
+		return ""
+	}
+	addrs := h.Addrs()
+	if len(addrs) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s/p2p/%s", addrs[0].String(), h.ID().String())
+}
+
+// ListenMultiaddrs returns full /p2p/<id> multiaddr strings for every bound address.
+func (s *Libp2pServer) ListenMultiaddrs() []string {
+	s.mu.RLock()
+	h := s.host
+	s.mu.RUnlock()
+	if h == nil {
+		return nil
+	}
+	addrs := h.Addrs()
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		out = append(out, fmt.Sprintf("%s/p2p/%s", a.String(), h.ID().String()))
+	}
+	return out
+}
+
+// Peers returns a snapshot of connected peers.
+func (s *Libp2pServer) Peers() []p2p.PeerInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]p2p.PeerInfo, 0, len(s.peers))
+	for _, p := range s.peers {
+		out = append(out, p.info())
+	}
+	return out
+}
+
+// PeerCount returns the number of currently connected peers.
+func (s *Libp2pServer) PeerCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.peers)
+}
+
+// AddPeer parses a libp2p multiaddr ("/ip4/.../tcp/.../p2p/<peerID>") and connects
+// on /znn/eth/1. Legacy "enode://..." strings log a warning and return ErrLegacyEnodeSkipped.
+func (s *Libp2pServer) AddPeer(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "enode://") {
+		if s.logger != nil {
+			s.logger.Warn("libp2p: ignoring legacy enode:// in AddPeer", "addr", trimmed)
+		}
+		return ErrLegacyEnodeSkipped
+	}
+	ai, err := peer.AddrInfoFromString(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidMultiaddr, err)
+	}
+	s.mu.RLock()
+	running := s.started && !s.stopped
+	h := s.host
+	tg := s.tg
+	s.mu.RUnlock()
+	if !running || h == nil {
+		return p2p.ErrServerStopped
+	}
+	if ai.ID == h.ID() {
+		return p2p.DiscSelf
+	}
+	tg.Go(func(ctx context.Context) {
+		_ = s.dialAddrInfo(ctx, *ai)
+	})
+	return nil
+}
+
+func (s *Libp2pServer) dialAddrInfo(ctx context.Context, ai peer.AddrInfo) error {
+	s.mu.RLock()
+	h := s.host
+	peerDB := s.peerDB
+	stopped := s.stopped
+	s.mu.RUnlock()
+	if stopped || h == nil {
+		return p2p.ErrServerStopped
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	if err := h.Connect(dialCtx, ai); err != nil {
+		if peerDB != nil {
+			_, _ = peerDB.RecordDialFailure(ai.ID)
+		}
+		return err
+	}
+	stream, err := h.NewStream(dialCtx, ai.ID, EthStreamProtocolID)
+	if err != nil {
+		if peerDB != nil {
+			_, _ = peerDB.RecordDialFailure(ai.ID)
+		}
+		return err
+	}
+	s.setupStream(stream, false)
+	return nil
+}
+
+func writeStreamDisc(stream network.Stream, reason p2p.DiscReason, timeout time.Duration) {
+	_ = stream.SetWriteDeadline(time.Now().Add(timeout))
+	_ = WriteStreamFrame(stream, p2p.Msg{
+		Code:    p2p.DiscMsgCode,
+		Payload: p2p.EncodeDiscReason(reason),
+	}, HandshakePayloadCap)
+}
+
+func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
+	select {
+	case s.inboundSem <- struct{}{}:
+		// Accepted into inbound semaphore; released when setupStream returns.
+		s.setupStreamWithInboundRelease(stream)
+	default:
+		writeStreamDisc(stream, p2p.DiscTooManyPeers, discWriteTimeout)
+		_ = stream.Reset()
+	}
+}
+
+func (s *Libp2pServer) setupStreamWithInboundRelease(stream network.Stream) {
+	defer func() { <-s.inboundSem }()
+	s.setupStream(stream, true)
+}
+
+func (s *Libp2pServer) localProtoHandshake() p2p.ProtoHandshake {
+	var port uint64
+	if s.host != nil {
+		for _, a := range s.host.Addrs() {
+			if pStr, err := a.ValueForProtocol(ma.P_TCP); err == nil {
+				if pNum, err := strconv.ParseUint(pStr, 10, 16); err == nil {
+					port = pNum
+					break
+				}
+			}
+		}
+	}
+	return p2p.ProtoHandshake{
+		Version:    p2p.BaseProtocolVersion,
+		Name:       s.cfg.Name,
+		Caps:       s.caps,
+		ListenPort: port,
+		ID:         s.selfID,
+	}
+}
+
+func (s *Libp2pServer) matchProtocols(remoteCaps []p2p.Cap) []p2p.Protocol {
+	if len(s.cfg.Protocols) == 0 {
+		return nil
+	}
+	var matched []p2p.Protocol
+	for _, proto := range s.cfg.Protocols {
+		for _, rc := range remoteCaps {
+			if proto.Name == rc.Name && proto.Version == rc.Version {
+				matched = append(matched, proto)
+				break
+			}
+		}
+	}
+	return matched
+}
+
+func (s *Libp2pServer) setupStream(stream network.Stream, inbound bool) {
+	remotePeerID := stream.Conn().RemotePeer()
+	expectedNodeID, err := NodeIDFromPeerID(remotePeerID)
+	if err != nil {
+		writeStreamDisc(stream, p2p.DiscInvalidIdentity, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+	if expectedNodeID == s.selfID {
+		writeStreamDisc(stream, p2p.DiscSelf, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+
+	remoteMA := stream.Conn().RemoteMultiaddr()
+	s.mu.RLock()
+	_, isBootstrap := s.bootstrapIDs[remotePeerID]
+	s.mu.RUnlock()
+	origin, exempt := OriginGroupFromAddrs([]ma.Multiaddr{remoteMA}, isBootstrap)
+	if s.cfg.EnforceLoopbackOriginCap && !isBootstrap {
+		exempt = false
+	}
+
+	// Simultaneous base P2P handshake (0x00) under pre-handshake cap (2,057B).
+	_ = stream.SetDeadline(time.Now().Add(StreamWriteTimeout))
+	ourHS := s.localProtoHandshake()
+	writeErrCh := make(chan error, 1)
+	s.mu.RLock()
+	tg := s.tg
+	h := s.host
+	stopped := s.stopped
+	s.mu.RUnlock()
+	if stopped || tg == nil || h == nil {
+		_ = stream.Reset()
+		return
+	}
+	if !tg.Go(func(context.Context) {
+		writeErrCh <- WriteStreamFrame(stream, p2p.Msg{
+			Code:    p2p.HandshakeMsgCode,
+			Payload: p2p.EncodeProtoHandshake(ourHS),
+		}, HandshakePayloadCap)
+	}) {
+		_ = stream.Reset()
+		return
+	}
+	firstMsg, readErr := ReadStreamFrame(stream, HandshakePayloadCap)
+	writeErr := <-writeErrCh
+	_ = stream.SetDeadline(time.Time{})
+	if readErr != nil || writeErr != nil {
+		_ = stream.Reset()
+		return
+	}
+	if firstMsg.Code == p2p.DiscMsgCode {
+		_ = stream.Reset()
+		return
+	}
+	if firstMsg.Code != p2p.HandshakeMsgCode {
+		writeStreamDisc(stream, p2p.DiscProtocolError, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+	remoteHS, err := p2p.DecodeProtoHandshake(firstMsg.Payload)
+	if err != nil {
+		writeStreamDisc(stream, p2p.DiscProtocolError, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+
+	if remoteHS.Version < p2p.BaseProtocolVersion {
+		writeStreamDisc(stream, p2p.DiscIncompatibleVersion, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+	// Mandatory spec/08 §1.3 check: phs.ID == nodeIDFromPeerID(remotePeer) != selfID
+	if remoteHS.ID != expectedNodeID {
+		writeStreamDisc(stream, p2p.DiscUnexpectedIdentity, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+	if remoteHS.ID == s.selfID {
+		writeStreamDisc(stream, p2p.DiscSelf, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+
+	matched := s.matchProtocols(remoteHS.Caps)
+	if len(s.cfg.Protocols) > 0 && len(matched) == 0 {
+		writeStreamDisc(stream, p2p.DiscUselessPeer, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+
+	remoteAddrStr := ""
+	if remoteMA != nil {
+		remoteAddrStr = remoteMA.String()
+	}
+
+	lp := newLibp2pPeer(tg.Context(), stream, remotePeerID, remoteHS, remoteAddrStr, inbound, origin, matched)
+
+	// Admission under mu (L3): check MaxPeers, duplicates, and inbound per-origin cap!
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		writeStreamDisc(stream, p2p.DiscQuitting, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+	if _, exists := s.peers[remoteHS.ID]; exists {
+		s.mu.Unlock()
+		writeStreamDisc(stream, p2p.DiscAlreadyConnected, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+	if len(s.peers) >= s.cfg.MaxPeers {
+		s.mu.Unlock()
+		writeStreamDisc(stream, p2p.DiscTooManyPeers, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+	countedOrigin := inbound && !exempt
+	if countedOrigin && s.originCounts[origin] >= s.maxInboundPerOrigin {
+		s.mu.Unlock()
+		writeStreamDisc(stream, p2p.DiscTooManyPeers, discWriteTimeout)
+		_ = stream.Reset()
+		return
+	}
+	if countedOrigin {
+		s.originCounts[origin]++
+	}
+	s.peers[remoteHS.ID] = lp
+	s.peerWG.Add(1)
+	peerDB := s.peerDB
+	s.mu.Unlock()
+
+	// Protect peer connection under "zenon-peer" and record in PeerDB (OWNERSHIP.tsv line 13).
+	h.ConnManager().Protect(remotePeerID, PeerProtectionTag)
+	if peerDB != nil && remoteAddrStr != "" {
+		_, _, _ = peerDB.Upsert(remotePeerID, []string{remoteAddrStr}, origin)
+	}
+
+	defer func() {
+		h.ConnManager().Unprotect(remotePeerID, PeerProtectionTag)
+		_ = stream.Reset()
+		s.mu.Lock()
+		if cur, ok := s.peers[remoteHS.ID]; ok && cur == lp {
+			delete(s.peers, remoteHS.ID)
+			if countedOrigin && s.originCounts[origin] > 0 {
+				s.originCounts[origin]--
+				if s.originCounts[origin] == 0 {
+					delete(s.originCounts, origin)
+				}
+			}
+		}
+		s.mu.Unlock()
+		s.peerWG.Done()
+	}()
+
+	lp.run()
+}
+
+type libp2pPeer struct {
+	stream     network.Stream
+	peerID     peer.ID
+	id         p2p.NodeID
+	name       string
+	remoteAddr string
+	inbound    bool
+	origin     string
+	caps       []p2p.Cap
+	protocols  []p2p.Protocol
+
+	writeMu    sync.Mutex
+	tg         *common.TaskGroup
+	writeCh    chan p2p.Msg
+	readCh     chan p2p.Msg
+	discOnce   sync.Once
+	discReason atomic.Uint32
+}
+
+func newLibp2pPeer(
+	parent context.Context,
+	stream network.Stream,
+	pid peer.ID,
+	hs p2p.ProtoHandshake,
+	remoteAddr string,
+	inbound bool,
+	origin string,
+	protocols []p2p.Protocol,
+) *libp2pPeer {
+	lp := &libp2pPeer{
+		stream:     stream,
+		peerID:     pid,
+		id:         hs.ID,
+		name:       hs.Name,
+		remoteAddr: remoteAddr,
+		inbound:    inbound,
+		origin:     origin,
+		caps:       append([]p2p.Cap(nil), hs.Caps...),
+		protocols:  protocols,
+		tg:         common.NewTaskGroup(parent),
+		writeCh:    make(chan p2p.Msg, libp2pWriteQueueSize),
+		readCh:     make(chan p2p.Msg, libp2pReadQueueSize),
+	}
+	lp.discReason.Store(uint32(p2p.DiscRequested))
+	return lp
+}
+
+func (p *libp2pPeer) ID() p2p.NodeID     { return p.id }
+func (p *libp2pPeer) Name() string       { return p.name }
+func (p *libp2pPeer) RemoteAddr() string { return p.remoteAddr }
+func (p *libp2pPeer) Inbound() bool      { return p.inbound }
+
+func (p *libp2pPeer) info() p2p.PeerInfo {
+	return p2p.PeerInfo{
+		ID:         p.id,
+		Name:       p.name,
+		RemoteAddr: p.remoteAddr,
+		Inbound:    p.inbound,
+		Caps:       append([]p2p.Cap(nil), p.caps...),
+	}
+}
+
+func (p *libp2pPeer) writeRawWithTimeout(msg p2p.Msg, timeout time.Duration) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	_ = p.stream.SetWriteDeadline(time.Now().Add(timeout))
+	return WriteStreamFrame(p.stream, msg, p2p.MaxMsgSize)
+}
+
+func (p *libp2pPeer) writeRaw(msg p2p.Msg) error {
+	return p.writeRawWithTimeout(msg, StreamWriteTimeout)
+}
+
+func (p *libp2pPeer) Disconnect(reason p2p.DiscReason) {
+	p.discOnce.Do(func() {
+		p.discReason.Store(uint32(reason))
+		p.tg.Cancel()
+		// Non-blocking best-effort disconnect frame: skips if writeLoop is already blocked
+		// holding writeMu so Disconnect/Stop never stalls behind a 20s stream write.
+		if p.writeMu.TryLock() {
+			writeStreamDisc(p.stream, reason, discWriteTimeout)
+			p.writeMu.Unlock()
+		}
+		_ = p.stream.Reset()
+	})
+}
+
+func (p *libp2pPeer) WriteMsg(msg p2p.Msg) error {
+	if uint64(len(msg.Payload)) > uint64(p2p.MaxMsgSize) {
+		return p2p.ErrMsgTooLarge
+	}
+	select {
+	case p.writeCh <- msg:
+		return nil
+	case <-p.tg.Context().Done():
+		return p2p.ErrServerStopped
+	}
+}
+
+func (p *libp2pPeer) ReadMsg() (p2p.Msg, error) {
+	select {
+	case msg := <-p.readCh:
+		return msg, nil
+	case <-p.tg.Context().Done():
+		return p2p.Msg{}, p2p.ErrServerStopped
+	}
+}
+
+func (p *libp2pPeer) run() {
+	p.tg.Go(p.readLoop)
+	p.tg.Go(p.writeLoop)
+	p.tg.Go(p.pingLoop)
+
+	for _, proto := range p.protocols {
+		pr := proto
+		if pr.Run == nil {
+			continue
+		}
+		p.tg.Go(func(context.Context) {
+			err := pr.Run(p, p)
+			reason := p2p.DiscSubprotocolError
+			var dr p2p.DiscReason
+			if err == nil {
+				reason = p2p.DiscRequested
+			} else if errors.As(err, &dr) {
+				reason = dr
+			}
+			p.Disconnect(reason)
+		})
+	}
+
+	<-p.tg.Context().Done()
+	_ = p.stream.Reset()
+	p.tg.Stop()
+}
+
+func (p *libp2pPeer) readLoop(ctx context.Context) {
+	for {
+		_ = p.stream.SetReadDeadline(time.Now().Add(StreamReadTimeout))
+		msg, err := ReadStreamFrame(p.stream, p2p.MaxMsgSize)
+		if err != nil {
+			p.Disconnect(p2p.DiscNetworkError)
+			return
+		}
+		switch msg.Code {
+		case p2p.DiscMsgCode:
+			reason, _ := p2p.DecodeDiscReason(msg.Payload)
+			p.discOnce.Do(func() {
+				p.discReason.Store(uint32(reason))
+				p.tg.Cancel()
+				_ = p.stream.Reset()
+			})
+			return
+		case p2p.PingMsgCode:
+			select {
+			case p.writeCh <- p2p.Msg{Code: p2p.PongMsgCode, Payload: p2p.EmptyListRLP}:
+			case <-ctx.Done():
+				return
+			}
+		case p2p.PongMsgCode:
+			// Keepalive pong received.
+		default:
+			if msg.Code < p2p.BaseProtocolLength {
+				p.Disconnect(p2p.DiscProtocolError)
+				return
+			}
+			select {
+			case p.readCh <- msg:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (p *libp2pPeer) writeLoop(ctx context.Context) {
+	for {
+		select {
+		case msg := <-p.writeCh:
+			if err := p.writeRaw(msg); err != nil {
+				p.Disconnect(p2p.DiscNetworkError)
+				return
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (p *libp2pPeer) pingLoop(ctx context.Context) {
+	ticker := time.NewTicker(StreamPingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			select {
+			case p.writeCh <- p2p.Msg{Code: p2p.PingMsgCode, Payload: p2p.EmptyListRLP}:
+			case <-ctx.Done():
+				return
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}

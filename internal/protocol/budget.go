@@ -1,0 +1,242 @@
+package protocol
+
+import (
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+)
+
+// Per-peer request rate-limiting parameters (spec/08 §2.2, spec/09 §3.7).
+const (
+	// LookupRatePerSec is the steady-state lookup refill rate (8,192 lookups/s).
+	LookupRatePerSec uint64 = 8_192
+	// LookupBurst is the maximum lookup token bucket capacity (32,768 lookups).
+	LookupBurst uint64 = 32_768
+	// LookupMissPenalty is the total lookup cost of a single GetBlocks miss (8x = 1 + 7).
+	LookupMissPenalty uint64 = 8
+	// LookupMissExtraCost is the additional penalty charged on top of the 1-per-unique lookup.
+	LookupMissExtraCost uint64 = LookupMissPenalty - 1 // 7
+
+	// ReplyBytesRatePerSec is the steady-state outbound reply byte rate (16 MiB/s).
+	ReplyBytesRatePerSec uint64 = 16 * 1024 * 1024
+	// ReplyBytesBurst is the maximum outbound reply byte burst (64 MiB).
+	ReplyBytesBurst uint64 = 64 * 1024 * 1024
+)
+
+// ErrRequestBudgetExceeded indicates a peer exhausted its lookup or reply-byte
+// token bucket beyond the bounded debt disconnect threshold.
+var ErrRequestBudgetExceeded = errors.New("protocol: peer request budget exceeded")
+
+// BudgetConfig configures a RequestBudget instance. Zero fields use spec/08 §2.2 defaults.
+type BudgetConfig struct {
+	LookupRatePerSec     uint64
+	LookupBurst          uint64
+	LookupMaxDebt        uint64 // defaults to LookupBurst when 0
+	ReplyBytesRatePerSec uint64
+	ReplyBytesBurst      uint64
+	ReplyBytesMaxDebt    uint64 // defaults to ReplyBytesBurst when 0
+	Clock                common.Clock
+}
+
+// BudgetSnapshot is a point-in-time read of a RequestBudget's token and debt levels.
+type BudgetSnapshot struct {
+	LookupTokens     int64
+	LookupBurst      int64
+	LookupMaxDebt    int64
+	ReplyBytesTokens int64
+	ReplyBytesBurst  int64
+	ReplyBytesMaxDbt int64
+	Exceeded         bool
+}
+
+type tokenBucket struct {
+	ratePerSec int64
+	burst      int64
+	maxDebt    int64 // maximum negative balance tolerated before disconnect (-maxDebt)
+	tokens     int64 // in [-maxDebt, burst]
+	remNano    int64 // sub-token fractional accumulator (rate * dt mod 1e9)
+}
+
+func newTokenBucket(ratePerSec, burst, maxDebt uint64) tokenBucket {
+	if maxDebt == 0 {
+		maxDebt = burst
+	}
+	return tokenBucket{
+		ratePerSec: int64(ratePerSec),
+		burst:      int64(burst),
+		maxDebt:    int64(maxDebt),
+		tokens:     int64(burst),
+	}
+}
+
+func (b *tokenBucket) refill(elapsed time.Duration) {
+	if elapsed <= 0 || b.ratePerSec <= 0 {
+		return
+	}
+	if b.tokens >= b.burst {
+		b.tokens = b.burst
+		b.remNano = 0
+		return
+	}
+
+	const nsPerSec = int64(time.Second)
+	secs := int64(elapsed / time.Second)
+	remNs := int64(elapsed % time.Second)
+
+	// Guard against overflow for very large elapsed durations.
+	if secs > 0 {
+		if secs > (b.burst-b.tokens)/b.ratePerSec+1 {
+			b.tokens = b.burst
+			b.remNano = 0
+			return
+		}
+		b.tokens += secs * b.ratePerSec
+	}
+
+	// Fractional second contribution using integer arithmetic without float drift.
+	// ratePerSec <= 64 MiB/s (~6.7e7) and remNs < 1e9, so product < 6.7e16 < MaxInt64.
+	if remNs > 0 {
+		acc := b.remNano + remNs*b.ratePerSec
+		whole := acc / nsPerSec
+		b.remNano = acc % nsPerSec
+		b.tokens += whole
+	}
+
+	if b.tokens >= b.burst {
+		b.tokens = b.burst
+		b.remNano = 0
+	}
+}
+
+// charge deducts cost tokens and reports whether the bucket remained within its
+// bounded debt floor (-maxDebt). When exceeded, tokens are clamped at -maxDebt
+// so debt remains strictly bounded (spec/09 §3.7).
+func (b *tokenBucket) charge(cost uint64) bool {
+	if cost == 0 {
+		return true
+	}
+	// Avoid int64 overflow on hostile cost values.
+	if cost > uint64(b.burst)+uint64(b.maxDebt) {
+		b.tokens = -b.maxDebt
+		return false
+	}
+	next := b.tokens - int64(cost)
+	if next < -b.maxDebt {
+		b.tokens = -b.maxDebt
+		return false
+	}
+	b.tokens = next
+	return true
+}
+
+// RequestBudget enforces Zenon's dual per-peer token buckets (spec/08 §2.2,
+// spec/09 §3.7):
+//   - Lookup bucket: 8,192 lookups/s, 32,768 burst, 8x miss penalty.
+//   - Reply bytes bucket: 16 MiB/s, 64 MiB burst.
+//
+// Both buckets enforce bounded debt (-maxDebt) and return
+// ErrRequestBudgetExceeded when a burst drives either bucket past its floor.
+type RequestBudget struct {
+	mu       sync.Mutex
+	clock    common.Clock
+	last     time.Time
+	lookups  tokenBucket
+	replyB   tokenBucket
+	exceeded bool
+}
+
+// NewRequestBudget constructs a RequestBudget with defaults from spec/08 §2.2
+// for any zero configuration field.
+func NewRequestBudget(cfg BudgetConfig) *RequestBudget {
+	if cfg.LookupRatePerSec == 0 {
+		cfg.LookupRatePerSec = LookupRatePerSec
+	}
+	if cfg.LookupBurst == 0 {
+		cfg.LookupBurst = LookupBurst
+	}
+	if cfg.LookupMaxDebt == 0 {
+		cfg.LookupMaxDebt = cfg.LookupBurst
+	}
+	if cfg.ReplyBytesRatePerSec == 0 {
+		cfg.ReplyBytesRatePerSec = ReplyBytesRatePerSec
+	}
+	if cfg.ReplyBytesBurst == 0 {
+		cfg.ReplyBytesBurst = ReplyBytesBurst
+	}
+	if cfg.ReplyBytesMaxDebt == 0 {
+		cfg.ReplyBytesMaxDebt = cfg.ReplyBytesBurst
+	}
+	clk := cfg.Clock
+	if clk == nil {
+		clk = common.RealClock{}
+	}
+	return &RequestBudget{
+		clock:   clk,
+		last:    clk.Now(),
+		lookups: newTokenBucket(cfg.LookupRatePerSec, cfg.LookupBurst, cfg.LookupMaxDebt),
+		replyB:  newTokenBucket(cfg.ReplyBytesRatePerSec, cfg.ReplyBytesBurst, cfg.ReplyBytesMaxDebt),
+	}
+}
+
+func (rb *RequestBudget) refillLocked() {
+	now := rb.clock.Now()
+	if now.After(rb.last) {
+		elapsed := now.Sub(rb.last)
+		rb.lookups.refill(elapsed)
+		rb.replyB.refill(elapsed)
+		rb.last = now
+	}
+}
+
+// Charge deducts lookupCost from the lookup bucket and replyBytes from the
+// reply-bytes bucket. Returns ErrRequestBudgetExceeded if either bucket crosses
+// its bounded debt threshold (triggering peer disconnect).
+func (rb *RequestBudget) Charge(lookupCost, replyBytes uint64) error {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+
+	rb.refillLocked()
+	okL := rb.lookups.charge(lookupCost)
+	okB := rb.replyB.charge(replyBytes)
+	if !okL || !okB {
+		rb.exceeded = true
+		return ErrRequestBudgetExceeded
+	}
+	return nil
+}
+
+// ChargeGetBlockHashes charges the exact spec/08 §2.1 cost for a
+// GetBlockHashesMsg (0x13) or GetBlockHashesFromNumberMsg (0x18) request:
+// (1 + amount) lookups and (returnedLen * 33) reply bytes.
+func (rb *RequestBudget) ChargeGetBlockHashes(amount, returnedLen uint64) error {
+	if amount > MaxHashFetch {
+		amount = MaxHashFetch
+	}
+	return rb.Charge(1+amount, returnedLen*HashRLPByteCost)
+}
+
+// ChargeGetBlocks charges the exact spec/08 §2.1 cost for a GetBlocksMsg (0x15)
+// request: (1 + uniqueCount + 7*missCount) lookups (8x total per miss) and
+// replyBytes reply bytes.
+func (rb *RequestBudget) ChargeGetBlocks(uniqueCount, missCount, replyBytes uint64) error {
+	cost := 1 + uniqueCount + LookupMissExtraCost*missCount
+	return rb.Charge(cost, replyBytes)
+}
+
+// Snapshot returns the current token and debt balances after refilling to now.
+func (rb *RequestBudget) Snapshot() BudgetSnapshot {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	rb.refillLocked()
+	return BudgetSnapshot{
+		LookupTokens:     rb.lookups.tokens,
+		LookupBurst:      rb.lookups.burst,
+		LookupMaxDebt:    rb.lookups.maxDebt,
+		ReplyBytesTokens: rb.replyB.tokens,
+		ReplyBytesBurst:  rb.replyB.burst,
+		ReplyBytesMaxDbt: rb.replyB.maxDebt,
+		Exceeded:         rb.exceeded,
+	}
+}

@@ -838,6 +838,84 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             description="Check len(result) >= 20 before CheckAndPerformUpdateEpochRecord in Liquidity.LegacyUpdateMethod breaking historical 11th-epoch skip",
         ),
     ],
+    "sync_reorg": [
+        NodeFault(
+            name="reorg-allows-equal-height",
+            suite="sync_reorg",
+            file_rel="internal/protocol/reorg.go",
+            replacements=(
+                (
+                    "\t\t// Enforce strict longest-chain rule: batchTail.Height MUST be strictly > ourHeight!\n"
+                    "\t\tbatchTail := sideChain[len(sideChain)-1].Momentum\n"
+                    "\t\tif batchTail.Height <= ourHeight {",
+                    "\t\t// Enforce strict longest-chain rule: batchTail.Height MUST be strictly > ourHeight!\n"
+                    "\t\tbatchTail := sideChain[len(sideChain)-1].Momentum\n"
+                    "\t\tif batchTail.Height < ourHeight {",
+                ),
+                (
+                    "\t\timported, failedIdx, insNotify, importErr := rm.importContiguousLocked(ctx, sideChain, nowUnix, true)\n"
+                    "\t\tif importErr != nil || rm.mp.Height() <= ourHeight {",
+                    "\t\timported, failedIdx, insNotify, importErr := rm.importContiguousLocked(ctx, sideChain, nowUnix, true)\n"
+                    "\t\tif importErr != nil || rm.mp.Height() < ourHeight {",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendSyncReorg$",
+            description="Relax strict > frontierHeight to >= in ReorgManager.ApplyBatch so equal-height side chains trigger reorg",
+        ),
+        NodeFault(
+            name="reorg-allows-depth-above-30",
+            suite="sync_reorg",
+            file_rel="internal/protocol/reorg.go",
+            replacements=(
+                (
+                    "\t\trollbackDepth := ourHeight - forkHH.Height\n"
+                    "\t\teffectiveMax := rm.EffectiveMaxReorgDepth(ourHeight, finalizedHeight)\n"
+                    "\t\tif rollbackDepth > effectiveMax {",
+                    "\t\trollbackDepth := ourHeight - forkHH.Height\n"
+                    "\t\teffectiveMax := rm.EffectiveMaxReorgDepth(ourHeight, finalizedHeight)\n"
+                    "\t\tif false && rollbackDepth > effectiveMax {",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendSyncReorg$",
+            description="Bypass rollbackDepth > effectiveMax (30-block / FinalityWatermark cap) guard in ReorgManager.ApplyBatch",
+        ),
+        NodeFault(
+            name="budget-drops-8x-miss-penalty",
+            suite="sync_reorg",
+            file_rel="internal/protocol/budget.go",
+            replacements=(
+                (
+                    "\t// LookupMissPenalty is the total lookup cost of a single GetBlocks miss (8x = 1 + 7).\n"
+                    "\tLookupMissPenalty uint64 = 8",
+                    "\t// LookupMissPenalty is the total lookup cost of a single GetBlocks miss (8x = 1 + 7).\n"
+                    "\tLookupMissPenalty uint64 = 1",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendSyncReorg$",
+            description="Drop 8x miss penalty (LookupMissPenalty 8 -> 1, LookupMissExtraCost 7 -> 0) in RequestBudget.ChargeGetBlocks",
+        ),
+        NodeFault(
+            name="peerdb-evicts-established-before-newcomer",
+            suite="sync_reorg",
+            file_rel="internal/p2p/libp2p/peerdb.go",
+            replacements=(
+                (
+                    "\tif hasNewcomer {\n"
+                    "\t\treturn youngestID, true\n"
+                    "\t}",
+                    "\tif false && hasNewcomer {\n"
+                    "\t\treturn youngestID, true\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendSyncReorg$",
+            description="Bypass Tier-1 newcomer-before-established eviction preference in PeerDB.selectEvictionVictimLocked",
+        ),
+    ],
 }
 
 
