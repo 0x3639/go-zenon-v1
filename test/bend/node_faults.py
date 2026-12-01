@@ -114,6 +114,124 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             description="Skip upper 31 zero-byte validation in ABI readBool (Quirk 3)",
         ),
     ],
+    "storage_overlay": [
+        NodeFault(
+            name="overlay-get-skip-deleted-tombstone",
+            suite="storage_overlay",
+            file_rel="internal/storage/overlay.go",
+            replacements=(
+                (
+                    "\tif entry, ok := o.entries[string(key)]; ok {\n"
+                    "\t\tif entry.Deleted {\n"
+                    "\t\t\treturn nil, false, nil\n"
+                    "\t\t}\n"
+                    "\t\treturn cloneBytes(entry.Value), true, nil\n"
+                    "\t}",
+                    "\tif entry, ok := o.entries[string(key)]; ok && !entry.Deleted {\n"
+                    "\t\treturn cloneBytes(entry.Value), true, nil\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendStorageOverlay$",
+            description="Skip Deleted tombstone flag in FlatOverlay.Get so reads fall through to hot/base",
+        ),
+        NodeFault(
+            name="overlay-reset-rewinds-to-zero",
+            suite="storage_overlay",
+            file_rel="internal/storage/overlay.go",
+            replacements=(
+                (
+                    "\tfor i := len(o.undoLog) - 1; i >= cp.undoPos; i-- {",
+                    "\tfor i := len(o.undoLog) - 1; i >= 0; i-- {",
+                ),
+                (
+                    "\to.undoLog = o.undoLog[:cp.undoPos]",
+                    "\to.undoLog = o.undoLog[:0]",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendStorageOverlay$",
+            description="Rewind undoLog to 0 instead of cp.undoPos on FlatOverlay.Reset, wiping pre-Save writes",
+        ),
+        NodeFault(
+            name="overlay-changes-unsorted",
+            suite="storage_overlay",
+            file_rel="internal/storage/overlay.go",
+            replacements=(
+                (
+                    "func (o *FlatOverlay) Changes() *Patch {\n"
+                    "\tif len(o.entries) == 0 {\n"
+                    "\t\treturn NewPatch()\n"
+                    "\t}\n"
+                    "\tordered := make([]PatchEntry, 0, len(o.entries))\n"
+                    "\tfor k, e := range o.entries {\n"
+                    "\t\tpe := PatchEntry{\n"
+                    "\t\t\tKey:     []byte(k),\n"
+                    "\t\t\tDeleted: e.Deleted,\n"
+                    "\t\t}\n"
+                    "\t\tif !e.Deleted {\n"
+                    "\t\t\tpe.Value = cloneBytes(e.Value)\n"
+                    "\t\t}\n"
+                    "\t\tordered = append(ordered, pe)\n"
+                    "\t}\n"
+                    "\tslices.SortFunc(ordered, func(a, b PatchEntry) int {\n"
+                    "\t\treturn bytes.Compare(a.Key, b.Key)\n"
+                    "\t})\n"
+                    "\treturn newPreorderedPatch(ordered)\n"
+                    "}",
+                    "func (o *FlatOverlay) Changes() *Patch {\n"
+                    "\tif len(o.entries) == 0 {\n"
+                    "\t\treturn NewPatch()\n"
+                    "\t}\n"
+                    "\tordered := make([]PatchEntry, 0, len(o.entries))\n"
+                    "\tfor k, e := range o.entries {\n"
+                    "\t\tpe := PatchEntry{\n"
+                    "\t\t\tKey:     []byte(k),\n"
+                    "\t\t\tDeleted: e.Deleted,\n"
+                    "\t\t}\n"
+                    "\t\tif !e.Deleted {\n"
+                    "\t\t\tpe.Value = cloneBytes(e.Value)\n"
+                    "\t\t}\n"
+                    "\t\tordered = append(ordered, pe)\n"
+                    "\t}\n"
+                    "\treturn newPreorderedPatch(ordered)\n"
+                    "}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendStorageOverlay$",
+            description="Omit canonical ascending key sort in FlatOverlay.Changes",
+        ),
+        NodeFault(
+            name="cache-prune-deletes-baseline",
+            suite="storage_overlay",
+            file_rel="internal/chain/cache/cache.go",
+            replacements=(
+                (
+                    "\treturn c.store.PruneFrontierKeys(keys[:len(keys)-1])",
+                    "\treturn c.store.PruneFrontierKeys(keys[:len(keys)])",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendStorageOverlay$",
+            description="Off-by-one keys[:len(keys)] in pruneAccountCache deletes newest baseline <= ackHeight",
+        ),
+        NodeFault(
+            name="cache-extractor-delete-omits-zero-marker",
+            suite="storage_overlay",
+            file_rel="internal/chain/cache/extractor.go",
+            replacements=(
+                (
+                    "\te.out.Put(cacheKey, []byte{})",
+                    "\te.out.Delete(cacheKey)",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendStorageOverlay$",
+            description="Emit tombstone Delete instead of empty-slice zero-marker in cacheExtractor.Delete",
+        ),
+    ],
 }
 
 
@@ -351,6 +469,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         suites = sorted(NODE_FAULTS.keys())
     elif args.suite:
         suites = args.suite
+    elif args.dry_run:
+        suites = sorted(NODE_FAULTS.keys())
     else:
         parser.print_help()
         return 2
