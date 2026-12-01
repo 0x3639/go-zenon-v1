@@ -609,6 +609,235 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             description="Bypass post-DynamicPlasmaSpork MaxRewardEpochsPerCall (50) epoch cap in Stake.UpdateMethod.ReceiveBlock",
         ),
     ],
+    "escrow": [
+        NodeFault(
+            name="htlc-unlock-allows-at-expiry",
+            suite="escrow",
+            file_rel="internal/vm/contracts/htlc/htlc.go",
+            replacements=(
+                (
+                    "\t// Step 3: strict now < ExpirationTime window.\n"
+                    "\tnow := int64(frontier.TimestampUnix)\n"
+                    "\tif now >= info.ExpirationTime {\n"
+                    "\t\treturn nil, vmerr.ErrExpired\n"
+                    "\t}",
+                    "\t// Step 3: strict now < ExpirationTime window.\n"
+                    "\tnow := int64(frontier.TimestampUnix)\n"
+                    "\tif now > info.ExpirationTime {\n"
+                    "\t\treturn nil, vmerr.ErrExpired\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendEscrow$",
+            description="Relax strict now < ExpirationTime to now <= ExpirationTime in Htlc.UnlockMethod.ReceiveBlock",
+        ),
+        NodeFault(
+            name="htlc-proxy-unlock-ignores-deny",
+            suite="escrow",
+            file_rel="internal/vm/contracts/htlc/htlc.go",
+            replacements=(
+                (
+                    "\tif !allowProxy && sendBlock.Address != info.HashLocked {\n"
+                    "\t\treturn nil, vmerr.ErrPermissionDenied\n"
+                    "\t}",
+                    "\tif false && !allowProxy && sendBlock.Address != info.HashLocked {\n"
+                    "\t\treturn nil, vmerr.ErrPermissionDenied\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendEscrow$",
+            description="Ignore [0x02] allowProxy == false in Htlc.UnlockMethod.ReceiveBlock allowing denied proxy unlock",
+        ),
+        NodeFault(
+            name="ptlc-reclaim-ignores-reclaim-lock",
+            suite="escrow",
+            file_rel="internal/vm/contracts/ptlc/ptlc.go",
+            replacements=(
+                (
+                    "\tif _, hasReclaim, err := GetPtlcReclaimLock(ctx, id); err != nil {\n"
+                    "\t\treturn nil, err\n"
+                    "\t} else if hasReclaim {\n"
+                    "\t\treturn nil, vmerr.ErrReclaimSignatureRequired\n"
+                    "\t}",
+                    "\tif _, hasReclaim, err := GetPtlcReclaimLock(ctx, id); err != nil {\n"
+                    "\t\treturn nil, err\n"
+                    "\t} else if false && hasReclaim {\n"
+                    "\t\treturn nil, vmerr.ErrReclaimSignatureRequired\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendEscrow$",
+            description="Omit ErrReclaimSignatureRequired check in Ptlc.ReclaimMethod.ReceiveBlock when [0x02] reclaim lock exists",
+        ),
+        NodeFault(
+            name="ptlc-allows-secp256k1-reclaim-lock",
+            suite="escrow",
+            file_rel="internal/vm/contracts/ptlc/ptlc.go",
+            replacements=(
+                (
+                    "\t// Secp256k1Point is FORBIDDEN as a reclaim lock (allowSecp256k1 = false -> ErrInvalidPointType).\n"
+                    "\tif err := ValidatePointLock(param.ReclaimPointType, param.ReclaimPointLock, false); err != nil {\n"
+                    "\t\treturn nil, err\n"
+                    "\t}",
+                    "\t// Secp256k1Point is FORBIDDEN as a reclaim lock (allowSecp256k1 = false -> ErrInvalidPointType).\n"
+                    "\tif err := ValidatePointLock(param.ReclaimPointType, param.ReclaimPointLock, true); err != nil {\n"
+                    "\t\treturn nil, err\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendEscrow$",
+            description="Allow forbidden PointTypeSecp256k1Point as reclaim lock in Ptlc.CreateWithReclaimLockMethod",
+        ),
+        NodeFault(
+            name="stake-post-dp-cancel-allows-double-revoke",
+            suite="escrow",
+            file_rel="internal/vm/contracts/stake/stake.go",
+            replacements=(
+                (
+                    "\tif ctx.IsSporkActive(types.DynamicPlasmaSpork) && info.RevokeTime != 0 {\n"
+                    "\t\treturn nil, vmerr.ErrStakeAlreadyRevoked\n"
+                    "\t}",
+                    "\tif false && ctx.IsSporkActive(types.DynamicPlasmaSpork) && info.RevokeTime != 0 {\n"
+                    "\t\treturn nil, vmerr.ErrStakeAlreadyRevoked\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendEscrow$",
+            description="Bypass post-DynamicPlasmaSpork ErrStakeAlreadyRevoked guard in Stake.CancelMethod.ReceiveBlock",
+        ),
+        NodeFault(
+            name="plasma-cancel-fuse-skips-expiry",
+            suite="escrow",
+            file_rel="internal/vm/contracts/plasma/plasma.go",
+            replacements=(
+                (
+                    "\tif frontier.Height < info.ExpirationHeight {\n"
+                    "\t\treturn nil, vmerr.RevokeNotDue\n"
+                    "\t}",
+                    "\tif false && frontier.Height < info.ExpirationHeight {\n"
+                    "\t\treturn nil, vmerr.RevokeNotDue\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendEscrow$",
+            description="Bypass frontier.Height < info.ExpirationHeight (RevokeNotDue) guard in Plasma.CancelFuseMethod.ReceiveBlock",
+        ),
+    ],
+    "bridge_swap": [
+        NodeFault(
+            name="swap-decay-wrong-epoch-offset",
+            suite="bridge_swap",
+            file_rel="internal/vm/contracts/swap/swap.go",
+            replacements=(
+                (
+                    "\tnumTicks := delta / tick\n"
+                    "\tif delta%tick == tick-1 {\n"
+                    "\t\tnumTicks++\n"
+                    "\t}",
+                    "\tnumTicks := delta / tick\n"
+                    "\tif false && delta%tick == tick-1 {\n"
+                    "\t\tnumTicks++\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendBridgeSwap$",
+            description="Drop +1 offset in Swap.DecayPercentage so (epoch - 90) / 30 shifts 119/389 decay boundaries by 1 epoch",
+        ),
+        NodeFault(
+            name="bridge-redeem-skips-delay-check",
+            suite="bridge_swap",
+            file_rel="internal/vm/contracts/bridge/methods_bridge.go",
+            replacements=(
+                (
+                    "\tif frontier.Height < req.RegistrationMomentumHeight ||\n"
+                    "\t\tfrontier.Height-req.RegistrationMomentumHeight < uint64(pair.RedeemDelay) {\n"
+                    "\t\treturn nil, vmerr.ErrInvalidRedeemPeriod\n"
+                    "\t}",
+                    "\tif false && (frontier.Height < req.RegistrationMomentumHeight ||\n"
+                    "\t\tfrontier.Height-req.RegistrationMomentumHeight < uint64(pair.RedeemDelay)) {\n"
+                    "\t\treturn nil, vmerr.ErrInvalidRedeemPeriod\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendBridgeSwap$",
+            description="Bypass ErrInvalidRedeemPeriod delay check in Bridge.RedeemMethod.ReceiveBlock allowing early redemption",
+        ),
+        NodeFault(
+            name="bridge-time-challenge-allows-equal-height",
+            suite="bridge_swap",
+            file_rel="internal/vm/abi_common/methods.go",
+            replacements=(
+                (
+                    "\tif frontier.Height <= info.ChallengeStartHeight || frontier.Height-info.ChallengeStartHeight <= delay {\n"
+                    "\t\treturn false, vmerr.ErrTimeChallengeNotDue\n"
+                    "\t}",
+                    "\tif frontier.Height < info.ChallengeStartHeight || frontier.Height-info.ChallengeStartHeight < delay {\n"
+                    "\t\treturn false, vmerr.ErrTimeChallengeNotDue\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendBridgeSwap$",
+            description="Relax strict < to <= in abi_common.TimeChallenge so ChallengeStartHeight + delay == frontierHeight wrongly executes",
+        ),
+        NodeFault(
+            name="liquidity-post-dp-skips-10000-bps-check",
+            suite="bridge_swap",
+            file_rel="internal/vm/contracts/liquidity/methods.go",
+            replacements=(
+                (
+                    "\tif ctx.IsSporkActive(types.DynamicPlasmaSpork) && len(tuples) > 0 {",
+                    "\tif false && ctx.IsSporkActive(types.DynamicPlasmaSpork) && len(tuples) > 0 {",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendBridgeSwap$",
+            description="Bypass post-DynamicPlasmaSpork uint64 <= 10_000 / exact sum == 10_000 guard in Liquidity.SetTokenTupleMethod.ReceiveBlock",
+        ),
+        NodeFault(
+            name="liquidity-legacy-update-skips-11th-quirk",
+            suite="bridge_swap",
+            file_rel="internal/vm/contracts/liquidity/update.go",
+            replacements=(
+                (
+                    "\tfor {\n"
+                    "\t\tif err := abi_common.CheckAndPerformUpdateEpochRecord(ctx, lastEpoch); err != nil {\n"
+                    "\t\t\tif errors.Is(err, vmerr.ErrEpochUpdateTooRecent) {\n"
+                    "\t\t\t\tbreak\n"
+                    "\t\t\t}\n"
+                    "\t\t\treturn nil, err\n"
+                    "\t\t}\n"
+                    "\t\t// CONSENSUS QUIRK (spec/07 §6): check len(result) >= 20 AFTER\n"
+                    "\t\t// CheckAndPerformUpdateEpochRecord already incremented & persisted [0x83],\n"
+                    "\t\t// permanently skipping the 11th due epoch!\n"
+                    "\t\tif len(result) >= 20 {\n"
+                    "\t\t\tbreak\n"
+                    "\t\t}",
+                    "\tfor {\n"
+                    "\t\tif len(result) >= 20 {\n"
+                    "\t\t\tbreak\n"
+                    "\t\t}\n"
+                    "\t\tif err := abi_common.CheckAndPerformUpdateEpochRecord(ctx, lastEpoch); err != nil {\n"
+                    "\t\t\tif errors.Is(err, vmerr.ErrEpochUpdateTooRecent) {\n"
+                    "\t\t\t\tbreak\n"
+                    "\t\t\t}\n"
+                    "\t\t\treturn nil, err\n"
+                    "\t\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendBridgeSwap$",
+            description="Check len(result) >= 20 before CheckAndPerformUpdateEpochRecord in Liquidity.LegacyUpdateMethod breaking historical 11th-epoch skip",
+        ),
+    ],
 }
 
 
