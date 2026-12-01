@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1054,6 +1055,16 @@ func TestNewMomentumPoolResetsStaleIndexesAtHeightZero(t *testing.T) {
 	_ = staleTime.Append(1, 1000)
 	_ = staleTime.Append(2, 1010)
 
+	staleDeleg := NewDelegationIndex()
+	dp := storage.NewPatch()
+	testPutFrontier(dp, 1, testHash(1))
+	testPutPillar(t, dp, PillarInfoRecord{Name: "StalePillar", BlockProducingAddress: testUserAddr(99)})
+	testPutDelegation(t, dp, testUserAddr(100), "StalePillar")
+	testPutZnn(dp, testUserAddr(100), common.FromUint64(500))
+	if err := staleDeleg.ApplyPatch(1, dp); err != nil {
+		t.Fatalf("staleDeleg.ApplyPatch: %v", err)
+	}
+
 	cacheEng := storage.NewMemEngine()
 	defer cacheEng.Close()
 	staleCache, err := cache.NewChainCache(cacheEng)
@@ -1065,10 +1076,11 @@ func TestNewMomentumPoolResetsStaleIndexesAtHeightZero(t *testing.T) {
 	}
 
 	mp, err := NewMomentumPool(MomentumPoolConfig{
-		NomStore:       nomStore,
-		ChainCache:     staleCache,
-		SporkIndex:     staleSpork,
-		TimestampIndex: staleTime,
+		NomStore:        nomStore,
+		ChainCache:      staleCache,
+		SporkIndex:      staleSpork,
+		TimestampIndex:  staleTime,
+		DelegationIndex: staleDeleg,
 	})
 	if err != nil {
 		t.Fatalf("NewMomentumPool(height=0 with stale indexes): %v", err)
@@ -1081,7 +1093,232 @@ func TestNewMomentumPoolResetsStaleIndexesAtHeightZero(t *testing.T) {
 	if mp.TimestampIndex().Height() != 0 {
 		t.Fatalf("stale TimestampIndex not reset at height 0: h=%d", mp.TimestampIndex().Height())
 	}
+	if mp.DelegationIndex().Height() != 0 || mp.DelegationIndex().ActivePillarCount() != 0 || mp.DelegationIndex().BackerCount() != 0 {
+		t.Fatalf("stale DelegationIndex not reset at height 0: h=%d active=%d backers=%d",
+			mp.DelegationIndex().Height(), mp.DelegationIndex().ActivePillarCount(), mp.DelegationIndex().BackerCount())
+	}
 	if mp.ChainCache().Height() != 0 {
 		t.Fatalf("stale ChainCache not reset at height 0: h=%d", mp.ChainCache().Height())
+	}
+}
+
+func TestMomentumPoolDelegationIndexLifecycleRollbackSporkAndRestart(t *testing.T) {
+	nomEng := storage.NewMemEngine()
+	defer nomEng.Close()
+	nomStore, err := storage.NewVersionedStore(nomEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer nomStore.Close()
+
+	mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: nomStore})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+
+	prodA := testUserAddr(10)
+	prodB := testUserAddr(11)
+	prodG := testUserAddr(12)
+	backer1 := testUserAddr(20)
+	backer2 := testUserAddr(21)
+	allPillars := []string{"Alpha", "Beta", "Gamma"}
+
+	checkParity := func(label string) {
+		t.Helper()
+		ms, rel := mp.GetFrontierMomentumStore()
+		defer rel()
+		if ms.DelegationIndex() != mp.DelegationIndex() {
+			t.Fatalf("%s: GetFrontierMomentumStore did not wire mp.DelegationIndex()", label)
+		}
+		hh, err := ms.Identifier()
+		if err != nil {
+			t.Fatalf("%s: Identifier: %v", label, err)
+		}
+		full, err := ComputePillarDelegationsFullScan(ms)
+		if err != nil {
+			t.Fatalf("%s: ComputePillarDelegationsFullScan: %v", label, err)
+		}
+		viaMS, err := ms.ComputePillarDelegations()
+		if err != nil {
+			t.Fatalf("%s: ms.ComputePillarDelegations: %v", label, err)
+		}
+		assertDelegationsEqual(t, label+" ms vs full", viaMS, full)
+		if hh.Height > 0 {
+			fast, matched := mp.DelegationIndex().DelegationsForFrontier(hh)
+			if !matched {
+				t.Fatalf("%s: DelegationsForFrontier(%+v) missed (idx=%+v)", label, hh, mp.DelegationIndex().Identifier())
+			}
+			assertDelegationsEqual(t, label+" fast vs full", fast, full)
+		}
+		for _, name := range allPillars {
+			fullB, err := ComputePillarBackersFullScan(ms, name)
+			if err != nil {
+				t.Fatalf("%s: ComputePillarBackersFullScan(%q): %v", label, name, err)
+			}
+			viaB, err := ms.ComputePillarBackers(name)
+			if err != nil {
+				t.Fatalf("%s: ms.ComputePillarBackers(%q): %v", label, name, err)
+			}
+			assertBackersEqual(t, fmt.Sprintf("%s backers(%q)", label, name), viaB, fullB)
+		}
+	}
+
+	makeMom := func(h uint64, prev types.Hash, ts uint64) *nom.Momentum {
+		m := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: 1,
+			Height:          h,
+			PreviousHash:    prev,
+			TimestampUnix:   ts,
+		}
+		m.Hash = m.ComputeHash()
+		return m
+	}
+
+	// Height 1: Register Alpha & Beta, fund backer1=1000 ZNN, delegate backer1 -> Alpha.
+	m1 := makeMom(1, types.ZeroHash, 1000)
+	p1 := storage.NewPatch()
+	testPutPillar(t, p1, PillarInfoRecord{Name: "Alpha", BlockProducingAddress: prodA, RevokeTime: 0})
+	testPutPillar(t, p1, PillarInfoRecord{Name: "Beta", BlockProducingAddress: prodB, RevokeTime: 0})
+	testPutZnn(p1, backer1, common.FromUint64(1000))
+	testPutDelegation(t, p1, backer1, "Alpha")
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m1},
+		Changes:  p1,
+	}); err != nil {
+		t.Fatalf("Add h1: %v", err)
+	}
+	checkParity("h1")
+
+	// Height 2: Fund backer2=2500 ZNN, delegate backer2 -> Beta.
+	m2 := makeMom(2, m1.Hash, 1010)
+	p2 := storage.NewPatch()
+	testPutZnn(p2, backer2, common.FromUint64(2500))
+	testPutDelegation(t, p2, backer2, "Beta")
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2},
+		Changes:  p2,
+	}); err != nil {
+		t.Fatalf("Add h2: %v", err)
+	}
+	checkParity("h2")
+
+	// Height 3: Re-delegate backer1 Alpha -> Beta (Beta=3500, Alpha=0).
+	m3 := makeMom(3, m2.Hash, 1020)
+	p3 := storage.NewPatch()
+	testPutDelegation(t, p3, backer1, "Beta")
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m3},
+		Changes:  p3,
+	}); err != nil {
+		t.Fatalf("Add h3: %v", err)
+	}
+	checkParity("h3")
+
+	// Pin MVCC frontier view at height 3 before advancing & rolling back.
+	pinnedMS3, relPinned3 := mp.GetFrontierMomentumStore()
+	defer relPinned3()
+	wantH3, err := pinnedMS3.ComputePillarDelegations()
+	if err != nil {
+		t.Fatalf("pinnedMS3 initial ComputePillarDelegations: %v", err)
+	}
+
+	// Height 4: Revoke Beta (only Alpha remains active with weight 0).
+	m4 := makeMom(4, m3.Hash, 1030)
+	p4 := storage.NewPatch()
+	testPutPillar(t, p4, PillarInfoRecord{Name: "Beta", BlockProducingAddress: prodB, RevokeTime: 1030})
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m4},
+		Changes:  p4,
+	}); err != nil {
+		t.Fatalf("Add h4: %v", err)
+	}
+	checkParity("h4-revoke-beta")
+
+	// Historical GetMomentumStoreAt(m2) must match height-2 delegations while frontier is at height 4!
+	histMS2, relHist2, err := mp.GetMomentumStoreAt(m2.Identifier())
+	if err != nil {
+		t.Fatalf("GetMomentumStoreAt(m2): %v", err)
+	}
+	histDels2, err := histMS2.ComputePillarDelegations()
+	relHist2()
+	if err != nil {
+		t.Fatalf("histMS2.ComputePillarDelegations: %v", err)
+	}
+	if len(histDels2) != 2 || histDels2[0].Name != "Beta" || histDels2[0].Weight != common.FromUint64(2500) ||
+		histDels2[1].Name != "Alpha" || histDels2[1].Weight != common.FromUint64(1000) {
+		t.Fatalf("historical h2 delegations = %+v, want [Beta(2500), Alpha(1000)]", histDels2)
+	}
+
+	// Height 5: Unknown active spork enforced at height 5 ALSO mutating pillars/delegations/ZNN!
+	// Must fail closed with ErrUnknownActiveSpork AND cleanly roll mp.DelegationIndex() back to height 4!
+	m5 := makeMom(5, m4.Hash, 1040)
+	p5, err := makeSporkPatch(SporkRecord{
+		ID:                testHash(0xee),
+		Name:              "unknown-future-spork",
+		Activated:         true,
+		EnforcementHeight: 5,
+	})
+	if err != nil {
+		t.Fatalf("makeSporkPatch: %v", err)
+	}
+	testPutPillar(t, p5, PillarInfoRecord{Name: "Gamma", BlockProducingAddress: prodG, RevokeTime: 0})
+	testPutDelegation(t, p5, backer1, "Gamma")
+	testPutZnn(p5, backer1, common.FromUint64(9999))
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m5},
+		Changes:  p5,
+	}); !errors.Is(err, ErrUnknownActiveSpork) {
+		t.Fatalf("Add h5 (unknown spork) err = %v, want ErrUnknownActiveSpork", err)
+	}
+	if mp.Height() != 4 || mp.DelegationIndex().Height() != 4 || mp.DelegationIndex().ActivePillarCount() != 1 {
+		t.Fatalf("post unknown-spork rollback state: mpH=%d delegH=%d active=%d",
+			mp.Height(), mp.DelegationIndex().Height(), mp.DelegationIndex().ActivePillarCount())
+	}
+	checkParity("h4-after-unknown-spork-rollback")
+
+	// Pop() 4 -> 3 (un-revokes Beta with exact 3,500 weight!).
+	if err := mp.Pop(); err != nil {
+		t.Fatalf("Pop(4->3): %v", err)
+	}
+	checkParity("h3-after-pop")
+
+	// RollbackTo(1) (3 -> 1: restores Alpha=1000, Beta=0).
+	if err := mp.RollbackTo(1); err != nil {
+		t.Fatalf("RollbackTo(1): %v", err)
+	}
+	checkParity("h1-after-rollback-to-1")
+
+	// Pinned pre-reorg MVCC MomentumStore at height 3 MUST STILL see exact height-3 delegations!
+	gotPinned3, err := pinnedMS3.ComputePillarDelegations()
+	if err != nil {
+		t.Fatalf("pinnedMS3 ComputePillarDelegations post-rollback: %v", err)
+	}
+	assertDelegationsEqual(t, "pinnedMS3 MVCC isolation", gotPinned3, wantH3)
+
+	// Re-open fresh MomentumPool over existing height-1 NomStore -> auto-rebuilds DelegationIndex!
+	mpRestart, err := NewMomentumPool(MomentumPoolConfig{NomStore: nomStore})
+	if err != nil {
+		t.Fatalf("NewMomentumPool(restart at h1): %v", err)
+	}
+	if mpRestart.DelegationIndex().Identifier() != m1.Identifier() {
+		t.Fatalf("restarted DelegationIndex identifier = %+v, want %+v", mpRestart.DelegationIndex().Identifier(), m1.Identifier())
+	}
+	msR, relR := mpRestart.GetFrontierMomentumStore()
+	delsR, err := msR.ComputePillarDelegations()
+	fullR, errFull := ComputePillarDelegationsFullScan(msR)
+	relR()
+	if err != nil || errFull != nil {
+		t.Fatalf("restarted compute err=%v fullErr=%v", err, errFull)
+	}
+	assertDelegationsEqual(t, "restarted-h1", delsR, fullR)
+
+	// RollbackTo(0) -> resets DelegationIndex cleanly to height 0!
+	if err := mpRestart.RollbackTo(0); err != nil {
+		t.Fatalf("RollbackTo(0): %v", err)
+	}
+	if mpRestart.DelegationIndex().Height() != 0 || mpRestart.DelegationIndex().ActivePillarCount() != 0 || mpRestart.DelegationIndex().BackerCount() != 0 {
+		t.Fatalf("after RollbackTo(0): h=%d active=%d backers=%d",
+			mpRestart.DelegationIndex().Height(), mpRestart.DelegationIndex().ActivePillarCount(), mpRestart.DelegationIndex().BackerCount())
 	}
 }

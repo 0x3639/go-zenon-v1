@@ -1,0 +1,198 @@
+package engine
+
+import (
+	"context"
+	"errors"
+
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+)
+
+// Consensus seam constants (spec/02 §5.3, spec/04 §2.5).
+const (
+	// LegacyMaxReorgDepth is the maximum side-chain reorg depth permitted under
+	// LegacyDposV1 (spec/02 §5.3, spec/09 §3.4).
+	LegacyMaxReorgDepth uint64 = 30
+
+	// MomentumVersionV3 identifies post-ConsensusV2Spork DAG-BFT certified momentums.
+	MomentumVersionV3 uint64 = 3
+
+	// Reserved libp2p stream protocol IDs for a future Narwhal & Tusk deployment.
+	NarwhalWorkerProtocolID  = "/znn/narwhal/worker/1"
+	NarwhalPrimaryProtocolID = "/znn/narwhal/primary/1"
+)
+
+// Consensus sentinel errors.
+var (
+	ErrMProducerInvalid           = errors.New("momentum producer is invalid")
+	ErrConsensusEngineUnavailable = errors.New("consensus: engine unavailable")
+	ErrConsensusV2NotConfigured   = errors.New("consensus: ConsensusV2Spork active but v2 engine is not configured")
+	ErrInvalidMomentum            = errors.New("consensus: nil or invalid momentum")
+	ErrNilMomentumStore           = errors.New("consensus: nil momentum store")
+	ErrWeightOverflow             = errors.New("consensus: delegation weight uint256 overflow")
+)
+
+// EffectiveMaxReorgDepth computes the FinalityWatermark-clamped maximum reorg
+// depth for LegacyDposV1 (spec/02 §5.3 Seam 4, spec/09 §3.4):
+//
+//	effectiveMaxReorg(frontier, finalized) = min(30, frontier - finalized) if frontier > finalized, else 0.
+func EffectiveMaxReorgDepth(frontierHeight, finalizedHeight uint64) uint64 {
+	if frontierHeight <= finalizedHeight {
+		return 0
+	}
+	gap := frontierHeight - finalizedHeight
+	if gap < LegacyMaxReorgDepth {
+		return gap
+	}
+	return LegacyMaxReorgDepth
+}
+
+// -----------------------------------------------------------------------------
+// Seam 1: SealVerifier, EpochStatsProvider & ConsensusEngine (spec/02 §5.3)
+// -----------------------------------------------------------------------------
+
+// SealVerifier validates the consensus-layer authority of a Momentum extending
+// parent and reports the maximum permitted rollback depth at the current frontier.
+type SealVerifier interface {
+	// VerifySeal validates producer eligibility (LegacyDposV1 10s on-grid slot)
+	// or a 2f+1 stake-weighted Quorum Certificate (future Narwhal & Tusk v2).
+	VerifySeal(parent *chain.MomentumStore, m *nom.Momentum) error
+
+	// MaxReorgDepth returns the maximum side-chain rollback depth allowed at
+	// (frontierHeight, finalizedHeight). LegacyDposV1 clamps at
+	// EffectiveMaxReorgDepth; BFT v2 engines return 0 (instant finality).
+	MaxReorgDepth(frontierHeight, finalizedHeight uint64) uint64
+}
+
+// PillarEpochStat summarizes a single pillar's momentum participation and
+// epoch-averaged delegation weight consumed by embedded reward contracts.
+type PillarEpochStat struct {
+	Name             string
+	ProducedBlockNum uint32
+	ExpectedBlockNum uint32
+	Weight           common.Uint256
+}
+
+// EpochStats aggregates epoch-wide momentum production and stake weight metrics
+// across all participating pillars (spec/02 §5.3 Seam 1 & Seam 4).
+type EpochStats struct {
+	Epoch       uint64
+	PrevHash    types.Hash
+	EndHash     types.Hash
+	TotalWeight common.Uint256
+	Pillars     map[string]*PillarEpochStat
+}
+
+// PillarDelegationDetail records a pillar's epoch-averaged delegation weight
+// together with each delegating backer's epoch-averaged weight.
+type PillarDelegationDetail struct {
+	Name    string
+	Weight  common.Uint256
+	Backers map[types.Address]common.Uint256
+}
+
+// BackerResolver computes a pillar's delegated backers and their ZNN balances
+// at a MomentumStore. Implemented natively by *chain.DelegationIndex; falls
+// back to chain.ComputePillarBackersFullScan when nil.
+type BackerResolver interface {
+	ComputePillarBackers(ms *chain.MomentumStore, pillarName string) (map[types.Address]common.Uint256, error)
+}
+
+// EpochStatsProvider decouples PillarContract / SentinelContract reward math
+// from DPoS slot mechanics so Narwhal certificate participation maps 1:1 into
+// (ProducedBlockNum, ExpectedBlockNum) with zero contract storage changes.
+type EpochStatsProvider interface {
+	EpochTicker() election.Ticker
+	GetPillarWeights(ms *chain.MomentumStore) (map[string]common.Uint256, error)
+	EpochStats(ms *chain.MomentumStore, epoch uint64) (*EpochStats, error)
+	GetPillarDelegationsByEpoch(ms *chain.MomentumStore, epoch uint64) (map[string]*PillarDelegationDetail, error)
+}
+
+// ConsensusEngine is the version-agnostic consensus contract implemented by
+// LegacyDposV1 (v1), future Narwhal & Tusk DAG-BFT engines (v2+), and the
+// spork-gated ConsensusSwitcher.
+type ConsensusEngine interface {
+	Name() string
+	Version() uint64
+	SealVerifier
+	EpochStatsProvider
+	Start(ctx context.Context) error
+	Stop() error
+}
+
+// -----------------------------------------------------------------------------
+// Seam 2: MempoolDisseminator (TxMsg v1 vs Narwhal Worker/Primary Batches)
+// -----------------------------------------------------------------------------
+
+// BatchDigest uniquely identifies a Narwhal worker transaction batch (SHA3-256).
+type BatchDigest = types.Hash
+
+// MempoolDisseminator decouples transaction data availability from consensus
+// ordering (spec/02 §5.3 Seam 2, spec/04 §2.5).
+type MempoolDisseminator interface {
+	// ProtocolIDs returns the P2P protocol identifiers serviced by this disseminator
+	// (e.g., ["/znn/eth/1"] in v1 or ["/znn/narwhal/worker/1", "/znn/narwhal/primary/1"] in v2).
+	ProtocolIDs() []string
+
+	// DisseminateBlock submits a verified AccountBlock for gossip or worker batching.
+	DisseminateBlock(ctx context.Context, block *nom.AccountBlock) error
+
+	// FetchBatch retrieves the ordered AccountBlocks corresponding to digest.
+	FetchBatch(ctx context.Context, digest BatchDigest) ([]*nom.AccountBlock, error)
+}
+
+// -----------------------------------------------------------------------------
+// Seam 3: Narwhal & Tusk Asynchronous DAG-BFT -> Canonical DetailedMomentum
+// -----------------------------------------------------------------------------
+
+// VertexHeader is a round-indexed Narwhal primary DAG vertex header referencing
+// worker BatchDigests and >= 2f+1 Round-(Round-1) parent Certificates (spec/04 §2.5).
+type VertexHeader struct {
+	Author         types.Address
+	Round          uint64
+	Epoch          uint64
+	TimestampUnix  uint64
+	PayloadDigests []BatchDigest
+	Parents        []types.Hash
+}
+
+// Certificate attests data availability of a VertexHeader via 2f+1 stake-weighted
+// Pillar validator signatures.
+type Certificate struct {
+	Digest      types.Hash
+	Header      VertexHeader
+	Signers     []types.Address
+	Signature   []byte
+	StakeWeight common.Uint256
+}
+
+// OrderedSubDag is the deterministically topologically ordered causal history
+// committed by a Tusk wave leader with zero extra consensus messages.
+type OrderedSubDag struct {
+	Wave             uint64
+	LeaderCert       Certificate
+	Certificates     []Certificate
+	AnchorParentHash types.Hash
+	MedianTimestamp  uint64
+}
+
+// OrderingFinalizer commits causal Narwhal SubDags into total order once >= f+1
+// round-(2k+1) vertices reference wave leader L_k, advancing FinalityWatermark.
+type OrderingFinalizer interface {
+	CommitSubDag(ctx context.Context, subDag *OrderedSubDag) error
+	FinalizedHeight() uint64
+}
+
+// SubDagSynthesizer deterministically deduplicates an OrderedSubDag's account
+// blocks and executes them through MomentumVM + Supervisor to produce a
+// canonical DetailedMomentum (Version = 3) carrying the Tusk Commit Certificate.
+type SubDagSynthesizer interface {
+	SynthesizeMomentum(
+		ctx context.Context,
+		parent *chain.MomentumStore,
+		subDag *OrderedSubDag,
+	) (*nom.DetailedMomentum, error)
+}

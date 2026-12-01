@@ -34,6 +34,7 @@ type MomentumStore struct {
 	overlay  *storage.FlatOverlay
 	sporkIdx *SporkIndex
 	timeIdx  *TimestampIndex
+	delegIdx *DelegationIndex
 }
 
 // NewMomentumStoreReader constructs a read-only MomentumStore over reader
@@ -45,11 +46,25 @@ func NewMomentumStoreReader(
 	sporkIdx *SporkIndex,
 	timeIdx *TimestampIndex,
 ) *MomentumStore {
+	return NewMomentumStoreReaderWithIndexes(reader, hot, sporkIdx, timeIdx, nil)
+}
+
+// NewMomentumStoreReaderWithIndexes constructs a read-only MomentumStore over
+// reader with optional HotStateCache, SporkIndex, TimestampIndex, and
+// DelegationIndex accelerators.
+func NewMomentumStoreReaderWithIndexes(
+	reader storage.KVReader,
+	hot *storage.HotStateCache,
+	sporkIdx *SporkIndex,
+	timeIdx *TimestampIndex,
+	delegIdx *DelegationIndex,
+) *MomentumStore {
 	return &MomentumStore{
 		reader:   reader,
 		hot:      hot,
 		sporkIdx: sporkIdx,
 		timeIdx:  timeIdx,
+		delegIdx: delegIdx,
 	}
 }
 
@@ -75,6 +90,26 @@ func (ms *MomentumStore) ReadOnly() bool {
 // Overlay returns the underlying momentum FlatOverlay when writable, or nil.
 func (ms *MomentumStore) Overlay() *storage.FlatOverlay {
 	return ms.overlay
+}
+
+// DelegationIndex returns the attached DelegationIndex accelerator, or nil.
+func (ms *MomentumStore) DelegationIndex() *DelegationIndex {
+	return ms.delegIdx
+}
+
+// ComputePillarDelegations returns sorted active PillarDelegations for ms,
+// using the lock-free DelegationIndex snapshot when ms is a read-only store
+// matching the index's exact frontier (Height, Hash) and falling back to
+// ComputePillarDelegationsFullScan otherwise.
+func (ms *MomentumStore) ComputePillarDelegations() ([]types.PillarDelegation, error) {
+	return ms.delegIdx.ComputePillarDelegations(ms)
+}
+
+// ComputePillarBackers returns the backer -> ZNN balance map for pillarName at
+// ms, using the attached DelegationIndex on exact frontier match and falling
+// back to ComputePillarBackersFullScan otherwise.
+func (ms *MomentumStore) ComputePillarBackers(pillarName string) (map[types.Address]common.Uint256, error) {
+	return ms.delegIdx.ComputePillarBackers(ms, pillarName)
 }
 
 func (ms *MomentumStore) get(key []byte) ([]byte, bool, error) {

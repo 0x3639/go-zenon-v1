@@ -45,12 +45,13 @@ type ChainEventListener interface {
 
 // MomentumPoolConfig configures a MomentumPool instance.
 type MomentumPoolConfig struct {
-	NomStore       *storage.VersionedStore
-	ChainCache     *cache.ChainCache
-	SporkIndex     *SporkIndex
-	TimestampIndex *TimestampIndex
-	AccountPool    *AccountPool
-	Params         *common.ProtocolParams
+	NomStore        *storage.VersionedStore
+	ChainCache      *cache.ChainCache
+	SporkIndex      *SporkIndex
+	TimestampIndex  *TimestampIndex
+	DelegationIndex *DelegationIndex
+	AccountPool     *AccountPool
+	Params          *common.ProtocolParams
 }
 
 // MomentumPool coordinates canonical momentum commits, rollbacks, finality
@@ -69,6 +70,7 @@ type MomentumPool struct {
 	chainCache  *cache.ChainCache
 	sporkIdx    *SporkIndex
 	timeIdx     *TimestampIndex
+	delegIdx    *DelegationIndex
 	accountPool *AccountPool
 	params      *common.ProtocolParams
 
@@ -81,8 +83,8 @@ type MomentumPool struct {
 }
 
 // NewMomentumPool constructs a MomentumPool backed by cfg.NomStore and
-// reconciles any nil or out-of-sync SporkIndex, TimestampIndex, and ChainCache
-// against NomStore's committed frontier.
+// reconciles any nil or out-of-sync SporkIndex, TimestampIndex,
+// DelegationIndex, and ChainCache against NomStore's committed frontier.
 func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 	if cfg.NomStore == nil {
 		return nil, ErrNilStore
@@ -100,6 +102,10 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 	if timeIdx == nil {
 		timeIdx = NewTimestampIndex()
 	}
+	delegIdx := cfg.DelegationIndex
+	if delegIdx == nil {
+		delegIdx = NewDelegationIndex()
+	}
 
 	view := cfg.NomStore.AcquireView()
 	if view == nil {
@@ -115,8 +121,10 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		if timeIdx.Height() > 0 {
 			timeIdx.Reset()
 		}
+		delegIdx.Reset()
 	} else {
-		if sporkIdx.Identifier() != (types.HashHeight{Hash: view.Hash, Height: view.Height}) {
+		frontierHH := types.HashHeight{Hash: view.Hash, Height: view.Height}
+		if sporkIdx.Identifier() != frontierHH {
 			if err := sporkIdx.RebuildFromStore(view); err != nil {
 				view.Release()
 				return nil, err
@@ -124,6 +132,12 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		}
 		if timeIdx.Height() != view.Height {
 			if err := timeIdx.RebuildFromReader(view, view.Height); err != nil {
+				view.Release()
+				return nil, err
+			}
+		}
+		if delegIdx.Identifier() != frontierHH {
+			if err := delegIdx.RebuildFromStore(view); err != nil {
 				view.Release()
 				return nil, err
 			}
@@ -150,6 +164,7 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		chainCache:  cfg.ChainCache,
 		sporkIdx:    sporkIdx,
 		timeIdx:     timeIdx,
+		delegIdx:    delegIdx,
 		accountPool: cfg.AccountPool,
 		params:      params,
 	}, nil
@@ -229,6 +244,11 @@ func (mp *MomentumPool) TimestampIndex() *TimestampIndex {
 	return mp.timeIdx
 }
 
+// DelegationIndex returns mp's incrementally maintained DelegationIndex.
+func (mp *MomentumPool) DelegationIndex() *DelegationIndex {
+	return mp.delegIdx
+}
+
 // AccountPool returns mp's attached AccountPool (may be nil).
 func (mp *MomentumPool) AccountPool() *AccountPool {
 	return mp.accountPool
@@ -282,7 +302,7 @@ func (mp *MomentumPool) GetFrontierMomentumStore() (*MomentumStore, func()) {
 	}
 	// Pass nil HotStateCache so pinned MVCC snapshots stay 100% isolated from
 	// concurrent Add/Pop mutations on live HotStateCache.
-	return NewMomentumStoreReader(view, nil, mp.sporkIdx, mp.timeIdx), view.Release
+	return NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx), view.Release
 }
 
 // GetMomentumStoreAt returns a read-only MomentumStore positioned at historical
@@ -305,7 +325,7 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 	}
 
 	if view.Height == hh.Height && view.Hash == hh.Hash {
-		return NewMomentumStoreReader(view, nil, mp.sporkIdx, mp.timeIdx), view.Release, nil
+		return NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx), view.Release, nil
 	}
 	view.Release()
 
@@ -324,7 +344,7 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 	}
 	if view.Height == hh.Height && view.Hash == hh.Hash {
 		mp.opMu.Unlock()
-		return NewMomentumStoreReader(view, nil, mp.sporkIdx, mp.timeIdx), view.Release, nil
+		return NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx), view.Release, nil
 	}
 
 	liveMS := NewMomentumStoreReader(view, nil, nil, nil)
@@ -407,7 +427,13 @@ func (mp *MomentumPool) AddMomentumTransaction(tx *MomentumTransaction) error {
 	}
 
 	if err := mp.sporkIdx.ApplyPatch(m.Height, fullPatch); err != nil {
-		rbErr := mp.rollbackNomAndSporkLocked()
+		rbErr := mp.rollbackNomAndIndexesLocked(curH)
+		mp.opMu.Unlock()
+		return joinRollbackErr(err, rbErr)
+	}
+
+	if err := mp.delegIdx.ApplyPatch(m.Height, fullPatch); err != nil {
+		rbErr := mp.rollbackNomAndIndexesLocked(curH)
 		mp.opMu.Unlock()
 		return joinRollbackErr(err, rbErr)
 	}
@@ -416,22 +442,21 @@ func (mp *MomentumPool) AddMomentumTransaction(tx *MomentumTransaction) error {
 	// if any active enforced spork at m.Height is absent from ImplementedSporks,
 	// immediately Pop() m.Height back to m.Height-1 across all stores/indexes!
 	if ok, unknownID := mp.sporkIdx.GotAllActiveSporksImplemented(m.Height); !ok {
-		rbErr := mp.rollbackNomAndSporkLocked()
+		rbErr := mp.rollbackNomAndIndexesLocked(curH)
 		mp.opMu.Unlock()
 		orig := fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, m.Height, unknownID)
 		return joinRollbackErr(orig, rbErr)
 	}
 
 	if err := mp.timeIdx.Append(m.Height, m.TimestampUnix); err != nil {
-		rbErr := mp.rollbackNomAndSporkLocked()
+		rbErr := mp.rollbackNomAndIndexesLocked(curH)
 		mp.opMu.Unlock()
 		return joinRollbackErr(err, rbErr)
 	}
 
 	if mp.chainCache != nil {
 		if err := mp.chainCache.Add(m.Height, m.Hash, fullPatch); err != nil {
-			mp.timeIdx.TruncateTo(curH)
-			rbErr := mp.rollbackNomAndSporkLocked()
+			rbErr := mp.rollbackNomAndIndexesLocked(curH)
 			mp.opMu.Unlock()
 			return joinRollbackErr(err, rbErr)
 		}
@@ -460,7 +485,7 @@ func joinRollbackErr(origErr, rbErr error) error {
 	return errors.Join(ErrCanonicalStateUncertain, rbErr, origErr)
 }
 
-func (mp *MomentumPool) rollbackNomAndSporkLocked() error {
+func (mp *MomentumPool) rollbackNomAndIndexesLocked(prevHeight uint64) error {
 	if err := mp.nomStore.Pop(); err != nil {
 		return err
 	}
@@ -468,9 +493,11 @@ func (mp *MomentumPool) rollbackNomAndSporkLocked() error {
 	if view == nil {
 		return storage.ErrClosed
 	}
-	err := mp.sporkIdx.RollbackToView(view)
+	sporkErr := mp.sporkIdx.RollbackToView(view)
+	delegErr := mp.delegIdx.RollbackToView(view)
 	view.Release()
-	return err
+	mp.timeIdx.TruncateTo(prevHeight)
+	return errors.Join(sporkErr, delegErr)
 }
 
 // Pop reverts the frontier momentum by 1 height, enforcing FinalityWatermark
@@ -579,9 +606,10 @@ func (mp *MomentumPool) syncIndexesAfterPopLocked(targetHeight uint64) error {
 		return ErrMomentumPoolClosed
 	}
 	sporkErr := mp.sporkIdx.RollbackToView(view)
+	delegErr := mp.delegIdx.RollbackToView(view)
 	view.Release()
-	if sporkErr != nil {
-		return sporkErr
+	if err := errors.Join(sporkErr, delegErr); err != nil {
+		return err
 	}
 
 	mp.timeIdx.TruncateTo(targetHeight)

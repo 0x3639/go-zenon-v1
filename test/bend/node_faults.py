@@ -341,6 +341,76 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             description="Advance embedded FIFO sequencer cursor by +2 instead of +1 in AccountStore.SequencerPopFront",
         ),
     ],
+    "elections_index": [
+        NodeFault(
+            name="index-forgets-old-pillar-on-redelegate",
+            suite="elections_index",
+            file_rel="internal/chain/delegation_index.go",
+            replacements=(
+                (
+                    "\t\tif oldAP, ok := idx.activePillars[oldPillar]; ok && !bal.IsZero() {",
+                    "\t\tif oldAP, ok := idx.activePillars[oldPillar]; ok && !bal.IsZero() && !present {",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendElectionsIndex$",
+            description="Skip subtracting backer ZNN balance from old active pillar weight on re-delegation in DelegationIndex.setDelegationLocked",
+        ),
+        NodeFault(
+            name="tick-1-uses-tick-formula",
+            suite="elections_index",
+            file_rel="internal/consensus/election/ticker.go",
+            replacements=(
+                (
+                    "\tif tick == 0 || tick == 1 {",
+                    "\tif tick == 0 {",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendElectionsIndex$",
+            description="Drop tick == 1 special case in Ticker.GenProofTime so tick 1 computes GenesisTs + 0 instead of GenesisTs + 1",
+        ),
+        NodeFault(
+            name="compound-divides-by-288-when-partial",
+            suite="elections_index",
+            file_rel="internal/consensus/points/points.go",
+            replacements=(
+                (
+                    "\tdivisor := common.FromUint64(numPresent)",
+                    "\tdivisor := common.FromUint64(s.ticker.TicksPerEpoch())",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendElectionsIndex$",
+            description="Divide partial-epoch accumulated weights by TicksPerEpoch() (288) instead of numPresent in PointStore.GetCompoundPoint",
+        ),
+        NodeFault(
+            name="finality-watermark-ignored",
+            suite="elections_index",
+            file_rel="internal/consensus/engine/seam.go",
+            replacements=(
+                (
+                    "func EffectiveMaxReorgDepth(frontierHeight, finalizedHeight uint64) uint64 {\n"
+                    "\tif frontierHeight <= finalizedHeight {\n"
+                    "\t\treturn 0\n"
+                    "\t}\n"
+                    "\tgap := frontierHeight - finalizedHeight\n"
+                    "\tif gap < LegacyMaxReorgDepth {\n"
+                    "\t\treturn gap\n"
+                    "\t}\n"
+                    "\treturn LegacyMaxReorgDepth\n"
+                    "}",
+                    "func EffectiveMaxReorgDepth(frontierHeight, finalizedHeight uint64) uint64 {\n"
+                    "\t_, _ = frontierHeight, finalizedHeight\n"
+                    "\treturn LegacyMaxReorgDepth\n"
+                    "}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendElectionsIndex$",
+            description="Ignore finalizedHeight in EffectiveMaxReorgDepth and return LegacyMaxReorgDepth unconditionally",
+        ),
+    ],
 }
 
 
