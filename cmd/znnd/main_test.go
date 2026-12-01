@@ -1,0 +1,208 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/node"
+	"github.com/0x3639/go-zenon-v1/internal/wallet"
+)
+
+func TestSubcommandsVersionLicenseHelp(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		wantRC  int
+		wantSub string
+	}{
+		{[]string{"version"}, 0, "znnd version"},
+		{[]string{"license"}, 0, "MIT License"},
+		{[]string{"help"}, 0, "Usage: znnd"},
+		{[]string{"--help"}, 0, "Usage: znnd"},
+		{[]string{"bogus"}, 2, ""},
+	} {
+		var out, errBuf bytes.Buffer
+		rc := run(context.Background(), tc.args, &out, &errBuf)
+		if rc != tc.wantRC {
+			t.Fatalf("args=%v: rc=%d, want %d (stdout=%q stderr=%q)", tc.args, rc, tc.wantRC, out.String(), errBuf.String())
+		}
+		if tc.wantSub != "" && !strings.Contains(out.String(), tc.wantSub) {
+			t.Fatalf("args=%v: stdout %q missing %q", tc.args, out.String(), tc.wantSub)
+		}
+	}
+}
+
+func TestExplicitOnlyFlagOverlayPreservesConfigJSON(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	raw := fmt.Sprintf(`{
+		"DataPath": %q,
+		"Name": "from-json",
+		"LogLevel": "warn",
+		"RPC": {
+			"EnableHTTP": false,
+			"HTTPPort": 40001,
+			"EnableWS": false,
+			"WSPort": 40002
+		},
+		"Net": {
+			"ListenPort": 40003,
+			"MaxPeers": 42,
+			"MaxPendingPeers": 7
+		}
+	}`, dir)
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Pass ONLY --config and --name; EnableHTTP/EnableWS/ports/MaxPeers from config.json MUST NOT be clobbered!
+	var stderr bytes.Buffer
+	cfg, _, _, err := buildConfigFromArgs([]string{"--config", cfgPath, "--name", "cli-override"}, &stderr)
+	if err != nil {
+		t.Fatalf("buildConfigFromArgs: %v", err)
+	}
+	if cfg.Name != "cli-override" {
+		t.Fatalf("Name=%q, want cli-override", cfg.Name)
+	}
+	if cfg.LogLevel != "warn" {
+		t.Fatalf("LogLevel=%q, want warn (from json)", cfg.LogLevel)
+	}
+	if cfg.RPC.EnableHTTP || cfg.RPC.EnableWS {
+		t.Fatalf("unspecified --http/--ws flags clobbered config.json EnableHTTP=%v EnableWS=%v", cfg.RPC.EnableHTTP, cfg.RPC.EnableWS)
+	}
+	if cfg.RPC.HTTPPort != 40001 || cfg.RPC.WSPort != 40002 || cfg.Net.ListenPort != 40003 || cfg.Net.MaxPeers != 42 || cfg.Net.MaxPendingPeers != 7 {
+		t.Fatalf("unspecified numeric flags clobbered config.json: rpc=%+v net=%+v", cfg.RPC, cfg.Net)
+	}
+
+	// Now explicitly override --http=true, --http-port=41111, --ws=true, --ws-port=41112, --loglevel=debug.
+	cfg2, _, _, err := buildConfigFromArgs([]string{
+		"--config", cfgPath,
+		"--http=true", "--http-addr", "127.0.0.1", "--http-port", "41111",
+		"--ws=true", "--ws-addr", "127.0.0.1", "--ws-port", "41112",
+		"--host", "127.0.0.1", "--port", "41113",
+		"--max-peers", "99", "--max-pending-peers", "12",
+		"--loglevel", "debug",
+	}, &stderr)
+	if err != nil {
+		t.Fatalf("buildConfigFromArgs override: %v", err)
+	}
+	if !cfg2.RPC.EnableHTTP || cfg2.RPC.HTTPPort != 41111 || !cfg2.RPC.EnableWS || cfg2.RPC.WSPort != 41112 ||
+		cfg2.Net.ListenHost != "127.0.0.1" || cfg2.Net.ListenPort != 41113 ||
+		cfg2.Net.MaxPeers != 99 || cfg2.Net.MaxPendingPeers != 12 || cfg2.LogLevel != "debug" {
+		t.Fatalf("explicit overrides not applied: %+v", cfg2)
+	}
+}
+
+func TestDataFlagReanchorsDefaultWalletPathWithConfigJSON(t *testing.T) {
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+	customWallet := filepath.Join(t.TempDir(), "custom-wallet")
+	cliWallet := filepath.Join(t.TempDir(), "cli-wallet")
+
+	// Case 1: config.json sets DataPath (omits WalletPath) + CLI --data <newDir>
+	// MUST re-anchor WalletPath to <newDir>/wallet!
+	cfgDefaultWallet := filepath.Join(oldDir, "config-default-wallet.json")
+	raw1 := fmt.Sprintf(`{"DataPath": %q, "LogLevel": "warn"}`, oldDir)
+	if err := os.WriteFile(cfgDefaultWallet, []byte(raw1), 0o600); err != nil {
+		t.Fatalf("WriteFile raw1: %v", err)
+	}
+
+	var stderr bytes.Buffer
+	cfg1, _, _, err := buildConfigFromArgs([]string{"--config", cfgDefaultWallet, "--data", newDir}, &stderr)
+	if err != nil {
+		t.Fatalf("buildConfigFromArgs case 1: %v", err)
+	}
+	if cfg1.DataPath != newDir {
+		t.Fatalf("case 1 DataPath=%q, want %q", cfg1.DataPath, newDir)
+	}
+	if wantW := filepath.Join(newDir, "wallet"); cfg1.WalletPath != wantW {
+		t.Fatalf("case 1 WalletPath=%q, want %q", cfg1.WalletPath, wantW)
+	}
+
+	// Case 2: config.json sets explicit WalletPath + CLI --data <newDir>
+	// MUST preserve explicit WalletPath from config.json!
+	cfgExplicitWallet := filepath.Join(oldDir, "config-explicit-wallet.json")
+	raw2 := fmt.Sprintf(`{"DataPath": %q, "WalletPath": %q}`, oldDir, customWallet)
+	if err := os.WriteFile(cfgExplicitWallet, []byte(raw2), 0o600); err != nil {
+		t.Fatalf("WriteFile raw2: %v", err)
+	}
+	cfg2, _, _, err := buildConfigFromArgs([]string{"--config", cfgExplicitWallet, "--data", newDir}, &stderr)
+	if err != nil {
+		t.Fatalf("buildConfigFromArgs case 2: %v", err)
+	}
+	if cfg2.DataPath != newDir {
+		t.Fatalf("case 2 DataPath=%q, want %q", cfg2.DataPath, newDir)
+	}
+	if cfg2.WalletPath != customWallet {
+		t.Fatalf("case 2 WalletPath=%q, want preserved %q", cfg2.WalletPath, customWallet)
+	}
+
+	// Case 3: CLI --data + --wallet overrides both.
+	cfg3, _, _, err := buildConfigFromArgs([]string{"--config", cfgExplicitWallet, "--data", newDir, "--wallet", cliWallet}, &stderr)
+	if err != nil {
+		t.Fatalf("buildConfigFromArgs case 3: %v", err)
+	}
+	if cfg3.DataPath != newDir || cfg3.WalletPath != cliWallet {
+		t.Fatalf("case 3 DataPath=%q WalletPath=%q, want (%q, %q)", cfg3.DataPath, cfg3.WalletPath, newDir, cliWallet)
+	}
+}
+
+func TestExitCode2OnCanonicalStateUncertain(t *testing.T) {
+	if rc := exitCodeForError(fmt.Errorf("wrapped: %w", chain.ErrCanonicalStateUncertain)); rc != 2 {
+		t.Fatalf("exitCodeForError(ErrCanonicalStateUncertain) = %d, want 2", rc)
+	}
+	if rc := exitCodeForError(fmt.Errorf("normal error")); rc != 1 {
+		t.Fatalf("exitCodeForError(normal) = %d, want 1", rc)
+	}
+	if rc := exitCodeForError(nil); rc != 0 {
+		t.Fatalf("exitCodeForError(nil) = %d, want 0", rc)
+	}
+}
+
+func TestRunGracefulStartAndShutdownWithPprof(t *testing.T) {
+	dir := t.TempDir()
+	p1 := node.NewDeterministicKeyPair(0x01)
+	sporkKP := node.NewDeterministicKeyPair(0x02)
+	genCfg, err := node.BuildTestGenesis(999, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+	genRaw, err := node.MarshalGenesisJSON(genCfg)
+	if err != nil {
+		t.Fatalf("MarshalGenesisJSON: %v", err)
+	}
+	genPath := filepath.Join(dir, "genesis.json")
+	if err := os.WriteFile(genPath, genRaw, 0o600); err != nil {
+		t.Fatalf("WriteFile genesis: %v", err)
+	}
+
+	cfgPath := filepath.Join(dir, "config.json")
+	cfgRaw := fmt.Sprintf(`{
+		"DataPath": %q,
+		"GenesisFile": %q,
+		"LogLevel": "error",
+		"RPC": {"EnableHTTP": true, "HTTPHost": "127.0.0.1", "HTTPPort": 0, "EnableWS": false},
+		"Net": {"ListenHost": "127.0.0.1", "ListenPort": 0, "Seeders": [], "PeerstoreDir": ""}
+	}`, dir, genPath)
+	if err := os.WriteFile(cfgPath, []byte(cfgRaw), 0o600); err != nil {
+		t.Fatalf("WriteFile config: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	rc := run(ctx, []string{"--config", cfgPath, "--pprof", "--pprof.addr", "127.0.0.1", "--pprof.port", "0"}, &stdout, &stderr)
+	if rc != 0 {
+		t.Fatalf("run returned rc=%d, stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "pprof listening on") {
+		t.Fatalf("expected pprof startup line in stderr, got %q", stderr.String())
+	}
+}

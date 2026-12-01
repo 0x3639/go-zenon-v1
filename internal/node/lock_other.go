@@ -1,0 +1,64 @@
+//go:build !unix
+
+package node
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+// LockFilename is the per-DataPath singleton lock file name (spec/08 §4.1, OWNERSHIP.tsv).
+const LockFilename = ".lock"
+
+// ErrDataDirLocked is returned when another znnd instance holds the DataPath lock.
+var ErrDataDirLocked = errors.New("node: data directory is already locked by another process")
+
+type dirLock struct {
+	mu   sync.Mutex
+	file *os.File
+	path string
+}
+
+func acquireDirLock(dir string) (*dirLock, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("%w: empty data path", ErrInvalidConfig)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("node: create data dir %q: %w", dir, err)
+	}
+	lockPath := filepath.Join(dir, LockFilename)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("%w: %s", ErrDataDirLocked, lockPath)
+		}
+		return nil, fmt.Errorf("node: open lock file %q: %w", lockPath, err)
+	}
+	return &dirLock{file: f, path: lockPath}, nil
+}
+
+func (l *dirLock) Release() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file == nil {
+		return nil
+	}
+	f := l.file
+	path := l.path
+	l.file = nil
+	closeErr := f.Close()
+	removeErr := os.Remove(path)
+	if closeErr != nil {
+		return closeErr
+	}
+	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		return removeErr
+	}
+	return nil
+}

@@ -1,0 +1,456 @@
+// Command devnet-keygen deterministically generates Zenon devnet keyfiles,
+// genesis.json, and per-node config.json files from the canonical 24-word
+// devnet mnemonic (spec/08 §4.2).
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
+	"github.com/0x3639/go-zenon-v1/internal/genesis"
+	"github.com/0x3639/go-zenon-v1/internal/node"
+	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/wallet"
+)
+
+// Canonical devnet derivation constants from spec/08 §4.2.
+const (
+	DevnetMnemonic        = "abstract affair idle position alien fluid board ordinary exist afraid chapter wood wood guide sun walnut crew perfect place firm poverty model side million"
+	DevnetPassword        = "devnet"
+	DevnetChainIdentifier = uint64(321)
+	DevnetAccountCount    = 10 // m/44'/73404'/0' .. 9'
+	DevnetGenesisTs       = int64(1_700_000_000)
+	DevnetKeyfileName     = "devnet-wallet.json"
+)
+
+// DevnetNodeSpec defines one node in the canonical spec/08 §4.2 devnet topology.
+type DevnetNodeSpec struct {
+	Name          string
+	IP            string
+	ProducerIndex int // -1 for non-producing nodes (rpc, observer, syncnode)
+	StakeIndex    int // -1 for non-producing nodes
+	EnableRPC     bool
+}
+
+// DevnetTopology lists all 6 canonical devnet nodes from spec/08 §4.2:
+//   - 0/1 pillar (172.30.0.10)
+//   - 4/5 pillar2 (172.30.0.12)
+//   - 6/7 pillar3 (172.30.0.13)
+//   - relays: rpc (172.30.0.11), observer (172.30.0.14), cold-join syncnode
+var DevnetTopology = []DevnetNodeSpec{
+	{Name: "pillar", IP: "172.30.0.10", StakeIndex: 0, ProducerIndex: 1, EnableRPC: true},
+	{Name: "rpc", IP: "172.30.0.11", StakeIndex: -1, ProducerIndex: -1, EnableRPC: true},
+	{Name: "pillar2", IP: "172.30.0.12", StakeIndex: 4, ProducerIndex: 5, EnableRPC: true},
+	{Name: "pillar3", IP: "172.30.0.13", StakeIndex: 6, ProducerIndex: 7, EnableRPC: true},
+	{Name: "observer", IP: "172.30.0.14", StakeIndex: -1, ProducerIndex: -1, EnableRPC: true},
+	{Name: "syncnode", IP: "172.30.0.15", StakeIndex: -1, ProducerIndex: -1, EnableRPC: true},
+}
+
+// DeriveDevnetAccounts derives all 10 deterministic accounts (m/44'/73404'/0'..9')
+// from DevnetMnemonic and returns both the KeyStore (caller must Zeroize) and
+// the 10 derived KeyPairs.
+func DeriveDevnetAccounts() (*wallet.KeyStore, []*wallet.KeyPair, error) {
+	ks, err := wallet.NewKeyStoreFromMnemonic(DevnetMnemonic)
+	if err != nil {
+		return nil, nil, fmt.Errorf("devnet-keygen: derive keystore: %w", err)
+	}
+	accounts := make([]*wallet.KeyPair, DevnetAccountCount)
+	for i := uint32(0); i < DevnetAccountCount; i++ {
+		kp, err := ks.DeriveForIndexPath(i)
+		if err != nil {
+			ks.Zeroize()
+			for _, prev := range accounts {
+				if prev != nil {
+					prev.Zeroize()
+				}
+			}
+			return nil, nil, fmt.Errorf("devnet-keygen: derive index %d: %w", i, err)
+		}
+		accounts[i] = kp
+	}
+	return ks, accounts, nil
+}
+
+// BuildDevnetGenesis builds the canonical devnet GenesisConfig using accounts
+// 0..9 per spec/08 §4.2:
+//   - 0/1 pillar, 4/5 pillar2, 6/7 pillar3
+//   - 2 spork authority
+//   - 3, 8, 9 funded dev accounts
+func BuildDevnetGenesis(accounts []*wallet.KeyPair, genesisTs int64) (*genesis.GenesisConfig, error) {
+	if len(accounts) < DevnetAccountCount {
+		return nil, fmt.Errorf("devnet-keygen: need %d accounts, got %d", DevnetAccountCount, len(accounts))
+	}
+	if genesisTs <= 0 {
+		genesisTs = DevnetGenesisTs
+	}
+
+	params := common.AlphanetParams()
+	cfg := params.Config()
+	oneCoin := cfg.OneCoin
+
+	pillarStake := cfg.PillarRegisterZnnAmount
+	devZnn, _ := common.FromUint64(100_000).Mul(oneCoin)
+	devQsr, _ := common.FromUint64(100_000).Mul(oneCoin)
+	fusionAmt, _ := common.FromUint64(5_000).Mul(oneCoin)
+
+	totalZnn := common.ZeroUint256()
+	totalQsr := common.ZeroUint256()
+	pillarZnnPool := common.ZeroUint256()
+	plasmaQsrPool := common.ZeroUint256()
+
+	var pillarInfos []*genesis.PillarGenesisInfo
+	var delegations []*genesis.DelegationGenesisInfo
+	var fusions []*genesis.FusionGenesisInfo
+	var blocks []*genesis.GenesisBlockConfig
+
+	pillarSpecs := []struct {
+		name     string
+		stakeIdx int
+		prodIdx  int
+	}{
+		{"pillar", 0, 1},
+		{"pillar2", 4, 5},
+		{"pillar3", 6, 7},
+	}
+
+	for _, ps := range pillarSpecs {
+		stakeAddr := accounts[ps.stakeIdx].Address
+		prodAddr := accounts[ps.prodIdx].Address
+
+		pillarInfos = append(pillarInfos, &genesis.PillarGenesisInfo{
+			Name:                         ps.name,
+			BlockProducingAddress:        prodAddr,
+			RewardWithdrawAddress:        stakeAddr,
+			StakeAddress:                 stakeAddr,
+			Amount:                       pillarStake,
+			RegistrationTime:             genesisTs,
+			RevokeTime:                   0,
+			GiveBlockRewardPercentage:    0,
+			GiveDelegateRewardPercentage: 100,
+			PillarType:                   1,
+		})
+		pillarZnnPool, _ = pillarZnnPool.Add(pillarStake)
+
+		delegations = append(delegations, &genesis.DelegationGenesisInfo{
+			Name:   ps.name,
+			Backer: stakeAddr,
+		})
+
+		// Fuse QSR to both stake and producer addresses so pillars can auto-update immediately.
+		for _, target := range []types.Address{stakeAddr, prodAddr} {
+			fid := types.Hash(crypto.SHA3256([]byte("devnet-fusion:" + ps.name + ":" + target.String())))
+			fusions = append(fusions, &genesis.FusionGenesisInfo{
+				Owner:            stakeAddr,
+				Id:               fid,
+				Amount:           fusionAmt,
+				ExpirationHeight: 1,
+				Beneficiary:      target,
+			})
+			plasmaQsrPool, _ = plasmaQsrPool.Add(fusionAmt)
+		}
+	}
+
+	// Fuse QSR to spork authority (2) and funded dev accounts (3, 8, 9).
+	for _, idx := range []int{2, 3, 8, 9} {
+		addr := accounts[idx].Address
+		fid := types.Hash(crypto.SHA3256([]byte(fmt.Sprintf("devnet-fusion-acct-%d", idx))))
+		fusions = append(fusions, &genesis.FusionGenesisInfo{
+			Owner:            addr,
+			Id:               fid,
+			Amount:           fusionAmt,
+			ExpirationHeight: 1,
+			Beneficiary:      addr,
+		})
+		plasmaQsrPool, _ = plasmaQsrPool.Add(fusionAmt)
+	}
+
+	// Fund all 10 derived accounts with devnet ZNN & QSR.
+	for i := 0; i < DevnetAccountCount; i++ {
+		blocks = append(blocks, &genesis.GenesisBlockConfig{
+			Address: accounts[i].Address,
+			BalanceList: map[types.ZenonTokenStandard]common.Uint256{
+				types.ZnnTokenStandard: devZnn,
+				types.QsrTokenStandard: devQsr,
+			},
+		})
+		totalZnn, _ = totalZnn.Add(devZnn)
+		totalQsr, _ = totalQsr.Add(devQsr)
+	}
+
+	// Embedded contract genesis balance blocks for strict supply conservation.
+	blocks = append(blocks,
+		&genesis.GenesisBlockConfig{
+			Address: types.PillarContract,
+			BalanceList: map[types.ZenonTokenStandard]common.Uint256{
+				types.ZnnTokenStandard: pillarZnnPool,
+			},
+		},
+		&genesis.GenesisBlockConfig{
+			Address: types.PlasmaContract,
+			BalanceList: map[types.ZenonTokenStandard]common.Uint256{
+				types.QsrTokenStandard: plasmaQsrPool,
+			},
+		},
+	)
+	totalZnn, _ = totalZnn.Add(pillarZnnPool)
+	totalQsr, _ = totalQsr.Add(plasmaQsrPool)
+
+	var sporks []*genesis.SporkGenesisInfo
+	for _, def := range cfg.ImplementedSporks {
+		sporks = append(sporks, &genesis.SporkGenesisInfo{
+			Id:                types.Hash(def.ID),
+			Name:              def.Name,
+			Description:       def.Name + " spork",
+			Activated:         false,
+			EnforcementHeight: 0,
+		})
+	}
+
+	sporkAddr := accounts[2].Address
+	maxSupply, _ := common.FromUint64(1_000_000_000).Mul(oneCoin)
+
+	genCfg := &genesis.GenesisConfig{
+		ChainIdentifier:     DevnetChainIdentifier,
+		ExtraData:           "zenon-devnet",
+		GenesisTimestampSec: genesisTs,
+		SporkAddress:        &sporkAddr,
+		PillarConfig: &genesis.PillarGenesisConfig{
+			Pillars:     pillarInfos,
+			Delegations: delegations,
+		},
+		TokenConfig: &genesis.TokenGenesisConfig{
+			Tokens: []*genesis.TokenGenesisInfo{
+				{
+					Owner:         types.TokenContract,
+					TokenName:     "ZNN",
+					TokenSymbol:   "ZNN",
+					TokenDomain:   "zenon.network",
+					TotalSupply:   totalZnn,
+					MaxSupply:     maxSupply,
+					Decimals:      8,
+					IsMintable:    true,
+					IsBurnable:    true,
+					IsUtility:     true,
+					TokenStandard: types.ZnnTokenStandard,
+				},
+				{
+					Owner:         types.TokenContract,
+					TokenName:     "QSR",
+					TokenSymbol:   "QSR",
+					TokenDomain:   "zenon.network",
+					TotalSupply:   totalQsr,
+					MaxSupply:     maxSupply,
+					Decimals:      8,
+					IsMintable:    true,
+					IsBurnable:    true,
+					IsUtility:     true,
+					TokenStandard: types.QsrTokenStandard,
+				},
+			},
+		},
+		PlasmaConfig: &genesis.PlasmaGenesisConfig{
+			Fusions: fusions,
+		},
+		SporkConfig: &genesis.SporkGenesisConfig{
+			Sporks: sporks,
+		},
+		GenesisBlocks: blocks,
+	}
+
+	if err := genesis.CheckGenesis(genCfg); err != nil {
+		return nil, fmt.Errorf("devnet-keygen: check genesis: %w", err)
+	}
+	return genCfg, nil
+}
+
+func deterministicNetKey(nodeName string) (*p2p.PrivateKey, error) {
+	digest := crypto.SHA3256([]byte("zenon-devnet-netkey:" + nodeName))
+	return p2p.PrivateKeyFromBytes(digest[:])
+}
+
+func verifyGenesisFile(path string, stdout io.Writer) error {
+	cfg, err := genesis.LoadGenesisFile(path)
+	if err != nil {
+		return err
+	}
+	if err := genesis.CheckGenesis(cfg); err != nil {
+		return err
+	}
+	res, err := genesis.BuildGenesis(cfg)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(stdout, "genesis verified: %s\n", res.GenesisHash.String())
+	return nil
+}
+
+func generateDevnet(outDir string, force bool, genesisTs int64, stdout io.Writer) error {
+	if outDir == "" {
+		outDir = "."
+	}
+	genesisPath := filepath.Join(outDir, "genesis.json")
+	walletDir := filepath.Join(outDir, "wallet")
+	keyfilePath := filepath.Join(walletDir, DevnetKeyfileName)
+
+	if !force {
+		for _, check := range []string{genesisPath, keyfilePath} {
+			if _, err := os.Stat(check); err == nil {
+				return fmt.Errorf("output file %q already exists (re-run with -force to overwrite)", check)
+			}
+		}
+	}
+
+	ks, accounts, err := DeriveDevnetAccounts()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		ks.Zeroize()
+		for _, kp := range accounts {
+			kp.Zeroize()
+		}
+	}()
+
+	if err := os.MkdirAll(walletDir, 0o700); err != nil {
+		return fmt.Errorf("create wallet dir: %w", err)
+	}
+
+	kf, err := ks.EncryptAt(DevnetPassword, genesisTs)
+	if err != nil {
+		return fmt.Errorf("encrypt devnet keyfile: %w", err)
+	}
+	if err := kf.Write(keyfilePath); err != nil {
+		return fmt.Errorf("write devnet keyfile: %w", err)
+	}
+
+	genCfg, err := BuildDevnetGenesis(accounts, genesisTs)
+	if err != nil {
+		return err
+	}
+	genRes, err := genesis.BuildGenesis(genCfg)
+	if err != nil {
+		return fmt.Errorf("build devnet genesis: %w", err)
+	}
+	genJSON, err := node.MarshalGenesisJSON(genCfg)
+	if err != nil {
+		return fmt.Errorf("marshal devnet genesis: %w", err)
+	}
+	if err := os.WriteFile(genesisPath, genJSON, 0o644); err != nil {
+		return fmt.Errorf("write genesis.json: %w", err)
+	}
+
+	// Deterministic seeder enode from primary pillar (172.30.0.10:35995).
+	pillarNetKey, err := deterministicNetKey("pillar")
+	if err != nil {
+		return err
+	}
+	seederEnode := fmt.Sprintf("enode://%s@172.30.0.10:%d", pillarNetKey.NodeID().Hex(), p2p.DefaultListenPort)
+	pillarNetKey.Zeroize()
+
+	// Write per-node config.json and deterministic network-private-key for all 6 devnet nodes.
+	for _, spec := range DevnetTopology {
+		nodeDir := filepath.Join(outDir, "nodes", spec.Name)
+		if err := os.MkdirAll(nodeDir, 0o755); err != nil {
+			return fmt.Errorf("create node dir %q: %w", nodeDir, err)
+		}
+
+		nk, err := deterministicNetKey(spec.Name)
+		if err != nil {
+			return err
+		}
+		if err := p2p.SavePrivateKey(filepath.Join(nodeDir, p2p.NetworkPrivateKeyFilename), nk); err != nil {
+			nk.Zeroize()
+			return err
+		}
+		nk.Zeroize()
+
+		cfg := node.DefaultConfig()
+		cfg.DataPath = nodeDir
+		cfg.WalletPath = walletDir
+		cfg.GenesisFile = genesisPath
+		cfg.Name = "zenon-devnet-" + spec.Name
+		cfg.LogLevel = "info"
+		cfg.RPC.EnableHTTP = spec.EnableRPC
+		cfg.RPC.EnableWS = spec.EnableRPC
+		cfg.RPC.HTTPHost = "0.0.0.0"
+		cfg.RPC.WSHost = "0.0.0.0"
+		cfg.RPC.HTTPVirtualHosts = []string{"*"}
+		cfg.Net.ListenHost = "0.0.0.0"
+		cfg.Net.ListenPort = p2p.DefaultListenPort
+		cfg.Net.MinPeers = 1
+		cfg.Net.MinConnectedPeers = 1
+		if spec.Name == "pillar" {
+			cfg.Net.Seeders = []string{}
+		} else {
+			cfg.Net.Seeders = []string{seederEnode}
+		}
+
+		if spec.ProducerIndex >= 0 {
+			prodAddr := accounts[spec.ProducerIndex].Address.String()
+			cfg.Producer = &node.ProducerConfig{
+				Address:     prodAddr,
+				Index:       uint32(spec.ProducerIndex),
+				KeyFilePath: keyfilePath,
+				Password:    DevnetPassword,
+			}
+		}
+
+		rawCfg, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			return err
+		}
+		rawCfg = append(rawCfg, '\n')
+		if err := os.WriteFile(filepath.Join(nodeDir, node.DefaultConfigFilename), rawCfg, 0o600); err != nil {
+			return fmt.Errorf("write config for %s: %w", spec.Name, err)
+		}
+	}
+
+	_, _ = fmt.Fprintf(stdout, "devnet artifacts generated in %s (genesis=%s)\n", outDir, genRes.GenesisHash.String())
+	for i, kp := range accounts {
+		_, _ = fmt.Fprintf(stdout, "  account[%d]: %s\n", i, kp.Address.String())
+	}
+	return nil
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("devnet-keygen", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	outDir := fs.String("out", ".", "output directory for devnet wallet, genesis.json, and node configs")
+	force := fs.Bool("force", false, "overwrite existing generated files")
+	verifyPath := fs.String("verify-genesis", "", "verify an existing genesis.json file and print its hash")
+	genesisTs := fs.Int64("timestamp", DevnetGenesisTs, "devnet genesis Unix timestamp (seconds)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	if *verifyPath != "" {
+		if err := verifyGenesisFile(*verifyPath, stdout); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if err := generateDevnet(*outDir, *force, *genesisTs, stdout); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}

@@ -1,0 +1,159 @@
+// Command libznn builds the C-ABI shared library (-buildmode=c-shared)
+// exporting RunNode, RunNodeWithConfig, and StopNode (spec/08 §4.2).
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/0x3639/go-zenon-v1/internal/node"
+)
+
+// StoppedBanner is printed verbatim to stdout when StopNode finishes teardown
+// of a running node (spec/08 §4.2).
+const StoppedBanner = "znnd successfully stopped\n"
+
+// Controller manages the singleton embedded Node lifecycle for libznn FFI
+// callers without ever invoking os.Exit or crashing the host process.
+type Controller struct {
+	mu     sync.Mutex
+	active *node.Node
+	cancel context.CancelFunc
+	stdout io.Writer
+	stderr io.Writer
+}
+
+var defaultController = &Controller{
+	stdout: os.Stdout,
+	stderr: os.Stderr,
+}
+
+func newController(stdout, stderr io.Writer) *Controller {
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	return &Controller{stdout: stdout, stderr: stderr}
+}
+
+// RunDefault starts the node using the platform default configuration.
+// Returns 0 on non-blocking start, 1 on already-running or failure.
+func (c *Controller) RunDefault() (rc int) {
+	defer func() {
+		if r := recover(); r != nil {
+			_, _ = fmt.Fprintf(c.stderr, "libznn: recovered panic in RunNode: %v\n", r)
+			rc = 1
+		}
+	}()
+
+	cfg, err := node.LoadConfig("", "")
+	if err != nil {
+		_, _ = fmt.Fprintf(c.stderr, "libznn: load default config: %v\n", err)
+		return 1
+	}
+	return c.startWithConfig(cfg)
+}
+
+// RunWithConfigJSON overlays configJSON onto node.DefaultConfig() and starts
+// the embedded node non-blockingly.
+// Returns 0 on success, 1 on empty/bad JSON, already-running, or startup error
+// without ever exiting the host process.
+func (c *Controller) RunWithConfigJSON(configJSON string) (rc int) {
+	defer func() {
+		if r := recover(); r != nil {
+			_, _ = fmt.Fprintf(c.stderr, "libznn: recovered panic in RunNodeWithConfig: %v\n", r)
+			rc = 1
+		}
+	}()
+
+	if strings.TrimSpace(configJSON) == "" {
+		return 1
+	}
+
+	cfg := node.DefaultConfig()
+	if err := node.OverlayConfigJSON(cfg, []byte(configJSON)); err != nil {
+		_, _ = fmt.Fprintf(c.stderr, "libznn: invalid config JSON: %v\n", err)
+		return 1
+	}
+	return c.startWithConfig(cfg)
+}
+
+func (c *Controller) startWithConfig(cfg *node.Config) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.active != nil {
+		return 1
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	n, err := node.New(cfg, node.Options{
+		LogWriter: c.stderr,
+	})
+	if err != nil {
+		cancel()
+		_, _ = fmt.Fprintf(c.stderr, "libznn: node init failed: %v\n", err)
+		return 1
+	}
+	if err := n.Start(ctx); err != nil {
+		cancel()
+		_, _ = fmt.Fprintf(c.stderr, "libznn: node start failed: %v\n", err)
+		return 1
+	}
+
+	c.active = n
+	c.cancel = cancel
+	return 0
+}
+
+// Stop blocks until full reverse-topological teardown completes and prints
+// "znnd successfully stopped\n". Idempotent safe no-op if already stopped.
+// Holds c.mu across n.Stop() so concurrent StopNode() calls wait for full
+// teardown and concurrent RunNodeWithConfig() calls cannot race against the
+// closing flock/listeners (spec/08 §4.2).
+func (c *Controller) Stop() {
+	defer func() {
+		if r := recover(); r != nil {
+			_, _ = fmt.Fprintf(c.stderr, "libznn: recovered panic in StopNode: %v\n", r)
+		}
+	}()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.active == nil {
+		return
+	}
+	n := c.active
+	cancel := c.cancel
+	if cancel != nil {
+		cancel()
+	}
+	if err := n.Stop(); err != nil {
+		_, _ = fmt.Fprintf(c.stderr, "libznn: node stop error: %v\n", err)
+	}
+	c.active = nil
+	c.cancel = nil
+	_, _ = fmt.Fprint(c.stdout, StoppedBanner)
+}
+
+// IsRunning reports whether an embedded node instance is currently running.
+func (c *Controller) IsRunning() bool {
+	c.mu.Lock()
+	running := c.active != nil
+	c.mu.Unlock()
+	return running
+}
+
+// Go-level wrappers around defaultController used by both C exports and tests.
+func runNodeDefault() int              { return defaultController.RunDefault() }
+func runNodeWithConfig(raw string) int { return defaultController.RunWithConfigJSON(raw) }
+func stopNode()                        { defaultController.Stop() }
+
+func main() {}

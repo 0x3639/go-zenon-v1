@@ -1,0 +1,317 @@
+// Command znnd runs the Zenon Network of Momentum full node / Pillar daemon
+// (spec/08 §4.2, spec/02 §6–§7, OWNERSHIP.tsv line 23).
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	_ "net/http/pprof"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/node"
+)
+
+// Build metadata (overridable via -ldflags).
+var (
+	Version = node.DefaultVersion
+	Commit  = node.DefaultCommit
+)
+
+const licenseText = `MIT License
+
+Copyright (c) Zenon Network of Momentum Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+`
+
+type cliOptions struct {
+	configPath      string
+	pprofEnable     bool
+	pprofAddr       string
+	pprofPort       int
+	dataPath        string
+	walletPath      string
+	genesisFile     string
+	name            string
+	host            string
+	port            int
+	maxPeers        int
+	maxPendingPeers int
+	httpEnable      bool
+	httpAddr        string
+	httpPort        int
+	wsEnable        bool
+	wsAddr          string
+	wsPort          int
+	logLevel        string
+}
+
+func bindFlags(fs *flag.FlagSet, opts *cliOptions) {
+	fs.StringVar(&opts.configPath, "config", "", "path to config.json")
+	fs.BoolVar(&opts.pprofEnable, "pprof", false, "enable HTTP pprof server")
+	fs.StringVar(&opts.pprofAddr, "pprof.addr", "127.0.0.1", "pprof HTTP listen address")
+	fs.IntVar(&opts.pprofPort, "pprof.port", 6060, "pprof HTTP listen port")
+	fs.StringVar(&opts.dataPath, "data", "", "path to node data directory")
+	fs.StringVar(&opts.walletPath, "wallet", "", "path to wallet keyfiles directory")
+	fs.StringVar(&opts.genesisFile, "genesis", "", "path to genesis.json")
+	fs.StringVar(&opts.name, "name", "", "node identity name")
+	fs.StringVar(&opts.host, "host", "", "P2P listen host")
+	fs.IntVar(&opts.port, "port", 0, "P2P listen port")
+	fs.IntVar(&opts.maxPeers, "max-peers", 0, "maximum P2P peers")
+	fs.IntVar(&opts.maxPendingPeers, "max-pending-peers", 0, "maximum pending P2P handshakes")
+	fs.BoolVar(&opts.httpEnable, "http", true, "enable HTTP JSON-RPC server")
+	fs.StringVar(&opts.httpAddr, "http-addr", "", "HTTP JSON-RPC listen host")
+	fs.IntVar(&opts.httpPort, "http-port", 0, "HTTP JSON-RPC listen port")
+	fs.BoolVar(&opts.wsEnable, "ws", true, "enable WebSocket JSON-RPC server")
+	fs.StringVar(&opts.wsAddr, "ws-addr", "", "WebSocket JSON-RPC listen host")
+	fs.IntVar(&opts.wsPort, "ws-port", 0, "WebSocket JSON-RPC listen port")
+	fs.StringVar(&opts.logLevel, "loglevel", "", "log verbosity (crit, error, warn, info, debug)")
+}
+
+// applyExplicitFlags overlays ONLY flags explicitly passed on the command line
+// onto cfg (spec/08 §4.2 IsSet discipline).
+func applyExplicitFlags(cfg *node.Config, opts *cliOptions, isSet map[string]bool) {
+	prevDataPath := cfg.DataPath
+	if isSet["data"] {
+		cfg.DataPath = opts.dataPath
+		if !isSet["wallet"] && cfg.WalletPath == filepath.Join(prevDataPath, "wallet") {
+			cfg.WalletPath = ""
+		}
+	}
+	if isSet["wallet"] {
+		cfg.WalletPath = opts.walletPath
+	}
+	if isSet["genesis"] {
+		cfg.GenesisFile = opts.genesisFile
+	}
+	if isSet["name"] {
+		cfg.Name = opts.name
+	}
+	if isSet["host"] {
+		cfg.Net.ListenHost = opts.host
+	}
+	if isSet["port"] {
+		cfg.Net.ListenPort = opts.port
+	}
+	if isSet["max-peers"] {
+		cfg.Net.MaxPeers = opts.maxPeers
+	}
+	if isSet["max-pending-peers"] {
+		cfg.Net.MaxPendingPeers = opts.maxPendingPeers
+	}
+	if isSet["http"] {
+		cfg.RPC.EnableHTTP = opts.httpEnable
+	}
+	if isSet["http-addr"] {
+		cfg.RPC.HTTPHost = opts.httpAddr
+	}
+	if isSet["http-port"] {
+		cfg.RPC.HTTPPort = opts.httpPort
+	}
+	if isSet["ws"] {
+		cfg.RPC.EnableWS = opts.wsEnable
+	}
+	if isSet["ws-addr"] {
+		cfg.RPC.WSHost = opts.wsAddr
+	}
+	if isSet["ws-port"] {
+		cfg.RPC.WSPort = opts.wsPort
+	}
+	if isSet["loglevel"] {
+		cfg.LogLevel = opts.logLevel
+	}
+	cfg.Normalize()
+}
+
+func printUsage(w io.Writer, fs *flag.FlagSet) {
+	_, _ = fmt.Fprintln(w, "Usage: znnd [global options] [command]")
+	_, _ = fmt.Fprintln(w, "")
+	_, _ = fmt.Fprintln(w, "Commands:")
+	_, _ = fmt.Fprintln(w, "  version   Print version and commit information")
+	_, _ = fmt.Fprintln(w, "  license   Print MIT license text")
+	_, _ = fmt.Fprintln(w, "  help      Show this help message")
+	_, _ = fmt.Fprintln(w, "")
+	_, _ = fmt.Fprintln(w, "Global Options:")
+	fs.SetOutput(w)
+	fs.PrintDefaults()
+}
+
+func startPprofServer(ctx context.Context, addr string, port int) (stopFn func(), boundAddr string, err error) {
+	ln, err := net.Listen("tcp", net.JoinHostPort(addr, strconv.Itoa(port)))
+	if err != nil {
+		return nil, "", fmt.Errorf("pprof listen: %w", err)
+	}
+	srv := &http.Server{
+		Handler:           http.DefaultServeMux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	tg := common.NewTaskGroup(ctx)
+	tg.Go(func(_ context.Context) {
+		_ = srv.Serve(ln)
+	})
+	return func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(shutCtx)
+		cancel()
+		tg.Stop()
+	}, ln.Addr().String(), nil
+}
+
+// buildConfigFromArgs parses CLI flags, loads base config.json, and applies
+// only explicitly set CLI flags.
+func buildConfigFromArgs(args []string, stderr io.Writer) (*node.Config, *cliOptions, string, error) {
+	var opts cliOptions
+	fs := flag.NewFlagSet("znnd", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindFlags(fs, &opts)
+
+	if err := fs.Parse(args); err != nil {
+		return nil, nil, "", err
+	}
+
+	subcmd := ""
+	if fs.NArg() > 0 {
+		subcmd = fs.Arg(0)
+	}
+	if subcmd == "version" || subcmd == "license" || subcmd == "help" {
+		return nil, &opts, subcmd, nil
+	}
+	if subcmd != "" {
+		return nil, nil, "", fmt.Errorf("unknown subcommand %q (supported: version, license, help)", subcmd)
+	}
+
+	isSet := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		isSet[f.Name] = true
+	})
+
+	dataOverride := ""
+	if isSet["data"] {
+		dataOverride = opts.dataPath
+	}
+	cfg, err := node.LoadConfig(opts.configPath, dataOverride)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	applyExplicitFlags(cfg, &opts, isSet)
+	if err := cfg.Validate(); err != nil {
+		return nil, nil, "", err
+	}
+	return cfg, &opts, "", nil
+}
+
+func exitCodeForError(err error) int {
+	if err == nil {
+		return 0
+	}
+	if node.IsFatalStateError(err) {
+		return 2
+	}
+	return 1
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	var opts cliOptions
+	fs := flag.NewFlagSet("znnd", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindFlags(fs, &opts)
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printUsage(stdout, fs)
+			return 0
+		}
+		return 2
+	}
+
+	if fs.NArg() > 0 {
+		switch fs.Arg(0) {
+		case "version":
+			_, _ = fmt.Fprintf(stdout, "znnd version %s (commit %s)\n", Version, Commit)
+			return 0
+		case "license":
+			_, _ = fmt.Fprint(stdout, licenseText)
+			return 0
+		case "help":
+			printUsage(stdout, fs)
+			return 0
+		default:
+			_, _ = fmt.Fprintf(stderr, "error: unknown subcommand %q\n", fs.Arg(0))
+			printUsage(stderr, fs)
+			return 2
+		}
+	}
+
+	cfg, parsedOpts, _, err := buildConfigFromArgs(args, stderr)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitCodeForError(err)
+	}
+
+	var stopPprof func()
+	if parsedOpts.pprofEnable {
+		var bound string
+		stopPprof, bound, err = startPprofServer(ctx, parsedOpts.pprofAddr, parsedOpts.pprofPort)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		_, _ = fmt.Fprintf(stderr, "pprof listening on http://%s/debug/pprof/\n", bound)
+		defer stopPprof()
+	}
+
+	n, err := node.New(cfg, node.Options{
+		LogWriter: stderr,
+		Version:   Version,
+		Commit:    Commit,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitCodeForError(err)
+	}
+	if err := n.Start(ctx); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitCodeForError(err)
+	}
+
+	<-ctx.Done()
+
+	if err := n.Stop(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "shutdown error: %v\n", err)
+		return exitCodeForError(err)
+	}
+	return 0
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}

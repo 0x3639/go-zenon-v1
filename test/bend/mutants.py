@@ -1350,6 +1350,78 @@ MUTANTS: Dict[str, List[Mutant]] = {
             description="PeerDB eviction skips Tier-1 newcomer preference allowing Eclipse newcomers to evict established peers",
         ),
     ],
+    "selector_rpc": [
+        Mutant(
+            name="selector-users-before-contracts",
+            rel_path="model.bend",
+            old="def selector_contracts_first() -> Bool:\n  True{}",
+            new="def selector_contracts_first() -> Bool:\n  False{}",
+            description="ContentSelector packs Phase 2 user blocks before Phase 1 embedded contract blocks",
+        ),
+        Mutant(
+            name="selector-splits-contract-batch",
+            rel_path="model.bend",
+            old="def contract_batch_atomic_only() -> Bool:\n  True{}",
+            new="def contract_batch_atomic_only() -> Bool:\n  False{}",
+            description="ContentSelector splits atomic [ContractSend..., ContractReceive] batches on budget overflow emitting parent without descendants",
+        ),
+        Mutant(
+            name="selector-forgets-skipped-address",
+            rel_path="model.bend",
+            old="def record_skipped_addr(sk: List<&2, Nat>, addr: Nat) -> List<&2, Nat>:\n  addr <> sk",
+            new="def record_skipped_addr(sk: List<&2, Nat>, addr: Nat) -> List<&2, Nat>:\n  sk",
+            description="ContentSelector fails to record skippedAddresses after a rejected block allowing higher heights of the same address to break contiguity",
+        ),
+        Mutant(
+            name="selector-ignores-wire-budget",
+            rel_path="model.bend",
+            old="def check_wire_budget(u: Usage, b: Budgets) -> Bool:\n  usage_within_wire(u, b)",
+            new="def check_wire_budget(u: Usage, b: Budgets) -> Bool:\n  True{}",
+            description="ContentSelector omits MaxDetailedMomentumWireSize budget check",
+        ),
+        Mutant(
+            name="selector-ignores-plasma-budget",
+            rel_path="model.bend",
+            old="def check_plasma_budget(u: Usage, b: Budgets) -> Bool:\n  usage_within_plasma(u, b)",
+            new="def check_plasma_budget(u: Usage, b: Budgets) -> Bool:\n  True{}",
+            description="ContentSelector omits MaxUserPlasma budget check",
+        ),
+        Mutant(
+            name="selector-tiebreak-uses-smaller-hash",
+            rel_path="model.bend",
+            old="def selector_hash_tiebreak(h_a: Nat, h_b: Nat) -> Bool:\n  Nat.is_lt(h_b, h_a)",
+            new="def selector_hash_tiebreak(h_a: Nat, h_b: Nat) -> Bool:\n  Nat.is_lt(h_a, h_b)",
+            description="ContentSelector uses AccountPool smaller-hash tie-breaker instead of ContentSelector larger-hash tie-breaker",
+        ),
+        Mutant(
+            name="rpc-batch-cap-skips-tail-truncation",
+            rel_path="model.bend",
+            old="def rpc_batch_truncate_tail() -> Bool:\n  True{}",
+            new="def rpc_batch_truncate_tail() -> Bool:\n  False{}",
+            description="JSON-RPC batch response cap omits sticky -32003 tail truncation allowing later small entries after overflow",
+        ),
+        Mutant(
+            name="rpc-batch-count-allows-over-cap",
+            rel_path="model.bend",
+            old="def rpc_batch_count_le_cap(count: Nat, max_calls: Nat) -> Bool:\n  Nat.is_le(count, max_calls)",
+            new="def rpc_batch_count_le_cap(count: Nat, max_calls: Nat) -> Bool:\n  True{}",
+            description="JSON-RPC batch call count check omits upper 1,000-call cap",
+        ),
+        Mutant(
+            name="rpc-concurrency-gate-allows-257",
+            rel_path="model.bend",
+            old="def http_gate_check(in_flight: Nat, cap: Nat) -> Bool:\n  Nat.is_lt(in_flight, cap)",
+            new="def http_gate_check(in_flight: Nat, cap: Nat) -> Bool:\n  Nat.is_le(in_flight, cap)",
+            description="JSON-RPC HTTP concurrency gate uses <= instead of < admitting 257 concurrent requests before returning 503/-32005",
+        ),
+        Mutant(
+            name="rpc-ws-sub-ignores-per-conn-cap",
+            rel_path="model.bend",
+            old="def ws_sub_check(conn_subs: Nat, global_subs: Nat, conn_cap: Nat, global_cap: Nat) -> Bool:\n  Bool.and(Nat.is_lt(conn_subs, conn_cap), Nat.is_lt(global_subs, global_cap))",
+            new="def ws_sub_check(conn_subs: Nat, global_subs: Nat, conn_cap: Nat, global_cap: Nat) -> Bool:\n  Nat.is_lt(global_subs, global_cap)",
+            description="WebSocket subscription admission ignores per-connection 64-subscription cap",
+        ),
+    ],
 }
 
 

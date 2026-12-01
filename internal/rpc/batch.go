@@ -1,0 +1,394 @@
+package rpc
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/0x3639/go-zenon-v1/internal/codec/jsonx"
+)
+
+// HandlerFunc handles one JSON-RPC 2.0 method call.
+type HandlerFunc func(ctx context.Context, params json.RawMessage) (any, error)
+
+// ConcurrencyGate is a lock-free atomic admission semaphore enforcing a strict
+// upper bound on concurrent in-flight RPC calls (e.g. 256 concurrent HTTP
+// requests, spec/08 §3.1, spec/09 §3.8).
+type ConcurrencyGate struct {
+	limit    int64
+	inFlight atomic.Int64
+}
+
+// NewConcurrencyGate creates a ConcurrencyGate permitting at most limit
+// simultaneous callers.
+func NewConcurrencyGate(limit int) *ConcurrencyGate {
+	if limit <= 0 {
+		limit = DefaultMaxConcurrentHTTPRequests
+	}
+	return &ConcurrencyGate{limit: int64(limit)}
+}
+
+// Limit returns the maximum permitted concurrent holders.
+func (g *ConcurrencyGate) Limit() int {
+	return int(g.limit)
+}
+
+// InFlight returns the current number of active holders.
+func (g *ConcurrencyGate) InFlight() int {
+	return int(g.inFlight.Load())
+}
+
+// TryAcquire atomically reserves one slot if InFlight() < Limit().
+func (g *ConcurrencyGate) TryAcquire() bool {
+	for {
+		cur := g.inFlight.Load()
+		if cur >= g.limit {
+			return false
+		}
+		if g.inFlight.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+// Release releases one previously acquired slot.
+func (g *ConcurrencyGate) Release() {
+	for {
+		cur := g.inFlight.Load()
+		if cur <= 0 {
+			return
+		}
+		if g.inFlight.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
+}
+
+// Dispatcher registers all enabled JSON-RPC 2.0 namespaces and methods and
+// executes single and batch payloads with exact spec/08 §3.1 caps.
+type Dispatcher struct {
+	mu           sync.RWMutex
+	handlers     map[string]HandlerFunc
+	modules      map[string]string
+	maxBatch     int
+	maxRespBytes int
+}
+
+// NewDispatcher creates a Dispatcher enforcing maxBatchCalls (default 1,000)
+// and maxBatchRespBytes (default 25,000,000 B).
+func NewDispatcher(maxBatchCalls, maxBatchRespBytes int) *Dispatcher {
+	if maxBatchCalls <= 0 {
+		maxBatchCalls = MaxBatchCalls
+	}
+	if maxBatchRespBytes <= 0 {
+		maxBatchRespBytes = MaxBatchResponseBytes
+	}
+	return &Dispatcher{
+		handlers:     make(map[string]HandlerFunc, 96),
+		modules:      make(map[string]string, 16),
+		maxBatch:     maxBatchCalls,
+		maxRespBytes: maxBatchRespBytes,
+	}
+}
+
+// RegisterModule records a namespace in rpc.modules (version "1.0").
+func (d *Dispatcher) RegisterModule(namespace string) {
+	d.mu.Lock()
+	d.modules[namespace] = "1.0"
+	d.mu.Unlock()
+}
+
+// RegisterMethod registers a full method name (e.g. "ledger.getFrontierMomentum").
+func (d *Dispatcher) RegisterMethod(method string, fn HandlerFunc) {
+	d.mu.Lock()
+	d.handlers[method] = fn
+	d.mu.Unlock()
+}
+
+// Modules returns a fresh copy of the enabled module map for rpc.modules.
+func (d *Dispatcher) Modules() map[string]string {
+	d.mu.RLock()
+	out := make(map[string]string, len(d.modules))
+	for k, v := range d.modules {
+		out[k] = v
+	}
+	d.mu.RUnlock()
+	return out
+}
+
+// MethodNames returns all registered method names sorted lexicographically.
+func (d *Dispatcher) MethodNames() []string {
+	d.mu.RLock()
+	out := make([]string, 0, len(d.handlers))
+	for k := range d.handlers {
+		out = append(out, k)
+	}
+	d.mu.RUnlock()
+	slices.Sort(out)
+	return out
+}
+
+func (d *Dispatcher) lookup(method string) (HandlerFunc, bool) {
+	d.mu.RLock()
+	fn, ok := d.handlers[method]
+	d.mu.RUnlock()
+	return fn, ok
+}
+
+// MarshalErrorResponse encodes a standalone JSON-RPC 2.0 error response.
+func MarshalErrorResponse(id json.RawMessage, code int, msg string) []byte {
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	b, _ := json.Marshal(RPCResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error:   &RPCError{Code: code, Message: msg},
+	})
+	return b
+}
+
+// HandlePayload parses and executes a single or batch JSON-RPC 2.0 payload.
+// Returns (responseJSON, hasResponse). Notifications return (nil, false).
+func (d *Dispatcher) HandlePayload(ctx context.Context, raw []byte) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return MarshalErrorResponse(nil, ErrCodeParseError, "empty request body"), true
+	}
+	// Iterative nesting depth & RFC 8259 syntax validation (O(1) Go stack depth).
+	if err := jsonx.CheckDepth(trimmed, jsonx.MaxDescendantDepth); err != nil {
+		return MarshalErrorResponse(nil, ErrCodeParseError, fmt.Sprintf("parse error: %v", err)), true
+	}
+
+	switch trimmed[0] {
+	case '{':
+		resp, hasResp := d.executeOneRaw(ctx, trimmed)
+		if !hasResp {
+			return nil, false
+		}
+		out, err := json.Marshal(resp)
+		if err != nil {
+			return MarshalErrorResponse(resp.ID, ErrCodeInternalError, fmt.Sprintf("marshal response: %v", err)), true
+		}
+		return out, true
+
+	case '[':
+		return d.executeBatchRaw(ctx, trimmed)
+
+	default:
+		return MarshalErrorResponse(nil, ErrCodeInvalidRequest, "invalid request: expected JSON object or array"), true
+	}
+}
+
+func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RPCResponse, bool) {
+	var req RPCRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return RPCResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: fmt.Sprintf("invalid request: %v", err)},
+		}, true
+	}
+	isNotification := len(bytes.TrimSpace(req.ID)) == 0
+	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
+		if isNotification {
+			return RPCResponse{}, false
+		}
+		return RPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: "unsupported jsonrpc version"},
+		}, true
+	}
+	if req.Method == "" {
+		if isNotification {
+			return RPCResponse{}, false
+		}
+		return RPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: "missing method"},
+		}, true
+	}
+	if !isNotification && !isValidRPCID(req.ID) {
+		return RPCResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: "invalid request id"},
+		}, true
+	}
+
+	fn, ok := d.lookup(req.Method)
+	if !ok {
+		if isNotification {
+			return RPCResponse{}, false
+		}
+		return RPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("the method %s does not exist/is not available", req.Method)},
+		}, true
+	}
+
+	result, err := fn(ctx, req.Params)
+	if isNotification {
+		return RPCResponse{}, false
+	}
+	if err != nil {
+		return RPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   toRPCError(err),
+		}, true
+	}
+	return RPCResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result:  result,
+	}, true
+}
+
+func (d *Dispatcher) executeBatchRaw(ctx context.Context, raw []byte) ([]byte, bool) {
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(raw, &rawItems); err != nil {
+		return MarshalErrorResponse(nil, ErrCodeParseError, fmt.Sprintf("parse batch: %v", err)), true
+	}
+	// Spec/08 §3.1: batch call count must be in [1..1,000] (-32600 otherwise).
+	if len(rawItems) == 0 {
+		return MarshalErrorResponse(nil, ErrCodeInvalidRequest, "empty batch request"), true
+	}
+	if len(rawItems) > d.maxBatch {
+		return MarshalErrorResponse(nil, ErrCodeInvalidRequest, fmt.Sprintf("batch exceeds maximum of %d calls", d.maxBatch)), true
+	}
+
+	var buf bytes.Buffer
+	buf.WriteByte('[')
+	usedBytes := 2 // '[' + ']'
+	emitted := 0
+	truncated := false
+
+	for _, item := range rawItems {
+		itemTrimmed := bytes.TrimSpace(item)
+		if len(itemTrimmed) == 0 || itemTrimmed[0] != '{' {
+			errBytes := MarshalErrorResponse(nil, ErrCodeInvalidRequest, "invalid batch element")
+			comma := 0
+			if emitted > 0 {
+				comma = 1
+			}
+			if truncated || usedBytes+comma+len(errBytes) > d.maxRespBytes {
+				truncated = true
+				errBytes = MarshalErrorResponse(nil, ErrCodeResponseTooLarge, "response too large")
+			}
+			if emitted > 0 {
+				buf.WriteByte(',')
+			}
+			buf.Write(errBytes)
+			usedBytes += comma + len(errBytes)
+			emitted++
+			continue
+		}
+
+		// Extract ID cheaply so tail truncation preserves each item's ID even
+		// without executing the handler.
+		var idProbe struct {
+			ID json.RawMessage `json:"id,omitempty"`
+		}
+		_ = json.Unmarshal(itemTrimmed, &idProbe)
+		isNotif := len(bytes.TrimSpace(idProbe.ID)) == 0
+
+		if truncated {
+			if isNotif {
+				continue
+			}
+			id := idProbe.ID
+			if !isValidRPCID(id) {
+				id = json.RawMessage("null")
+			}
+			errBytes := MarshalErrorResponse(id, ErrCodeResponseTooLarge, "response too large")
+			if emitted > 0 {
+				buf.WriteByte(',')
+				usedBytes++
+			}
+			buf.Write(errBytes)
+			usedBytes += len(errBytes)
+			emitted++
+			continue
+		}
+
+		resp, hasResp := d.executeOneRaw(ctx, itemTrimmed)
+		if !hasResp {
+			continue
+		}
+		respBytes, err := json.Marshal(resp)
+		if err != nil {
+			respBytes = MarshalErrorResponse(resp.ID, ErrCodeInternalError, fmt.Sprintf("marshal response: %v", err))
+		}
+
+		comma := 0
+		if emitted > 0 {
+			comma = 1
+		}
+		// Spec/08 §3.1 & spec/09 §3.8 (rpc_batch_response_cap_truncates_tail_with_32003):
+		// once cumulative serialized size would exceed MaxBatchResponseBytes (25,000,000 B),
+		// emit -32003 for this item AND truncate all remaining items in the batch with -32003!
+		if usedBytes+comma+len(respBytes) > d.maxRespBytes {
+			truncated = true
+			respBytes = MarshalErrorResponse(resp.ID, ErrCodeResponseTooLarge, "response too large")
+		}
+
+		if emitted > 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(respBytes)
+		usedBytes += comma + len(respBytes)
+		emitted++
+	}
+
+	if emitted == 0 {
+		return nil, false
+	}
+	buf.WriteByte(']')
+	return buf.Bytes(), true
+}
+
+func isValidRPCID(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return false
+	}
+	switch b[0] {
+	case '"', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return true
+	case 'n':
+		return string(b) == "null"
+	default:
+		return false
+	}
+}
+
+// ParseEnabledNamespaces resolves Config.Endpoints into a set of enabled
+// namespaces. When endpoints is empty, all 15 standard Zenon namespaces are enabled.
+func ParseEnabledNamespaces(endpoints []string) map[string]bool {
+	all := AllNamespaces()
+	if len(endpoints) == 0 {
+		out := make(map[string]bool, len(all))
+		for _, ns := range all {
+			out[ns] = true
+		}
+		return out
+	}
+	out := make(map[string]bool, len(endpoints)+1)
+	out["rpc"] = true // rpc.modules is always available
+	for _, ep := range endpoints {
+		ns := strings.TrimSpace(ep)
+		if ns != "" {
+			out[ns] = true
+		}
+	}
+	return out
+}

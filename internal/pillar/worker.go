@@ -1,0 +1,537 @@
+package pillar
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
+	"github.com/0x3639/go-zenon-v1/internal/wallet"
+)
+
+// PillarWorker timing constants (spec/08 §2.3, OWNERSHIP.tsv line 21).
+const (
+	// DeadlineMargin is the hard stop margin before a slot's EndTime (EndTime - 250ms).
+	DeadlineMargin = 250 * time.Millisecond
+
+	// DeadlineSupervisorInterval is the polling cadence of the deadline supervisor (100ms).
+	DeadlineSupervisorInterval = 100 * time.Millisecond
+
+	// BroadcastLatenessLimit is the maximum elapsed duration past slot StartTime
+	// within which a newly produced DetailedMomentum may be broadcast (StartTime + 3s).
+	BroadcastLatenessLimit = 3 * time.Second
+
+	// slotQueueCapacity bounds queued external slot notifications so stale slots
+	// never accumulate unboundedly.
+	slotQueueCapacity = 1
+)
+
+// MomentumBroadcaster broadcasts newly produced DetailedMomentums to peers.
+// *protocol.ProtocolManager satisfies this interface directly.
+type MomentumBroadcaster interface {
+	BroadcastMomentum(dm *nom.DetailedMomentum, propagate bool)
+}
+
+// TxBroadcaster optionally gossips locally generated AccountBlocks (auto-receives
+// and coinbase Update() sends). *protocol.ProtocolManager satisfies this directly.
+type TxBroadcaster interface {
+	BroadcastTxs(blocks []*nom.AccountBlock)
+}
+
+// MomentumBuilder selects uncommitted transactions and builds a signed
+// MomentumTransaction for a production slot. *ContentSelector satisfies this
+// interface directly.
+type MomentumBuilder interface {
+	SelectAndBuildMomentum(ctx context.Context, req BuildRequest) (*BuildResult, error)
+}
+
+// SlotEvent describes an elected Pillar production slot window [StartTime, EndTime).
+type SlotEvent struct {
+	// Producer optionally identifies the expected elected producer address.
+	// If non-zero and != ProducerKey.Address, ProduceSlot skips cleanly.
+	Producer types.Address
+	// StartTime is the exact on-grid slot start timestamp (stamped into Momentum.TimestampUnix).
+	StartTime time.Time
+	// EndTime is the slot end timestamp (hard cancel triggers at EndTime - 250ms).
+	EndTime time.Time
+}
+
+// ProduceResult reports the outcome of one PillarWorker.ProduceSlot invocation.
+type ProduceResult struct {
+	Detailed      *nom.DetailedMomentum
+	Selection     *SelectionResult
+	AutoReceived  int
+	UpdatesQueued int
+	UpdateFixed   bool
+	Broadcasted   bool
+	SkippedReason string
+}
+
+// WorkerConfig configures a PillarWorker (OWNERSHIP.tsv line 21).
+type WorkerConfig struct {
+	MomentumPool   *chain.MomentumPool
+	AccountPool    *chain.AccountPool
+	MomentumVM     *supervisor.MomentumVM
+	Supervisor     *supervisor.Supervisor // optional; defaults to MomentumVM.Supervisor()
+	ProducerKey    *wallet.KeyPair
+	Params         *common.ProtocolParams
+	EpochStats     engine.EpochStatsProvider
+	StoreLoader    verifier.MomentumStoreLoader
+	SealVerifier   engine.SealVerifier
+	Broadcaster    MomentumBroadcaster
+	TxBroadcaster  TxBroadcaster
+	ReadyToProduce func() bool // e.g. (*protocol.Downloader).ReadyToProduce or (*protocol.ProtocolManager).ReadyToProduce
+	Clock          common.Clock
+
+	// Optional overrides; sane defaults constructed from MomentumPool/AccountPool/MomentumVM.
+	Builder                MomentumBuilder
+	AutoReceiver           *AutoReceiver
+	ContractUpdater        *ContractUpdater
+	MaxAutoReceivesPerSlot int
+	DeadlineMargin         time.Duration // defaults to DeadlineMargin (250ms)
+	SupervisorInterval     time.Duration // defaults to DeadlineSupervisorInterval (100ms)
+	BroadcastLatenessLimit time.Duration // defaults to BroadcastLatenessLimit (3s)
+
+	// OnSlotComplete is optionally invoked after each background slot processed
+	// by Start's slot loop (outside all internal locks).
+	OnSlotComplete func(slot SlotEvent, res *ProduceResult, err error)
+}
+
+// PillarWorker coordinates single-slot Pillar momentum production with:
+//   - working sync.Mutex (L2): strictly 1 slot task at a time.
+//   - 100ms deadline supervisor (owned by common.TaskGroup; zero detached goroutines)
+//     enforcing hard context cancel at EndTime - 250ms.
+//   - ReadyToProduce() sync/stall gating.
+//   - AutoReceiver round-robin embedded receives + ContractUpdater Dynamic Plasma
+//     coinbase Update() scheduling OUTSIDE L1.
+//   - L1 MomentumPool.AcquireInsert() held ONLY while building and committing the
+//     candidate momentum, and strictly RELEASED BEFORE deferred chain event
+//     notifications and P2P BroadcastMomentum.
+//   - StartTime + 3s broadcast lateness gate (broadcasts iff clock.Now() <= StartTime + 3s).
+type PillarWorker struct {
+	mp             *chain.MomentumPool
+	ap             *chain.AccountPool
+	producerKey    *wallet.KeyPair
+	builder        MomentumBuilder
+	autoReceiver   *AutoReceiver
+	updater        *ContractUpdater
+	broadcaster    MomentumBroadcaster
+	readyToProduce func() bool
+	clock          common.Clock
+	onSlotComplete func(slot SlotEvent, res *ProduceResult, err error)
+
+	maxAutoReceives        int
+	deadlineMargin         time.Duration
+	supervisorInterval     time.Duration
+	broadcastLatenessLimit time.Duration
+
+	// working serializes slot production tasks (1 slot at a time; lock rank L2 -> L1).
+	working sync.Mutex
+
+	// Lifecycle management via structured common.TaskGroup (zero detached goroutines).
+	tgMu   sync.Mutex
+	tg     *common.TaskGroup
+	slotCh chan SlotEvent
+}
+
+// NewPillarWorker constructs a PillarWorker from cfg.
+func NewPillarWorker(cfg WorkerConfig) (*PillarWorker, error) {
+	if cfg.MomentumPool == nil {
+		return nil, ErrNilMomentumPool
+	}
+	ap := cfg.AccountPool
+	if ap == nil {
+		ap = cfg.MomentumPool.AccountPool()
+	}
+	if ap == nil {
+		return nil, ErrNilAccountPool
+	}
+	if cfg.ProducerKey == nil || len(cfg.ProducerKey.Public) != 32 || len(cfg.ProducerKey.Private) != 64 {
+		return nil, ErrNilProducerKey
+	}
+
+	sup := cfg.Supervisor
+	if sup == nil && cfg.MomentumVM != nil {
+		sup = cfg.MomentumVM.Supervisor()
+	}
+
+	params := cfg.Params
+	if params == nil {
+		if sup != nil {
+			params = sup.Params()
+		} else {
+			params = common.AlphanetParams()
+		}
+	}
+
+	builder := cfg.Builder
+	if builder == nil {
+		if cfg.MomentumVM == nil {
+			return nil, ErrNilMomentumVM
+		}
+		builder = NewContentSelector(ContentSelectorConfig{
+			MomentumPool: cfg.MomentumPool,
+			AccountPool:  ap,
+			MomentumVM:   cfg.MomentumVM,
+			Params:       params,
+			StoreLoader:  cfg.StoreLoader,
+			SealVerifier: cfg.SealVerifier,
+		})
+	}
+
+	var txBroadcasterFn func(block *nom.AccountBlock)
+	if cfg.TxBroadcaster != nil {
+		tb := cfg.TxBroadcaster
+		txBroadcasterFn = func(block *nom.AccountBlock) {
+			if block != nil {
+				tb.BroadcastTxs([]*nom.AccountBlock{block})
+			}
+		}
+	}
+
+	autoRev := cfg.AutoReceiver
+	if autoRev == nil && sup != nil {
+		var err error
+		autoRev, err = NewAutoReceiver(AutoReceiverConfig{
+			MomentumPool: cfg.MomentumPool,
+			AccountPool:  ap,
+			Supervisor:   sup,
+			EpochStats:   cfg.EpochStats,
+			StoreLoader:  cfg.StoreLoader,
+			OnGenerated:  txBroadcasterFn,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	updater := cfg.ContractUpdater
+	if updater == nil && sup != nil {
+		var err error
+		updater, err = NewContractUpdater(ContractUpdaterConfig{
+			MomentumPool: cfg.MomentumPool,
+			AccountPool:  ap,
+			Supervisor:   sup,
+			CoinbaseKey:  cfg.ProducerKey,
+			Params:       params,
+			StoreLoader:  cfg.StoreLoader,
+			OnGenerated:  txBroadcasterFn,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	clk := cfg.Clock
+	if clk == nil {
+		clk = common.RealClock{}
+	}
+	margin := cfg.DeadlineMargin
+	if margin <= 0 {
+		margin = DeadlineMargin
+	}
+	supInterval := cfg.SupervisorInterval
+	if supInterval <= 0 {
+		supInterval = DeadlineSupervisorInterval
+	}
+	latenessLimit := cfg.BroadcastLatenessLimit
+	if latenessLimit <= 0 {
+		latenessLimit = BroadcastLatenessLimit
+	}
+	maxAuto := cfg.MaxAutoReceivesPerSlot
+	if maxAuto <= 0 {
+		maxAuto = DefaultMaxAutoReceivesPerPass
+	}
+
+	return &PillarWorker{
+		mp:                     cfg.MomentumPool,
+		ap:                     ap,
+		producerKey:            cfg.ProducerKey,
+		builder:                builder,
+		autoReceiver:           autoRev,
+		updater:                updater,
+		broadcaster:            cfg.Broadcaster,
+		readyToProduce:         cfg.ReadyToProduce,
+		clock:                  clk,
+		onSlotComplete:         cfg.OnSlotComplete,
+		maxAutoReceives:        maxAuto,
+		deadlineMargin:         margin,
+		supervisorInterval:     supInterval,
+		broadcastLatenessLimit: latenessLimit,
+		slotCh:                 make(chan SlotEvent, slotQueueCapacity),
+	}, nil
+}
+
+// ProducerAddress returns the Zenon address of this worker's producer keypair.
+func (w *PillarWorker) ProducerAddress() types.Address {
+	return w.producerKey.Address
+}
+
+// Start launches the worker's structured TaskGroup slot loop consuming events
+// submitted via SubmitSlot (or an optional external slots channel). Idempotent.
+func (w *PillarWorker) Start(ctx context.Context, externalSlots <-chan SlotEvent) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	w.tgMu.Lock()
+	defer w.tgMu.Unlock()
+	if w.tg != nil {
+		return nil
+	}
+
+	tg := common.NewTaskGroup(ctx)
+	tg.Go(func(loopCtx context.Context) {
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case slot := <-w.slotCh:
+				res, err := w.ProduceSlot(loopCtx, slot)
+				if w.onSlotComplete != nil {
+					w.onSlotComplete(slot, res, err)
+				}
+			case slot, ok := <-externalSlots:
+				if !ok {
+					externalSlots = nil
+					continue
+				}
+				res, err := w.ProduceSlot(loopCtx, slot)
+				if w.onSlotComplete != nil {
+					w.onSlotComplete(slot, res, err)
+				}
+			}
+		}
+	})
+	w.tg = tg
+	return nil
+}
+
+// Stop cancels the worker's TaskGroup and blocks until all managed goroutines
+// (including any active slot deadline supervisor) exit cleanly. Idempotent.
+func (w *PillarWorker) Stop() {
+	w.tgMu.Lock()
+	tg := w.tg
+	w.tg = nil
+	w.tgMu.Unlock()
+
+	if tg != nil {
+		tg.Stop()
+	}
+}
+
+// SubmitSlot enqueues slot for asynchronous execution by the started slot loop.
+// Non-blocking: drops any stale unconsumed slot in favor of the latest slot.
+func (w *PillarWorker) SubmitSlot(slot SlotEvent) bool {
+	w.tgMu.Lock()
+	running := w.tg != nil
+	w.tgMu.Unlock()
+	if !running {
+		return false
+	}
+
+	select {
+	case w.slotCh <- slot:
+		return true
+	default:
+		// Replace any stale buffered slot with the freshest slot event.
+		select {
+		case <-w.slotCh:
+		default:
+		}
+		select {
+		case w.slotCh <- slot:
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+// ProduceSlot executes one full Pillar production slot under w.working (L2):
+//  1. Verifies slot Producer match and ReadyToProduce() gate.
+//  2. Starts the 100ms TaskGroup-owned deadline supervisor enforcing hard context
+//     cancel at slot.EndTime - 250ms.
+//  3. Runs AutoReceiver round-robin across all 12 embedded contracts and
+//     ContractUpdater across [Pillar, Stake, Sentinel, Liquidity, Accelerator]
+//     OUTSIDE L1.
+//  4. Acquires L1 MomentumPool.AcquireInsert() ONLY while building the candidate
+//     momentum and committing via AddMomentumTransactionDeferred.
+//  5. Strictly RELEASES L1 BEFORE invoking DeferredChainEvents.Notify() and
+//     BEFORE broadcasting via Broadcaster.BroadcastMomentum (and broadcasts ONLY
+//     if clock.Now() <= slot.StartTime + 3s).
+func (w *PillarWorker) ProduceSlot(parentCtx context.Context, slot SlotEvent) (*ProduceResult, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Fast-path checks before acquiring working mutex.
+	if slot.Producer != types.ZeroAddress && slot.Producer != w.producerKey.Address {
+		return &ProduceResult{SkippedReason: "not_producer"}, nil
+	}
+	if w.readyToProduce != nil && !w.readyToProduce() {
+		return &ProduceResult{SkippedReason: "not_ready"}, ErrNotReadyToProduce
+	}
+	if slot.StartTime.IsZero() || slot.StartTime.Unix() <= 0 {
+		return nil, ErrInvalidSlotTimestamp
+	}
+
+	// Hard deadline check before starting work (EndTime - 250ms).
+	hasDeadline := !slot.EndTime.IsZero()
+	var hardDeadline time.Time
+	if hasDeadline {
+		hardDeadline = slot.EndTime.Add(-w.deadlineMargin)
+		if !w.clock.Now().Before(hardDeadline) {
+			return nil, context.DeadlineExceeded
+		}
+	}
+
+	// Serialize slot tasks: strictly 1 slot task at a time (L2).
+	w.working.Lock()
+	defer w.working.Unlock()
+
+	if err := parentCtx.Err(); err != nil {
+		return nil, err
+	}
+	if w.readyToProduce != nil && !w.readyToProduce() {
+		return &ProduceResult{SkippedReason: "not_ready"}, ErrNotReadyToProduce
+	}
+	if hasDeadline && !w.clock.Now().Before(hardDeadline) {
+		return nil, context.DeadlineExceeded
+	}
+
+	// Launch structured 100ms deadline supervisor owned by slotTG (zero detached goroutines).
+	// Defer order (LIFO): slotCancel runs first to stop supervisor, then slotTG.Stop joins it.
+	slotCtx, slotCancel := context.WithCancelCause(parentCtx)
+	slotTG := common.NewTaskGroup(slotCtx)
+	defer slotTG.Stop()
+	defer slotCancel(nil)
+
+	if hasDeadline {
+		slotTG.Go(func(supCtx context.Context) {
+			ticker := time.NewTicker(w.supervisorInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-supCtx.Done():
+					return
+				case <-ticker.C:
+					if !w.clock.Now().Before(hardDeadline) {
+						slotCancel(context.DeadlineExceeded)
+						return
+					}
+				}
+			}
+		})
+	}
+
+	res := &ProduceResult{}
+
+	// Phase A (OUTSIDE L1): Auto-receive pending embedded mailbox sends round-robin,
+	// then schedule/replace due Dynamic Plasma coinbase Update() calls.
+	if w.autoReceiver != nil {
+		gen, err := w.autoReceiver.GenerateRoundRobin(slotCtx, w.maxAutoReceives)
+		res.AutoReceived = len(gen)
+		if err != nil && slotCtx.Err() != nil {
+			return res, slotErr(slotCtx)
+		}
+	}
+	if slotCtx.Err() != nil {
+		return res, slotErr(slotCtx)
+	}
+
+	if w.updater != nil {
+		updRes, err := w.updater.Run(slotCtx)
+		if updRes != nil {
+			res.UpdatesQueued = len(updRes.Scheduled)
+			res.UpdateFixed = updRes.Replaced != nil
+		}
+		if err != nil && slotCtx.Err() != nil {
+			return res, slotErr(slotCtx)
+		}
+	}
+	if slotCtx.Err() != nil {
+		return res, slotErr(slotCtx)
+	}
+
+	// Phase B (Acquires L1 MomentumPool.AcquireInsert() ONLY around candidate build + commit).
+	tx, sel, deferredEv, err := w.buildAndCommitUnderL1(slotCtx, slot)
+	if err != nil {
+		return res, err
+	}
+	res.Detailed = tx.Detailed
+	res.Selection = sel
+
+	// Phase C (STRICTLY OUTSIDE L1!): Deliver deferred chain events and apply the
+	// StartTime + 3s broadcast lateness gate.
+	deferredEv.Notify()
+
+	broadcastCutoff := slot.StartTime.Add(w.broadcastLatenessLimit)
+	if !w.clock.Now().After(broadcastCutoff) {
+		if w.broadcaster != nil {
+			w.broadcaster.BroadcastMomentum(tx.Detailed, true)
+		}
+		res.Broadcasted = true
+	}
+
+	return res, nil
+}
+
+// buildAndCommitUnderL1 acquires L1 MomentumPool.AcquireInsert(), constructs and
+// commits the candidate momentum transaction via AddMomentumTransactionDeferred,
+// and ALWAYS releases L1 before returning.
+func (w *PillarWorker) buildAndCommitUnderL1(
+	slotCtx context.Context,
+	slot SlotEvent,
+) (*chain.MomentumTransaction, *SelectionResult, *chain.DeferredChainEvents, error) {
+	w.mp.AcquireInsert()
+	defer w.mp.ReleaseInsert()
+
+	if slotCtx.Err() != nil {
+		return nil, nil, nil, slotErr(slotCtx)
+	}
+
+	buildRes, err := w.builder.SelectAndBuildMomentum(slotCtx, BuildRequest{
+		SlotStartTime: slot.StartTime,
+		ProducerKey:   w.producerKey,
+		NowUnix:       uint64(w.clock.Now().Unix()),
+	})
+	if err != nil {
+		if slotCtx.Err() != nil {
+			return nil, nil, nil, slotErr(slotCtx)
+		}
+		return nil, nil, nil, err
+	}
+	if slotCtx.Err() != nil {
+		return nil, nil, nil, slotErr(slotCtx)
+	}
+
+	deferredEv, err := w.mp.AddMomentumTransactionDeferred(buildRes.Tx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return buildRes.Tx, buildRes.Selection, deferredEv, nil
+}
+
+func slotErr(ctx context.Context) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errors.New("pillar: slot aborted")
+}

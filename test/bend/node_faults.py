@@ -916,6 +916,66 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             description="Bypass Tier-1 newcomer-before-established eviction preference in PeerDB.selectEvictionVictimLocked",
         ),
     ],
+    "selector_rpc": [
+        NodeFault(
+            name="selector-tiebreak-prefers-smaller-hash",
+            suite="selector_rpc",
+            file_rel="internal/pillar/selector.go",
+            replacements=(
+                (
+                    "\t// Tie-breaker #1: strictly LARGER 32-byte Hash wins in ContentSelector!\n"
+                    "\tif hashCmp := bytes.Compare(a.Hash[:], b.Hash[:]); hashCmp != 0 {\n"
+                    "\t\treturn hashCmp\n"
+                    "\t}",
+                    "\t// Tie-breaker #1: strictly LARGER 32-byte Hash wins in ContentSelector!\n"
+                    "\tif hashCmp := bytes.Compare(a.Hash[:], b.Hash[:]); hashCmp != 0 {\n"
+                    "\t\treturn -hashCmp\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendSelectorRPC$",
+            description="Invert larger-hash (>) tie-breaker to smaller-hash (<) in pillar.CompareUserPriority",
+        ),
+        NodeFault(
+            name="rpc-batch-skips-32003-cap",
+            suite="selector_rpc",
+            file_rel="internal/rpc/batch.go",
+            replacements=(
+                (
+                    "\t\tif usedBytes+comma+len(respBytes) > d.maxRespBytes {\n"
+                    "\t\t\ttruncated = true\n"
+                    "\t\t\trespBytes = MarshalErrorResponse(resp.ID, ErrCodeResponseTooLarge, \"response too large\")\n"
+                    "\t\t}",
+                    "\t\tif false && usedBytes+comma+len(respBytes) > d.maxRespBytes {\n"
+                    "\t\t\ttruncated = true\n"
+                    "\t\t\trespBytes = MarshalErrorResponse(resp.ID, ErrCodeResponseTooLarge, \"response too large\")\n"
+                    "\t\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendSelectorRPC$",
+            description="Bypass MaxBatchResponseBytes (25,000,000 B) -32003 tail truncation guard in rpc.Dispatcher.executeBatchRaw",
+        ),
+        NodeFault(
+            name="rpc-concurrency-gate-allows-above-256",
+            suite="selector_rpc",
+            file_rel="internal/rpc/batch.go",
+            replacements=(
+                (
+                    "\t\tif cur >= g.limit {\n"
+                    "\t\t\treturn false\n"
+                    "\t\t}",
+                    "\t\tif false && cur >= g.limit {\n"
+                    "\t\t\treturn false\n"
+                    "\t\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendSelectorRPC$",
+            description="Bypass cur >= g.limit check in rpc.ConcurrencyGate.TryAcquire admitting requests above 256 cap",
+        ),
+    ],
 }
 
 
