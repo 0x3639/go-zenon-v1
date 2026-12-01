@@ -1,0 +1,154 @@
+package chain
+
+import (
+	"cmp"
+	"errors"
+	"slices"
+
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+)
+
+// Exact consensus verifier sentinel errors for acknowledgement recency and
+// block confirmation checks (spec/05 §2.2).
+var (
+	ErrABMAMissing        = errors.New("account-block momentum-acknowledged points to missing momentum")
+	ErrABMAStale          = errors.New("account-block momentum-acknowledged predates a spork enforced at the frontier momentum")
+	ErrABFromBlockMissing = errors.New("account-block from-block doesn't exist")
+)
+
+// AcknowledgementRequirement enforces Issue #227 acknowledgement recency rules
+// against a frontier MomentumStore snapshot (spec/05 §3.1, spec/09 §3.3):
+//  1. Inactive before DynamicPlasmaSpork activates at frontier (height > 1).
+//  2. Exempts embedded contract blocks (types.IsEmbeddedAddress(block.Address)).
+//  3. Blocks acknowledging the frontier/parent momentum itself always pass.
+//  4. Non-canonical MomentumAcknowledged is rejected with ErrABMAMissing.
+//  5. MomentumAcknowledged.Height < MinAcknowledgedHeight() (predating any
+//     spork enforced at frontier) is rejected with ErrABMAStale.
+type AcknowledgementRequirement struct {
+	store        *MomentumStore
+	frontierHH   types.HashHeight
+	active       bool
+	minAckHeight uint64
+}
+
+// NewAcknowledgementRequirement builds an AcknowledgementRequirement anchored
+// to store's current frontier height and enforced spork set.
+func NewAcknowledgementRequirement(store *MomentumStore) (*AcknowledgementRequirement, error) {
+	if store == nil {
+		return nil, ErrNilStore
+	}
+	frontierHH, err := store.Identifier()
+	if err != nil {
+		return nil, err
+	}
+
+	active := frontierHH.Height > 1 && store.IsSporkActive(types.DynamicPlasmaSpork)
+	var minAckHeight uint64
+	if active {
+		enforced, err := store.EnforcedSporks()
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range enforced {
+			if rec.EnforcementHeight > minAckHeight {
+				minAckHeight = rec.EnforcementHeight
+			}
+		}
+	}
+
+	return &AcknowledgementRequirement{
+		store:        store,
+		frontierHH:   frontierHH,
+		active:       active,
+		minAckHeight: minAckHeight,
+	}, nil
+}
+
+// Active reports whether Issue #227 recency enforcement is active (true iff
+// DynamicPlasmaSpork is active at the frontier momentum with height > 1).
+func (r *AcknowledgementRequirement) Active() bool {
+	return r != nil && r.active
+}
+
+// Frontier returns the frontier momentum (Hash, Height) to which r is anchored.
+func (r *AcknowledgementRequirement) Frontier() types.HashHeight {
+	if r == nil {
+		return types.ZeroHashHeight
+	}
+	return r.frontierHH
+}
+
+// MinAcknowledgedHeight returns the maximum EnforcementHeight among all sporks
+// enforced at the frontier momentum (or 0 when inactive / none enforced).
+func (r *AcknowledgementRequirement) MinAcknowledgedHeight() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.minAckHeight
+}
+
+// Check validates block against all Issue #227 acknowledgement recency rules.
+func (r *AcknowledgementRequirement) Check(block *nom.AccountBlock) error {
+	if block == nil {
+		return nom.ErrNilAccountBlock
+	}
+	// Rule 1: Inactive before DynamicPlasmaSpork.
+	if r == nil || !r.active {
+		return nil
+	}
+	// Rule 2: Embedded contract blocks are always exempt.
+	if types.IsEmbeddedAddress(block.Address) {
+		return nil
+	}
+	// Rule 3: Acknowledging the frontier/parent momentum itself always passes.
+	if block.MomentumAcknowledged == r.frontierHH {
+		return nil
+	}
+	// Rule 4: MomentumAcknowledged must be canonical in store.
+	canonical, err := r.store.IsCanonical(block.MomentumAcknowledged)
+	if err != nil {
+		return err
+	}
+	if !canonical {
+		return ErrABMAMissing
+	}
+	// Rule 5: MomentumAcknowledged must not predate any spork enforced at frontier.
+	if block.MomentumAcknowledged.Height < r.minAckHeight {
+		return ErrABMAStale
+	}
+	return nil
+}
+
+// FilterUncommittedChain sorts blocks in ascending Height order without mutating
+// the input slice and evaluates Check on each block sequentially. At the first
+// block failing Check, that block AND every higher-height descendant are
+// evicted cleanly (preserving contiguous per-account chains; spec/09 §3.3).
+func (r *AcknowledgementRequirement) FilterUncommittedChain(blocks []*nom.AccountBlock) (kept []*nom.AccountBlock, evicted []*nom.AccountBlock) {
+	if len(blocks) == 0 {
+		return nil, nil
+	}
+
+	sorted := make([]*nom.AccountBlock, len(blocks))
+	copy(sorted, blocks)
+	slices.SortStableFunc(sorted, func(a, b *nom.AccountBlock) int {
+		var ha, hb uint64
+		if a != nil {
+			ha = a.Height
+		}
+		if b != nil {
+			hb = b.Height
+		}
+		return cmp.Compare(ha, hb)
+	})
+
+	for i, blk := range sorted {
+		if blk == nil || r.Check(blk) != nil {
+			evicted = make([]*nom.AccountBlock, len(sorted)-i)
+			copy(evicted, sorted[i:])
+			break
+		}
+		kept = append(kept, blk)
+	}
+	return kept, evicted
+}

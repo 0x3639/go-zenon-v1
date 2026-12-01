@@ -1,0 +1,1101 @@
+package chain
+
+import (
+	"bytes"
+	"container/list"
+	"encoding/binary"
+	"errors"
+	"slices"
+	"sync"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+)
+
+// AccountPool bounds (spec/04 §3.2, OWNERSHIP.tsv).
+const (
+	// MaxUncommittedBlocksPerAccount caps fast-forward uncommitted user blocks
+	// per address. Embedded contract blocks and ForceAdd are exempt.
+	MaxUncommittedBlocksPerAccount = 500
+
+	// OversizedReportedLRUCap bounds the LRU tracking addresses whose
+	// uncommitted pool reached MaxUncommittedBlocksPerAccount.
+	OversizedReportedLRUCap = 1024
+)
+
+// AccountPool sentinel errors.
+var (
+	ErrNilAccountTransaction         = errors.New("chain: nil account block transaction")
+	ErrUncommittedPoolFull           = errors.New("chain: account uncommitted pool limit reached")
+	ErrEmbeddedBlockImmutable        = errors.New("chain: embedded block with non-zero changes hash cannot be replaced")
+	ErrForkLostTieBreak              = errors.New("chain: competing block lost uncommitted fork tie-break")
+	ErrAccountBlockGap               = errors.New("chain: uncommitted block does not link to account chain")
+	ErrAccountHeightAlreadyConfirmed = errors.New("chain: block height is already confirmed")
+	ErrBlockAlreadyInPool            = errors.New("chain: identical account block already in pool")
+)
+
+// AccountBlockTransaction pairs an AccountBlock (and optional DescendantBlocks)
+// with the AccountStore mutations produced during VM execution.
+type AccountBlockTransaction struct {
+	Block   *nom.AccountBlock
+	Changes *storage.Patch
+}
+
+// AccountEventListener receives notifications whenever uncommitted blocks are
+// inserted into or evicted from AccountPool. Callbacks are ALWAYS invoked
+// outside AccountPool locks (spec/02 §6 Unlock-Before-Callback Law).
+type AccountEventListener interface {
+	InsertAccountBlock(addr types.Address, block *nom.AccountBlock)
+	DeleteAccountBlock(addr types.Address, block *nom.AccountBlock)
+}
+
+// StableStateProvider supplies lock-free MVCC FrontierViews of committed chain
+// state (*storage.VersionedStore satisfies this interface directly).
+type StableStateProvider interface {
+	AcquireView() *storage.FrontierView
+}
+
+type uncommittedEntry struct {
+	block       *nom.AccountBlock
+	storedPatch *storage.Patch // includes SetFrontier keys for descendants (in order) + block
+}
+
+func (e uncommittedEntry) clone() uncommittedEntry {
+	return uncommittedEntry{
+		block:       e.block.Copy(),
+		storedPatch: e.storedPatch.Clone(),
+	}
+}
+
+type accountManager struct {
+	entries []uncommittedEntry // strictly ascending contiguous uncommitted entries
+}
+
+// AccountPoolSnapshot holds a deep-copied snapshot of uncommitted account state
+// captured by SnapshotUncommitted and restored bit-for-bit by RestoreUncommitted.
+type AccountPoolSnapshot struct {
+	full     bool
+	accounts map[types.Address][]uncommittedEntry
+}
+
+// addrLRU is a bounded O(1) LRU set of types.Address with zero external deps.
+type addrLRU struct {
+	cap   int
+	ll    *list.List
+	items map[types.Address]*list.Element
+}
+
+func newAddrLRU(capacity int) *addrLRU {
+	if capacity <= 0 {
+		capacity = OversizedReportedLRUCap
+	}
+	return &addrLRU{
+		cap:   capacity,
+		ll:    list.New(),
+		items: make(map[types.Address]*list.Element, min(capacity, 64)),
+	}
+}
+
+func (l *addrLRU) add(addr types.Address) (newlyAdded bool) {
+	if elem, ok := l.items[addr]; ok {
+		l.ll.MoveToFront(elem)
+		return false
+	}
+	elem := l.ll.PushFront(addr)
+	l.items[addr] = elem
+	if l.ll.Len() > l.cap {
+		oldest := l.ll.Back()
+		if oldest != nil {
+			l.ll.Remove(oldest)
+			delete(l.items, oldest.Value.(types.Address))
+		}
+	}
+	return true
+}
+
+func (l *addrLRU) contains(addr types.Address) bool {
+	_, ok := l.items[addr]
+	return ok
+}
+
+func (l *addrLRU) len() int {
+	return l.ll.Len()
+}
+
+// AccountPool manages per-account uncommitted transaction chains on top of the
+// committed StableStateProvider (spec/01 §4.2, spec/04 §3.2, spec/09 §3.3).
+//
+// Invariants:
+//   - Zero-Alloc Read Misses: read-only queries NEVER insert into managers.
+//   - Lock rank: L4 (mu). Never holds mu while invoking listener callbacks.
+//   - Uncommitted fork replacement breaks priority ties in favor of strictly
+//     SMALLER 32-byte Hash (spec/10 §3 #9).
+type AccountPool struct {
+	stable         StableStateProvider
+	maxUncommitted int
+
+	mu                sync.RWMutex
+	managers          map[types.Address]*accountManager
+	oversizedReported *addrLRU
+
+	listenersMu sync.RWMutex
+	listeners   []AccountEventListener
+}
+
+// NewAccountPool constructs an AccountPool backed by stable (which may be nil
+// for standalone mempool tests with an empty committed chain).
+func NewAccountPool(stable StableStateProvider) *AccountPool {
+	return NewAccountPoolWithLimit(stable, MaxUncommittedBlocksPerAccount)
+}
+
+// NewAccountPoolWithLimit constructs an AccountPool with a custom per-account
+// uncommitted user-block depth cap (defaults to MaxUncommittedBlocksPerAccount if <= 0).
+func NewAccountPoolWithLimit(stable StableStateProvider, maxUncommitted int) *AccountPool {
+	if maxUncommitted <= 0 {
+		maxUncommitted = MaxUncommittedBlocksPerAccount
+	}
+	return &AccountPool{
+		stable:            stable,
+		maxUncommitted:    maxUncommitted,
+		managers:          make(map[types.Address]*accountManager),
+		oversizedReported: newAddrLRU(OversizedReportedLRUCap),
+	}
+}
+
+// RegisterListener registers l for uncommitted block insert/delete events.
+func (ap *AccountPool) RegisterListener(l AccountEventListener) {
+	if l == nil {
+		return
+	}
+	ap.listenersMu.Lock()
+	ap.listeners = append(ap.listeners, l)
+	ap.listenersMu.Unlock()
+}
+
+// UnregisterListener removes l from the registered listeners list.
+func (ap *AccountPool) UnregisterListener(l AccountEventListener) {
+	if l == nil {
+		return
+	}
+	ap.listenersMu.Lock()
+	for i := len(ap.listeners) - 1; i >= 0; i-- {
+		if ap.listeners[i] == l {
+			ap.listeners = append(ap.listeners[:i], ap.listeners[i+1:]...)
+		}
+	}
+	ap.listenersMu.Unlock()
+}
+
+func (ap *AccountPool) notifyEvents(addr types.Address, deleted, inserted []*nom.AccountBlock) {
+	if len(deleted) == 0 && len(inserted) == 0 {
+		return
+	}
+	ap.listenersMu.RLock()
+	if len(ap.listeners) == 0 {
+		ap.listenersMu.RUnlock()
+		return
+	}
+	snapshot := make([]AccountEventListener, len(ap.listeners))
+	copy(snapshot, ap.listeners)
+	ap.listenersMu.RUnlock()
+
+	for _, blk := range deleted {
+		for _, l := range snapshot {
+			l.DeleteAccountBlock(addr, blk.Copy())
+		}
+	}
+	for _, blk := range inserted {
+		for _, l := range snapshot {
+			l.InsertAccountBlock(addr, blk.Copy())
+		}
+	}
+}
+
+// UncommittedAccountCount returns the number of addresses currently holding
+// uncommitted blocks in ap.managers (strictly 0 when idle or after read misses).
+func (ap *AccountPool) UncommittedAccountCount() int {
+	ap.mu.RLock()
+	defer ap.mu.RUnlock()
+	return len(ap.managers)
+}
+
+// HasUncommittedBlocks reports whether addr currently has any uncommitted
+// blocks without mutating ap.managers.
+func (ap *AccountPool) HasUncommittedBlocks(addr types.Address) bool {
+	ap.mu.RLock()
+	defer ap.mu.RUnlock()
+	mgr, ok := ap.managers[addr]
+	return ok && len(mgr.entries) > 0
+}
+
+// GetUncommittedAccountBlocksByAddress returns deep copies of all uncommitted
+// blocks for addr in ascending height order without mutating ap.managers.
+func (ap *AccountPool) GetUncommittedAccountBlocksByAddress(addr types.Address) []*nom.AccountBlock {
+	ap.mu.RLock()
+	defer ap.mu.RUnlock()
+	mgr, ok := ap.managers[addr]
+	if !ok || len(mgr.entries) == 0 {
+		return nil
+	}
+	out := make([]*nom.AccountBlock, len(mgr.entries))
+	for i, e := range mgr.entries {
+		out[i] = e.block.Copy()
+	}
+	return out
+}
+
+// GetAllUncommittedAddresses returns all addresses currently holding
+// uncommitted blocks, sorted deterministically in ascending byte order.
+func (ap *AccountPool) GetAllUncommittedAddresses() []types.Address {
+	ap.mu.RLock()
+	defer ap.mu.RUnlock()
+	if len(ap.managers) == 0 {
+		return nil
+	}
+	out := make([]types.Address, 0, len(ap.managers))
+	for addr, mgr := range ap.managers {
+		if len(mgr.entries) > 0 {
+			out = append(out, addr)
+		}
+	}
+	slices.SortFunc(out, func(a, b types.Address) int {
+		return a.Cmp(b)
+	})
+	return out
+}
+
+// GetPatch returns a deep copy of the stored AccountPool patch (including
+// account SetFrontier keys) for (addr, hh), or (nil, false) if absent.
+// Never mutates ap.managers on a miss.
+func (ap *AccountPool) GetPatch(addr types.Address, hh types.HashHeight) (*storage.Patch, bool) {
+	ap.mu.RLock()
+	defer ap.mu.RUnlock()
+	mgr, ok := ap.managers[addr]
+	if !ok || len(mgr.entries) == 0 {
+		return nil, false
+	}
+	for _, e := range mgr.entries {
+		if e.block.Identifier() == hh {
+			return e.storedPatch.Clone(), true
+		}
+	}
+	return nil, false
+}
+
+// IsOversizedReported reports whether addr is tracked in the bounded
+// oversizedReported LRU.
+func (ap *AccountPool) IsOversizedReported(addr types.Address) bool {
+	ap.mu.RLock()
+	defer ap.mu.RUnlock()
+	return ap.oversizedReported.contains(addr)
+}
+
+// OversizedReportedLen returns the current number of entries in the bounded
+// oversizedReported LRU (always <= OversizedReportedLRUCap).
+func (ap *AccountPool) OversizedReportedLen() int {
+	ap.mu.RLock()
+	defer ap.mu.RUnlock()
+	return ap.oversizedReported.len()
+}
+
+func (ap *AccountPool) acquireStableView() (*storage.FrontierView, func()) {
+	if ap.stable == nil {
+		return nil, func() {}
+	}
+	view := ap.stable.AcquireView()
+	if view == nil {
+		return nil, func() {}
+	}
+	return view, view.Release
+}
+
+func readCommittedFrontier(addr types.Address, view *storage.FrontierView) (types.HashHeight, error) {
+	if view == nil {
+		return types.ZeroHashHeight, nil
+	}
+	pref := AccountStorePrefix(addr)
+	as := NewAccountStoreReader(addr, view, nil, pref[:])
+	return as.Identifier()
+}
+
+// GetFrontierAccountStore returns a read-only AccountStore at addr's latest
+// state (committed frontier + any uncommitted blocks) together with a release
+// function the caller MUST call once finished.
+//
+// Zero-alloc read miss guarantee (spec/01 §4.2, spec/04 §3.2): when addr has no
+// uncommitted blocks, this NEVER mutates ap.managers and NEVER allocates a
+// FlatOverlay, returning a direct read-only view over the MVCC FrontierView.
+func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStore, func()) {
+	pref := AccountStorePrefix(addr)
+
+	ap.mu.RLock()
+	view, release := ap.acquireStableView()
+	mgr, ok := ap.managers[addr]
+	if !ok || len(mgr.entries) == 0 {
+		ap.mu.RUnlock()
+		return NewAccountStoreReader(addr, view, nil, pref[:]), release
+	}
+	entries := make([]uncommittedEntry, len(mgr.entries))
+	copy(entries, mgr.entries)
+	ap.mu.RUnlock()
+
+	committedHH, err := readCommittedFrontier(addr, view)
+	if err != nil {
+		release()
+		return NewAccountStoreReader(addr, nil, nil, pref[:]), func() {}
+	}
+
+	startIdx := 0
+	for startIdx < len(entries) && entries[startIdx].block.Height <= committedHH.Height {
+		startIdx++
+	}
+	if startIdx < len(entries) {
+		prevH, prevHeight, _, linkErr := blockLinkInfo(entries[startIdx].block)
+		if linkErr != nil || prevH != committedHH.Hash || prevHeight != committedHH.Height {
+			startIdx = len(entries)
+		}
+	}
+	if startIdx >= len(entries) {
+		return NewAccountStoreReader(addr, view, nil, pref[:]), release
+	}
+
+	ov := storage.NewFlatOverlay(view, nil, pref[:])
+	for i := startIdx; i < len(entries); i++ {
+		applyPatchToOverlay(ov, entries[i].storedPatch)
+	}
+	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), release
+}
+
+// GetAccountStore returns a read-only AccountStore positioned at exact state
+// (addr, hh), or (nil, noop, nil) if hh is neither the committed frontier nor
+// an uncommitted entry for addr.
+//
+// Never mutates ap.managers on a miss.
+func (ap *AccountPool) GetAccountStore(addr types.Address, hh types.HashHeight) (*AccountStore, func(), error) {
+	pref := AccountStorePrefix(addr)
+
+	ap.mu.RLock()
+	view, release := ap.acquireStableView()
+	mgr, ok := ap.managers[addr]
+	var entries []uncommittedEntry
+	if ok && len(mgr.entries) > 0 {
+		entries = make([]uncommittedEntry, len(mgr.entries))
+		copy(entries, mgr.entries)
+	}
+	ap.mu.RUnlock()
+
+	committedHH, err := readCommittedFrontier(addr, view)
+	if err != nil {
+		release()
+		return nil, func() {}, err
+	}
+
+	// Exact match on committed frontier: zero-alloc direct read-only store!
+	if hh == committedHH {
+		return NewAccountStoreReader(addr, view, nil, pref[:]), release, nil
+	}
+
+	startIdx := 0
+	for startIdx < len(entries) && entries[startIdx].block.Height <= committedHH.Height {
+		startIdx++
+	}
+	if startIdx < len(entries) {
+		prevH, prevHeight, _, linkErr := blockLinkInfo(entries[startIdx].block)
+		if linkErr != nil || prevH != committedHH.Hash || prevHeight != committedHH.Height {
+			startIdx = len(entries)
+		}
+	}
+
+	// Search surviving linked uncommitted entries for exact (Hash, Height) match.
+	matchIdx := -1
+	for i := startIdx; i < len(entries); i++ {
+		if entries[i].block.Identifier() == hh {
+			matchIdx = i
+			break
+		}
+	}
+	if matchIdx < 0 {
+		release()
+		return nil, func() {}, nil
+	}
+
+	ov := storage.NewFlatOverlay(view, nil, pref[:])
+	for i := startIdx; i <= matchIdx; i++ {
+		applyPatchToOverlay(ov, entries[i].storedPatch)
+	}
+	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), release, nil
+}
+
+// blockLinkInfo extracts the parent (prevHash, prevHeight) that block (or its
+// first descendant block) must link to, along with the lowest height occupied
+// by this transaction.
+func blockLinkInfo(b *nom.AccountBlock) (prevHash types.Hash, prevHeight uint64, startHeight uint64, err error) {
+	if b == nil {
+		return types.ZeroHash, 0, 0, nom.ErrNilAccountBlock
+	}
+	if b.Height == 0 {
+		return types.ZeroHash, 0, 0, ErrInvalidBlockHeight
+	}
+	if len(b.DescendantBlocks) == 0 {
+		return b.PreviousHash, b.Height - 1, b.Height, nil
+	}
+	first := b.DescendantBlocks[0]
+	if first == nil || first.Height == 0 {
+		return types.ZeroHash, 0, 0, ErrInvalidBlockHeight
+	}
+	if first.Address != b.Address {
+		return types.ZeroHash, 0, 0, ErrAccountAddressMismatch
+	}
+	// Verify internal contiguity and address ownership across descendants -> parent.
+	curH := first.Height
+	curHash := first.Hash
+	for i := 1; i < len(b.DescendantBlocks); i++ {
+		d := b.DescendantBlocks[i]
+		if d == nil || d.Height != curH+1 || d.PreviousHash != curHash {
+			return types.ZeroHash, 0, 0, ErrAccountBlockGap
+		}
+		if d.Address != b.Address {
+			return types.ZeroHash, 0, 0, ErrAccountAddressMismatch
+		}
+		curH = d.Height
+		curHash = d.Hash
+	}
+	if b.Height != curH+1 || b.PreviousHash != curHash {
+		return types.ZeroHash, 0, 0, ErrAccountBlockGap
+	}
+	return first.PreviousHash, first.Height - 1, first.Height, nil
+}
+
+// buildStoredAccountPatch clones changes and appends the 3 SetFrontier Put
+// mutations ([0x00], [0x01]||hash, [0x02]||be_u64(h)) for each DescendantBlock
+// (in slice order) and then for block itself (spec/03 §4.1 bullet 3).
+func buildStoredAccountPatch(block *nom.AccountBlock, changes *storage.Patch) (*storage.Patch, error) {
+	p := storage.NewPatch()
+	if changes != nil {
+		p = changes.Clone()
+	}
+
+	appendSetFrontier := func(b *nom.AccountBlock) error {
+		blkBytes, err := b.SerializeProto()
+		if err != nil {
+			return err
+		}
+		hhBytes := nom.SerializeHashHeightProto(b.Identifier())
+
+		var hashKey [1 + types.HashSize]byte
+		hashKey[0] = PrefixHeightByHash
+		copy(hashKey[1:], b.Hash[:])
+
+		var heightVal [8]byte
+		binary.BigEndian.PutUint64(heightVal[:], b.Height)
+
+		var heightKey [9]byte
+		heightKey[0] = PrefixEntryByHeight
+		copy(heightKey[1:9], heightVal[:])
+
+		p.Put([]byte{KeyFrontierIdentifier}, hhBytes)
+		p.Put(hashKey[:], heightVal[:])
+		p.Put(heightKey[:], blkBytes)
+		return nil
+	}
+
+	for _, d := range block.DescendantBlocks {
+		if d == nil {
+			return nil, nom.ErrNilAccountBlock
+		}
+		if err := appendSetFrontier(d); err != nil {
+			return nil, err
+		}
+	}
+	if err := appendSetFrontier(block); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// compareUncommittedPriority compares incoming vs existing according to
+// spec/04 §3.2 and spec/10 §3 #9:
+//   - Post-DP (isDP=true): pow.HigherPrice(incoming, existing, pF, pW, true).
+//   - Pre-DP (isDP=false): cross-multiplied TotalPlasma/BasePlasma ratio.
+//   - Exact priority tie: strictly SMALLER 32-byte Hash wins (bytes.Compare < 0).
+//
+// Returns nil if incoming strictly beats existing; otherwise returns
+// pow.ErrBlockPriceWorse or ErrForkLostTieBreak.
+func compareUncommittedPriority(incoming, existing *nom.AccountBlock, isDP bool, pF, pW uint64) error {
+	var priceCmp int
+	if isDP {
+		c, _ := pow.HigherPrice(
+			incoming.FusedPlasma, incoming.Difficulty, incoming.BasePlasma,
+			existing.FusedPlasma, existing.Difficulty, existing.BasePlasma,
+			pF, pW, true,
+		)
+		priceCmp = c
+	} else {
+		if incoming.BasePlasma > 0 && existing.BasePlasma > 0 {
+			lhs, _ := common.FromUint64(incoming.TotalPlasma).Mul(common.FromUint64(existing.BasePlasma))
+			rhs, _ := common.FromUint64(existing.TotalPlasma).Mul(common.FromUint64(incoming.BasePlasma))
+			priceCmp = lhs.Cmp(rhs)
+		} else {
+			if incoming.TotalPlasma > existing.TotalPlasma {
+				priceCmp = 1
+			} else if incoming.TotalPlasma < existing.TotalPlasma {
+				priceCmp = -1
+			}
+		}
+	}
+
+	if priceCmp < 0 {
+		return pow.ErrBlockPriceWorse
+	}
+	if priceCmp > 0 {
+		return nil
+	}
+	// Exact priority tie: strictly smaller 32-byte Hash wins in AccountPool!
+	if bytes.Compare(incoming.Hash[:], existing.Hash[:]) < 0 {
+		return nil
+	}
+	return ErrForkLostTieBreak
+}
+
+// AddAccountBlockTransaction inserts tx into the account's uncommitted chain,
+// enforcing MaxUncommittedBlocksPerAccount=500 (user fast-forward blocks only),
+// embedded non-zero ChangesHash immutability, uncommitted fork replacement with
+// strictly-smaller-hash tie-breaking, and SetFrontier patch persistence.
+func (ap *AccountPool) AddAccountBlockTransaction(tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error {
+	if tx == nil || tx.Block == nil {
+		return ErrNilAccountTransaction
+	}
+	incoming := tx.Block.Copy()
+	prevHash, prevHeight, startHeight, err := blockLinkInfo(incoming)
+	if err != nil {
+		return err
+	}
+	storedPatch, err := buildStoredAccountPatch(incoming, tx.Changes)
+	if err != nil {
+		return err
+	}
+
+	addr := incoming.Address
+	prevID := types.HashHeight{Hash: prevHash, Height: prevHeight}
+
+	var deleted []*nom.AccountBlock
+	var inserted []*nom.AccountBlock
+
+	ap.mu.Lock()
+	view, release := ap.acquireStableView()
+	committedHH, err := readCommittedFrontier(addr, view)
+	release()
+	if err != nil {
+		ap.mu.Unlock()
+		return err
+	}
+
+	if startHeight <= committedHH.Height {
+		ap.mu.Unlock()
+		return ErrAccountHeightAlreadyConfirmed
+	}
+
+	mgr := ap.managers[addr]
+	// Prune any stale prefix or unlinked entries superseded by committedHH.
+	if mgr != nil {
+		ap.pruneConfirmedPrefixLocked(addr, mgr, committedHH, &deleted)
+		if len(mgr.entries) == 0 {
+			delete(ap.managers, addr)
+			mgr = nil
+		}
+	}
+
+	curFrontier := committedHH
+	if mgr != nil && len(mgr.entries) > 0 {
+		curFrontier = mgr.entries[len(mgr.entries)-1].block.Identifier()
+	}
+
+	// Case 1: Fast-forward append at current frontier.
+	if prevID == curFrontier {
+		if !types.IsEmbeddedAddress(addr) && mgr != nil && len(mgr.entries) >= ap.maxUncommitted {
+			ap.oversizedReported.add(addr)
+			ap.mu.Unlock()
+			ap.notifyEvents(addr, deleted, nil)
+			return ErrUncommittedPoolFull
+		}
+		if mgr == nil {
+			mgr = &accountManager{}
+			ap.managers[addr] = mgr
+		}
+		mgr.entries = append(mgr.entries, uncommittedEntry{
+			block:       incoming,
+			storedPatch: storedPatch,
+		})
+		inserted = append(inserted, incoming.Copy())
+		ap.mu.Unlock()
+		ap.notifyEvents(addr, deleted, inserted)
+		return nil
+	}
+
+	// Case 2: Competing uncommitted fork replacing an existing uncommitted slot.
+	if mgr == nil || len(mgr.entries) == 0 {
+		ap.mu.Unlock()
+		ap.notifyEvents(addr, deleted, nil)
+		return ErrAccountBlockGap
+	}
+
+	replaceIdx := -1
+	if prevID == committedHH {
+		replaceIdx = 0
+	} else {
+		for i := 0; i < len(mgr.entries)-1; i++ {
+			if mgr.entries[i].block.Identifier() == prevID {
+				replaceIdx = i + 1
+				break
+			}
+		}
+	}
+	if replaceIdx < 0 {
+		ap.mu.Unlock()
+		ap.notifyEvents(addr, deleted, nil)
+		return ErrAccountBlockGap
+	}
+
+	existing := mgr.entries[replaceIdx].block
+	if existing.Hash == incoming.Hash && existing.Height == incoming.Height {
+		ap.mu.Unlock()
+		ap.notifyEvents(addr, deleted, nil)
+		return ErrBlockAlreadyInPool
+	}
+	if types.IsEmbeddedAddress(addr) && existing.ChangesHash != types.ZeroHash {
+		ap.mu.Unlock()
+		ap.notifyEvents(addr, deleted, nil)
+		return ErrEmbeddedBlockImmutable
+	}
+
+	if err := compareUncommittedPriority(incoming, existing, isDP, pF, pW); err != nil {
+		ap.mu.Unlock()
+		ap.notifyEvents(addr, deleted, nil)
+		return err
+	}
+
+	// Incoming wins: pop entries[replaceIdx:] (clearing truncated slots for GC) and install incoming.
+	for i := len(mgr.entries) - 1; i >= replaceIdx; i-- {
+		deleted = append(deleted, mgr.entries[i].block.Copy())
+	}
+	clear(mgr.entries[replaceIdx:])
+	mgr.entries = append(mgr.entries[:replaceIdx], uncommittedEntry{
+		block:       incoming,
+		storedPatch: storedPatch,
+	})
+	inserted = append(inserted, incoming.Copy())
+
+	ap.mu.Unlock()
+	ap.notifyEvents(addr, deleted, inserted)
+	return nil
+}
+
+// ForceAddAccountBlockTransaction authoritatively adds or replaces tx in
+// AccountPool (spec/04 §3.2, spec/09 §3.3):
+//   - Exempt from MaxUncommittedBlocksPerAccount=500.
+//   - Exempt from embedded immutability and price/hash tie-break checks.
+//   - If an uncommitted block with the same (Hash, Height) exists with unequal
+//     wire bytes (!EqualBytes) or a different patch, pops higher uncommitted
+//     blocks, replaces the slot with tx, and replays all higher uncommitted
+//     blocks that still link cleanly.
+func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransaction) error {
+	if tx == nil || tx.Block == nil {
+		return ErrNilAccountTransaction
+	}
+	incoming := tx.Block.Copy()
+	prevHash, prevHeight, startHeight, err := blockLinkInfo(incoming)
+	if err != nil {
+		return err
+	}
+	storedPatch, err := buildStoredAccountPatch(incoming, tx.Changes)
+	if err != nil {
+		return err
+	}
+
+	addr := incoming.Address
+	prevID := types.HashHeight{Hash: prevHash, Height: prevHeight}
+
+	var deleted []*nom.AccountBlock
+	var inserted []*nom.AccountBlock
+
+	ap.mu.Lock()
+	view, release := ap.acquireStableView()
+	committedHH, err := readCommittedFrontier(addr, view)
+	release()
+	if err != nil {
+		ap.mu.Unlock()
+		return err
+	}
+
+	if startHeight <= committedHH.Height {
+		ap.mu.Unlock()
+		return ErrAccountHeightAlreadyConfirmed
+	}
+
+	mgr := ap.managers[addr]
+	if mgr != nil {
+		ap.pruneConfirmedPrefixLocked(addr, mgr, committedHH, &deleted)
+		if len(mgr.entries) == 0 {
+			delete(ap.managers, addr)
+			mgr = nil
+		}
+	}
+
+	curFrontier := committedHH
+	if mgr != nil && len(mgr.entries) > 0 {
+		curFrontier = mgr.entries[len(mgr.entries)-1].block.Identifier()
+	}
+
+	// Case 1: Fast-forward append (exempt from 500 cap!).
+	if prevID == curFrontier {
+		if mgr == nil {
+			mgr = &accountManager{}
+			ap.managers[addr] = mgr
+		}
+		mgr.entries = append(mgr.entries, uncommittedEntry{
+			block:       incoming,
+			storedPatch: storedPatch,
+		})
+		inserted = append(inserted, incoming.Copy())
+		ap.mu.Unlock()
+		ap.notifyEvents(addr, deleted, inserted)
+		return nil
+	}
+
+	if mgr == nil || len(mgr.entries) == 0 {
+		ap.mu.Unlock()
+		ap.notifyEvents(addr, deleted, nil)
+		return ErrAccountBlockGap
+	}
+
+	replaceIdx := -1
+	if prevID == committedHH {
+		replaceIdx = 0
+	} else {
+		for i := 0; i < len(mgr.entries)-1; i++ {
+			if mgr.entries[i].block.Identifier() == prevID {
+				replaceIdx = i + 1
+				break
+			}
+		}
+	}
+	if replaceIdx < 0 {
+		ap.mu.Unlock()
+		ap.notifyEvents(addr, deleted, nil)
+		return ErrAccountBlockGap
+	}
+
+	existing := mgr.entries[replaceIdx]
+	// Case 2: Same (Hash, Height) -> idempotent if EqualBytes && same patch;
+	// otherwise pop higher uncommitted blocks, replace with incoming, and replay higher!
+	if existing.block.Hash == incoming.Hash && existing.block.Height == incoming.Height {
+		if existing.block.EqualBytes(incoming) && bytes.Equal(existing.storedPatch.Dump(), storedPatch.Dump()) {
+			ap.mu.Unlock()
+			ap.notifyEvents(addr, deleted, nil)
+			return nil
+		}
+		tail := make([]uncommittedEntry, len(mgr.entries)-(replaceIdx+1))
+		copy(tail, mgr.entries[replaceIdx+1:])
+
+		for i := len(mgr.entries) - 1; i >= replaceIdx; i-- {
+			deleted = append(deleted, mgr.entries[i].block.Copy())
+		}
+		clear(mgr.entries[replaceIdx:])
+		mgr.entries = append(mgr.entries[:replaceIdx], uncommittedEntry{
+			block:       incoming,
+			storedPatch: storedPatch,
+		})
+		inserted = append(inserted, incoming.Copy())
+
+		// Replay higher uncommitted blocks cleanly while they continue linking.
+		for _, te := range tail {
+			tPrevHash, tPrevHeight, _, tErr := blockLinkInfo(te.block)
+			if tErr != nil {
+				break
+			}
+			curTop := mgr.entries[len(mgr.entries)-1].block.Identifier()
+			if tPrevHash != curTop.Hash || tPrevHeight != curTop.Height {
+				break
+			}
+			mgr.entries = append(mgr.entries, te)
+			inserted = append(inserted, te.block.Copy())
+		}
+
+		ap.mu.Unlock()
+		ap.notifyEvents(addr, deleted, inserted)
+		return nil
+	}
+
+	// Case 3: Different hash at replaceIdx -> pop [replaceIdx:] and install incoming.
+	for i := len(mgr.entries) - 1; i >= replaceIdx; i-- {
+		deleted = append(deleted, mgr.entries[i].block.Copy())
+	}
+	clear(mgr.entries[replaceIdx:])
+	mgr.entries = append(mgr.entries[:replaceIdx], uncommittedEntry{
+		block:       incoming,
+		storedPatch: storedPatch,
+	})
+	inserted = append(inserted, incoming.Copy())
+
+	ap.mu.Unlock()
+	ap.notifyEvents(addr, deleted, inserted)
+	return nil
+}
+
+// SnapshotUncommitted deep-copies uncommitted state for the listed addresses,
+// or for the entire pool when len(addrs) == 0, so failed side-chain imports
+// can restore uncommitted pool state bit-for-bit via RestoreUncommitted.
+func (ap *AccountPool) SnapshotUncommitted(addrs ...types.Address) *AccountPoolSnapshot {
+	ap.mu.RLock()
+	defer ap.mu.RUnlock()
+
+	if len(addrs) == 0 {
+		snap := &AccountPoolSnapshot{
+			full:     true,
+			accounts: make(map[types.Address][]uncommittedEntry, len(ap.managers)),
+		}
+		for addr, mgr := range ap.managers {
+			if len(mgr.entries) == 0 {
+				continue
+			}
+			cp := make([]uncommittedEntry, len(mgr.entries))
+			for i, e := range mgr.entries {
+				cp[i] = e.clone()
+			}
+			snap.accounts[addr] = cp
+		}
+		return snap
+	}
+
+	snap := &AccountPoolSnapshot{
+		full:     false,
+		accounts: make(map[types.Address][]uncommittedEntry, len(addrs)),
+	}
+	for _, addr := range addrs {
+		mgr, ok := ap.managers[addr]
+		if !ok || len(mgr.entries) == 0 {
+			snap.accounts[addr] = nil // explicitly record absence so restore removes transient additions
+			continue
+		}
+		cp := make([]uncommittedEntry, len(mgr.entries))
+		for i, e := range mgr.entries {
+			cp[i] = e.clone()
+		}
+		snap.accounts[addr] = cp
+	}
+	return snap
+}
+
+// RestoreUncommitted restores uncommitted pool state bit-for-bit from snap.
+func (ap *AccountPool) RestoreUncommitted(snap *AccountPoolSnapshot) {
+	if snap == nil {
+		return
+	}
+
+	ap.mu.Lock()
+	defer ap.mu.Unlock()
+
+	if snap.full {
+		ap.managers = make(map[types.Address]*accountManager, len(snap.accounts))
+		for addr, entries := range snap.accounts {
+			if len(entries) == 0 {
+				continue
+			}
+			cp := make([]uncommittedEntry, len(entries))
+			for i, e := range entries {
+				cp[i] = e.clone()
+			}
+			ap.managers[addr] = &accountManager{entries: cp}
+		}
+		return
+	}
+
+	for addr, entries := range snap.accounts {
+		if len(entries) == 0 {
+			delete(ap.managers, addr)
+			continue
+		}
+		cp := make([]uncommittedEntry, len(entries))
+		for i, e := range entries {
+			cp[i] = e.clone()
+		}
+		ap.managers[addr] = &accountManager{entries: cp}
+	}
+}
+
+// PruneStaleUncommitted evaluates req.FilterUncommittedChain across all
+// uncommitted user accounts, evicting each account's first failing block and
+// every higher-height descendant while deleting emptied account managers.
+func (ap *AccountPool) PruneStaleUncommitted(req *AcknowledgementRequirement) int {
+	if req == nil || !req.Active() {
+		return 0
+	}
+
+	type evictionBatch struct {
+		addr    types.Address
+		evicted []*nom.AccountBlock
+	}
+	var batches []evictionBatch
+	totalEvicted := 0
+
+	ap.mu.Lock()
+	for addr, mgr := range ap.managers {
+		if len(mgr.entries) == 0 || types.IsEmbeddedAddress(addr) {
+			continue
+		}
+		blocks := make([]*nom.AccountBlock, len(mgr.entries))
+		for i, e := range mgr.entries {
+			blocks[i] = e.block
+		}
+		kept, evicted := req.FilterUncommittedChain(blocks)
+		if len(evicted) == 0 {
+			continue
+		}
+		evCopy := make([]*nom.AccountBlock, len(evicted))
+		for i, b := range evicted {
+			evCopy[i] = b.Copy()
+		}
+		batches = append(batches, evictionBatch{addr: addr, evicted: evCopy})
+		totalEvicted += len(evicted)
+
+		if len(kept) == 0 {
+			clear(mgr.entries)
+			delete(ap.managers, addr)
+		} else {
+			clear(mgr.entries[len(kept):])
+			mgr.entries = mgr.entries[:len(kept)]
+		}
+	}
+	ap.mu.Unlock()
+
+	for _, batch := range batches {
+		ap.notifyEvents(batch.addr, batch.evicted, nil)
+	}
+	return totalEvicted
+}
+
+type accountDeletionBatch struct {
+	addr    types.Address
+	deleted []*nom.AccountBlock
+}
+
+// OnMomentumCommitted reconciles uncommitted accounts against the newly
+// committed blocks in a momentum. Only touches accounts present in BOTH
+// committed and ap.managers (O(1) no-op when ap.managers is empty during bulk
+// sync; spec/01 §4.2), pruning confirmed heights, preserving fast-forward
+// uncommitted blocks that still link cleanly, and deleting emptied managers.
+func (ap *AccountPool) OnMomentumCommitted(committed []*nom.AccountBlock) {
+	batches := ap.reconcileMomentumCommitted(committed)
+	ap.notifyDeletionBatches(batches)
+}
+
+// reconcileMomentumCommitted performs state reconciliation under ap.mu and
+// returns pending deletion notifications WITHOUT invoking listeners so callers
+// such as MomentumPool can release their own locks before dispatching callbacks
+// (spec/02 §6 Unlock-Before-Callback Law).
+func (ap *AccountPool) reconcileMomentumCommitted(committed []*nom.AccountBlock) []accountDeletionBatch {
+	if len(committed) == 0 {
+		return nil
+	}
+
+	var batches []accountDeletionBatch
+
+	ap.mu.Lock()
+	if len(ap.managers) == 0 {
+		ap.mu.Unlock()
+		return nil
+	}
+
+	// Track highest committed (Hash, Height) ONLY for addresses present in ap.managers.
+	highest := make(map[types.Address]types.HashHeight)
+	for _, blk := range committed {
+		if blk == nil {
+			continue
+		}
+		if _, tracked := ap.managers[blk.Address]; !tracked {
+			continue
+		}
+		cur := highest[blk.Address]
+		if blk.Height >= cur.Height {
+			highest[blk.Address] = blk.Identifier()
+		}
+	}
+
+	for addr, confirmedHH := range highest {
+		mgr := ap.managers[addr]
+		if mgr == nil || len(mgr.entries) == 0 {
+			delete(ap.managers, addr)
+			continue
+		}
+		var del []*nom.AccountBlock
+		ap.pruneConfirmedPrefixLocked(addr, mgr, confirmedHH, &del)
+		if len(mgr.entries) == 0 {
+			delete(ap.managers, addr)
+		}
+		if len(del) > 0 {
+			batches = append(batches, accountDeletionBatch{addr: addr, deleted: del})
+		}
+	}
+	ap.mu.Unlock()
+	return batches
+}
+
+func (ap *AccountPool) notifyDeletionBatches(batches []accountDeletionBatch) {
+	for _, batch := range batches {
+		ap.notifyEvents(batch.addr, batch.deleted, nil)
+	}
+}
+
+// pruneConfirmedPrefixLocked removes entries <= confirmedHH.Height and ALWAYS
+// verifies that the first surviving uncommitted block still links cleanly to
+// confirmedHH (catching competing-fork reorgs, height-0 rollbacks, and
+// descendant-height overlaps), clearing evicted slice slots for GC.
+func (ap *AccountPool) pruneConfirmedPrefixLocked(_ types.Address, mgr *accountManager, confirmedHH types.HashHeight, deleted *[]*nom.AccountBlock) {
+	if len(mgr.entries) == 0 {
+		return
+	}
+	keepStart := 0
+	for keepStart < len(mgr.entries) && mgr.entries[keepStart].block.Height <= confirmedHH.Height {
+		*deleted = append(*deleted, mgr.entries[keepStart].block.Copy())
+		keepStart++
+	}
+	remaining := mgr.entries[keepStart:]
+	if len(remaining) == 0 {
+		clear(mgr.entries)
+		mgr.entries = nil
+		return
+	}
+	// Unconditionally verify the first surviving uncommitted block links to confirmedHH.
+	prevHash, prevHeight, startHeight, err := blockLinkInfo(remaining[0].block)
+	if err != nil || startHeight <= confirmedHH.Height || prevHash != confirmedHH.Hash || prevHeight != confirmedHH.Height {
+		for _, e := range remaining {
+			*deleted = append(*deleted, e.block.Copy())
+		}
+		clear(mgr.entries)
+		mgr.entries = nil
+		return
+	}
+	if keepStart == 0 {
+		return
+	}
+	trimmed := make([]uncommittedEntry, len(remaining))
+	copy(trimmed, remaining)
+	clear(mgr.entries)
+	mgr.entries = trimmed
+}
+
+func applyPatchToOverlay(ov *storage.FlatOverlay, p *storage.Patch) {
+	if p == nil || p.Len() == 0 {
+		return
+	}
+	for _, e := range p.Entries() {
+		if e.Deleted {
+			ov.Delete(e.Key)
+		} else {
+			ov.Put(e.Key, e.Value)
+		}
+	}
+}

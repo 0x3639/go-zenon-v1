@@ -1,0 +1,665 @@
+package chain
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+)
+
+// MomentumStore logical key prefixes (under nom physical prefix 0x55; spec/03 §4.2).
+// Top-level [0x00], [0x01], [0x02] are excluded from Momentum.ChangesHash;
+// all keys under [0x03], [0x04], [0x05], [0x08], [0x09] (INCLUDING account
+// SetFrontier keys [0x03]||addr||[0x00/0x01/0x02]) ARE included in Momentum.ChangesHash.
+const (
+	PrefixMomentumAccountStore        byte = 0x03 // [0x03] || addr[20] || acctKey
+	PrefixMomentumAccountMailbox      byte = 0x04 // [0x04] || addr[20] || mboxKey
+	PrefixMomentumBlockConfHeight     byte = 0x05 // [0x05] || blockHash[32] -> be_u64(momHeight) (8B)
+	PrefixMomentumZnnBalance          byte = 0x08 // [0x08] || addr[20] -> 32B BE BigIntToBytes (32 zeros when 0!)
+	PrefixMomentumAccountHeaderByHash byte = 0x09 // [0x09] || blockHash[32] -> AccountHeaderProto
+)
+
+// MomentumStore provides typed read and staged-write access to global Zenon
+// momentum state (momentums, account stores, mailboxes, confirmation heights,
+// cached ZNN balances, account headers, sporks, and timestamp binary search).
+type MomentumStore struct {
+	reader   storage.KVReader
+	hot      *storage.HotStateCache
+	overlay  *storage.FlatOverlay
+	sporkIdx *SporkIndex
+	timeIdx  *TimestampIndex
+}
+
+// NewMomentumStoreReader constructs a read-only MomentumStore over reader
+// (typically a *storage.FrontierView) with optional HotStateCache, SporkIndex,
+// and TimestampIndex accelerators.
+func NewMomentumStoreReader(
+	reader storage.KVReader,
+	hot *storage.HotStateCache,
+	sporkIdx *SporkIndex,
+	timeIdx *TimestampIndex,
+) *MomentumStore {
+	return &MomentumStore{
+		reader:   reader,
+		hot:      hot,
+		sporkIdx: sporkIdx,
+		timeIdx:  timeIdx,
+	}
+}
+
+// NewMomentumStoreOverlay constructs a writable MomentumStore backed by a
+// momentum-level FlatOverlay (with optional SporkIndex and TimestampIndex).
+func NewMomentumStoreOverlay(
+	overlay *storage.FlatOverlay,
+	sporkIdx *SporkIndex,
+	timeIdx *TimestampIndex,
+) *MomentumStore {
+	return &MomentumStore{
+		overlay:  overlay,
+		sporkIdx: sporkIdx,
+		timeIdx:  timeIdx,
+	}
+}
+
+// ReadOnly reports whether ms forbids mutations.
+func (ms *MomentumStore) ReadOnly() bool {
+	return ms.overlay == nil
+}
+
+// Overlay returns the underlying momentum FlatOverlay when writable, or nil.
+func (ms *MomentumStore) Overlay() *storage.FlatOverlay {
+	return ms.overlay
+}
+
+func (ms *MomentumStore) get(key []byte) ([]byte, bool, error) {
+	if ms.overlay != nil {
+		return ms.overlay.Get(key)
+	}
+	if ms.hot != nil {
+		if val, ok := ms.hot.Get(key); ok {
+			return val, true, nil
+		}
+	}
+	if ms.reader == nil {
+		return nil, false, nil
+	}
+	raw, closer, err := ms.reader.Get(key)
+	if err != nil {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		if errors.Is(err, storage.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	if closeErr := closer.Close(); closeErr != nil {
+		return nil, false, closeErr
+	}
+	return out, true, nil
+}
+
+func (ms *MomentumStore) put(key, val []byte) error {
+	if ms.overlay == nil {
+		return ErrReadOnly
+	}
+	ms.overlay.Put(key, val)
+	return nil
+}
+
+func (ms *MomentumStore) newIter(lower, upper []byte) (storage.KVIterator, error) {
+	if ms.overlay != nil {
+		return ms.overlay.NewIter(lower, upper)
+	}
+	if ms.reader != nil {
+		return ms.reader.NewIter(lower, upper)
+	}
+	return emptyIterator{}, nil
+}
+
+// Identifier returns the frontier momentum's (Hash, Height) from [0x00].
+// Returns (ZeroHashHeight, nil) when the store is empty.
+func (ms *MomentumStore) Identifier() (types.HashHeight, error) {
+	raw, ok, err := ms.get([]byte{KeyFrontierIdentifier})
+	if err != nil {
+		return types.ZeroHashHeight, err
+	}
+	if !ok {
+		return types.ZeroHashHeight, nil
+	}
+	hh, err := nom.DecodeHashHeightProto(raw)
+	if err != nil {
+		return types.ZeroHashHeight, fmt.Errorf("%w: momentum frontier identifier: %v", ErrCorruptEncoding, err)
+	}
+	return hh, nil
+}
+
+// Frontier returns the frontier Momentum, or (nil, nil) if empty.
+func (ms *MomentumStore) Frontier() (*nom.Momentum, error) {
+	hh, err := ms.Identifier()
+	if err != nil || hh.Height == 0 {
+		return nil, err
+	}
+	return ms.ByHeight(hh.Height)
+}
+
+// ByHeight returns the Momentum stored at [0x02] || be_u64(height),
+// or (nil, nil) if absent or height == 0.
+func (ms *MomentumStore) ByHeight(height uint64) (*nom.Momentum, error) {
+	if height == 0 {
+		return nil, nil
+	}
+	var key [9]byte
+	key[0] = PrefixEntryByHeight
+	binary.BigEndian.PutUint64(key[1:9], height)
+
+	raw, ok, err := ms.get(key[:])
+	if err != nil || !ok {
+		return nil, err
+	}
+	m, err := nom.DeserializeMomentumProto(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: momentum height %d: %v", ErrCorruptEncoding, height, err)
+	}
+	return m, nil
+}
+
+// ByHash looks up the momentum height at [0x01] || hash[32] and returns the
+// corresponding Momentum, or (nil, nil) if absent.
+func (ms *MomentumStore) ByHash(hash types.Hash) (*nom.Momentum, error) {
+	var key [1 + types.HashSize]byte
+	key[0] = PrefixHeightByHash
+	copy(key[1:], hash[:])
+
+	raw, ok, err := ms.get(key[:])
+	if err != nil || !ok {
+		return nil, err
+	}
+	if len(raw) != 8 {
+		return nil, fmt.Errorf("%w: momentum height-by-hash len=%d", ErrCorruptEncoding, len(raw))
+	}
+	h := binary.BigEndian.Uint64(raw)
+	if h == 0 {
+		return nil, fmt.Errorf("%w: momentum height-by-hash stored zero height", ErrCorruptEncoding)
+	}
+	return ms.ByHeight(h)
+}
+
+// IsCanonical reports whether hh refers to a canonical momentum present in ms
+// at exact (Hash, Height) <= frontier height.
+func (ms *MomentumStore) IsCanonical(hh types.HashHeight) (bool, error) {
+	if hh.Height == 0 || hh.Hash == types.ZeroHash {
+		return false, nil
+	}
+	frontier, err := ms.Identifier()
+	if err != nil {
+		return false, err
+	}
+	if hh.Height > frontier.Height {
+		return false, nil
+	}
+	var key [1 + types.HashSize]byte
+	key[0] = PrefixHeightByHash
+	copy(key[1:], hh.Hash[:])
+
+	raw, ok, err := ms.get(key[:])
+	if err != nil || !ok {
+		return false, err
+	}
+	if len(raw) != 8 {
+		return false, fmt.Errorf("%w: momentum height-by-hash len=%d", ErrCorruptEncoding, len(raw))
+	}
+	storedHeight := binary.BigEndian.Uint64(raw)
+	return storedHeight == hh.Height, nil
+}
+
+// GetMomentumBeforeTime returns the highest canonical momentum m in ms whose
+// timestamp is STRICTLY less than tUnix (m.TimestampUnix < tUnix, NEVER <=;
+// spec/04 §2.4, spec/09 §3.4). Uses O(log H) RAM TimestampIndex when available
+// and verifies the boundary against ms's own MVCC snapshot before returning,
+// falling back to exact store binary search on any fork/snapshot divergence.
+func (ms *MomentumStore) GetMomentumBeforeTime(tUnix uint64) (*nom.Momentum, error) {
+	hh, err := ms.Identifier()
+	if err != nil || hh.Height == 0 {
+		return nil, err
+	}
+	if ms.timeIdx != nil && ms.overlay == nil {
+		h, ok := ms.timeIdx.GetHeightBeforeTime(tUnix, hh.Height)
+		if ok {
+			m, err := ms.ByHeight(h)
+			if err != nil {
+				return nil, err
+			}
+			if m != nil && m.TimestampUnix < tUnix {
+				if h == hh.Height {
+					return m, nil
+				}
+				nextM, err := ms.ByHeight(h + 1)
+				if err != nil {
+					return nil, err
+				}
+				if nextM != nil && nextM.TimestampUnix >= tUnix {
+					return m, nil
+				}
+			}
+		} else {
+			m1, err := ms.ByHeight(1)
+			if err != nil {
+				return nil, err
+			}
+			if m1 != nil && m1.TimestampUnix >= tUnix {
+				return nil, nil
+			}
+		}
+	}
+	return ms.getMomentumBeforeTimeByStore(tUnix, hh.Height)
+}
+
+func (ms *MomentumStore) getMomentumBeforeTimeByStore(tUnix uint64, maxHeight uint64) (*nom.Momentum, error) {
+	lo := uint64(1)
+	hi := maxHeight
+	var best *nom.Momentum
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		m, err := ms.ByHeight(mid)
+		if err != nil {
+			return nil, err
+		}
+		if m == nil {
+			return nil, fmt.Errorf("%w: missing momentum at height %d", ErrCorruptEncoding, mid)
+		}
+		if m.TimestampUnix < tUnix {
+			best = m
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, nil
+}
+
+// GetAccountStore returns an AccountStore scoped to [0x03] || addr[20].
+// Read-only when ms is read-only; writable into ms's overlay when ms is writable.
+func (ms *MomentumStore) GetAccountStore(addr types.Address) *AccountStore {
+	pref := AccountStorePrefix(addr)
+	if ms.overlay != nil {
+		return NewAccountStorePrefixedOverlay(addr, ms.overlay, pref[:])
+	}
+	return NewAccountStoreReader(addr, ms.reader, ms.hot, pref[:])
+}
+
+// GetAccountMailbox returns an AccountMailbox scoped to [0x04] || addr[20].
+// Read-only when ms is read-only; writable into ms's overlay when ms is writable.
+func (ms *MomentumStore) GetAccountMailbox(addr types.Address) *AccountMailbox {
+	pref := AccountMailboxPrefix(addr)
+	if ms.overlay != nil {
+		return NewAccountMailboxOverlay(addr, ms.overlay, pref[:])
+	}
+	return NewAccountMailboxReader(addr, ms.reader, ms.hot, pref[:])
+}
+
+// SetBlockConfirmationHeight writes [0x05] || blockHash[32] -> be_u64(momHeight).
+func (ms *MomentumStore) SetBlockConfirmationHeight(blockHash types.Hash, momHeight uint64) error {
+	var key [1 + types.HashSize]byte
+	key[0] = PrefixMomentumBlockConfHeight
+	copy(key[1:], blockHash[:])
+	var val [8]byte
+	binary.BigEndian.PutUint64(val[:], momHeight)
+	return ms.put(key[:], val[:])
+}
+
+// GetBlockConfirmationHeight reads the momentum height that confirmed blockHash
+// from [0x05] || blockHash[32]. Returns (0, false, nil) if unconfirmed.
+func (ms *MomentumStore) GetBlockConfirmationHeight(blockHash types.Hash) (uint64, bool, error) {
+	var key [1 + types.HashSize]byte
+	key[0] = PrefixMomentumBlockConfHeight
+	copy(key[1:], blockHash[:])
+
+	raw, ok, err := ms.get(key[:])
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	if len(raw) != 8 {
+		return 0, false, fmt.Errorf("%w: confirmation height len=%d", ErrCorruptEncoding, len(raw))
+	}
+	return binary.BigEndian.Uint64(raw), true, nil
+}
+
+// SetZnnBalance writes addr's cached ZNN balance to [0x08] || addr[20] as exact
+// 32-byte big-endian BigIntToBytes (32 zero bytes when 0, never deleted; spec/03 §4.2).
+func (ms *MomentumStore) SetZnnBalance(addr types.Address, balance common.Uint256) error {
+	var key [1 + types.AddressSize]byte
+	key[0] = PrefixMomentumZnnBalance
+	copy(key[1:], addr[:])
+	b32 := balance.ToBytes32()
+	return ms.put(key[:], b32[:])
+}
+
+// GetZnnBalance reads addr's cached 32-byte BE ZNN balance from [0x08] || addr[20].
+// Returns zero Uint256 when absent.
+func (ms *MomentumStore) GetZnnBalance(addr types.Address) (common.Uint256, error) {
+	var key [1 + types.AddressSize]byte
+	key[0] = PrefixMomentumZnnBalance
+	copy(key[1:], addr[:])
+
+	raw, ok, err := ms.get(key[:])
+	if err != nil || !ok {
+		return common.Uint256{}, err
+	}
+	if len(raw) != 32 {
+		return common.Uint256{}, fmt.Errorf("%w: momentum znn balance len=%d, want 32", ErrCorruptEncoding, len(raw))
+	}
+	var b32 [32]byte
+	copy(b32[:], raw)
+	return common.FromBytes32(b32), nil
+}
+
+// SetAccountHeaderByHash writes [0x09] || hdr.Hash[32] -> AccountHeaderProto.
+func (ms *MomentumStore) SetAccountHeaderByHash(hdr types.AccountHeader) error {
+	var key [1 + types.HashSize]byte
+	key[0] = PrefixMomentumAccountHeaderByHash
+	copy(key[1:], hdr.Hash[:])
+	return ms.put(key[:], nom.SerializeAccountHeaderProto(hdr))
+}
+
+// GetAccountHeaderByHash reads the confirmed AccountHeader for blockHash from
+// [0x09] || blockHash[32], or returns (nil, nil) if absent.
+func (ms *MomentumStore) GetAccountHeaderByHash(blockHash types.Hash) (*types.AccountHeader, error) {
+	var key [1 + types.HashSize]byte
+	key[0] = PrefixMomentumAccountHeaderByHash
+	copy(key[1:], blockHash[:])
+
+	raw, ok, err := ms.get(key[:])
+	if err != nil || !ok {
+		return nil, err
+	}
+	hdr, err := nom.DecodeAccountHeaderProto(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: account header by hash: %v", ErrCorruptEncoding, err)
+	}
+	return &hdr, nil
+}
+
+// GetAccountBlockByHash resolves blockHash via [0x09] || blockHash[32] and
+// loads the full AccountBlock from the owning AccountStore.
+func (ms *MomentumStore) GetAccountBlockByHash(blockHash types.Hash) (*nom.AccountBlock, error) {
+	hdr, err := ms.GetAccountHeaderByHash(blockHash)
+	if err != nil || hdr == nil {
+		return nil, err
+	}
+	return ms.GetAccountStore(hdr.Address).ByHeight(hdr.Height)
+}
+
+// IsSporkActive reports whether spork id is active at ms's frontier height.
+// Per spec/05 §1.2, returns false when frontier height <= 1.
+// Uses SporkIndex ONLY when its immutable snapshot atomically matches ms's
+// exact frontier (Height, Hash), falling back to ms's own MVCC snapshot otherwise.
+func (ms *MomentumStore) IsSporkActive(id types.Hash) bool {
+	hh, err := ms.Identifier()
+	if err != nil || hh.Height <= 1 {
+		return false
+	}
+	if ms.sporkIdx != nil && ms.overlay == nil {
+		if active, matched := ms.sporkIdx.IsSporkActiveForFrontier(hh, id); matched {
+			return active
+		}
+	}
+	return ms.isSporkActiveFromStore(hh.Height, id)
+}
+
+func (ms *MomentumStore) isSporkActiveFromStore(height uint64, id types.Hash) bool {
+	if height <= 1 {
+		return false
+	}
+	key := NomSporkKey(id)
+	raw, ok, err := ms.get(key[:])
+	if err != nil || !ok {
+		return false
+	}
+	rec, err := DecodeSporkRecord(raw)
+	if err != nil {
+		return false
+	}
+	return rec.Activated && rec.EnforcementHeight > 0 && rec.EnforcementHeight <= height
+}
+
+// SporkMask returns the canonical 5-bit embedded contract variant mask with
+// downward closure at ms's frontier height (0 when frontier height <= 1).
+func (ms *MomentumStore) SporkMask() uint8 {
+	hh, err := ms.Identifier()
+	if err != nil || hh.Height <= 1 {
+		return 0
+	}
+	if ms.sporkIdx != nil && ms.overlay == nil {
+		if mask, matched := ms.sporkIdx.SporkMaskForFrontier(hh); matched {
+			return mask
+		}
+	}
+	return common.SporkVariantKey(
+		ms.isSporkActiveFromStore(hh.Height, types.AcceleratorSpork),
+		ms.isSporkActiveFromStore(hh.Height, types.BridgeAndLiquiditySpork),
+		ms.isSporkActiveFromStore(hh.Height, types.HtlcSpork),
+		ms.isSporkActiveFromStore(hh.Height, types.DynamicPlasmaSpork),
+		ms.isSporkActiveFromStore(hh.Height, types.PtlcSpork),
+	)
+}
+
+// EnforcedSporks returns all sporks active and enforced at ms's frontier height,
+// sorted deterministically by ascending ID. Returns (nil, nil) when height <= 1.
+func (ms *MomentumStore) EnforcedSporks() ([]SporkRecord, error) {
+	hh, err := ms.Identifier()
+	if err != nil || hh.Height <= 1 {
+		return nil, err
+	}
+	if ms.sporkIdx != nil && ms.overlay == nil {
+		if enforced, matched := ms.sporkIdx.EnforcedSporksForFrontier(hh); matched {
+			return enforced, nil
+		}
+	}
+	prefix := nomSporkPrefix()
+	it, err := ms.newIter(prefix[:], storage.PrefixUpperBound(prefix[:]))
+	if err != nil {
+		return nil, err
+	}
+
+	var enforced []SporkRecord
+	for ok := it.First(); ok; ok = it.Next() {
+		id, valid := parseNomSporkKey(it.Key())
+		if !valid {
+			continue
+		}
+		rec, decErr := DecodeSporkRecord(it.Value())
+		if decErr != nil {
+			_ = it.Close()
+			return nil, decErr
+		}
+		if rec.ID != id {
+			_ = it.Close()
+			return nil, fmt.Errorf("%w: spork key %s != payload %s", ErrInvalidSporkRecord, id, rec.ID)
+		}
+		if rec.Activated && rec.EnforcementHeight > 0 && rec.EnforcementHeight <= hh.Height {
+			enforced = append(enforced, rec)
+		}
+	}
+	iterErr := it.Error()
+	closeErr := it.Close()
+	if iterErr != nil {
+		return nil, iterErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	slices.SortFunc(enforced, func(a, b SporkRecord) int {
+		return a.ID.Cmp(b.ID)
+	})
+	return enforced, nil
+}
+
+// ApplyAccountBlockCommit replays an account block's stored AccountPool patch
+// (which INCLUDES the account's [0x00], [0x01], [0x02] SetFrontier keys!) into
+// ms's momentum overlay under [0x03] || block.Address || acctKey, mirrors any
+// ZNN balance update into [0x08] || block.Address (32B BE padded), and updates
+// confirmation heights ([0x05]), account headers ([0x09]), and mailboxes ([0x04])
+// for every descendant block (in slice order) and block itself (spec/03 §4.1-4.2,
+// spec/04 §3.1).
+func (ms *MomentumStore) ApplyAccountBlockCommit(block *nom.AccountBlock, accountPatch *storage.Patch, momHeight uint64) error {
+	if ms.overlay == nil {
+		return ErrReadOnly
+	}
+	if block == nil {
+		return nom.ErrNilAccountBlock
+	}
+	if momHeight == 0 {
+		return ErrInvalidHeight
+	}
+
+	acctPref := AccountStorePrefix(block.Address)
+	var znnBalKey [1 + types.ZTSSize]byte
+	znnBalKey[0] = PrefixAccountBalance
+	copy(znnBalKey[1:], types.ZnnTokenStandard[:])
+
+	if accountPatch != nil && accountPatch.Len() > 0 {
+		var keyBuf [128]byte
+		for _, entry := range accountPatch.Entries() {
+			fullKey := storage.AppendPrefixedKey(keyBuf[:0], acctPref[:], entry.Key)
+			if entry.Deleted {
+				ms.overlay.Delete(fullKey)
+				continue
+			}
+			ms.overlay.Put(fullKey, entry.Value)
+
+			// Mirror account ZNN balance updates into MomentumStore [0x08] || addr[20]
+			// preserving exact 32-byte BE left-padding (32 zeros when 0).
+			if bytes.Equal(entry.Key, znnBalKey[:]) {
+				if len(entry.Value) != 32 {
+					return fmt.Errorf("%w: account znn balance patch len=%d, want 32", ErrCorruptEncoding, len(entry.Value))
+				}
+				var znnKey [1 + types.AddressSize]byte
+				znnKey[0] = PrefixMomentumZnnBalance
+				copy(znnKey[1:], block.Address[:])
+				ms.overlay.Put(znnKey[:], entry.Value)
+			}
+		}
+	}
+
+	// Confirm descendants in slice order, followed by the parent block itself.
+	for _, desc := range block.DescendantBlocks {
+		if desc == nil {
+			return nom.ErrNilAccountBlock
+		}
+		if err := ms.confirmSingleBlock(desc, momHeight); err != nil {
+			return err
+		}
+	}
+	return ms.confirmSingleBlock(block, momHeight)
+}
+
+func (ms *MomentumStore) confirmSingleBlock(b *nom.AccountBlock, momHeight uint64) error {
+	if err := ms.SetBlockConfirmationHeight(b.Hash, momHeight); err != nil {
+		return err
+	}
+	if err := ms.SetAccountHeaderByHash(b.Header()); err != nil {
+		return err
+	}
+
+	if b.IsSendBlock() {
+		return ms.GetAccountMailbox(b.ToAddress).ConfirmSend(b)
+	}
+	if b.BlockType == nom.BlockTypeUserReceive || b.BlockType == nom.BlockTypeContractReceive {
+		sendHdr, err := ms.GetAccountHeaderByHash(b.FromBlockHash)
+		if err != nil {
+			return err
+		}
+		if sendHdr == nil {
+			return ErrABFromBlockMissing
+		}
+		return ms.GetAccountMailbox(b.Address).ConfirmReceive(
+			ms.GetAccountMailbox(sendHdr.Address),
+			b.FromBlockHash,
+			b.Header(),
+		)
+	}
+	return nil
+}
+
+// SetFrontier writes the momentum's own 3 Store Version Keys:
+//   - [0x00] -> HashHeightProto
+//   - [0x01] || m.Hash[32] -> be_u64(m.Height)
+//   - [0x02] || be_u64(m.Height) -> MomentumProto
+//
+// These 3 top-level keys are EXCLUDED from Momentum.ChangesHash (spec/03 §4.1),
+// while confirmed accounts' [0x03]||addr||[0x00/0x01/0x02] keys ARE INCLUDED.
+func (ms *MomentumStore) SetFrontier(m *nom.Momentum) error {
+	if ms.overlay == nil {
+		return ErrReadOnly
+	}
+	if m == nil {
+		return nom.ErrNilMomentum
+	}
+	if m.Height == 0 {
+		return ErrInvalidHeight
+	}
+
+	momBytes, err := m.SerializeProto()
+	if err != nil {
+		return err
+	}
+	hhBytes := nom.SerializeHashHeightProto(m.Identifier())
+
+	var hashKey [1 + types.HashSize]byte
+	hashKey[0] = PrefixHeightByHash
+	copy(hashKey[1:], m.Hash[:])
+
+	var heightVal [8]byte
+	binary.BigEndian.PutUint64(heightVal[:], m.Height)
+
+	var heightKey [9]byte
+	heightKey[0] = PrefixEntryByHeight
+	copy(heightKey[1:9], heightVal[:])
+
+	if err := ms.put([]byte{KeyFrontierIdentifier}, hhBytes); err != nil {
+		return err
+	}
+	if err := ms.put(hashKey[:], heightVal[:]); err != nil {
+		return err
+	}
+	return ms.put(heightKey[:], momBytes)
+}
+
+// MomentumChanges exports the canonical sorted Patch for Momentum.ChangesHash:
+// INCLUDES all account state (including account SetFrontier keys under [0x03]),
+// mailboxes ([0x04]), confirmation heights ([0x05]), ZNN balances ([0x08]), and
+// account headers ([0x09]), while EXCLUDING the momentum's own top-level
+// [0x00], [0x01]||hash, and [0x02]||be_u64(height) keys (spec/03 §4.1).
+func (ms *MomentumStore) MomentumChanges() *storage.Patch {
+	if ms.overlay == nil {
+		return storage.NewPatch()
+	}
+	return ms.overlay.ChangesExcludingPrefixes(
+		[]byte{KeyFrontierIdentifier},
+		[]byte{PrefixHeightByHash},
+		[]byte{PrefixEntryByHeight},
+	)
+}
+
+// MomentumChangesHash computes Momentum.ChangesHash = PatchHash(ms.MomentumChanges()).
+func (ms *MomentumStore) MomentumChangesHash() types.Hash {
+	return ms.MomentumChanges().PatchHash()
+}
+
+// FullChanges exports the complete sorted Patch including the momentum's own
+// SetFrontier keys, ready for VersionedStore.Add(m.Height, m.Hash, fullPatch).
+func (ms *MomentumStore) FullChanges() *storage.Patch {
+	if ms.overlay == nil {
+		return storage.NewPatch()
+	}
+	return ms.overlay.Changes()
+}

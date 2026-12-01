@@ -1,0 +1,262 @@
+package pow
+
+import (
+	"encoding/binary"
+	"errors"
+	"math"
+	"math/big"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+)
+
+// Dynamic Plasma pricing and variable constants (spec/04 §1.2.2, spec/06 §2.1-2.2).
+const (
+	MinResourcePrice uint64 = 1_000
+	PriceScaleFactor uint64 = 1_000
+
+	DefaultMaxBasePlasmaInMomentum uint64 = 4_200_000
+	MinMaxBasePlasmaInMomentum     uint64 = 210_000
+	MaxMaxBasePlasmaInMomentum     uint64 = 2_100_000_000
+
+	DefaultFusedPlasmaTarget uint64 = 1_050_000
+	DefaultPowPlasmaTarget   uint64 = 1_050_000
+
+	DefaultMaxPriceChangePercent  uint8 = 10
+	MinPriceChangePercent         uint8 = 1
+	MaxPriceChangePercentLimit    uint8 = 100
+	DefaultPriceChangeDenominator uint8 = 20
+	MinPriceChangeDenominator     uint8 = 1
+	MaxPriceChangeDenominator     uint8 = 100
+
+	plasmaVariablesABISize = 5 * 32 // 5 packed 32-byte ABI words = 160 bytes
+)
+
+// Dynamic Plasma sentinel errors (spec/04 §1.2.2, spec/05 §2.1).
+var (
+	ErrForbiddenParam  = errors.New("forbidden parameter")
+	ErrUnpackError     = errors.New("invalid unpack method data")
+	ErrBlockPriceSame  = errors.New("block has the same price")
+	ErrBlockPriceWorse = errors.New("block has a worse price")
+)
+
+// PlasmaVariables holds the Dynamic Plasma controller parameters stored at [0x03]
+// in PlasmaContract as ABI variable plasmaVariables(uint64,uint64,uint64,uint8,uint8).
+type PlasmaVariables struct {
+	MaxBasePlasmaInMomentum uint64
+	FusedPlasmaTarget       uint64
+	PowPlasmaTarget         uint64
+	MaxPriceChangePercent   uint8
+	PriceChangeDenominator  uint8
+}
+
+// DefaultPlasmaVariables returns the canonical spec/04 §1.2.2 default controller variables.
+func DefaultPlasmaVariables() PlasmaVariables {
+	return PlasmaVariables{
+		MaxBasePlasmaInMomentum: DefaultMaxBasePlasmaInMomentum,
+		FusedPlasmaTarget:       DefaultFusedPlasmaTarget,
+		PowPlasmaTarget:         DefaultPowPlasmaTarget,
+		MaxPriceChangePercent:   DefaultMaxPriceChangePercent,
+		PriceChangeDenominator:  DefaultPriceChangeDenominator,
+	}
+}
+
+// Validate checks all PlasmaVariables bounds in the exact spec/06 §2.2 SetVariables order.
+func (v PlasmaVariables) Validate() error {
+	if v.MaxBasePlasmaInMomentum < MinMaxBasePlasmaInMomentum ||
+		v.MaxBasePlasmaInMomentum > MaxMaxBasePlasmaInMomentum {
+		return ErrForbiddenParam
+	}
+	if v.FusedPlasmaTarget > v.MaxBasePlasmaInMomentum ||
+		v.PowPlasmaTarget > v.MaxBasePlasmaInMomentum-v.FusedPlasmaTarget {
+		return ErrForbiddenParam
+	}
+	if v.FusedPlasmaTarget < 1 || v.PowPlasmaTarget < 1 {
+		return ErrForbiddenParam
+	}
+	if v.MaxPriceChangePercent < MinPriceChangePercent ||
+		v.MaxPriceChangePercent > MaxPriceChangePercentLimit {
+		return ErrForbiddenParam
+	}
+	if v.PriceChangeDenominator < MinPriceChangeDenominator ||
+		v.PriceChangeDenominator > MaxPriceChangeDenominator {
+		return ErrForbiddenParam
+	}
+	return nil
+}
+
+// EncodeABI encodes v into its canonical 160-byte ABI representation matching
+// plasmaVariables(uint64,uint64,uint64,uint8,uint8).
+func (v PlasmaVariables) EncodeABI() []byte {
+	out := make([]byte, plasmaVariablesABISize)
+	binary.BigEndian.PutUint64(out[24:32], v.MaxBasePlasmaInMomentum)
+	binary.BigEndian.PutUint64(out[56:64], v.FusedPlasmaTarget)
+	binary.BigEndian.PutUint64(out[88:96], v.PowPlasmaTarget)
+	out[127] = v.MaxPriceChangePercent
+	out[159] = v.PriceChangeDenominator
+	return out
+}
+
+// DecodeABI decodes a 160-byte ABI-encoded plasmaVariables(uint64,uint64,uint64,uint8,uint8)
+// value, following Zenon ABI Quirk 3 (reading the low bytes of each 32-byte word).
+func DecodeABI(data []byte) (PlasmaVariables, error) {
+	if len(data) != plasmaVariablesABISize {
+		return PlasmaVariables{}, ErrUnpackError
+	}
+	return PlasmaVariables{
+		MaxBasePlasmaInMomentum: binary.BigEndian.Uint64(data[24:32]),
+		FusedPlasmaTarget:       binary.BigEndian.Uint64(data[56:64]),
+		PowPlasmaTarget:         binary.BigEndian.Uint64(data[88:96]),
+		MaxPriceChangePercent:   data[127],
+		PriceChangeDenominator:  data[159],
+	}, nil
+}
+
+// ActivePrices resolves the active (P_F, P_W) resource prices supplied by a parent momentum:
+// (1000, 1000) when parentVersion < 2, else (parentNextFusion, parentNextWork) (spec/04 §1.2.2).
+func ActivePrices(parentVersion, parentNextFusion, parentNextWork uint64) (pF, pW uint64) {
+	if parentVersion < 2 {
+		return MinResourcePrice, MinResourcePrice
+	}
+	return parentNextFusion, parentNextWork
+}
+
+// PriceValue computes exact F * P_W + W * P_F in Uint256 arithmetic (at most 129 bits,
+// zero overflow, 0 allocs/op, spec/04 §1.2.2 equation #1).
+func PriceValue(fusedPlasma, powPlasma, pF, pW uint64) common.Uint256 {
+	fTerm, _ := common.FromUint64(fusedPlasma).Mul(common.FromUint64(pW))
+	wTerm, _ := common.FromUint64(powPlasma).Mul(common.FromUint64(pF))
+	sum, _ := fTerm.Add(wTerm)
+	return sum
+}
+
+// ValidPrice checks the Dynamic Plasma minimum-price inequality (spec/04 §1.2.2 equation #2):
+//
+//	priceValue(b) * 21_000 >= floor(21_000 * pF / 1_000) * pW * basePlasma
+//
+// All intermediates fit in at most 197 bits (exact Uint256, zero overflow, 0 allocs/op).
+func ValidPrice(fusedPlasma, difficulty, basePlasma, pF, pW uint64, isDP bool) bool {
+	w := PoWPlasma(difficulty, isDP)
+	pv := PriceValue(fusedPlasma, w, pF, pW)
+
+	lhs, _ := pv.Mul(common.FromUint64(AccountBlockBasePlasma))
+
+	numPF, _ := common.FromUint64(AccountBlockBasePlasma).Mul(common.FromUint64(pF))
+	scaledPF, _, _ := numPF.DivMod(common.FromUint64(PriceScaleFactor))
+	rhs1, _ := scaledPF.Mul(common.FromUint64(pW))
+	rhs, _ := rhs1.Mul(common.FromUint64(basePlasma))
+
+	return lhs.Cmp(rhs) >= 0
+}
+
+// HigherPrice compares the effective unit price of block a against block b via exact
+// cross-multiplication R_a = priceValue(a) * bBase vs R_b = priceValue(b) * aBase
+// (at most 193 bits, exact Uint256, zero overflow, 0 allocs/op, spec/04 §1.2.2 equation #3).
+//
+// Returns (+1, nil) if a > b, (0, ErrBlockPriceSame) if a == b, or (-1, ErrBlockPriceWorse) if a < b.
+func HigherPrice(aFused, aDiff, aBase, bFused, bDiff, bBase, pF, pW uint64, isDP bool) (int, error) {
+	pvA := PriceValue(aFused, PoWPlasma(aDiff, isDP), pF, pW)
+	pvB := PriceValue(bFused, PoWPlasma(bDiff, isDP), pF, pW)
+
+	rA, _ := pvA.Mul(common.FromUint64(bBase))
+	rB, _ := pvB.Mul(common.FromUint64(aBase))
+
+	switch rA.Cmp(rB) {
+	case 1:
+		return 1, nil
+	case 0:
+		return 0, ErrBlockPriceSame
+	default:
+		return -1, ErrBlockPriceWorse
+	}
+}
+
+// ComputeBasePlasma attributes a block's basePlasma into (baseFused, baseWork)
+// conserving baseFused + baseWork == basePlasma for all user blocks and (0, 0)
+// for embedded blocks (spec/04 §1.2.2 equation #4):
+//   - isEmbedded:       (0, 0)
+//   - difficulty == 0:  (basePlasma, 0)
+//   - fusedPlasma == 0: (0, basePlasma)
+//   - mixed:            f = F*P_W, p = W*P_F, B_F = floor(f*B / (f+p)), B_W = B - B_F.
+func ComputeBasePlasma(isEmbedded bool, fusedPlasma, difficulty, basePlasma, pF, pW uint64, isDP bool) (baseFused, baseWork uint64) {
+	if isEmbedded {
+		return 0, 0
+	}
+	if difficulty == 0 {
+		return basePlasma, 0
+	}
+	if fusedPlasma == 0 {
+		return 0, basePlasma
+	}
+
+	w := PoWPlasma(difficulty, isDP)
+	f, _ := common.FromUint64(fusedPlasma).Mul(common.FromUint64(pW))
+	p, _ := common.FromUint64(w).Mul(common.FromUint64(pF))
+	denom, _ := f.Add(p)
+	if denom.IsZero() {
+		return 0, basePlasma
+	}
+
+	num, _ := f.Mul(common.FromUint64(basePlasma))
+	bfU256, _, _ := num.DivMod(denom)
+	bf, _ := bfU256.Uint64()
+	return bf, basePlasma - bf
+}
+
+var bigHundred = big.NewInt(100)
+
+// NextResourcePrice computes the next momentum's fusion or work resource price
+// using exact Euclidean FloorDiv toward -infinity (spec/04 §1.2.2 equation #5, spec/10 §3 #1):
+//
+//	n1    = FloorDiv((used - target) * price, target)
+//	delta = FloorDiv(n1, vars.PriceChangeDenominator)
+//	p1    = price + delta
+//	pMin  = floor(price * (100 - maxPct) / 100)
+//	pMax  = floor(price * (100 + maxPct) / 100)
+//	out   = max(MinResourcePrice, min(max(p1, pMin), pMax))
+func NextResourcePrice(price, used, target uint64, vars PlasmaVariables) uint64 {
+	if used == target || target == 0 || vars.PriceChangeDenominator == 0 {
+		if price < MinResourcePrice {
+			return MinResourcePrice
+		}
+		return price
+	}
+
+	pBig := new(big.Int).SetUint64(price)
+	uBig := new(big.Int).SetUint64(used)
+	tBig := new(big.Int).SetUint64(target)
+
+	diff := new(big.Int).Sub(uBig, tBig)
+	num := new(big.Int).Mul(diff, pBig)
+
+	n1, _ := common.FloorDivBig(num, tBig)
+	denomBig := new(big.Int).SetUint64(uint64(vars.PriceChangeDenominator))
+	delta, _ := common.FloorDivBig(n1, denomBig)
+
+	p1 := new(big.Int).Add(pBig, delta)
+
+	pct := uint64(vars.MaxPriceChangePercent)
+	if pct > uint64(MaxPriceChangePercentLimit) {
+		pct = uint64(MaxPriceChangePercentLimit)
+	}
+
+	pMin := new(big.Int).Mul(pBig, new(big.Int).SetUint64(100-pct))
+	pMin.Div(pMin, bigHundred)
+
+	pMax := new(big.Int).Mul(pBig, new(big.Int).SetUint64(100+pct))
+	pMax.Div(pMax, bigHundred)
+
+	if p1.Cmp(pMin) < 0 {
+		p1 = pMin
+	}
+	if p1.Cmp(pMax) > 0 {
+		p1 = pMax
+	}
+	minRes := new(big.Int).SetUint64(MinResourcePrice)
+	if p1.Cmp(minRes) < 0 {
+		p1 = minRes
+	}
+	if !p1.IsUint64() {
+		return math.MaxUint64
+	}
+	return p1.Uint64()
+}

@@ -232,6 +232,115 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             description="Emit tombstone Delete instead of empty-slice zero-marker in cacheExtractor.Delete",
         ),
     ],
+    "plasma": [
+        NodeFault(
+            name="dp-step-down-uses-trunc",
+            suite="plasma",
+            file_rel="internal/pow/dynamic_plasma.go",
+            replacements=(
+                (
+                    "\tn1, _ := common.FloorDivBig(num, tBig)",
+                    "\tn1, _ := common.TruncDivBig(num, tBig)",
+                ),
+                (
+                    "\tdelta, _ := common.FloorDivBig(n1, denomBig)",
+                    "\tdelta, _ := common.TruncDivBig(n1, denomBig)",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPlasma$",
+            description="Replace Euclidean FloorDivBig with TruncDivBig in NextResourcePrice stalling negative step-down",
+        ),
+        NodeFault(
+            name="pow-legacy-uses-unsigned-target",
+            suite="plasma",
+            file_rel="internal/pow/pow.go",
+            replacements=(
+                (
+                    "\tif difficulty < (1 << 63) {",
+                    "\tif true || difficulty < (1 << 63) {",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPlasma$",
+            description="Bypass PR #346 signed wrap in GetTargetByDifficultyLegacy for D >= 2^63",
+        ),
+        NodeFault(
+            name="dp-valid-price-uses-strict-gt",
+            suite="plasma",
+            file_rel="internal/pow/dynamic_plasma.go",
+            replacements=(
+                (
+                    "\treturn lhs.Cmp(rhs) >= 0",
+                    "\treturn lhs.Cmp(rhs) > 0",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPlasma$",
+            description="Use strict > instead of >= in ValidPrice rejecting exact-threshold blocks",
+        ),
+        NodeFault(
+            name="dp-compute-base-plasma-drops-remainder",
+            suite="plasma",
+            file_rel="internal/pow/dynamic_plasma.go",
+            replacements=(
+                (
+                    "\treturn bf, basePlasma - bf",
+                    "\tnumW, _ := p.Mul(common.FromUint64(basePlasma))\n"
+                    "\tbwU256, _, _ := numW.DivMod(denom)\n"
+                    "\tbw, _ := bwU256.Uint64()\n"
+                    "\treturn bf, bw",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPlasma$",
+            description="Floor baseWork independently in ComputeBasePlasma dropping rounding remainder (B_F + B_W < B)",
+        ),
+    ],
+    "pool_recency": [
+        NodeFault(
+            name="pool-tiebreak-prefers-larger-hash",
+            suite="pool_recency",
+            file_rel="internal/chain/account_pool.go",
+            replacements=(
+                (
+                    "\tif bytes.Compare(incoming.Hash[:], existing.Hash[:]) < 0 {",
+                    "\tif bytes.Compare(incoming.Hash[:], existing.Hash[:]) > 0 {",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPoolRecency$",
+            description="Flip uncommitted fork priority tie-breaker in AccountPool to prefer larger hash instead of strictly smaller hash",
+        ),
+        NodeFault(
+            name="recency-allows-stale-spork-ack",
+            suite="pool_recency",
+            file_rel="internal/chain/recency.go",
+            replacements=(
+                (
+                    "\tif block.MomentumAcknowledged.Height < r.minAckHeight {",
+                    "\tif false && block.MomentumAcknowledged.Height < r.minAckHeight {",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPoolRecency$",
+            description="Disable Issue #227 ErrABMAStale check in AcknowledgementRequirement.Check allowing acks predating enforced sporks",
+        ),
+        NodeFault(
+            name="sequencer-pop-skips-two",
+            suite="pool_recency",
+            file_rel="internal/chain/account_store.go",
+            replacements=(
+                (
+                    "\tif err := s.SetSequencerCursor(cursor + 1); err != nil {",
+                    "\tif err := s.SetSequencerCursor(cursor + 2); err != nil {",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPoolRecency$",
+            description="Advance embedded FIFO sequencer cursor by +2 instead of +1 in AccountStore.SequencerPopFront",
+        ),
+    ],
 }
 
 
