@@ -1,0 +1,49 @@
+# `go-zenon-v1` — Clean-Room Specification & Ground-Up Architecture
+
+This repository contains the complete, self-contained **clean-room protocol specification, performance forensics, security architecture, Bend 2.0.40 formal verification plan, and 8-phase / 24-work-package rewrite playbook** for recreating the Zenon Network of Momentum (`Alphanet`, `chainId = 1`) validator in modern Go (`go 1.26+`) **from the ground up without viewing or copying any `go-zenon` or `zenon-rs` source code**.
+
+---
+
+## Core Design Goals
+
+1. **5×–10× Sync & Validation Speed (`3,000–6,000+` momentums/sec)**:
+   - Diagnoses why `zenon-rs` syncs ~2× faster than `go-zenon/dev` (`~1,220` vs `~568` momentums/sec) and eliminates **both** `go-zenon`'s single-threaded `goleveldb` storage bottleneck **and** the single-threaded sync/verification bottlenecks shared by both current validators via **CockroachDB `pebble/v2`** (multi-threaded compactions, 10-bit split-block Bloom filters, pinned metadata, sharded `512 MiB` cache, lock-free MVCC `*pebble.Snapshot` reads, native `Batch.Delete` frontier tombstones), a **zero-allocation `FlatOverlay`**, and a **4-stage multi-core sync pipeline** (`NumCPU` parallel Ed25519/PoW/hash pre-verification + concurrent snapshot state prefetching + 256-momentum group commits).
+2. **Hand-Rolled Consensus-Critical Cryptography (`internal/crypto` + `internal/codec`)**:
+   - Eliminates sprawling third-party consensus dependencies (`go-ethereum`, `btcec/v2`, `btcutil`, `x/crypto/ripemd160`, `go-bip39`) in favor of auditable, zero-escape pure-Go implementations built solely on Go's standard library: Keccak-$f[1600]$ (`SHA3-256` & `Keccak-256`), `RIPEMD-160`, `Ed25519` + `GF(2^255-19)` Twisted Edwards decompression & `[8]P != O` torsion check, `secp256k1` (`Compress`, `Decompress`, high-$S$ `RecoverPubkey`, `ScalarBaseMult`), `BIP-340 Schnorr` (raw 32-byte challenge), `Bech32`/`Bech32m`, `GoRandV1` (all 607 `RNG_COOKED` constants), and iterative stack-safe Protobuf, RLP, JSON, and Zenon ABI codecs.
+3. **Pluggable Consensus Upgrade Seam (Narwhal & Tusk Ready)**:
+   - Isolates `LegacyDposV1` behind explicit `ConsensusEngine`, `MempoolDisseminator`, `OrderingFinalizer`, and `FinalityWatermark` interfaces (`internal/consensus`) so a DAG-based mempool + asynchronous BFT ordering upgrade (such as **Narwhal & Tusk**) activates seamlessly at a future spork height—synthesizing canonical `DetailedMomentum` commits without rewriting the VM, embedded contracts, storage engine, or RPC API.
+4. **End-to-End Formal Verification in Bend 2.0.40 + Lean 4.34.0 (`--verdict`) Across Every Build Phase**:
+   - Establishes **11 witnessed Bend 2.0.40 formal rule suites (`300` universal laws, `195` witnessed model mutants, `48` Go `-overlay` fault-injection checks)** mapped 1-to-1 onto **8 incremental Build Phases (`Phase 0` – `Phase 7`)**, so every work package is mathematically proven and differentially verified before moving up the dependency graph.
+
+---
+
+## Specification Index
+
+| Document | Scope & Contents |
+|---|---|
+| **[spec/01-PERFORMANCE-FORENSICS.md](file:///Users/user/Github/go-zenon-v1/spec/01-PERFORMANCE-FORENSICS.md)** | Root-cause forensic analysis of `go-zenon/dev` vs `zenon-rs` (~2× gap), why `goleveldb` is single-threaded during sync (`tCompaction`, `Filter: nil`, `8 MiB` cache, `ldbManager` mutex, `mergedDB` $2\times\text{–}8\times$ probes, unbuffered log `write(2)` syscalls), and the 5×–10× throughput model. |
+| **[spec/02-ARCHITECTURE-AND-SECURITY.md](file:///Users/user/Github/go-zenon-v1/spec/02-ARCHITECTURE-AND-SECURITY.md)** | Strictly acyclic `L0`–`L9` Go package DAG, hand-rolled crypto boundaries, multi-threaded `pebble/v2` + `FlatOverlay` + 4-stage parallel sync pipeline, materialized indexes, **Narwhal & Tusk consensus upgrade seam**, lock hierarchy, and DoS/security hardening matrix. |
+| **[spec/03-CRYPTO-TYPES-AND-ENCODINGS.md](file:///Users/user/Github/go-zenon-v1/spec/03-CRYPTO-TYPES-AND-ENCODINGS.md)** | Complete mathematical formulas & byte tables to hand-roll `SHA3-256`/`Keccak-256`, `RIPEMD-160`, `Ed25519`/`Edwards25519`, `secp256k1`, `BIP-340 Schnorr`, `Bech32`/`Bech32m`, `SLIP-0010`/`BIP-39`/`Argon2id`/`AES-256-GCM`, `Uint256` (`TruncDiv` vs `FloorDiv`), Protobuf (tag `16` skip, `fixed32`), RLP (`AccountHeader` & `Nonce` nested lists), JSON, Zenon ABI (all 6 quirks), and the **verified Master Storage Key & `ChangesHash` table**. |
+| **[spec/04-CONSENSUS-POW-AND-CHAIN.md](file:///Users/user/Github/go-zenon-v1/spec/04-CONSENSUS-POW-AND-CHAIN.md)** | PoW (`CheckPoWNonce` & PR #346 `CheckPoWNonceLegacy`), Dynamic Plasma pricing/attribution/Euclidean step-down, Consensus (`GoRandV1` + **all 607 `RNG_COOKED` constants**, `SelectProducers`, `PeriodPoints`, `CompoundPoints`, Narwhal & Tusk protocol mapping), Chain/Mailbox/FIFO Sequencer/`AccountPool`/`ChainCache` (`rollbackCacheSize = 100`), Alphanet Genesis (`9e204601...`), and Wallet. |
+| **[spec/05-VERIFIER-AND-VM.md](file:///Users/user/Github/go-zenon-v1/spec/05-VERIFIER-AND-VM.md)** | All 8 Spork IDs & 5-bit implication ladder, Mainnet height gates (`10,109,240`, `13,243,712`, `14,567,887`, `19,791,986`), all `148` sentinel error strings (`74` VM + `74` Verifier), exact ordered `AccountBlock` & `Momentum` verification checks, and VM execution, rollback, refund (`EmbeddedRefundSpork`), and descendant chaining. |
+| **[spec/06-EMBEDDED-CONTRACTS-CORE.md](file:///Users/user/Github/go-zenon-v1/spec/06-EMBEDDED-CONTRACTS-CORE.md)** | Shared epoch emission schedule & `ABICommon` (`0x80..0x88`) + byte-exact specs for `Plasma`, `Pillar` (`0x05` `le_u64` vs `0x06` `be_u64`, `EpochRewardTermsSpork`, two-pool reward split), `Token`, `Sentinel` (strict `> 90%`), `Stake`, and `Spork`. |
+| **[spec/07-EMBEDDED-CONTRACTS-EXTENDED.md](file:///Users/user/Github/go-zenon-v1/spec/07-EMBEDDED-CONTRACTS-EXTENDED.md)** | Byte-exact specs for `Accelerator`, `Swap` (`"Zenon secp256k1 signature:"`, double-SHA256, epoch decay), `HTLC`, `PTLC` (`Ed25519` / `BIP-340` / `secp256k1` locks & domain preimages), `Bridge` (all 20 active methods, `0x01` complemented ASCII height key, EVM `Keccak-256` TSS digests, PR #347), and `Liquidity` (all 15 methods / 16 implementations). |
+| **[spec/08-NETWORK-SYNC-PILLAR-RPC-CLI.md](file:///Users/user/Github/go-zenon-v1/spec/08-NETWORK-SYNC-PILLAR-RPC-CLI.md)** | Legacy DevP2P (`Discovery v4` + pre-EIP-8 `RLPx`), Modern `libp2p` (`/znn/eth/1`, `/znn/kad/1.0.0`, `peerDB`), live `Libp2pSpork` switcher, `"eth"/61` wire codes (`0x10..0x18`), Downloader/Fetcher/Quarantine/30-block reorg rules, Pillar `ContentSelector` & auto-updater, all 15 JSON-RPC namespaces / 78 methods, `config.json`, CLI (`znnd`, `devnet-keygen`, `genesishash`), and `libznn` C-ABI. |
+| **[spec/09-BEND-FORMAL-VERIFICATION.md](file:///Users/user/Github/go-zenon-v1/spec/09-BEND-FORMAL-VERIFICATION.md)** | 6-step **Bend 2.0.40 + Lean 4.34.0 (`--verdict`)** architecture and all **11 phase-gated rule suites** (`arith_abi`, `storage_overlay`, `plasma`, `pool_recency`, `elections_index`, `ledger`, `rewards`, `escrow`, `bridge_swap`, `sync_reorg`, `selector_rpc` = **300 laws, 195 witnessed mutants, 48 Go `-overlay` faults**). |
+| **[spec/10-CLEAN-ROOM-REWRITE-PLAYBOOK.md](file:///Users/user/Github/go-zenon-v1/spec/10-CLEAN-ROOM-REWRITE-PLAYBOOK.md)** | Clean-room "Chinese Wall" workflow, lessons from [*Rewriting Bun in Rust*](https://bun.com/blog/bun-in-rust) (`1 Implementer + 2+ Adversarial Reviewers + 1 Fixer`, anti-stub rules, worktree/IOPS discipline, Go consensus footguns), and the **8 Build Phases (`Phase 0` – `Phase 7`) / 24 Work Packages (`WP-0.1` – `WP-7.3`)**. |
+| **[OWNERSHIP.tsv](file:///Users/user/Github/go-zenon-v1/OWNERSHIP.tsv)** | Machine- & reviewer-readable ownership, concurrency, lock-rank (`L0`–`L7`), memory/channel bound, and Pebble snapshot/goroutine cleanup table across every `go-zenon-v1` component. |
+
+---
+
+## Phased Build & Bend Verification Roadmap Summary
+
+| Phase | Work Packages | Target Layers & Scope | Mandatory Bend 2.0.40 Gate (`--verdict` + Mutants) |
+|---|---|---|---|
+| **Phase 0** | `WP-0.1` – `WP-0.3` | `L0`–`L2`: `Uint256`, `FloorDiv`/`TruncDiv`, hand-rolled crypto, Wallet, Protobuf/RLP/JSON/Zenon ABI | `arith_abi` (**18 laws, 12 mutants, 4 faults**) |
+| **Phase 1** | `WP-1.1` – `WP-1.3` | `L1`, `L4`: Multi-threaded `pebble/v2`, `FlatOverlay` undo log, `HotStateCache`, `VersionedStore`, `ChainCache` | `storage_overlay` (**24 laws, 16 mutants, 5 faults**) |
+| **Phase 2** | `WP-2.1` – `WP-2.3` | `L3`–`L4`, `L7`: PoW (PR #346), Dynamic Plasma, `MomentumStore`, `Mailbox`, `AccountPool`, Alphanet Genesis (`9e204601...`) | `plasma` (**54**) + `pool_recency` (**20**) = **74 laws, 51 mutants** |
+| **Phase 3** | `WP-3.1` – `WP-3.3` | `L5`: `GoRandV1` (607 taps), Elections, Points, $O(1)$ `DelegationIndex`, **Narwhal & Tusk `ConsensusEngine` seam** | `elections_index` (**22 laws, 15 mutants, 4 faults**) |
+| **Phase 4** | `WP-4.1` – `WP-4.3` | `L6`: Ordered Verifier (148 errors), VM/Supervisor (`EmbeddedRefundSpork`), `Plasma`, `Pillar`, `Token`, `Sentinel`, `Stake`, `Spork` | `ledger` (**20**) + `rewards` (**53**) = **73 laws, 47 mutants** |
+| **Phase 5** | `WP-5.1` – `WP-5.3` | `L6`: `Accelerator`, `Swap`, `HTLC`, `PTLC`, `Bridge` (PR #347), `Liquidity` | `escrow` (**33**) + `bridge_swap` (**22**) = **55 laws, 32 mutants** |
+| **Phase 6** | `WP-6.1` – `WP-6.3` | `L2`, `L7`: DevP2P, `libp2p`, Live Switcher, `"eth"/61`, **4-Stage Parallel Sync Pipeline**, 30-block Reorg & Quarantine | `sync_reorg` (**18 laws, 12 mutants, 4 faults**) |
+| **Phase 7** | `WP-7.1` – `WP-7.3` | `L8`–`L9`: Pillar `ContentSelector` & Producer, 15-namespace / 78-method JSON-RPC/WS, `znnd` / `devnet-keygen` / `genesishash` / `libznn` | `selector_rpc` (**16 laws**) + **Full 300-Law / 195-Mutant Suite** |
