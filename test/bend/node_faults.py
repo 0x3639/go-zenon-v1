@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Go `-overlay` fault injector and strict `bend-diff:` judge for go-zenon-v1.
+
+Implements Step 5 of spec/09-BEND-FORMAL-VERIFICATION.md:
+- Generates transient mutated Go files under `test/bend/.scratch/` and passes
+  them via `go test -tags bendrules -overlay <map.json>` with `BEND_RANDOM=0`.
+- Production Go source files are NEVER modified on disk.
+- Parses stdout strictly per spec/09 §4.2:
+    * `bend-diff: <scenario>: the node and the model disagree`
+        `node:  <node trace line>`
+        `model: <model trace line>`
+    * `bend-check: <scenario> step <idx>: <details>`
+    * `bend-unreadable: <scenario>: the call could not be read back: <reason>`
+      (any `bend-unreadable:` or `?` unreadable marker => ERROR, never caught!)
+- Build failures or unexpected crashes => ERROR, never caught.
+"""
+
+import argparse
+import dataclasses
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Dict, List, Optional, Tuple
+
+
+DIFF_RE = re.compile(
+    r"bend-diff:\s*([^:\n]+?):\s*the node and the model disagree"
+)
+NODE_LINE_RE = re.compile(r"^\s*node:\s*(.+)$")
+MODEL_LINE_RE = re.compile(r"^\s*model:\s*(.+)$")
+CHECK_RE = re.compile(r"bend-check:\s*([^\s:]+)\s+step\s+(\d+):\s*(.+)")
+UNREADABLE_RE = re.compile(
+    r"bend-unreadable:\s*([^:\n]+?):\s*the call could not be read back:\s*(.+)"
+)
+BUILD_FAIL_RE = re.compile(r"\[build failed\]|\[setup failed\]|cannot find package")
+
+
+@dataclasses.dataclass(frozen=True)
+class NodeFault:
+    name: str
+    suite: str
+    file_rel: str
+    replacements: Tuple[Tuple[str, str], ...]
+    go_pkg: str
+    test_regex: str
+    description: str
+    expected_scenario_substr: Optional[str] = None
+
+
+NODE_FAULTS: Dict[str, List[NodeFault]] = {
+    "arith_abi": [
+        NodeFault(
+            name="u256-add-drop-carry",
+            suite="arith_abi",
+            file_rel="internal/common/uint256.go",
+            replacements=(
+                (
+                    "sum[1], carry = bits.Add64(u[1], v[1], carry)",
+                    "sum[1], carry = bits.Add64(u[1], v[1], 0)",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="TestBendArithABI",
+            description="Drop carry propagation from limb 0 into limb 1 in Uint256.Add",
+        ),
+        NodeFault(
+            name="floor-div-uses-trunc",
+            suite="arith_abi",
+            file_rel="internal/common/uint256.go",
+            replacements=(
+                (
+                    "\tq := a / b\n\tif a%b < 0 {\n\t\tq--\n\t}\n\treturn q, nil",
+                    "\treturn a / b, nil",
+                ),
+                (
+                    "\treturn new(big.Int).Div(a, b), nil",
+                    "\treturn new(big.Int).Quo(a, b), nil",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="TestBendArithABI",
+            description="Replace FloorDivInt64/FloorDivBig with truncating division",
+        ),
+        NodeFault(
+            name="abi-aliasing-budget-disabled",
+            suite="arith_abi",
+            file_rel="internal/codec/abi/unpack.go",
+            replacements=(
+                (
+                    "if elemLen > len(output)-decoded {\n\t\t\t\treturn nil, ErrAliasedDynamicElements\n\t\t\t}",
+                    "if false && elemLen > len(output)-decoded {\n\t\t\t\treturn nil, ErrAliasedDynamicElements\n\t\t\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="TestBendArithABI",
+            description="Disable Issue #269 cumulative decoded byte-budget guard in forEachUnpack",
+        ),
+        NodeFault(
+            name="abi-bool-skip-high-zero-check",
+            suite="arith_abi",
+            file_rel="internal/codec/abi/unpack.go",
+            replacements=(
+                (
+                    "for i := 0; i < 31; i++ {\n\t\tif word[i] != 0 {\n\t\t\treturn false, ErrInvalidBool\n\t\t}\n\t}",
+                    "for i := 0; i < 0; i++ {\n\t\tif word[i] != 0 {\n\t\t\treturn false, ErrInvalidBool\n\t\t}\n\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="TestBendArithABI",
+            description="Skip upper 31 zero-byte validation in ABI readBool (Quirk 3)",
+        ),
+    ],
+}
+
+
+@dataclasses.dataclass
+class ParsedOutput:
+    diffs: List[Tuple[str, str, str]]  # (scenario, node_line, model_line)
+    checks: List[Tuple[str, int, str]]  # (scenario, step_idx, details)
+    unreadables: List[Tuple[str, str]]  # (scenario, reason)
+    build_failed: bool
+
+
+def parse_go_test_output(output: str) -> ParsedOutput:
+    diffs: List[Tuple[str, str, str]] = []
+    checks: List[Tuple[str, int, str]] = []
+    unreadables: List[Tuple[str, str]] = []
+    build_failed = bool(BUILD_FAIL_RE.search(output))
+
+    lines = output.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+
+        um = UNREADABLE_RE.search(line)
+        if um:
+            unreadables.append((um.group(1).strip(), um.group(2).strip()))
+            i += 1
+            continue
+
+        cm = CHECK_RE.search(line)
+        if cm:
+            checks.append((cm.group(1).strip(), int(cm.group(2)), cm.group(3).strip()))
+            i += 1
+            continue
+
+        dm = DIFF_RE.search(line)
+        if dm:
+            scenario = dm.group(1).strip()
+            node_line = ""
+            model_line = ""
+            # Scan the next few lines for `node:` and `model:` entries
+            for j in range(i + 1, min(i + 6, len(lines))):
+                nm = NODE_LINE_RE.search(lines[j])
+                if nm and not node_line:
+                    node_line = nm.group(1).strip()
+                mm = MODEL_LINE_RE.search(lines[j])
+                if mm and not model_line:
+                    model_line = mm.group(1).strip()
+                if node_line and model_line:
+                    break
+            diffs.append((scenario, node_line, model_line))
+            i += 1
+            continue
+
+        i += 1
+
+    return ParsedOutput(
+        diffs=diffs,
+        checks=checks,
+        unreadables=unreadables,
+        build_failed=build_failed,
+    )
+
+
+def has_unreadable_marker(parsed: ParsedOutput) -> Optional[str]:
+    if parsed.unreadables:
+        scen, reason = parsed.unreadables[0]
+        return f"bend-unreadable in {scen}: {reason}"
+    for scen, node_ln, model_ln in parsed.diffs:
+        if node_ln == "?" or model_ln == "?" or node_ln.startswith("? ") or model_ln.startswith("? "):
+            return f"unreadable `?` trace line in bend-diff ({scen})"
+    return None
+
+
+def apply_fault_to_text(fault: NodeFault, text: str) -> Tuple[Optional[str], Optional[str]]:
+    mutated = text
+    for old, new in fault.replacements:
+        cnt = mutated.count(old)
+        if cnt != 1:
+            return (
+                None,
+                f"expected exactly 1 occurrence of target snippet in {fault.file_rel}, found {cnt}",
+            )
+        mutated = mutated.replace(old, new, 1)
+    if mutated == text:
+        return None, f"fault {fault.name} produced identical file text"
+    return mutated, None
+
+
+def run_fault(
+    root: str,
+    fault: NodeFault,
+    dry_run: bool = False,
+    keep_scratch: bool = False,
+    go_pkg_override: Optional[str] = None,
+) -> Tuple[str, str, int]:
+    """Execute one `-overlay` fault injection and return (status, message, rc)."""
+    orig_abs = os.path.abspath(os.path.join(root, fault.file_rel))
+    if not os.path.isfile(orig_abs):
+        return "ERROR", f"target Go file not found: {fault.file_rel}", 2
+
+    with open(orig_abs, "r", encoding="utf-8") as fh:
+        orig_text = fh.read()
+
+    mutated_text, err = apply_fault_to_text(fault, orig_text)
+    if err is not None or mutated_text is None:
+        return "ERROR", err or "unknown mutation error", 2
+
+    if dry_run:
+        return "ok", f"overlay target verified cleanly ({fault.file_rel})", 0
+
+    scratch_parent = os.path.abspath(os.path.join(root, "test", "bend", ".scratch"))
+    os.makedirs(scratch_parent, exist_ok=True)
+    work_dir = tempfile.mkdtemp(prefix=f"fault-{fault.suite}-{fault.name}-", dir=scratch_parent)
+    try:
+        mutated_abs = os.path.join(work_dir, os.path.basename(orig_abs))
+        with open(mutated_abs, "w", encoding="utf-8") as fh:
+            fh.write(mutated_text)
+
+        overlay_abs = os.path.join(work_dir, "overlay.json")
+        with open(overlay_abs, "w", encoding="utf-8") as fh:
+            json.dump({"Replace": {orig_abs: mutated_abs}}, fh, indent=2)
+
+        pkg = go_pkg_override or fault.go_pkg
+        cmd = [
+            "go",
+            "test",
+            "-tags",
+            "bendrules",
+            "-overlay",
+            overlay_abs,
+            "-count=1",
+            "-v",
+        ]
+        if fault.test_regex:
+            cmd.extend(["-run", fault.test_regex])
+        cmd.append(pkg)
+
+        env = os.environ.copy()
+        env["BEND_RANDOM"] = "0"
+        proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True)
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        parsed = parse_go_test_output(combined)
+
+        if parsed.build_failed:
+            tail = " | ".join(ln.strip() for ln in combined.splitlines()[-6:] if ln.strip())
+            return "ERROR", f"go test build failed under overlay: {tail}", 2
+
+        unreadable = has_unreadable_marker(parsed)
+        if unreadable is not None:
+            return "ERROR", unreadable, 2
+
+        if proc.returncode == 0:
+            return "MISSED", "go test -tags bendrules PASSED despite injected Go fault", 1
+
+        if not parsed.diffs and not parsed.checks:
+            tail = " | ".join(ln.strip() for ln in combined.splitlines()[-6:] if ln.strip())
+            return (
+                "ERROR",
+                f"go test failed (rc={proc.returncode}) without bend-diff: or bend-check: ({tail})",
+                2,
+            )
+
+        for scen, node_ln, model_ln in parsed.diffs:
+            if not node_ln or not model_ln:
+                return (
+                    "ERROR",
+                    f"incomplete bend-diff for {scen} (node={node_ln!r}, model={model_ln!r})",
+                    2,
+                )
+
+        if fault.expected_scenario_substr:
+            matched_scen = any(
+                fault.expected_scenario_substr in s for s, _, _ in parsed.diffs
+            ) or any(
+                fault.expected_scenario_substr in s for s, _, _ in parsed.checks
+            )
+            if not matched_scen:
+                return (
+                    "ERROR",
+                    f"failed on unexpected scenario (expected substring {fault.expected_scenario_substr!r})",
+                    2,
+                )
+
+        if parsed.diffs:
+            scen, node_ln, model_ln = parsed.diffs[0]
+            return (
+                "caught",
+                f"bend-diff({scen}): node={node_ln!r} vs model={model_ln!r}",
+                0,
+            )
+        scen, step_idx, details = parsed.checks[0]
+        return "caught", f"bend-check({scen} step {step_idx}): {details}", 0
+    finally:
+        if not keep_scratch:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            try:
+                if os.path.isdir(scratch_parent) and not os.listdir(scratch_parent):
+                    os.rmdir(scratch_parent)
+            except OSError:
+                pass
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run Go `-overlay` fault injection against `//go:build bendrules` tests."
+    )
+    parser.add_argument("--list", metavar="SUITE", help="List registered Go faults for SUITE")
+    parser.add_argument("--suite", action="append", help="Suite(s) to run (repeatable)")
+    parser.add_argument("--all", action="store_true", help="Run faults for all registered suites")
+    parser.add_argument("--fault", default=None, help="Run only one named fault within --suite")
+    parser.add_argument("--root", default=".", help="Repository root (default: .)")
+    parser.add_argument("--pkg", default=None, help="Override Go package pattern")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate target Go files and exact single-occurrence snippets without running go test",
+    )
+    parser.add_argument(
+        "--keep-scratch",
+        action="store_true",
+        help="Keep test/bend/.scratch/ overlay files after execution (debug)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.list:
+        if args.list not in NODE_FAULTS:
+            print(f"node_faults.py: unknown suite '{args.list}'", file=sys.stderr)
+            return 2
+        for f in NODE_FAULTS[args.list]:
+            print(f.name)
+        return 0
+
+    suites: List[str] = []
+    if args.all:
+        suites = sorted(NODE_FAULTS.keys())
+    elif args.suite:
+        suites = args.suite
+    else:
+        parser.print_help()
+        return 2
+
+    faults: List[NodeFault] = []
+    for s in suites:
+        if s not in NODE_FAULTS:
+            print(f"node_faults.py: unknown suite '{s}'", file=sys.stderr)
+            return 2
+        for f in NODE_FAULTS[s]:
+            if args.fault is None or f.name == args.fault:
+                faults.append(f)
+
+    if not faults:
+        print("node_faults.py: no matching faults selected", file=sys.stderr)
+        return 2
+
+    caught = 0
+    missed = 0
+    errors = 0
+    for f in faults:
+        status, msg, rc = run_fault(
+            root=args.root,
+            fault=f,
+            dry_run=args.dry_run,
+            keep_scratch=args.keep_scratch,
+            go_pkg_override=args.pkg,
+        )
+        tag = f"[{status}]".ljust(8)
+        stream = sys.stdout if rc == 0 else sys.stderr
+        print(f"  {tag} {f.suite}/{f.name}: {msg}", file=stream)
+        if rc == 0:
+            caught += 1
+        elif rc == 1:
+            missed += 1
+        else:
+            errors += 1
+
+    total = len(faults)
+    label = "verified" if args.dry_run else "caught"
+    print(f"node_faults: {caught}/{total} {label} (missed={missed}, errors={errors})")
+    return 0 if (missed == 0 and errors == 0) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
