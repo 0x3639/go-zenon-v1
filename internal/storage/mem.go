@@ -32,6 +32,35 @@ func findMemEntry(entries []memEntry, key []byte) (int, bool) {
 	})
 }
 
+func comparePrefixedKey(full []byte, prefix byte, key []byte) int {
+	if len(full) == 0 {
+		return -1
+	}
+	if full[0] < prefix {
+		return -1
+	}
+	if full[0] > prefix {
+		return 1
+	}
+	return bytes.Compare(full[1:], key)
+}
+
+func findMemEntryPrefixed(entries []memEntry, prefix byte, key []byte) (int, bool) {
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		cmp := comparePrefixedKey(entries[mid].key, prefix, key)
+		if cmp < 0 {
+			lo = mid + 1
+		} else if cmp > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
+}
+
 // Get retrieves key from the current committed state.
 func (e *MemEngine) Get(key []byte) ([]byte, io.Closer, error) {
 	if e.closed.Load() {
@@ -46,6 +75,26 @@ func (e *MemEngine) Get(key []byte) ([]byte, io.Closer, error) {
 	e.mu.RUnlock()
 
 	idx, found := findMemEntry(entries, key)
+	if !found {
+		return nil, nil, ErrNotFound
+	}
+	return cloneBytes(entries[idx].val), sharedNopCloser, nil
+}
+
+// GetPrefixed implements PrefixedKVReader without allocating a prefixed key buffer.
+func (e *MemEngine) GetPrefixed(prefix byte, key []byte) ([]byte, io.Closer, error) {
+	if e.closed.Load() {
+		return nil, nil, ErrClosed
+	}
+	e.mu.RLock()
+	if e.closed.Load() {
+		e.mu.RUnlock()
+		return nil, nil, ErrClosed
+	}
+	entries := e.entries
+	e.mu.RUnlock()
+
+	idx, found := findMemEntryPrefixed(entries, prefix, key)
 	if !found {
 		return nil, nil, ErrNotFound
 	}
@@ -130,6 +179,30 @@ func (s *memSnapshot) Get(key []byte) ([]byte, io.Closer, error) {
 		return nil, nil, ErrNotFound
 	}
 	return cloneBytes(s.entries[idx].val), sharedNopCloser, nil
+}
+
+// GetPrefixed implements PrefixedKVReader with zero key-buffer allocation.
+func (s *memSnapshot) GetPrefixed(prefix byte, key []byte) ([]byte, io.Closer, error) {
+	if s.closed.Load() {
+		return nil, nil, ErrClosed
+	}
+	idx, found := findMemEntryPrefixed(s.entries, prefix, key)
+	if !found {
+		return nil, nil, ErrNotFound
+	}
+	return s.entries[idx].val, sharedNopCloser, nil
+}
+
+// ViewPrefixed implements PrefixedKVViewer with zero copies and zero allocations.
+func (s *memSnapshot) ViewPrefixed(prefix byte, key []byte, fn func([]byte) error) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	idx, found := findMemEntryPrefixed(s.entries, prefix, key)
+	if !found {
+		return ErrNotFound
+	}
+	return fn(s.entries[idx].val)
 }
 
 func (s *memSnapshot) NewIter(lower, upper []byte) (KVIterator, error) {

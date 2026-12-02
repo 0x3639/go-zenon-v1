@@ -26,9 +26,14 @@ func TestKeyStoreDevnetMnemonicDerivationAndZeroize(t *testing.T) {
 	if len(ks.Entropy) != DefaultEntropyBytes || len(ks.Seed) != 64 {
 		t.Fatalf("unexpected entropy/seed lengths: %d / %d", len(ks.Entropy), len(ks.Seed))
 	}
-	if ks.Mnemonic != devnetMnemonic {
+	if ks.Mnemonic() != devnetMnemonic {
 		t.Fatalf("mnemonic mismatch")
 	}
+	mnemCopy := ks.MnemonicBytes()
+	if string(mnemCopy) != devnetMnemonic {
+		t.Fatalf("MnemonicBytes mismatch")
+	}
+	clear(mnemCopy)
 
 	// Derive accounts 0..9 (matching devnet-keygen spec/08 §4.2), all distinct user addresses.
 	seen := make(map[types.Address]uint32, 10)
@@ -77,15 +82,30 @@ func TestKeyStoreDevnetMnemonicDerivationAndZeroize(t *testing.T) {
 		t.Fatalf("FindAddress(missing) err = %v, want %v", err, ErrAddressNotFound)
 	}
 
-	// Verify 128-bit (12-word) entropy keystore works and invalid lengths fail.
-	ent16 := bytes.Repeat([]byte{0x42}, 16)
-	ks12, err := NewKeyStoreFromEntropy(ent16)
-	if err != nil {
-		t.Fatalf("128-bit KeyStore failed: %v", err)
+	// P0-06: Verify all 5 valid BIP-39 entropy lengths (16, 20, 24, 28, 32 bytes -> 12/15/18/21/24 words)
+	// work in KeyStore and invalid lengths fail.
+	for _, entLen := range []int{16, 20, 24, 28, 32} {
+		ent := bytes.Repeat([]byte{byte(0x20 + entLen)}, entLen)
+		ksN, err := NewKeyStoreFromEntropy(ent)
+		if err != nil {
+			t.Fatalf("%d-byte entropy KeyStore failed: %v", entLen, err)
+		}
+		mnemB := ksN.MnemonicBytes()
+		ksFromBytes, err := NewKeyStoreFromMnemonicBytes(mnemB)
+		clear(mnemB)
+		if err != nil {
+			t.Fatalf("%d-byte NewKeyStoreFromMnemonicBytes failed: %v", entLen, err)
+		}
+		if ksFromBytes.BaseAddress != ksN.BaseAddress || !bytes.Equal(ksFromBytes.Seed, ksN.Seed) {
+			t.Fatalf("%d-byte mnemonic round-trip diverged", entLen)
+		}
+		ksFromBytes.Zeroize()
+		ksN.Zeroize()
 	}
-	ks12.Zeroize()
-	if _, err := NewKeyStoreFromEntropy(make([]byte, 20)); !errors.Is(err, ErrInvalidEntropyLength) {
-		t.Fatalf("20-byte entropy err = %v, want %v", err, ErrInvalidEntropyLength)
+	for _, badLen := range []int{0, 12, 15, 17, 22, 31, 36} {
+		if _, err := NewKeyStoreFromEntropy(make([]byte, badLen)); !errors.Is(err, ErrInvalidEntropyLength) {
+			t.Fatalf("%d-byte entropy err = %v, want %v", badLen, err, ErrInvalidEntropyLength)
+		}
 	}
 
 	// Verify Zeroize scrubs backing arrays in place (Entropy, Seed, mnemonicBuf, and derived KeyPair.Private)!
@@ -132,7 +152,7 @@ func TestKeyStoreDevnetMnemonicDerivationAndZeroize(t *testing.T) {
 			t.Fatalf("mnemonicBuf backing byte %d not zeroized: %#x", i, b)
 		}
 	}
-	if ks.BaseAddress != types.ZeroAddress || ks.Mnemonic != "" || ks.mnemonicBuf != nil {
+	if ks.BaseAddress != types.ZeroAddress || ks.Mnemonic() != "" || ks.MnemonicBytes() != nil || ks.mnemonicBuf != nil {
 		t.Fatal("Zeroize did not clear BaseAddress/Mnemonic/mnemonicBuf")
 	}
 	if _, err := ks.DeriveForIndexPath(0); !errors.Is(err, ErrKeyStoreLocked) {
@@ -186,19 +206,42 @@ func TestKeyFileEncryptDecryptSchemaAtomicWriteAndFastReject(t *testing.T) {
 		t.Fatalf("unexpected files in dir after atomic write: %v (err=%v)", entries, err)
 	}
 
-	// Verify exact JSON schema keys on disk.
+	// Verify exact JSON schema, 4-space indent, canonical key order, and NO trailing newline (P0-12).
 	rawJSON, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(rawJSON) == 0 || rawJSON[len(rawJSON)-1] == '\n' {
+		t.Fatalf("P0-12: keyfile must not have trailing newline, got tail %q", rawJSON[max(0, len(rawJSON)-4):])
+	}
+	if bytes.Contains(rawJSON, []byte("\t")) {
+		t.Fatal("P0-12: keyfile must use 4-space indentation, not tabs")
+	}
+	if !bytes.Contains(rawJSON, []byte("\n    \"Path\":")) || !bytes.Contains(rawJSON, []byte("\n        \"cipherName\":")) {
+		t.Fatalf("P0-12: unexpected indentation in keyfile:\n%s", string(rawJSON))
+	}
+	// Verify exact top-level key order: Path, baseAddress, crypto, version, timestamp
+	assertKeyOrder := func(doc []byte, keys []string) {
+		t.Helper()
+		prev := -1
+		for _, k := range keys {
+			needle := []byte("\"" + k + "\":")
+			idx := bytes.Index(doc, needle)
+			if idx < 0 {
+				t.Fatalf("missing key %q in keyfile JSON:\n%s", k, string(doc))
+			}
+			if idx <= prev {
+				t.Fatalf("key %q out of canonical order in keyfile JSON:\n%s", k, string(doc))
+			}
+			prev = idx
+		}
+	}
+	assertKeyOrder(rawJSON, []string{"Path", "baseAddress", "crypto", "version", "timestamp"})
+	assertKeyOrder(rawJSON, []string{"cipherName", "kdf", "cipherData", "nonce", "argon2Params", "salt"})
+
 	var schemaCheck map[string]any
 	if err := json.Unmarshal(rawJSON, &schemaCheck); err != nil {
 		t.Fatalf("invalid keyfile JSON: %v", err)
-	}
-	for _, key := range []string{"Path", "baseAddress", "crypto", "timestamp", "version"} {
-		if _, ok := schemaCheck[key]; !ok {
-			t.Fatalf("missing required keyfile JSON key %q", key)
-		}
 	}
 	cryptoMap, ok := schemaCheck["crypto"].(map[string]any)
 	if !ok {
@@ -220,9 +263,35 @@ func TestKeyFileEncryptDecryptSchemaAtomicWriteAndFastReject(t *testing.T) {
 	defer decrypted.Zeroize()
 	if !bytes.Equal(decrypted.Entropy, ks.Entropy) ||
 		!bytes.Equal(decrypted.Seed, ks.Seed) ||
-		decrypted.Mnemonic != ks.Mnemonic ||
+		decrypted.Mnemonic() != ks.Mnemonic() ||
 		decrypted.BaseAddress != ks.BaseAddress {
 		t.Fatal("decrypted KeyStore does not match original")
+	}
+
+	// P0-06: Verify non-16/32 valid BIP-39 entropy lengths (20, 24, 28 bytes) round-trip through KeyFile Encrypt/Decrypt!
+	for _, entLen := range []int{20, 24, 28} {
+		ent := bytes.Repeat([]byte{byte(0x50 + entLen)}, entLen)
+		ksLen, err := NewKeyStoreFromEntropy(ent)
+		if err != nil {
+			t.Fatalf("NewKeyStoreFromEntropy(%d): %v", entLen, err)
+		}
+		kfLen, err := ksLen.EncryptAt(password, ts)
+		if err != nil {
+			ksLen.Zeroize()
+			t.Fatalf("EncryptAt(%d): %v", entLen, err)
+		}
+		decLen, err := kfLen.Decrypt(password)
+		if err != nil {
+			ksLen.Zeroize()
+			t.Fatalf("Decrypt(%d): %v", entLen, err)
+		}
+		if !bytes.Equal(decLen.Entropy, ent) || decLen.BaseAddress != ksLen.BaseAddress || decLen.Mnemonic() != ksLen.Mnemonic() {
+			ksLen.Zeroize()
+			decLen.Zeroize()
+			t.Fatalf("KeyFile round-trip mismatch for %d-byte entropy", entLen)
+		}
+		ksLen.Zeroize()
+		decLen.Zeroize()
 	}
 
 	// Wrong password fails

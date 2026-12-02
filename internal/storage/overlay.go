@@ -34,9 +34,11 @@ type UndoEntry struct {
 // It provides:
 //   - Single map lookup on Get with strict Deleted tombstone masking (never
 //     falling through to HotStateCache or base on a deleted key).
-//   - Stack-allocated [128]byte key prefix assembly on read misses and immediate
-//     io.Closer release.
+//   - Struct-embedded [128]byte key prefix assembly on read misses (zero heap
+//     escape) and immediate io.Closer release.
 //   - Contiguous per-tx byte arena for staged values.
+//   - Ordered in-memory B-tree index so NewIter(lower, upper) runs in
+//     O(log N + matches) instead of scanning all staged keys.
 //   - Nested Save() / Reset() / Done() checkpoints via an append-only undo log,
 //     where Reset() with no active Save() checkpoint is strictly a no-op so
 //     pre-Save() writes (such as SequencerPopFront) survive Reset().
@@ -51,7 +53,9 @@ type FlatOverlay struct {
 	hot         *HotStateCache
 	epochValid  func() bool
 	keyPrefix   []byte
+	keyScratch  [128]byte
 	entries     map[string]OverlayEntry
+	keyTree     overlayBTree
 	arena       []byte
 	undoLog     []UndoEntry
 	checkpoints []overlayCheckpoint
@@ -64,6 +68,7 @@ func NewFlatOverlay(base KVReader, hot *HotStateCache, keyPrefix []byte) *FlatOv
 		entries: make(map[string]OverlayEntry, 16),
 		arena:   make([]byte, 0, defaultOverlayArenaCap),
 	}
+	o.keyTree.init()
 	o.init(base, hot, keyPrefix)
 	return o
 }
@@ -80,11 +85,18 @@ func (o *FlatOverlay) init(base KVReader, hot *HotStateCache, keyPrefix []byte) 
 }
 
 // SetHotEpochCheck configures an optional seqlock/epoch predicate consulted on
-// HotStateCache lookups in Get. When fn is non-nil and returns false, Get skips
-// HotStateCache and falls back to base so MVCC snapshot readers never observe
-// torn post-acquisition HotStateCache mutations.
+// HotStateCache lookups in Get/GetInto/ViewValue. When fn is non-nil and
+// returns false, reads skip HotStateCache and fall back to base so MVCC
+// snapshot readers never observe torn post-acquisition HotStateCache mutations.
 func (o *FlatOverlay) SetHotEpochCheck(fn func() bool) {
 	o.epochValid = fn
+}
+
+func (o *FlatOverlay) assembleFullKey(key []byte) []byte {
+	if len(o.keyPrefix) == 0 {
+		return key
+	}
+	return AppendPrefixedKey(o.keyScratch[:0], o.keyPrefix, key)
 }
 
 // Get retrieves key by checking the overlay once, then HotStateCache (when
@@ -99,8 +111,7 @@ func (o *FlatOverlay) Get(key []byte) ([]byte, bool, error) {
 		return cloneBytes(entry.Value), true, nil
 	}
 
-	var stackBuf [128]byte
-	fullKey := AppendPrefixedKey(stackBuf[:0], o.keyPrefix, key)
+	fullKey := o.assembleFullKey(key)
 
 	if o.hot != nil && (o.epochValid == nil || o.epochValid()) {
 		if val, ok := o.hot.Get(fullKey); ok {
@@ -133,6 +144,115 @@ func (o *FlatOverlay) Get(key []byte) ([]byte, bool, error) {
 	return val, true, nil
 }
 
+// GetInto retrieves key into dst[:0] without allocating when cap(dst) fits the
+// value and the key fits in FlatOverlay's 128-byte scratch buffer.
+func (o *FlatOverlay) GetInto(key, dst []byte) ([]byte, bool, error) {
+	if entry, ok := o.entries[string(key)]; ok {
+		if entry.Deleted {
+			return nil, false, nil
+		}
+		return copyInto(dst, entry.Value), true, nil
+	}
+
+	fullKey := o.assembleFullKey(key)
+
+	if o.hot != nil && (o.epochValid == nil || o.epochValid()) {
+		if val, ok := o.hot.GetInto(fullKey, dst); ok {
+			if o.epochValid == nil || o.epochValid() {
+				return val, true, nil
+			}
+		}
+	}
+
+	if o.base == nil {
+		return nil, false, nil
+	}
+
+	if fv, ok := o.base.(*FrontierView); ok {
+		return fv.GetInto(fullKey, dst)
+	}
+
+	raw, closer, err := o.base.Get(fullKey)
+	if err != nil {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		if errors.Is(err, ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	out := copyInto(dst, raw)
+	closeErr := closer.Close()
+	if closeErr != nil {
+		return nil, false, closeErr
+	}
+	return out, true, nil
+}
+
+// ViewValue invokes fn directly on key's value bytes with zero value copying
+// and zero heap allocations (when key fits in FlatOverlay's 128-byte scratch
+// buffer). The slice passed to fn is read-only and valid only during fn.
+func (o *FlatOverlay) ViewValue(key []byte, fn func([]byte) error) (bool, error) {
+	if entry, ok := o.entries[string(key)]; ok {
+		if entry.Deleted {
+			return false, nil
+		}
+		return true, fn(entry.Value)
+	}
+
+	fullKey := o.assembleFullKey(key)
+
+	if o.hot != nil && (o.epochValid == nil || o.epochValid()) {
+		if o.epochValid == nil {
+			found, err := o.hot.ViewValue(fullKey, fn)
+			if found || err != nil {
+				return found, err
+			}
+		} else {
+			// Guard against mid-mutation HotStateCache invalidation by checking
+			// epochValid before invoking caller callback fn.
+			var hitVal []byte
+			hit, _ := o.hot.ViewValue(fullKey, func(v []byte) error {
+				hitVal = v
+				return nil
+			})
+			if hit && o.epochValid() {
+				return true, fn(hitVal)
+			}
+		}
+	}
+
+	if o.base == nil {
+		return false, nil
+	}
+
+	if fv, ok := o.base.(*FrontierView); ok {
+		return fv.ViewValue(fullKey, fn)
+	}
+
+	raw, closer, err := o.base.Get(fullKey)
+	if err != nil {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	fnErr := fn(raw)
+	closeErr := closer.Close()
+	if fnErr != nil {
+		return true, fnErr
+	}
+	if closeErr != nil {
+		return true, closeErr
+	}
+	return true, nil
+}
+
 // Put stages key -> value in the overlay, copying value bytes into the
 // contiguous per-tx byte arena and appending an undo record.
 func (o *FlatOverlay) Put(key, value []byte) {
@@ -143,6 +263,9 @@ func (o *FlatOverlay) Put(key, value []byte) {
 		HadPrev:   hadPrev,
 		PrevEntry: prev,
 	})
+	if !hadPrev {
+		o.keyTree.Insert(kStr)
+	}
 
 	var stored []byte
 	if len(value) == 0 {
@@ -167,6 +290,9 @@ func (o *FlatOverlay) Delete(key []byte) {
 		HadPrev:   hadPrev,
 		PrevEntry: prev,
 	})
+	if !hadPrev {
+		o.keyTree.Insert(kStr)
+	}
 	o.entries[kStr] = OverlayEntry{
 		Value:   nil,
 		Deleted: true,
@@ -202,6 +328,7 @@ func (o *FlatOverlay) Reset() {
 			o.entries[u.Key] = u.PrevEntry
 		} else {
 			delete(o.entries, u.Key)
+			o.keyTree.Delete(u.Key)
 		}
 		o.undoLog[i] = UndoEntry{}
 	}
@@ -264,10 +391,11 @@ func (o *FlatOverlay) ChangesExcluding(exclude ...[]byte) *Patch {
 		excl[string(k)] = struct{}{}
 	}
 	ordered := make([]PatchEntry, 0, len(o.entries))
-	for k, e := range o.entries {
+	o.keyTree.Range(nil, nil, func(k string) bool {
 		if _, skip := excl[k]; skip {
-			continue
+			return true
 		}
+		e := o.entries[k]
 		pe := PatchEntry{
 			Key:     []byte(k),
 			Deleted: e.Deleted,
@@ -276,9 +404,7 @@ func (o *FlatOverlay) ChangesExcluding(exclude ...[]byte) *Patch {
 			pe.Value = cloneBytes(e.Value)
 		}
 		ordered = append(ordered, pe)
-	}
-	slices.SortFunc(ordered, func(a, b PatchEntry) int {
-		return bytes.Compare(a.Key, b.Key)
+		return true
 	})
 	return newPreorderedPatch(ordered)
 }
@@ -293,18 +419,14 @@ func (o *FlatOverlay) ChangesExcludingPrefixes(prefixes ...[]byte) *Patch {
 		return o.Changes()
 	}
 	ordered := make([]PatchEntry, 0, len(o.entries))
-	for k, e := range o.entries {
+	o.keyTree.Range(nil, nil, func(k string) bool {
 		kb := []byte(k)
-		skip := false
 		for _, pref := range prefixes {
 			if bytes.HasPrefix(kb, pref) {
-				skip = true
-				break
+				return true
 			}
 		}
-		if skip {
-			continue
-		}
+		e := o.entries[k]
 		pe := PatchEntry{
 			Key:     kb,
 			Deleted: e.Deleted,
@@ -313,17 +435,17 @@ func (o *FlatOverlay) ChangesExcludingPrefixes(prefixes ...[]byte) *Patch {
 			pe.Value = cloneBytes(e.Value)
 		}
 		ordered = append(ordered, pe)
-	}
-	slices.SortFunc(ordered, func(a, b PatchEntry) int {
-		return bytes.Compare(a.Key, b.Key)
+		return true
 	})
 	return newPreorderedPatch(ordered)
 }
 
-// Clear resets the overlay map, zeroes and truncates the byte arena and undo
-// log, clears checkpoints, and detaches base/hot/epochValid references before reuse.
+// Clear resets the overlay map, ordered key index, zeroes and truncates the
+// byte arena and undo log, clears checkpoints, and detaches base/hot/epochValid
+// references before reuse.
 func (o *FlatOverlay) Clear() {
 	clear(o.entries)
+	o.keyTree.reset()
 	clear(o.arena)
 	o.arena = o.arena[:0]
 	clear(o.undoLog)
@@ -346,10 +468,12 @@ func NewOverlayPool() *OverlayPool {
 	return &OverlayPool{
 		pool: sync.Pool{
 			New: func() any {
-				return &FlatOverlay{
+				o := &FlatOverlay{
 					entries: make(map[string]OverlayEntry, 16),
 					arena:   make([]byte, 0, defaultOverlayArenaCap),
 				}
+				o.keyTree.init()
+				return o
 			},
 		},
 	}
@@ -378,8 +502,24 @@ func (p *OverlayPool) Put(o *FlatOverlay) {
 	p.pool.Put(o)
 }
 
+// defaultOverlayPool provides process-wide zero-alloc FlatOverlay reuse via
+// AcquireOverlay / ReleaseOverlay.
+var defaultOverlayPool = NewOverlayPool()
+
+// AcquireOverlay borrows a clean FlatOverlay from the package default OverlayPool.
+func AcquireOverlay(base KVReader, hot *HotStateCache, keyPrefix []byte) *FlatOverlay {
+	return defaultOverlayPool.Get(base, hot, keyPrefix)
+}
+
+// ReleaseOverlay resets o and returns it to the package default OverlayPool.
+func ReleaseOverlay(o *FlatOverlay) {
+	defaultOverlayPool.Put(o)
+}
+
 // NewIter returns a lexicographical KVIterator over logical keys in [lower, upper)
 // merging staged overlay entries (including Deleted tombstones) over base.
+// Runs in O(log N + matches) over the staged B-tree without scanning or cloning
+// out-of-range keys.
 func (o *FlatOverlay) NewIter(lower, upper []byte) (KVIterator, error) {
 	var baseIter KVIterator
 	if o.base != nil {
@@ -399,31 +539,29 @@ func (o *FlatOverlay) NewIter(lower, upper []byte) (KVIterator, error) {
 		}
 	}
 
-	ov := make([]PatchEntry, 0, len(o.entries))
-	for k, e := range o.entries {
-		kb := []byte(k)
-		if lower != nil && bytes.Compare(kb, lower) < 0 {
-			continue
-		}
-		if upper != nil && bytes.Compare(kb, upper) >= 0 {
-			continue
-		}
-		pe := PatchEntry{
-			Key:     kb,
-			Deleted: e.Deleted,
-		}
-		if !e.Deleted {
-			pe.Value = cloneBytes(e.Value)
-		}
-		ov = append(ov, pe)
+	var ov []PatchEntry
+	if o.keyTree.count > 0 {
+		o.keyTree.Range(lower, upper, func(k string) bool {
+			e := o.entries[k]
+			pe := PatchEntry{
+				Key:     []byte(k),
+				Deleted: e.Deleted,
+			}
+			if !e.Deleted {
+				pe.Value = cloneBytes(e.Value)
+			}
+			ov = append(ov, pe)
+			return true
+		})
 	}
-	slices.SortFunc(ov, func(a, b PatchEntry) int {
-		return bytes.Compare(a.Key, b.Key)
-	})
 
+	var pref []byte
+	if len(o.keyPrefix) > 0 {
+		pref = cloneBytes(o.keyPrefix)
+	}
 	return &overlayIterator{
 		baseIter: baseIter,
-		prefix:   cloneBytes(o.keyPrefix),
+		prefix:   pref,
 		ov:       ov,
 		ovIdx:    -1,
 	}, nil
@@ -438,16 +576,17 @@ const (
 )
 
 type overlayIterator struct {
-	baseIter KVIterator
-	prefix   []byte
-	ov       []PatchEntry
-	ovIdx    int
-	dir      iterDir
-	valid    bool
-	curKey   []byte
-	curVal   []byte
-	closed   bool
-	err      error
+	baseIter    KVIterator
+	prefix      []byte
+	seekScratch [128]byte
+	ov          []PatchEntry
+	ovIdx       int
+	dir         iterDir
+	valid       bool
+	curKey      []byte
+	curVal      []byte
+	closed      bool
+	err         error
 }
 
 func (it *overlayIterator) stripPrefix(k []byte) []byte {
@@ -613,8 +752,11 @@ func (it *overlayIterator) SeekGE(key []byte) bool {
 		return false
 	}
 	if it.baseIter != nil {
-		var buf [128]byte
-		it.baseIter.SeekGE(AppendPrefixedKey(buf[:0], it.prefix, key))
+		if len(it.prefix) == 0 {
+			it.baseIter.SeekGE(key)
+		} else {
+			it.baseIter.SeekGE(AppendPrefixedKey(it.seekScratch[:0], it.prefix, key))
+		}
 	}
 	idx, _ := slices.BinarySearchFunc(it.ov, key, func(e PatchEntry, target []byte) int {
 		return bytes.Compare(e.Key, target)
@@ -628,8 +770,11 @@ func (it *overlayIterator) SeekLT(key []byte) bool {
 		return false
 	}
 	if it.baseIter != nil {
-		var buf [128]byte
-		it.baseIter.SeekLT(AppendPrefixedKey(buf[:0], it.prefix, key))
+		if len(it.prefix) == 0 {
+			it.baseIter.SeekLT(key)
+		} else {
+			it.baseIter.SeekLT(AppendPrefixedKey(it.seekScratch[:0], it.prefix, key))
+		}
 	}
 	idx, _ := slices.BinarySearchFunc(it.ov, key, func(e PatchEntry, target []byte) int {
 		return bytes.Compare(e.Key, target)

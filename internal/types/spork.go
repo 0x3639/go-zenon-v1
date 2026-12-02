@@ -42,20 +42,8 @@ var (
 	// EpochRewardTermsSpork = 0000000000000000000000000000000000000000000000000000000000000007
 	EpochRewardTermsSpork = SporkId{31: 0x07}
 
-	implementedSporksArray = [...]SporkId{
-		AcceleratorSpork,
-		HtlcSpork,
-		PtlcSpork,
-		BridgeAndLiquiditySpork,
-		Libp2pSpork,
-		DynamicPlasmaSpork,
-		EmbeddedRefundSpork,
-		EpochRewardTermsSpork,
-	}
-
-	// ImplementedSporks lists all 8 implemented spork IDs in canonical spec/05 §1.1 order.
-	// Callers must treat this slice as read-only; prefer ImplementedSporksList() for a fresh copy.
-	ImplementedSporks = []SporkId{
+	// implementedSporks lists all 8 implemented spork IDs in canonical spec/05 §1.1 order.
+	implementedSporks = [...]SporkId{
 		AcceleratorSpork,
 		HtlcSpork,
 		PtlcSpork,
@@ -69,8 +57,8 @@ var (
 
 // ImplementedSporksList returns a fresh defensive copy of all 8 canonical implemented spork IDs.
 func ImplementedSporksList() []SporkId {
-	out := make([]SporkId, len(implementedSporksArray))
-	copy(out, implementedSporksArray[:])
+	out := make([]SporkId, len(implementedSporks))
+	copy(out, implementedSporks[:])
 	return out
 }
 

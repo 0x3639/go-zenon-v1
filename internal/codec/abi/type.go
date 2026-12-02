@@ -208,7 +208,7 @@ func parseBitSize(s string) (int, error) {
 		return 0, ErrInvalidType
 	}
 	n, err := strconv.Atoi(s)
-	if err != nil || n <= 0 || n > 256 || n%8 != 0 {
+	if err != nil || n <= 0 {
 		return 0, ErrInvalidType
 	}
 	return n, nil

@@ -90,6 +90,39 @@ var (
 	feSecpZero  = feSecp{0, 0, 0, 0}
 	feSecpOne   = feSecp{1, 0, 0, 0}
 	feSecpSeven = feSecp{7, 0, 0, 0}
+
+	// GLV endomorphism constants for secp256k1 (y^2 = x^3 + 7):
+	// phi(x, y) = (beta * x mod p, y) == [lambda](x, y), where
+	// beta^3 ≡ 1 (mod p) and lambda^3 ≡ 1 (mod n).
+	secpBeta = feSecp{
+		0xc1396c28719501ee,
+		0x9cf0497512f58995,
+		0x6e64479eac3434e9,
+		0x7ae96a2b657c0710,
+	}
+	secpLambda = scSecp{
+		0xdf02967c1b23bd72,
+		0x122e22ea20816678,
+		0xa5261c028812645a,
+		0x5363ad4cc05c30e0,
+	}
+	// Shortest GLV lattice basis: v1 = (a1, -b1Abs), v2 = (a2, b2) with b2 == a1,
+	// satisfying a1 - b1Abs*lambda ≡ 0 (mod n), a2 + b2*lambda ≡ 0 (mod n), and a1*b2 + b1Abs*a2 == n.
+	secpGLVB1Abs = scSecp{0x6f547fa90abfe4c3, 0xe4437ed6010e8828, 0, 0}
+	secpGLVB2    = scSecp{0xe86c90e49284eb15, 0x3086d221a7d46bcd, 0, 0}
+	// Precomputed Babai rounding constants: g1 = round(2^384 * b2 / n), g2 = round(2^384 * b1Abs / n).
+	secpGLVG1 = [4]uint64{
+		0xe893209a45dbb031,
+		0x3daa8a1471e8ca7f,
+		0xe86c90e49284eb15,
+		0x3086d221a7d46bcd,
+	}
+	secpGLVG2 = [4]uint64{
+		0x1571b4ae8ac47f71,
+		0x221208ac9df506c6,
+		0x6f547fa90abfe4c4,
+		0xe4437ed6010e8828,
+	}
 )
 
 // feSecp represents a canonical element of F_p (0 <= x < p) in 4 little-endian uint64 limbs.
@@ -136,18 +169,142 @@ func sub256(a, b [4]uint64) ([4]uint64, uint64) {
 
 func mul256x256(a, b [4]uint64) [8]uint64 {
 	var t [8]uint64
-	for i := 0; i < 4; i++ {
-		var carry uint64
-		for j := 0; j < 4; j++ {
-			hi, lo := bits.Mul64(a[i], b[j])
-			lo, c1 := bits.Add64(lo, t[i+j], 0)
-			lo, c2 := bits.Add64(lo, carry, 0)
-			t[i+j] = lo
-			carry = hi + c1 + c2
-		}
-		t[i+4] = carry
-	}
+	a0, a1, a2, a3 := a[0], a[1], a[2], a[3]
+	b0, b1, b2, b3 := b[0], b[1], b[2], b[3]
+
+	// Row 0: a0 * b[0..3]
+	hi, lo := bits.Mul64(a0, b0)
+	t[0] = lo
+	c := hi
+	hi, lo = bits.Mul64(a0, b1)
+	lo, c1 := bits.Add64(lo, c, 0)
+	t[1] = lo
+	c = hi + c1
+	hi, lo = bits.Mul64(a0, b2)
+	lo, c1 = bits.Add64(lo, c, 0)
+	t[2] = lo
+	c = hi + c1
+	hi, lo = bits.Mul64(a0, b3)
+	lo, c1 = bits.Add64(lo, c, 0)
+	t[3] = lo
+	t[4] = hi + c1
+
+	// Row 1: a1 * b[0..3]
+	hi, lo = bits.Mul64(a1, b0)
+	lo, c1 = bits.Add64(lo, t[1], 0)
+	t[1] = lo
+	c = hi + c1
+	hi, lo = bits.Mul64(a1, b1)
+	lo, c1 = bits.Add64(lo, t[2], 0)
+	lo, c2 := bits.Add64(lo, c, 0)
+	t[2] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a1, b2)
+	lo, c1 = bits.Add64(lo, t[3], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[3] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a1, b3)
+	lo, c1 = bits.Add64(lo, t[4], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[4] = lo
+	t[5] = hi + c1 + c2
+
+	// Row 2: a2 * b[0..3]
+	hi, lo = bits.Mul64(a2, b0)
+	lo, c1 = bits.Add64(lo, t[2], 0)
+	t[2] = lo
+	c = hi + c1
+	hi, lo = bits.Mul64(a2, b1)
+	lo, c1 = bits.Add64(lo, t[3], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[3] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a2, b2)
+	lo, c1 = bits.Add64(lo, t[4], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[4] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a2, b3)
+	lo, c1 = bits.Add64(lo, t[5], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[5] = lo
+	t[6] = hi + c1 + c2
+
+	// Row 3: a3 * b[0..3]
+	hi, lo = bits.Mul64(a3, b0)
+	lo, c1 = bits.Add64(lo, t[3], 0)
+	t[3] = lo
+	c = hi + c1
+	hi, lo = bits.Mul64(a3, b1)
+	lo, c1 = bits.Add64(lo, t[4], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[4] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a3, b2)
+	lo, c1 = bits.Add64(lo, t[5], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[5] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a3, b3)
+	lo, c1 = bits.Add64(lo, t[6], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[6] = lo
+	t[7] = hi + c1 + c2
+
 	return t
+}
+
+// sqr256 computes a^2 as an exact 512-bit product using 10 Mul64s (6 cross terms doubled + 4 squares).
+func sqr256(a [4]uint64) [8]uint64 {
+	a0, a1, a2, a3 := a[0], a[1], a[2], a[3]
+
+	// Cross terms i < j
+	hi, t1 := bits.Mul64(a0, a1)
+	c := hi
+	hi, lo := bits.Mul64(a0, a2)
+	t2, c1 := bits.Add64(lo, c, 0)
+	c = hi + c1
+	hi, lo = bits.Mul64(a0, a3)
+	t3, c1 := bits.Add64(lo, c, 0)
+	t4 := hi + c1
+
+	hi, lo = bits.Mul64(a1, a2)
+	t3, c1 = bits.Add64(t3, lo, 0)
+	c = hi + c1
+	hi, lo = bits.Mul64(a1, a3)
+	t4, c1 = bits.Add64(t4, lo, 0)
+	t4, c2 := bits.Add64(t4, c, 0)
+	t5 := hi + c1 + c2
+
+	hi, lo = bits.Mul64(a2, a3)
+	t5, c1 = bits.Add64(t5, lo, 0)
+	t6 := hi + c1
+
+	// Double cross terms
+	t7 := t6 >> 63
+	t6 = (t6 << 1) | (t5 >> 63)
+	t5 = (t5 << 1) | (t4 >> 63)
+	t4 = (t4 << 1) | (t3 >> 63)
+	t3 = (t3 << 1) | (t2 >> 63)
+	t2 = (t2 << 1) | (t1 >> 63)
+	t1 = t1 << 1
+
+	// Add diagonal squares
+	h0, t0 := bits.Mul64(a0, a0)
+	h1, l1 := bits.Mul64(a1, a1)
+	h2, l2 := bits.Mul64(a2, a2)
+	h3, l3 := bits.Mul64(a3, a3)
+
+	t1, c = bits.Add64(t1, h0, 0)
+	t2, c = bits.Add64(t2, l1, c)
+	t3, c = bits.Add64(t3, h1, c)
+	t4, c = bits.Add64(t4, l2, c)
+	t5, c = bits.Add64(t5, h2, c)
+	t6, c = bits.Add64(t6, l3, c)
+	t7 += h3 + c
+
+	return [8]uint64{t0, t1, t2, t3, t4, t5, t6, t7}
 }
 
 func fromBE32(b []byte) [4]uint64 {
@@ -182,10 +339,19 @@ func fe256CMov(dst, src *[4]uint64, choice uint64) {
 	dst[3] ^= mask & (dst[3] ^ src[3])
 }
 
+// ctIsZeroU64 returns 1 if v == 0 and 0 otherwise without branching.
+func ctIsZeroU64(v uint64) uint64 {
+	return ((v | -v) >> 63) ^ 1
+}
+
+// ctEqU64 returns 1 if a == b and 0 otherwise without branching.
+func ctEqU64(a, b uint64) uint64 {
+	return ctIsZeroU64(a ^ b)
+}
+
 // ctIsZero256 returns 1 if a == 0 and 0 otherwise without branching.
 func ctIsZero256(a [4]uint64) uint64 {
-	v := a[0] | a[1] | a[2] | a[3]
-	return ((v | -v) >> 63) ^ 1
+	return ctIsZeroU64(a[0] | a[1] | a[2] | a[3])
 }
 
 // --- Field F_p arithmetic ---
@@ -199,74 +365,34 @@ func feSecpFromBE32(b []byte) (feSecp, bool) {
 }
 
 func feSecpAdd(a, b feSecp) feSecp {
-	s, c := add256(a, b)
-	s2, bw := sub256(s, secpP)
-	fe256CMov(&s, &s2, c|(bw^1))
-	return feSecp(s)
+	return feAdd(feFromArr(a), feFromArr(b)).toArr()
 }
 
 func feSecpSub(a, b feSecp) feSecp {
-	d, bw := sub256(a, b)
-	d2, _ := add256(d, secpP)
-	fe256CMov(&d, &d2, bw)
-	return feSecp(d)
+	return feSub(feFromArr(a), feFromArr(b)).toArr()
 }
 
 func feSecpNeg(a feSecp) feSecp {
-	return feSecpSub(feSecpZero, a)
+	return feNeg(feFromArr(a)).toArr()
 }
 
 func feSecpMul(a, b feSecp) feSecp {
-	t := mul256x256(a, b)
-
-	// u[0..4] = t[0..3] + t[4..7] * secpPC
-	var u [5]uint64
-	var carry uint64
-	for i := 0; i < 4; i++ {
-		hi, lo := bits.Mul64(t[i+4], secpPC)
-		lo, c1 := bits.Add64(lo, t[i], 0)
-		lo, c2 := bits.Add64(lo, carry, 0)
-		u[i] = lo
-		carry = hi + c1 + c2
-	}
-	u[4] = carry
-
-	// Reduce u[4] * secpPC into u[0..3] without secret-dependent branches.
-	hi, lo := bits.Mul64(u[4], secpPC)
-	r, c := add256([4]uint64{u[0], u[1], u[2], u[3]}, [4]uint64{lo, hi, 0, 0})
-	r1, _ := add256(r, [4]uint64{secpPC, 0, 0, 0})
-	fe256CMov(&r, &r1, c)
-	r2, bw := sub256(r, secpP)
-	fe256CMov(&r, &r2, bw^1)
-	return feSecp(r)
+	return feMul(feFromArr(a), feFromArr(b)).toArr()
 }
 
 func feSecpSqr(a feSecp) feSecp {
-	return feSecpMul(a, a)
+	return feSqr(feFromArr(a)).toArr()
 }
 
-func feSecpPow(base feSecp, exp [4]uint64) feSecp {
-	res := feSecpOne
-	cur := base
-	for i := 0; i < 256; i++ {
-		if bit256(exp, i) == 1 {
-			res = feSecpMul(res, cur)
-		}
-		cur = feSecpSqr(cur)
-	}
-	return res
-}
-
+// feSecpInv computes a^(p-2) mod p using a 255-squaring, 15-multiplication constant-time addition chain.
 func feSecpInv(a feSecp) feSecp {
-	return feSecpPow(a, secpPm2)
+	return feInv(feFromArr(a)).toArr()
 }
 
+// feSecpSqrt computes a^((p+1)/4) mod p using a 253-squaring, 13-multiplication constant-time addition chain.
 func feSecpSqrt(a feSecp) (feSecp, bool) {
-	y := feSecpPow(a, secpPPlus1Div4)
-	if feSecpSqr(y) != a {
-		return feSecpZero, false
-	}
-	return y, true
+	y, ok := feSqrt(feFromArr(a))
+	return y.toArr(), ok
 }
 
 func (a feSecp) isZero() bool {
@@ -307,21 +433,29 @@ func scSecpNeg(a scSecp) scSecp {
 	return scSecp(r)
 }
 
-func scSecpMul(a, b scSecp) scSecp {
-	t := mul256x256(a, b)
-
-	// Step 1: u[0..6] = t[0..3] + t[4..7] * secpNC
+func scSecpReduce512(t [8]uint64) scSecp {
+	// Step 1: u[0..6] = t[0..3] + t[4..7] * secpNC (note secpNC[2] == 1)
 	var u [7]uint64
 	copy(u[:4], t[:4])
 	for i := 0; i < 4; i++ {
-		var carry uint64
-		for j := 0; j < 3; j++ {
-			hi, lo := bits.Mul64(t[i+4], secpNC[j])
-			lo, c1 := bits.Add64(lo, u[i+j], 0)
-			lo, c2 := bits.Add64(lo, carry, 0)
-			u[i+j] = lo
-			carry = hi + c1 + c2
-		}
+		ti := t[i+4]
+		hi, lo := bits.Mul64(ti, secpNC[0])
+		lo, c1 := bits.Add64(lo, u[i], 0)
+		u[i] = lo
+		carry := hi + c1
+
+		hi, lo = bits.Mul64(ti, secpNC[1])
+		lo, c1 = bits.Add64(lo, u[i+1], 0)
+		lo, c2 := bits.Add64(lo, carry, 0)
+		u[i+1] = lo
+		carry = hi + c1 + c2
+
+		// secpNC[2] == 1
+		lo, c1 = bits.Add64(u[i+2], ti, 0)
+		lo, c2 = bits.Add64(lo, carry, 0)
+		u[i+2] = lo
+		carry = c1 + c2
+
 		for k := i + 3; k < 7; k++ {
 			u[k], carry = bits.Add64(u[k], carry, 0)
 		}
@@ -331,50 +465,92 @@ func scSecpMul(a, b scSecp) scSecp {
 	var v [5]uint64
 	copy(v[:4], u[:4])
 	for i := 0; i < 3; i++ {
-		var carry uint64
-		for j := 0; j < 3; j++ {
-			hi, lo := bits.Mul64(u[i+4], secpNC[j])
-			lo, c1 := bits.Add64(lo, v[i+j], 0)
-			lo, c2 := bits.Add64(lo, carry, 0)
-			v[i+j] = lo
-			carry = hi + c1 + c2
-		}
+		ui := u[i+4]
+		hi, lo := bits.Mul64(ui, secpNC[0])
+		lo, c1 := bits.Add64(lo, v[i], 0)
+		v[i] = lo
+		carry := hi + c1
+
+		hi, lo = bits.Mul64(ui, secpNC[1])
+		lo, c1 = bits.Add64(lo, v[i+1], 0)
+		lo, c2 := bits.Add64(lo, carry, 0)
+		v[i+1] = lo
+		carry = hi + c1 + c2
+
+		// secpNC[2] == 1
+		lo, c1 = bits.Add64(v[i+2], ui, 0)
+		lo, c2 = bits.Add64(lo, carry, 0)
+		v[i+2] = lo
+		carry = c1 + c2
+
 		for k := i + 3; k < 5; k++ {
 			v[k], carry = bits.Add64(v[k], carry, 0)
 		}
 	}
 
 	// Step 3: w[0..3] + c = v[0..3] + v[4] * secpNC (always < 2*secpN; branchless final reduction)
-	var p3 [4]uint64
-	var carry uint64
-	for j := 0; j < 3; j++ {
-		hi, lo := bits.Mul64(v[4], secpNC[j])
-		lo, c1 := bits.Add64(lo, carry, 0)
-		p3[j] = lo
-		carry = hi + c1
-	}
-	p3[3] = carry
+	v4 := v[4]
+	hi0, p0 := bits.Mul64(v4, secpNC[0])
+	hi1, lo1 := bits.Mul64(v4, secpNC[1])
+	p1, c1 := bits.Add64(lo1, hi0, 0)
+	p2, c2 := bits.Add64(v4, hi1+c1, 0)
+	p3 := c2
 
-	w, c := add256([4]uint64{v[0], v[1], v[2], v[3]}, p3)
+	w, c := add256([4]uint64{v[0], v[1], v[2], v[3]}, [4]uint64{p0, p1, p2, p3})
 	w2, bw := sub256(w, secpN)
 	fe256CMov(&w, &w2, c|(bw^1))
 	return scSecp(w)
 }
 
-func scSecpPow(base scSecp, exp [4]uint64) scSecp {
-	res := scSecp{1, 0, 0, 0}
-	cur := base
-	for i := 0; i < 256; i++ {
-		if bit256(exp, i) == 1 {
-			res = scSecpMul(res, cur)
-		}
-		cur = scSecpMul(cur, cur)
-	}
-	return res
+func scSecpMul(a, b scSecp) scSecp {
+	return scSecpReduce512(mul256x256(a, b))
 }
 
+func scSecpSqr(a scSecp) scSecp {
+	return scSecpReduce512(sqr256(a))
+}
+
+func scSecpSqrN(a scSecp, n int) scSecp {
+	for i := 0; i < n; i++ {
+		a = scSecpSqr(a)
+	}
+	return a
+}
+
+// scSecpInv computes a^(n-2) mod n in constant time in a using an addition chain
+// for the top 128 bits (2^128 - 2) and a 4-bit fixed window over the public constant
+// bottom 128 bits of n - 2 (255 squarings + 55 multiplications).
 func scSecpInv(a scSecp) scSecp {
-	return scSecpPow(a, secpNm2)
+	// Precompute p[1..15] = a^1..a^15
+	var p [16]scSecp
+	p[0] = scSecp{1, 0, 0, 0}
+	p[1] = a
+	for i := 2; i < 16; i++ {
+		p[i] = scSecpMul(p[i-1], a)
+	}
+
+	// Top 128 bits of n - 2 = 0xfffffffffffffffffffffffffffffffe = (2^127 - 1) << 1
+	x3 := p[7]                                // a^(2^3 - 1) = a^7
+	x6 := scSecpMul(scSecpSqrN(x3, 3), x3)    // 2^6 - 1
+	x7 := scSecpMul(scSecpSqr(x6), a)         // 2^7 - 1
+	x14 := scSecpMul(scSecpSqrN(x7, 7), x7)   // 2^14 - 1
+	x28 := scSecpMul(scSecpSqrN(x14, 14), x14)
+	x56 := scSecpMul(scSecpSqrN(x28, 28), x28)
+	x63 := scSecpMul(scSecpSqrN(x56, 7), x7)
+	x126 := scSecpMul(scSecpSqrN(x63, 63), x63)
+	x127 := scSecpMul(scSecpSqr(x126), a)
+	t := scSecpSqr(x127)
+
+	// Bottom 128 bits of n - 2 (public fixed nibbles, zero secret-dependent branches).
+	for _, word := range [2]uint64{secpNm2[1], secpNm2[0]} {
+		for shift := 60; shift >= 0; shift -= 4 {
+			t = scSecpSqrN(t, 4)
+			if nib := (word >> uint(shift)) & 0xf; nib != 0 {
+				t = scSecpMul(t, p[nib])
+			}
+		}
+	}
+	return t
 }
 
 // --- Jacobian curve operations on y^2 = x^3 + 7 ---
@@ -536,41 +712,107 @@ func jacAddAffine(p1 jacPoint, x2, y2 feSecp) jacPoint {
 	return jacPoint{x: x3, y: y3, z: z3}
 }
 
-// jacScalarMultAffine computes [k](px, py) in constant time across all 256 scalar bits
-// without secret-bit or leading-zero branches.
+// boothRecode4 recodes a 256-bit unsigned integer k into 64 signed radix-16 digits
+// in [-8, +7] plus a final carry in {0, 1} such that sum(digits[i]*16^i) + carry*2^256 == k.
+// Completely branchless and constant-time.
+func boothRecode4(k [4]uint64) (digits [64]int8, carry uint64) {
+	for i := 0; i < 64; i++ {
+		nib := (k[i>>4] >> uint((i&15)*4)) & 0xf
+		v := nib + carry
+		carry = (v + 8) >> 4
+		digits[i] = int8(int64(v) - int64(carry<<4))
+	}
+	return digits, carry
+}
+
+func jacPtToPoint(p jacPt) jacPoint {
+	return jacPoint{x: p.x.toArr(), y: p.y.toArr(), z: p.z.toArr()}
+}
+
+// jacScalarMultAffine computes [k](px, py) in constant time using signed 4-bit
+// Booth recoding over a stack-allocated batch-inverted affine table [1..8]P.
 func jacScalarMultAffine(k scSecp, px, py feSecp) jacPoint {
-	p := affPoint{x: px, y: py}
-	var res jacPoint
-	for i := 255; i >= 0; i-- {
-		res = jacDouble(res)
-		cand := jacAddMixed(res, p)
-		jacPointCMov(&res, &cand, bit256(k, i))
-	}
-	return res
+	return jacPtToPoint(fastScalarMultAffineCT(k, feFromArr(px), feFromArr(py)))
 }
 
+// jacScalarBaseMult computes [k]G in constant time using the precomputed 64x8
+// signed radix-16 Booth table (0 point doublings, 65 constant-time mixed additions).
 func jacScalarBaseMult(k scSecp) jacPoint {
-	return jacScalarMultAffine(k, secpGx, secpGy)
+	return jacPtToPoint(fastScalarBaseMultCT(k))
 }
 
-// jacMulAdd computes [u1]G + [u2]P using Shamir's trick.
-func jacMulAdd(u1, u2 scSecp, px, py feSecp) jacPoint {
-	gp := jacAddAffine(jacFromAffine(secpGx, secpGy), px, py)
-	var r jacPoint
-	for i := 255; i >= 0; i-- {
-		r = jacDouble(r)
-		b1 := bit256(u1, i)
-		b2 := bit256(u2, i)
-		switch (b1 << 1) | b2 {
-		case 1:
-			r = jacAddAffine(r, px, py)
-		case 2:
-			r = jacAddAffine(r, secpGx, secpGy)
-		case 3:
-			r = jacAdd(r, gp)
-		}
+// glvSplit decomposes canonical scalar k < n into signed 128-bit scalars
+// (k1, neg1), (k2, neg2) such that (±k1) + (±k2)*lambda ≡ k (mod n) and k1, k2 < 2^128.
+func glvSplit(k scSecp) (k1 [2]uint64, neg1 bool, k2 [2]uint64, neg2 bool) {
+	p1 := mul256x256(k, secpGLVG1)
+	c1Lo, c := bits.Add64(p1[6], p1[5]>>63, 0)
+	c1Hi := p1[7] + c
+
+	p2 := mul256x256(k, secpGLVG2)
+	c2Lo, c := bits.Add64(p2[6], p2[5]>>63, 0)
+	c2Hi := p2[7] + c
+
+	c1Sc := scSecp{c1Lo, c1Hi, 0, 0}
+	c2Sc := scSecp{c2Lo, c2Hi, 0, 0}
+	k2Sc := scSecpAdd(scSecpMul(c1Sc, secpGLVB1Abs), scSecpNeg(scSecpMul(c2Sc, secpGLVB2)))
+	k1Sc := scSecpAdd(k, scSecpNeg(scSecpMul(k2Sc, secpLambda)))
+
+	if (k1Sc[2] | k1Sc[3]) == 0 {
+		k1 = [2]uint64{k1Sc[0], k1Sc[1]}
+	} else {
+		neg1 = true
+		nk1 := scSecpNeg(k1Sc)
+		k1 = [2]uint64{nk1[0], nk1[1]}
 	}
-	return r
+	if (k2Sc[2] | k2Sc[3]) == 0 {
+		k2 = [2]uint64{k2Sc[0], k2Sc[1]}
+	} else {
+		neg2 = true
+		nk2 := scSecpNeg(k2Sc)
+		k2 = [2]uint64{nk2[0], nk2[1]}
+	}
+	return k1, neg1, k2, neg2
+}
+
+// wnaf128 computes the width-w signed non-adjacent form of a 128-bit unsigned integer,
+// returning the length up to the highest non-zero digit (0..129). Variable-time (public scalars only).
+func wnaf128(k [2]uint64, w uint, out *[129]int16) int {
+	half := uint64(1) << (w - 1)
+	mask := (uint64(1) << w) - 1
+	lo, hi := k[0], k[1]
+	var carry uint64
+	i := 0
+	highest := 0
+	for lo != 0 || hi != 0 || carry != 0 {
+		if lo&1 == 1 {
+			d := lo & mask
+			if d >= half {
+				out[i] = int16(d) - int16(uint64(1)<<w)
+				add := (uint64(1) << w) - d
+				var c uint64
+				lo, c = bits.Add64(lo, add, 0)
+				hi, c = bits.Add64(hi, 0, c)
+				carry += c
+			} else {
+				out[i] = int16(d)
+				lo -= d
+			}
+			highest = i + 1
+		} else {
+			out[i] = 0
+		}
+		lo = (lo >> 1) | (hi << 63)
+		hi = (hi >> 1) | (carry << 63)
+		carry >>= 1
+		i++
+	}
+	return highest
+}
+
+// jacMulAdd computes [u1]G + [u2]P for PUBLIC scalars u1, u2 (RecoverPubkey, VerifyBIP340)
+// using GLV endomorphism decomposition + 4-way wNAF Shamir's trick (wG=8, wP=5, max 129 doublings).
+func jacMulAdd(u1, u2 scSecp, px, py feSecp) jacPoint {
+	return jacPtToPoint(fastMulAddPublic(u1, u2, feFromArr(px), feFromArr(py)))
 }
 
 func secpLiftXParity(x feSecp, odd bool) (feSecp, bool) {
@@ -790,17 +1032,18 @@ func RecoverPubkey(msg32, sig65 []byte) ([65]byte, error) {
 	}
 
 	e := scSecpReduce256(fromBE32(msg32))
-	rInv := scSecpInv(r)
+	rInv := scInvPublic(scFromArr(r)).toArr()
 	u1 := scSecpMul(scSecpNeg(e), rInv)
 	u2 := scSecpMul(s, rInv)
 
-	qx, qy, ok := jacMulAdd(u1, u2, rx, ry).toAffine()
+	qPt := fastMulAddPublic(u1, u2, feFromArr(rx), feFromArr(ry))
+	qx, qy, ok := qPt.toAffinePublic()
 	if !ok {
 		return out, ErrInvalidSecp256k1Signature
 	}
 
-	xb := toBE32(qx)
-	yb := toBE32(qy)
+	xb := toBE32(qx.toArr())
+	yb := toBE32(qy.toArr())
 	out[0] = 0x04
 	copy(out[1:33], xb[:])
 	copy(out[33:65], yb[:])

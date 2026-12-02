@@ -211,6 +211,13 @@ func TestKeccakZeroAllocs(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("Keccak256(multi) allocated %.1f allocs/op, want 0", allocs)
 	}
+
+	var st [25]uint64
+	if allocs := testing.AllocsPerRun(100, func() {
+		keccakF1600(&st)
+	}); allocs != 0 {
+		t.Fatalf("keccakF1600 allocated %.1f allocs/op, want 0", allocs)
+	}
 }
 
 var benchDigestSink [32]byte
@@ -251,4 +258,17 @@ func BenchmarkKeccak256MultiPart(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		benchDigestSink = Keccak256(p1, p2)
 	}
+}
+
+func BenchmarkKeccakF1600(b *testing.B) {
+	var state [25]uint64
+	for i := range state {
+		state[i] = uint64(i+1) * 0x9e3779b97f4a7c15
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		keccakF1600(&state)
+	}
+	benchDigestSink[0] = byte(state[0])
 }

@@ -90,12 +90,13 @@ func readFixedBytes(t Type, word []byte) any {
 }
 
 // UnpackValues decodes raw ABI-encoded bytes into a slice of Go values matching args.
+// Per canonical Zenon ABI behavior, non-32-byte-aligned inputs are not rejected
+// up front; each word and dynamic payload read is individually bounds-checked so
+// decoding succeeds whenever every actually-read word/payload is present and
+// Quirk 6 HasTrailingBytes can detect 1-31 stray bytes or truncated tail padding.
 func (args Arguments) UnpackValues(data []byte) ([]any, error) {
 	if len(args) == 0 {
 		return nil, nil
-	}
-	if len(data)%32 != 0 {
-		return nil, fmt.Errorf("abi: improperly formatted output: length %d is not a multiple of 32", len(data))
 	}
 
 	out := make([]any, len(args))
@@ -121,7 +122,7 @@ func (args Arguments) Unpack(dst any, data []byte) error {
 }
 
 func unpackElement(t Type, index int, output []byte) (any, error) {
-	if index < 0 || index+32 > len(output) {
+	if index < 0 || index > len(output) || len(output)-index < 32 {
 		return nil, fmt.Errorf("abi: cannot marshal in to go type: length insufficient %d require %d", len(output), index+32)
 	}
 

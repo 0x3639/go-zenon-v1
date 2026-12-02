@@ -147,11 +147,23 @@ func NomSporkKey(id types.Hash) [nomKeyLenSpork]byte {
 	return out
 }
 
+type nomKeyKind uint8
+
+const (
+	nomKindNone nomKeyKind = iota
+	nomKindBeneficiaryQsr
+	nomKindChainPlasma
+	nomKindSpork
+)
+
 // cacheExtractor translates a nom MomentumStore Patch at a given height into
 // the corresponding height-versioned ChainCache Patch.
 type cacheExtractor struct {
-	height uint64
-	out    *storage.Patch
+	height       uint64
+	out          *storage.Patch
+	lookupPlasma func(addr types.Address) ([]byte, bool, error)
+	onPlasma     func(addr types.Address, minimal []byte)
+	onPrefixPut  func(pref [22]byte, height uint64)
 }
 
 func newCacheExtractor(height uint64) *cacheExtractor {
@@ -161,9 +173,11 @@ func newCacheExtractor(height uint64) *cacheExtractor {
 	}
 }
 
-func (e *cacheExtractor) classifyNomKey(nomKey []byte) (cacheKey []byte, isAmount bool, ok bool) {
+// classifyNomKeyInto writes the translated cache key into caller-owned dst
+// without heap-escaping a local array.
+func (e *cacheExtractor) classifyNomKeyInto(nomKey []byte, dst *[cacheKeyLenSporkHeight]byte) (n int, addr types.Address, kind nomKeyKind) {
 	if len(nomKey) == 0 || nomKey[0] != nomPrefixAccountState {
-		return nil, false, false
+		return 0, types.ZeroAddress, nomKindNone
 	}
 
 	switch len(nomKey) {
@@ -171,43 +185,51 @@ func (e *cacheExtractor) classifyNomKey(nomKey []byte) (cacheKey []byte, isAmoun
 		if nomKey[21] == acctPrefixContractStore &&
 			nomKey[22] == plasmaPrefixFusedAmount &&
 			bytes.Equal(nomKey[1:21], types.PlasmaContract[:]) {
-			var addr types.Address
 			copy(addr[:], nomKey[23:43])
-			k := BeneficiaryQsrKey(addr, e.height)
-			return k[:], true, true
+			dst[0] = PrefixBeneficiaryFusedQsr[0]
+			dst[1] = PrefixBeneficiaryFusedQsr[1]
+			copy(dst[2:22], addr[:])
+			binary.BigEndian.PutUint64(dst[22:30], e.height)
+			return cacheKeyLenAccountHeight, addr, nomKindBeneficiaryQsr
 		}
 
 	case nomKeyLenChainPlasma:
 		if nomKey[21] == acctKeyChainPlasma {
-			var addr types.Address
 			copy(addr[:], nomKey[1:21])
-			k := ChainPlasmaKey(addr, e.height)
-			return k[:], true, true
+			dst[0] = PrefixChainPlasma[0]
+			dst[1] = PrefixChainPlasma[1]
+			copy(dst[2:22], addr[:])
+			binary.BigEndian.PutUint64(dst[22:30], e.height)
+			return cacheKeyLenAccountHeight, addr, nomKindChainPlasma
 		}
 
 	case nomKeyLenSpork:
 		if nomKey[21] == acctPrefixContractStore &&
 			nomKey[22] == sporkPrefixInfo &&
 			bytes.Equal(nomKey[1:21], types.SporkContract[:]) {
-			var id types.Hash
-			copy(id[:], nomKey[23:55])
-			k := SporkKey(id, e.height)
-			return k[:], false, true
+			dst[0] = PrefixSpork[0]
+			dst[1] = PrefixSpork[1]
+			copy(dst[2:34], nomKey[23:55])
+			binary.BigEndian.PutUint64(dst[34:42], e.height)
+			return cacheKeyLenSporkHeight, types.ZeroAddress, nomKindSpork
 		}
 	}
 
-	return nil, false, false
+	return 0, types.ZeroAddress, nomKindNone
 }
 
 // Put translates a nom Put mutation into a height-versioned ChainCache Put.
 // Amount entries (BeneficiaryFusedQsr and ChainPlasma) are decoded from exact
 // 32-byte big-endian encodings and stored as minimal big-endian bytes (0 -> []).
+// When lookupPlasma is set, unchanged ChainPlasma rows are skipped cleanly.
 func (e *cacheExtractor) Put(nomKey, nomVal []byte) error {
-	cacheKey, isAmount, ok := e.classifyNomKey(nomKey)
-	if !ok {
+	var keyBuf [cacheKeyLenSporkHeight]byte
+	n, addr, kind := e.classifyNomKeyInto(nomKey, &keyBuf)
+	if kind == nomKindNone {
 		return nil
 	}
-	if !isAmount {
+	cacheKey := keyBuf[:n]
+	if kind == nomKindSpork {
 		e.out.Put(cacheKey, nomVal)
 		return nil
 	}
@@ -217,7 +239,30 @@ func (e *cacheExtractor) Put(nomKey, nomVal []byte) error {
 	var b32 [32]byte
 	copy(b32[:], nomVal)
 	minimal := common.FromBytes32(b32).ToMinimalBytes()
+
+	if kind == nomKindChainPlasma && e.lookupPlasma != nil {
+		curVal, hasCur, err := e.lookupPlasma(addr)
+		if err != nil {
+			return err
+		}
+		if len(minimal) == 0 {
+			if !hasCur || len(curVal) == 0 {
+				return nil
+			}
+		} else if hasCur && bytes.Equal(curVal, minimal) {
+			return nil
+		}
+		if e.onPlasma != nil {
+			e.onPlasma(addr, minimal)
+		}
+	}
+
 	e.out.Put(cacheKey, minimal)
+	if e.onPrefixPut != nil && (kind == nomKindBeneficiaryQsr || kind == nomKindChainPlasma) {
+		var pref [22]byte
+		copy(pref[:], cacheKey[:22])
+		e.onPrefixPut(pref, e.height)
+	}
 	return nil
 }
 
@@ -225,29 +270,65 @@ func (e *cacheExtractor) Put(nomKey, nomVal []byte) error {
 // at the current height (NEVER a tombstone deletion!). Because ChainCache uses
 // PreserveEmptyValues=true, findValue at heights >= h hits this empty marker
 // and stops with 0/deleted instead of falling back to stale pre-delete history.
-func (e *cacheExtractor) Delete(nomKey []byte) {
-	cacheKey, _, ok := e.classifyNomKey(nomKey)
-	if !ok {
-		return
+func (e *cacheExtractor) Delete(nomKey []byte) error {
+	var keyBuf [cacheKeyLenSporkHeight]byte
+	n, addr, kind := e.classifyNomKeyInto(nomKey, &keyBuf)
+	if kind == nomKindNone {
+		return nil
+	}
+	cacheKey := keyBuf[:n]
+	if kind == nomKindChainPlasma && e.lookupPlasma != nil {
+		curVal, hasCur, err := e.lookupPlasma(addr)
+		if err != nil {
+			return err
+		}
+		if !hasCur || len(curVal) == 0 {
+			return nil
+		}
+		if e.onPlasma != nil {
+			e.onPlasma(addr, []byte{})
+		}
 	}
 	e.out.Put(cacheKey, []byte{})
+	if e.onPrefixPut != nil && (kind == nomKindBeneficiaryQsr || kind == nomKindChainPlasma) {
+		var pref [22]byte
+		copy(pref[:], cacheKey[:22])
+		e.onPrefixPut(pref, e.height)
+	}
+	return nil
 }
 
 // ExtractPatch extracts all ChainCache-tracked mutations from a nom momentum
-// Patch at height.
+// Patch at height without deep-cloning nomPatch entries.
 func ExtractPatch(height uint64, nomPatch *storage.Patch) (*storage.Patch, error) {
-	ex := newCacheExtractor(height)
+	return extractPatch(height, nomPatch, nil, nil, nil)
+}
+
+func extractPatch(
+	height uint64,
+	nomPatch *storage.Patch,
+	lookupPlasma func(addr types.Address) ([]byte, bool, error),
+	onPlasma func(addr types.Address, minimal []byte),
+	onPrefixPut func(pref [22]byte, height uint64),
+) (*storage.Patch, error) {
+	ex := &cacheExtractor{
+		height:       height,
+		out:          storage.NewPatch(),
+		lookupPlasma: lookupPlasma,
+		onPlasma:     onPlasma,
+		onPrefixPut:  onPrefixPut,
+	}
 	if nomPatch == nil || nomPatch.Len() == 0 {
 		return ex.out, nil
 	}
-	for _, entry := range nomPatch.Entries() {
-		if entry.Deleted {
-			ex.Delete(entry.Key)
-			continue
+	err := nomPatch.ForEach(func(key, value []byte, deleted bool) error {
+		if deleted {
+			return ex.Delete(key)
 		}
-		if err := ex.Put(entry.Key, entry.Value); err != nil {
-			return nil, err
-		}
+		return ex.Put(key, value)
+	})
+	if err != nil {
+		return nil, err
 	}
 	return ex.out, nil
 }

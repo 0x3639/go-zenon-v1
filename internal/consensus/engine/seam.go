@@ -17,6 +17,11 @@ const (
 	// LegacyDposV1 (spec/02 §5.3, spec/09 §3.4).
 	LegacyMaxReorgDepth uint64 = 30
 
+	// DefaultFinalityRollbackWindow is the canonical legacy finality rollback
+	// window (360 momentums = 1 hour, matching common.FinalityRollbackWindow,
+	// spec/02 §7, P3-04).
+	DefaultFinalityRollbackWindow uint64 = 360
+
 	// MomentumVersionV3 identifies post-ConsensusV2Spork DAG-BFT certified momentums.
 	MomentumVersionV3 uint64 = 3
 
@@ -48,6 +53,30 @@ func EffectiveMaxReorgDepth(frontierHeight, finalizedHeight uint64) uint64 {
 		return gap
 	}
 	return LegacyMaxReorgDepth
+}
+
+// LegacyFinalizedHeight computes the monotonic LegacyDposV1 FinalityWatermark
+// for frontierHeight given rollbackWindow (defaulting to
+// DefaultFinalityRollbackWindow = 360 when 0):
+//
+//	finalizedHeight = 0 if frontierHeight == 0, else max(1, frontierHeight - rollbackWindow).
+func LegacyFinalizedHeight(frontierHeight, rollbackWindow uint64) uint64 {
+	if frontierHeight == 0 {
+		return 0
+	}
+	if rollbackWindow == 0 {
+		rollbackWindow = DefaultFinalityRollbackWindow
+	}
+	if frontierHeight <= rollbackWindow {
+		return 1
+	}
+	return frontierHeight - rollbackWindow
+}
+
+// FinalityCalculator computes the monotonic FinalityWatermark height for a
+// committed frontier momentum height (P3-04).
+type FinalityCalculator interface {
+	FinalizedHeightFor(frontierHeight uint64) uint64
 }
 
 // -----------------------------------------------------------------------------
@@ -142,6 +171,15 @@ type MempoolDisseminator interface {
 
 	// FetchBatch retrieves the ordered AccountBlocks corresponding to digest.
 	FetchBatch(ctx context.Context, digest BatchDigest) ([]*nom.AccountBlock, error)
+}
+
+// P2pSubprotocol defines a versioned P2P subprotocol handler pluggable into
+// the transport switcher for future consensus protocols such as Narwhal & Tusk
+// worker/primary streams (spec/02 §5.3 Seam 2, P3-04).
+type P2pSubprotocol interface {
+	ProtocolID() string
+	MaxMessageSize() uint64
+	HandleMessage(ctx context.Context, peerID string, payload []byte) error
 }
 
 // -----------------------------------------------------------------------------

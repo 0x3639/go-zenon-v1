@@ -156,6 +156,12 @@ func TestUint256ParseDecimal(t *testing.T) {
 		t.Fatalf("roundtrip mismatch: got %q, want %q", u255.String(), s255)
 	}
 
+	seventySixNines := strings.Repeat("9", 76)
+	u76, err := ParseDecimal(seventySixNines, MaxAmountDigits)
+	if err != nil {
+		t.Fatalf("ParseDecimal(9*76, 77) failed: %v", err)
+	}
+
 	seventySevenNines := strings.Repeat("9", 77)
 	u77, err := ParseDecimal(seventySevenNines, MaxAmountDigits)
 	if err != nil {
@@ -165,12 +171,14 @@ func TestUint256ParseDecimal(t *testing.T) {
 		t.Fatalf("9*77 roundtrip mismatch: got %q", u77.String())
 	}
 
-	// Reject >77 digits when maxDigits == 77 (including leading zeros, 10^77, and after '+' or '-').
+	// Reject >77 chars when maxDigits == 77 (leading '+' counts toward 77; '-' excluded).
 	casesTooMany := []string{
 		strings.Repeat("0", 78),
 		"1" + strings.Repeat("0", 77),
 		strings.Repeat("9", 78),
 		MaxUint256().String(), // 78 digits
+		"+" + strings.Repeat("0", 77),
+		"+" + seventySevenNines,
 		"+" + strings.Repeat("0", 78),
 		"+" + strings.Repeat("9", 78),
 		"-" + strings.Repeat("0", 78),
@@ -182,7 +190,7 @@ func TestUint256ParseDecimal(t *testing.T) {
 		}
 	}
 
-	// Optional leading '+' and "-0" / "-00" within digit cap parse cleanly!
+	// Optional leading '+' (counting toward 77-char cap) and "-0" / "-00" within cap parse cleanly!
 	validSigned := []struct {
 		s    string
 		want Uint256
@@ -190,7 +198,7 @@ func TestUint256ParseDecimal(t *testing.T) {
 		{"+0", ZeroUint256()},
 		{"+00", ZeroUint256()},
 		{"+100", FromUint64(100)},
-		{"+" + seventySevenNines, u77},
+		{"+" + seventySixNines, u76},
 		{"-0", ZeroUint256()},
 		{"-00", ZeroUint256()},
 		{"-" + strings.Repeat("0", 77), ZeroUint256()},

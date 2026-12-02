@@ -483,8 +483,10 @@ func TestEmptyStalledPastTickReorgInvalidationAndConcurrency(t *testing.T) {
 	if err != nil || ep0 == nil {
 		t.Fatalf("GetCompoundPoint(0) = (%v, %v)", ep0, err)
 	}
-	if ep0.PrevHash != types.ZeroHash || ep0.EndHash != h2.Hash {
-		t.Fatalf("epoch 0 hash range = [%s -> %s], want [ZeroHash -> %s]", ep0.PrevHash, ep0.EndHash, h2.Hash)
+	// P3-03: genesis height 1 is excluded from tick 0 content, so epoch 0 PrevHash
+	// anchors to genesisHash (h1.Hash) rather than ZeroHash.
+	if ep0.PrevHash != h1.Hash || ep0.EndHash != h2.Hash {
+		t.Fatalf("epoch 0 hash range = [%s -> %s], want [%s -> %s]", ep0.PrevHash, ep0.EndHash, h1.Hash, h2.Hash)
 	}
 	if ep0.Content["pillar-A"].Weight != common.FromUint64(101) || ep0.TotalWeight != common.FromUint64(151) {
 		t.Fatalf("epoch 0 averaged weights wrong: A=%s total=%s",

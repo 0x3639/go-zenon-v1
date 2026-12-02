@@ -10,10 +10,11 @@ import (
 )
 
 var (
-	_ storage.KVEngine   = (*kvEngineAdapter)(nil)
-	_ storage.KVSnapshot = (*kvSnapshotAdapter)(nil)
-	_ storage.KVBatch    = (*kvBatchAdapter)(nil)
-	_ storage.KVIterator = (*kvIteratorAdapter)(nil)
+	_ storage.KVEngine         = (*kvEngineAdapter)(nil)
+	_ storage.KVSnapshot       = (*kvSnapshotAdapter)(nil)
+	_ storage.PrefixedKVReader = (*kvSnapshotAdapter)(nil)
+	_ storage.KVBatch          = (*kvBatchAdapter)(nil)
+	_ storage.KVIterator       = (*kvIteratorAdapter)(nil)
 )
 
 // AsKVEngine adapts a Pebble DB to the storage.KVEngine interface, translating
@@ -120,6 +121,17 @@ func (a *kvSnapshotAdapter) Get(key []byte) ([]byte, io.Closer, error) {
 		return nil, nil, storage.ErrClosed
 	}
 	val, closer, err := a.snap.Get(key)
+	if err != nil {
+		return nil, nil, translateErr(err)
+	}
+	return val, closer, nil
+}
+
+func (a *kvSnapshotAdapter) GetPrefixed(prefix byte, key []byte) ([]byte, io.Closer, error) {
+	if a == nil || a.snap == nil {
+		return nil, nil, storage.ErrClosed
+	}
+	val, closer, err := a.snap.GetPrefixed(prefix, key)
 	if err != nil {
 		return nil, nil, translateErr(err)
 	}

@@ -170,7 +170,7 @@ flowchart LR
 
 1. **O(1) Height-Indexed Spork Table (`internal/chain/spork_index.go`)**:
    - Maintains an in-memory immutable copy-on-write slice of `(SporkId, Activated, EnforcementHeight)` entries updated only when `SporkContract` storage (`0x01 || id`) changes (which happens `< 20` times in the entire history of mainnet!).
-   - `IsSporkActiveAt(height, spork)` becomes a **3-nanosecond in-memory check** (`height > 1 && enfHeight > 0 && enfHeight <= height`) — eliminating thousands of LevelDB/Pebble iterators and `NewMemDB()` allocations per second.
+   - `IsSporkActiveAt(height, spork)` becomes a **3-nanosecond in-memory check** (`height > 1 && activated && enfHeight <= height`) — eliminating thousands of LevelDB/Pebble iterators and `NewMemDB()` allocations per second.
 2. **O(1) Materialized Timestamp Index (`internal/chain/time_index.go`)**:
    - Stores `timestamps []uint64` indexed by momentum height `1..H_frontier` (`8 bytes × 15M = 120 MiB` flat `noscan` slice, populated lazily/incrementally and truncated on `Pop()`).
    - `GetMomentumBeforeTime(t)` performs a standard binary search over `timestamps[1 : storeHeight+1]` in **~40 nanoseconds with zero DB reads**, fetching only the single winning `MomentumProto`!

@@ -57,10 +57,12 @@ func makeValidConfig(withSporks bool) *GenesisConfig {
 	bobQsr := common.FromUint64(5 * pow.CostPerFusionUnit)
 	totalQsr, _ := plasmaQsr.Add(bobQsr)
 
+	sporkAddr := types.DefaultSporkAddress
 	cfg := &GenesisConfig{
 		ChainIdentifier:     1,
 		ExtraData:           "zenon-genesis",
 		GenesisTimestampSec: 1637755200,
+		SporkAddress:        &sporkAddr,
 		PillarConfig: &PillarGenesisConfig{
 			Pillars: []*PillarGenesisInfo{
 				{
@@ -192,20 +194,42 @@ func TestCheckGenesisConservationAndValidation(t *testing.T) {
 		t.Fatalf("nil config err = %v, want ErrNilGenesisConfig", err)
 	}
 
+	// P2-04: canonical CheckGenesis permits ChainIdentifier==0, negative timestamps,
+	// duplicate/zero fusion IDs, duplicate pillar names, percentages > 100, and
+	// delegations referencing unknown pillars.
+	allowedCases := []struct {
+		name   string
+		mutate func(c *GenesisConfig)
+	}{
+		{name: "zero chain id", mutate: func(c *GenesisConfig) { c.ChainIdentifier = 0 }},
+		{name: "negative timestamp", mutate: func(c *GenesisConfig) { c.GenesisTimestampSec = -1 }},
+		{name: "duplicate fusion ID", mutate: func(c *GenesisConfig) { c.PlasmaConfig.Fusions[1].Id = c.PlasmaConfig.Fusions[0].Id }},
+		{name: "duplicate pillar name", mutate: func(c *GenesisConfig) { c.PillarConfig.Pillars[1].Name = c.PillarConfig.Pillars[0].Name }},
+		{name: "pillar reward percentage > 100", mutate: func(c *GenesisConfig) { c.PillarConfig.Pillars[0].GiveBlockRewardPercentage = 101 }},
+		{name: "delegation unknown pillar", mutate: func(c *GenesisConfig) { c.PillarConfig.Delegations[0].Name = "GhostPillar" }},
+	}
+	for _, tc := range allowedCases {
+		cfg := makeValidConfig(true)
+		tc.mutate(cfg)
+		if err := CheckGenesis(cfg); err != nil {
+			t.Fatalf("CheckGenesis(%s) unexpectedly failed: %v", tc.name, err)
+		}
+	}
+
 	cases := []struct {
 		name    string
 		mutate  func(c *GenesisConfig)
 		wantErr error
 	}{
 		{
-			name:    "zero chain id",
-			mutate:  func(c *GenesisConfig) { c.ChainIdentifier = 0 },
-			wantErr: ErrInvalidChainIdentifier,
+			name:    "missing spork address",
+			mutate:  func(c *GenesisConfig) { c.SporkAddress = nil },
+			wantErr: ErrMissingSporkAddress,
 		},
 		{
-			name:    "negative timestamp",
-			mutate:  func(c *GenesisConfig) { c.GenesisTimestampSec = -1 },
-			wantErr: ErrInvalidGenesisTimestamp,
+			name:    "missing swap config",
+			mutate:  func(c *GenesisConfig) { c.SwapConfig = nil },
+			wantErr: ErrMissingSwapConfig,
 		},
 		{
 			name:    "fusion below 10 QSR",
@@ -216,11 +240,6 @@ func TestCheckGenesisConservationAndValidation(t *testing.T) {
 			name:    "fusion not multiple of 1 QSR",
 			mutate:  func(c *GenesisConfig) { c.PlasmaConfig.Fusions[0].Amount = common.FromUint64(pow.FuseMinAmount + 1) },
 			wantErr: ErrInvalidFusionAmount,
-		},
-		{
-			name:    "duplicate fusion ID",
-			mutate:  func(c *GenesisConfig) { c.PlasmaConfig.Fusions[1].Id = c.PlasmaConfig.Fusions[0].Id },
-			wantErr: ErrDuplicateFusionID,
 		},
 		{
 			name:    "zero fusion beneficiary",
@@ -240,26 +259,11 @@ func TestCheckGenesisConservationAndValidation(t *testing.T) {
 			wantErr: ErrInvalidPillarAmount,
 		},
 		{
-			name:    "duplicate pillar name",
-			mutate:  func(c *GenesisConfig) { c.PillarConfig.Pillars[1].Name = c.PillarConfig.Pillars[0].Name },
-			wantErr: ErrDuplicatePillarName,
-		},
-		{
 			name: "duplicate pillar producer",
 			mutate: func(c *GenesisConfig) {
 				c.PillarConfig.Pillars[1].BlockProducingAddress = c.PillarConfig.Pillars[0].BlockProducingAddress
 			},
 			wantErr: ErrDuplicatePillarProducer,
-		},
-		{
-			name:    "pillar reward percentage > 100",
-			mutate:  func(c *GenesisConfig) { c.PillarConfig.Pillars[0].GiveBlockRewardPercentage = 101 },
-			wantErr: ErrInvalidPillarPercentage,
-		},
-		{
-			name:    "delegation unknown pillar",
-			mutate:  func(c *GenesisConfig) { c.PillarConfig.Delegations[0].Name = "GhostPillar" },
-			wantErr: ErrUnknownDelegationPillar,
 		},
 		{
 			name: "duplicate delegation backer",
@@ -602,6 +606,7 @@ func TestBuildGenesisDeterministicUnderShuffledJSONAndParsingGuards(t *testing.T
 		"ChainIdentifier": 77,
 		"ExtraData": "determinism",
 		"GenesisTimestampSec": 1700000100,
+		"SporkAddress": "` + types.DefaultSporkAddress.String() + `",
 		"PillarConfig": {
 			"Pillars": [
 				{"Name":"Alpha","BlockProducingAddress":"` + prod1 + `","RewardWithdrawAddress":"` + alice + `","StakeAddress":"` + alice + `","Amount":"1500000000000","RegistrationTime":1700000100,"RevokeTime":0,"GiveBlockRewardPercentage":0,"GiveDelegateRewardPercentage":100,"PillarType":1},
@@ -633,11 +638,12 @@ func TestBuildGenesisDeterministicUnderShuffledJSONAndParsingGuards(t *testing.T
 		]
 	}`
 
-	// JSON B: camelCase, {"Blocks":[...]} wrapper, map SwapConfig.Entries, reversed order, bare integer amounts.
+	// JSON B: camelCase, {"Blocks":[...]} wrapper, canonical withdrawHeight/beneficiaryAddress, map SwapConfig.Entries, reversed order, bare integer amounts.
 	jsonB := `{
 		"chainIdentifier": 77,
 		"extraData": "determinism",
 		"genesisTimestampSec": 1700000100,
+		"sporkAddress": "` + types.DefaultSporkAddress.String() + `",
 		"pillarConfig": {
 			"pillars": [
 				{"name":"Beta","blockProducingAddress":"` + prod2 + `","rewardWithdrawAddress":"` + bob + `","stakeAddress":"` + bob + `","amount":1500000000000,"registrationTime":1700000100,"revokeTime":0,"giveBlockRewardPercentage":5,"giveDelegateRewardPercentage":95,"pillarType":2},
@@ -653,8 +659,8 @@ func TestBuildGenesisDeterministicUnderShuffledJSONAndParsingGuards(t *testing.T
 		},
 		"plasmaConfig": {
 			"fusions": [
-				{"owner":"` + bob + `","id":"` + f2 + `","amount":2000000000,"expirationHeight":3600,"beneficiary":"` + alice + `"},
-				{"owner":"` + alice + `","id":"` + f1 + `","amount":1000000000,"expirationHeight":3600,"beneficiary":"` + alice + `"}
+				{"owner":"` + bob + `","id":"` + f2 + `","amount":2000000000,"withdrawHeight":3600,"beneficiaryAddress":"` + alice + `"},
+				{"owner":"` + alice + `","id":"` + f1 + `","amount":1000000000,"withdrawHeight":3600,"beneficiaryAddress":"` + alice + `"}
 			]
 		},
 		"swapConfig": {

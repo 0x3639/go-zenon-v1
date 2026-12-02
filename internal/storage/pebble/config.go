@@ -156,6 +156,11 @@ func buildPebbleOptions(cfg Config, memFS bool) (*cpebble.Options, func(), error
 		ReadOnly:                    cfg.ReadOnly,
 		Logger:                      logger,
 	}
+	fileCacheShards := runtime.GOMAXPROCS(0)
+	if fileCacheShards < 16 {
+		fileCacheShards = 16
+	}
+	opts.Experimental.FileCacheShards = fileCacheShards
 
 	var cleanup func()
 	if cfg.SharedCache != nil {

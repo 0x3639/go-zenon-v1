@@ -63,7 +63,7 @@ type AutoReceiverConfig struct {
 }
 
 // AutoReceiver loops round-robin across all 12 embedded contract addresses
-// (types.EmbeddedContracts), inspecting each contract's pending mailbox FIFO
+// (types.EmbeddedContractsList()), inspecting each contract's pending mailbox FIFO
 // sequencer (SequencerFront) and invoking Supervisor.GenerateContractReceive
 // (or chained GenerateEmbeddedReceive when uncommitted receives are already
 // queued for that contract) to enqueue ready ContractReceive blocks into
@@ -123,7 +123,7 @@ func (ar *AutoReceiver) GenerateRoundRobin(ctx context.Context, maxPerPass int) 
 		maxPerPass = DefaultMaxAutoReceivesPerPass
 	}
 
-	contracts := types.EmbeddedContracts
+	contracts := types.EmbeddedContractsList()
 	totalContracts := len(contracts)
 	var generated []*nom.AccountBlock
 	consecutiveEmpty := 0

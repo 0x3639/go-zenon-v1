@@ -185,19 +185,12 @@ func TestAddressConstantsAndSpecVectors(t *testing.T) {
 		}
 	}
 
-	// Verify exact slice contents and ordering for EmbeddedContracts (12) and EmbeddedWUpdate (5).
+	// Verify exact slice contents, ordering, and defensive copy isolation for
+	// EmbeddedContractsList() (12) and EmbeddedWUpdateList() (5).
 	wantEmbedded := []Address{
 		PlasmaContract, PillarContract, TokenContract, SentinelContract,
 		SwapContract, StakeContract, SporkContract, LiquidityContract,
 		AcceleratorContract, HtlcContract, PtlcContract, BridgeContract,
-	}
-	if len(EmbeddedContracts) != 12 {
-		t.Fatalf("len(EmbeddedContracts) = %d, want 12", len(EmbeddedContracts))
-	}
-	for i, want := range wantEmbedded {
-		if EmbeddedContracts[i] != want {
-			t.Fatalf("EmbeddedContracts[%d] = %s, want %s", i, EmbeddedContracts[i], want)
-		}
 	}
 	ecCopy := EmbeddedContractsList()
 	if len(ecCopy) != len(wantEmbedded) {
@@ -209,20 +202,25 @@ func TestAddressConstantsAndSpecVectors(t *testing.T) {
 		}
 	}
 	ecCopy[0] = ZeroAddress
-	if EmbeddedContracts[0] != PlasmaContract || EmbeddedContractsList()[0] != PlasmaContract {
+	if embeddedContracts[0] != PlasmaContract || EmbeddedContractsList()[0] != PlasmaContract {
 		t.Fatal("mutating EmbeddedContractsList() slice corrupted canonical list")
 	}
 
 	wantWUpdate := []Address{
 		PillarContract, StakeContract, SentinelContract, LiquidityContract, AcceleratorContract,
 	}
-	if len(EmbeddedWUpdate) != 5 {
-		t.Fatalf("len(EmbeddedWUpdate) = %d, want 5", len(EmbeddedWUpdate))
+	wuCopy := EmbeddedWUpdateList()
+	if len(wuCopy) != len(wantWUpdate) {
+		t.Fatalf("len(EmbeddedWUpdateList()) = %d, want %d", len(wuCopy), len(wantWUpdate))
 	}
 	for i, want := range wantWUpdate {
-		if EmbeddedWUpdate[i] != want {
-			t.Fatalf("EmbeddedWUpdate[%d] = %s, want %s", i, EmbeddedWUpdate[i], want)
+		if wuCopy[i] != want {
+			t.Fatalf("EmbeddedWUpdateList()[%d] = %s, want %s", i, wuCopy[i], want)
 		}
+	}
+	wuCopy[0] = ZeroAddress
+	if embeddedWUpdate[0] != PillarContract || EmbeddedWUpdateList()[0] != PillarContract {
+		t.Fatal("mutating EmbeddedWUpdateList() slice corrupted canonical list")
 	}
 
 	// Cross-check against common.AlphanetParams() governance addresses.
@@ -490,8 +488,8 @@ func TestSporkRegistryMatchesSpecAndCommonParams(t *testing.T) {
 		{"EpochRewardTermsSpork", EpochRewardTermsSpork, "0000000000000000000000000000000000000000000000000000000000000007"},
 	}
 
-	if len(ImplementedSporks) != len(wantHex) {
-		t.Fatalf("len(ImplementedSporks) = %d, want %d", len(ImplementedSporks), len(wantHex))
+	if len(implementedSporks) != len(wantHex) {
+		t.Fatalf("len(implementedSporks) = %d, want %d", len(implementedSporks), len(wantHex))
 	}
 
 	params := common.AlphanetParams()
@@ -501,8 +499,8 @@ func TestSporkRegistryMatchesSpecAndCommonParams(t *testing.T) {
 		if tc.id.String() != tc.hex {
 			t.Fatalf("%s hex = %s, want %s", tc.name, tc.id.String(), tc.hex)
 		}
-		if ImplementedSporks[i] != tc.id {
-			t.Fatalf("ImplementedSporks[%d] mismatch", i)
+		if implementedSporks[i] != tc.id {
+			t.Fatalf("implementedSporks[%d] mismatch", i)
 		}
 		if !IsImplementedSpork(tc.id) {
 			t.Fatalf("IsImplementedSpork(%s) = false", tc.name)
@@ -532,7 +530,7 @@ func TestSporkRegistryMatchesSpecAndCommonParams(t *testing.T) {
 		}
 	}
 	sporksCopy[0] = ZeroHash
-	if ImplementedSporks[0] != AcceleratorSpork || ImplementedSporksList()[0] != AcceleratorSpork {
+	if implementedSporks[0] != AcceleratorSpork || ImplementedSporksList()[0] != AcceleratorSpork {
 		t.Fatal("mutating ImplementedSporksList() slice corrupted canonical list")
 	}
 	customSpork := SporkId{31: 0x99}

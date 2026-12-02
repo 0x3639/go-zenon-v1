@@ -364,12 +364,12 @@ func TestSporkMaskDownwardClosureAndBasePlasmaAll12Contracts(t *testing.T) {
 		t.Fatalf("user-to-user send(16385B) err = %v, want ErrABDataTooBig", err)
 	}
 
-	// Nil block & unsupported block type.
+	// Nil block & canonical receive/send block type classification (P2-11).
 	if _, err := GetBasePlasmaForAccountBlock(nil, 0); !errors.Is(err, nom.ErrNilAccountBlock) {
 		t.Fatalf("nil block err = %v, want ErrNilAccountBlock", err)
 	}
-	if _, err := GetBasePlasmaForAccountBlock(&nom.AccountBlock{BlockType: nom.BlockTypeGenesisReceive, Address: user}, 0); !errors.Is(err, ErrABTypeUnsupported) {
-		t.Fatalf("unsupported user blockType err = %v, want ErrABTypeUnsupported", err)
+	if p, err := GetBasePlasmaForAccountBlock(&nom.AccountBlock{BlockType: nom.BlockTypeGenesisReceive, Address: user}, 0); err != nil || p != AccountBlockBasePlasma {
+		t.Fatalf("user GenesisReceive = (%d, %v), want (%d, nil)", p, err, AccountBlockBasePlasma)
 	}
 
 	// Unknown 0x01 contract address -> ErrContractDoesntExist.

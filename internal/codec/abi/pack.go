@@ -34,30 +34,21 @@ func packWordInt64(v int64) [32]byte {
 	return word
 }
 
-// packBigInt encodes a *big.Int as a 32-byte big-endian word (two's complement mod 2^256 for negative ints).
-func packBigInt(v *big.Int, signed bool) ([32]byte, error) {
+// packBigInt encodes a *big.Int as a 32-byte big-endian word wrapped mod 2^256
+// (two's complement mod 2^256 for negative values, low 256 bits for values >= 2^256),
+// matching canonical ABI packing (e.g. uint256(-1) -> 32 bytes of 0xff).
+func packBigInt(v *big.Int) [32]byte {
 	var word [32]byte
 	if v == nil {
-		return word, nil
+		return word
 	}
-	if v.Sign() < 0 {
-		if !signed {
-			return word, fmt.Errorf("abi: negative value %s for unsigned integer", v.String())
-		}
-		// Two's complement mod 2^256: reject if v < -2^255
-		minSigned := new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), 255))
-		if v.Cmp(minSigned) < 0 {
-			return word, fmt.Errorf("abi: signed integer %s underflows 256 bits", v.String())
-		}
-		mod := new(big.Int).Add(twoTo256, v)
-		mod.FillBytes(word[:])
-		return word, nil
+	if v.Sign() >= 0 && v.BitLen() <= 256 {
+		v.FillBytes(word[:])
+		return word
 	}
-	if v.Cmp(maxU256) > 0 {
-		return word, fmt.Errorf("abi: integer %s overflows 256 bits", v.String())
-	}
-	v.FillBytes(word[:])
-	return word, nil
+	mod := new(big.Int).And(v, maxU256)
+	mod.FillBytes(word[:])
+	return word
 }
 
 func padRight32(src []byte) []byte {
@@ -86,28 +77,11 @@ func (args Arguments) Pack(values ...any) ([]byte, error) {
 
 	for i, arg := range args {
 		v := reflect.ValueOf(values[i])
-		// Quirk 1: ArrayTy of dynamic elements has requiresLengthPrefix() == false;
-		// emit its N element offsets (relative to byte 0 of output) inline in head
-		// and append its N element bodies to tail.
-		if arg.Type.T == ArrayTy && arg.Type.Elem != nil && arg.Type.Elem.isDynamicElem() {
-			if !v.IsValid() || (v.Kind() != reflect.Array && v.Kind() != reflect.Slice) {
-				return nil, fmt.Errorf("abi: packing arg %d (%s): expected array or slice", i, arg.Type.String())
-			}
-			if v.Len() != arg.Type.Size {
-				return nil, fmt.Errorf("abi: packing arg %d (%s): length mismatch: got %d, want %d", i, arg.Type.String(), v.Len(), arg.Type.Size)
-			}
-			for j := 0; j < arg.Type.Size; j++ {
-				off := packWordUint64(uint64(headSize + len(tail)))
-				head = append(head, off[:]...)
-				elemPacked, err := packValue(*arg.Type.Elem, v.Index(j))
-				if err != nil {
-					return nil, fmt.Errorf("abi: packing arg %d (%s) element %d: %w", i, arg.Type.String(), j, err)
-				}
-				tail = append(tail, elemPacked...)
-			}
-			continue
-		}
-
+		// Quirk 1 (spec/03 §3.4): ArrayTy has requiresLengthPrefix() == false even for
+		// dynamic element types (string[N], bytes[N]). Its packed bytes (N array-relative
+		// offsets starting at 32*N followed inline by the N element payloads) are appended
+		// directly to head, while headSize treats ArrayTy as occupying 32*N bytes when
+		// computing offsets for subsequent length-prefixed arguments.
 		p, err := packValue(arg.Type, v)
 		if err != nil {
 			return nil, fmt.Errorf("abi: packing arg %d (%s): %w", i, arg.Type.String(), err)
@@ -378,8 +352,8 @@ func packBigIntChecked(t Type, bi *big.Int, signed bool) ([]byte, error) {
 		w := packWordUint64(bi.Uint64())
 		return w[:], nil
 	}
-	w, err := packBigInt(bi, signed)
-	return w[:], err
+	w := packBigInt(bi)
+	return w[:], nil
 }
 
 func packUintValue(t Type, v reflect.Value) ([]byte, error) {

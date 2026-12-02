@@ -259,13 +259,13 @@ var (
 // GetBasePlasmaForAccountBlock computes the canonical base plasma required for block
 // under the given 5-bit sporkMask (normalized via NormalizeSporkMask per spec/05 §1.2).
 //
-// Rules (spec/04 §1.2.1, spec/05 §1.2, spec/06, spec/07):
+// Rules (spec/04 §1.2.1, spec/05 §1.2, spec/06, spec/07, P2-11):
 //   - Embedded sender (types.IsEmbeddedAddress(block.Address)): 0.
-//   - User receive (BlockTypeUserReceive): AccountBlockBasePlasma (21,000).
-//   - User-to-user send: 21,000 + len(Data)*68 (ErrABDataTooBig if len(Data) > 16,384).
-//   - User-to-embedded send: exact method plasma tier under normalized sporkMask,
-//     plus (len(Data)-4)*68 when DynamicPlasmaSpork (bit 8) is active and len(Data) > 4
-//     (ErrABDataTooBig if DP active and len(Data) > 16,384).
+//   - Receive blocks (block.IsReceiveBlock(), types 1, 3, 5): AccountBlockBasePlasma (21,000).
+//   - Non-receive to user address: 21,000 + len(Data)*68 (ErrABDataTooBig if len(Data) > 16,384).
+//   - Non-receive to embedded contract: resolve contract & method tier FIRST under
+//     normalized sporkMask, then enforce len(Data) <= 16,384 and add (len(Data)-4)*68
+//     when DynamicPlasmaSpork (bit 8) is active and len(Data) > 4.
 func GetBasePlasmaForAccountBlock(block *nom.AccountBlock, sporkMask uint8) (uint64, error) {
 	if block == nil {
 		return 0, nom.ErrNilAccountBlock
@@ -273,37 +273,32 @@ func GetBasePlasmaForAccountBlock(block *nom.AccountBlock, sporkMask uint8) (uin
 	if types.IsEmbeddedAddress(block.Address) {
 		return 0, nil
 	}
-
-	switch block.BlockType {
-	case nom.BlockTypeUserReceive:
+	if block.IsReceiveBlock() {
 		return AccountBlockBasePlasma, nil
+	}
 
-	case nom.BlockTypeUserSend:
-		if !types.IsEmbeddedAddress(block.ToAddress) {
-			if len(block.Data) > MaxDataLength {
-				return 0, ErrABDataTooBig
-			}
-			return AccountBlockBasePlasma + uint64(len(block.Data))*ABByteDataPlasma, nil
-		}
-
-		norm := NormalizeSporkMask(sporkMask)
-		isDP := norm&uint8(SporkBitDynamicPlasma) != 0
-		if isDP && len(block.Data) > MaxDataLength {
+	if !types.IsEmbeddedAddress(block.ToAddress) {
+		if len(block.Data) > MaxDataLength {
 			return 0, ErrABDataTooBig
 		}
-
-		base, err := embeddedMethodBasePlasma(block.ToAddress, block.Data, norm)
-		if err != nil {
-			return 0, err
-		}
-		if isDP && len(block.Data) > 4 {
-			base += uint64(len(block.Data)-4) * ABByteDataPlasma
-		}
-		return base, nil
-
-	default:
-		return 0, ErrABTypeUnsupported
+		return AccountBlockBasePlasma + uint64(len(block.Data))*ABByteDataPlasma, nil
 	}
+
+	norm := NormalizeSporkMask(sporkMask)
+	isDP := norm&uint8(SporkBitDynamicPlasma) != 0
+
+	// Resolve contract deployment and method selector BEFORE checking post-DP MaxDataLength.
+	base, err := embeddedMethodBasePlasma(block.ToAddress, block.Data, norm)
+	if err != nil {
+		return 0, err
+	}
+	if isDP && len(block.Data) > MaxDataLength {
+		return 0, ErrABDataTooBig
+	}
+	if isDP && len(block.Data) > 4 {
+		base += uint64(len(block.Data)-4) * ABByteDataPlasma
+	}
+	return base, nil
 }
 
 func embeddedMethodBasePlasma(contract types.Address, data []byte, normMask uint8) (uint64, error) {

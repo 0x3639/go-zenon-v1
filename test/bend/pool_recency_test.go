@@ -1374,12 +1374,15 @@ func (st *poolRecencyNodeState) evalGenCheck() (string, string, string) {
 		})
 	}
 
+	sporkAddr := types.DefaultSporkAddress
 	cfg := &genesis.GenesisConfig{
 		ChainIdentifier:     1,
 		GenesisTimestampSec: 1,
+		SporkAddress:        &sporkAddr,
 		TokenConfig:         &genesis.TokenGenesisConfig{Tokens: tokens},
 		PlasmaConfig:        &genesis.PlasmaGenesisConfig{Fusions: fusions},
 		PillarConfig:        &genesis.PillarGenesisConfig{Pillars: pillars},
+		SwapConfig:          &genesis.SwapGenesisConfig{},
 		GenesisBlocks:       genBlocks,
 	}
 

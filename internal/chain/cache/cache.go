@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -11,7 +12,26 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
-const backfillBatchChunkSize = 256
+const (
+	backfillBatchChunkSize = 256
+	maxLastPlasmaEntries   = 16384 // strictly bounds in-RAM dedup map (< ~1.5 MiB)
+)
+
+// seekBufPool recycles 64-byte seek buffers so reverse seeks in findValueView
+// never heap-escape through KVIterator.SeekLT.
+var seekBufPool = sync.Pool{
+	New: func() any {
+		return new([64]byte)
+	},
+}
+
+// AccountAck identifies an account whose historical ChainCache entries
+// <= AckHeight can be pruned (preserving the newest baseline <= AckHeight)
+// atomically inside a momentum's cache patch.
+type AccountAck struct {
+	Address   types.Address
+	AckHeight uint64
+}
 
 // MomentumSource supplies canonical nom momentum metadata and forward patches
 // during ChainCache startup Init backfill and divergence recovery.
@@ -21,20 +41,29 @@ type MomentumSource interface {
 	ForwardPatchAtHeight(height uint64) (*storage.Patch, error)
 }
 
+// PruneTargetSource is an optional extension interface that a MomentumSource
+// may implement to supply per-momentum AccountAck prune targets during Init
+// backfill.
+type PruneTargetSource interface {
+	PruneTargetsAtHeight(height uint64) ([]AccountAck, error)
+}
+
 // ChainCache maintains height-versioned historical lookups for beneficiary
 // fused QSR ([0x03, 0x00]), account cumulative ChainPlasma ([0x03, 0x01]), and
 // spork state ([0x04, 0x00]) over a storage.VersionedStore with RollbackLimit=100
 // and PreserveEmptyValues=true (spec/03 §4.2, spec/04 §3.2).
 //
 // Concurrency model (OWNERSHIP.tsv):
-//   - Mutations (Init, Add, AddCoalescedBatch, Pop, PopTo, PruneAccountCache, Close) serialize on mu.
+//   - Mutations (Init, Add, AddWithPrunes, AddCoalescedBatch, Pop, PopTo,
+//     PruneAccountCache, Close) serialize on mu.
 //   - Readers (GetBeneficiaryFusedQsr, GetChainPlasma, GetSporkRaw, GetAllSporksRaw,
 //     Height, Hash, HashAt) acquire lock-free MVCC FrontierViews without taking mu.
 type ChainCache struct {
-	engine storage.KVEngine
-	store  *storage.VersionedStore
-	mu     sync.Mutex
-	closed bool
+	engine     storage.KVEngine
+	store      *storage.VersionedStore
+	mu         sync.Mutex
+	closed     bool
+	lastPlasma map[types.Address][]byte // bounded latest ChainPlasma minimal bytes at committed frontier
 }
 
 // NewChainCache opens or initializes a ChainCache backed by engine.
@@ -52,8 +81,9 @@ func NewChainCache(engine storage.KVEngine) (*ChainCache, error) {
 		return nil, err
 	}
 	return &ChainCache{
-		engine: engine,
-		store:  store,
+		engine:     engine,
+		store:      store,
+		lastPlasma: make(map[types.Address][]byte, 256),
 	}, nil
 }
 
@@ -73,31 +103,244 @@ func (c *ChainCache) HashAt(height uint64) (types.Hash, error) {
 	return c.store.HashAtHeight(height)
 }
 
-// CoalescedCacheStep holds a sequential momentum height, hash, and forward
-// nom MomentumStore patch to extract and stage inside AddCoalescedBatch.
+// CoalescedCacheStep holds a sequential momentum height, hash, forward nom
+// MomentumStore patch, and optional per-momentum account prune targets to
+// extract and stage inside AddCoalescedBatch.
 type CoalescedCacheStep struct {
-	Height uint64
-	Hash   types.Hash
-	Patch  *storage.Patch
+	Height       uint64
+	Hash         types.Hash
+	Patch        *storage.Patch
+	PruneTargets []AccountAck
 }
 
-// Add extracts cache mutations from nomPatch at height == Height()+1 and commits
-// them atomically to the underlying VersionedStore.
+func cloneMinimal(src []byte) []byte {
+	if len(src) == 0 {
+		return []byte{}
+	}
+	cp := make([]byte, len(src))
+	copy(cp, src)
+	return cp
+}
+
+func (c *ChainCache) recordCommittedPlasmaLocked(updates map[types.Address][]byte) {
+	if len(updates) == 0 {
+		return
+	}
+	if len(c.lastPlasma)+len(updates) > maxLastPlasmaEntries {
+		clear(c.lastPlasma)
+	}
+	for addr, val := range updates {
+		c.lastPlasma[addr] = val
+	}
+}
+
+func (c *ChainCache) lookupLatestPlasmaLocked(
+	view *storage.FrontierView,
+	batchOverlay map[types.Address][]byte,
+	addr types.Address,
+) ([]byte, bool, error) {
+	if batchOverlay != nil {
+		if v, ok := batchOverlay[addr]; ok {
+			return v, true, nil
+		}
+	}
+	if v, ok := c.lastPlasma[addr]; ok {
+		return v, true, nil
+	}
+	pref := ChainPlasmaPrefix(addr)
+	val, found, err := findValue(view, pref[:], math.MaxUint64)
+	if err != nil {
+		return nil, false, err
+	}
+	if !found {
+		return nil, false, nil
+	}
+	return val, true, nil
+}
+
+// deduplicatePruneTargets collapses duplicate addresses to their maximum AckHeight.
+func deduplicatePruneTargets(prunes []AccountAck) map[types.Address]uint64 {
+	if len(prunes) == 0 {
+		return nil
+	}
+	m := make(map[types.Address]uint64, len(prunes))
+	for _, p := range prunes {
+		if p.AckHeight == 0 {
+			continue
+		}
+		if prev, ok := m[p.Address]; !ok || p.AckHeight > prev {
+			m[p.Address] = p.AckHeight
+		}
+	}
+	return m
+}
+
+// appendInlinePrunes appends baseline-preserving Delete mutations for all
+// obsolete historical keys <= ackHeight under prefix into cachePatch.
+// Because these deletes land inside height's forward cachePatch, VersionedStore
+// automatically records their exact Put(key, oldVal) inverse in height's [0x77]
+// rollback patch.
+func appendInlinePrunes(
+	view *storage.FrontierView,
+	batchHeights map[[22]byte]map[uint64]bool,
+	prefix [22]byte,
+	ackHeight uint64,
+	cachePatch *storage.Patch,
+) error {
+	it, err := view.NewPrefixIter(prefix[:])
+	if err != nil {
+		return err
+	}
+
+	wantLen := len(prefix) + 8
+	var heights []uint64
+	seen := make(map[uint64]struct{}, 4)
+
+	for ok := it.First(); ok; ok = it.Next() {
+		k := it.Key()
+		if len(k) != wantLen {
+			continue
+		}
+		h := binary.BigEndian.Uint64(k[len(prefix):])
+		if h > ackHeight {
+			break
+		}
+		if batchHeights != nil {
+			if st, hasSt := batchHeights[prefix]; hasSt {
+				if alive, touched := st[h]; touched && !alive {
+					continue
+				}
+			}
+		}
+		heights = append(heights, h)
+		seen[h] = struct{}{}
+	}
+	iterErr := it.Error()
+	closeErr := it.Close()
+	if iterErr != nil {
+		return iterErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+
+	if batchHeights != nil {
+		if st, hasSt := batchHeights[prefix]; hasSt {
+			for h, alive := range st {
+				if !alive || h > ackHeight {
+					continue
+				}
+				if _, already := seen[h]; !already {
+					heights = append(heights, h)
+					seen[h] = struct{}{}
+				}
+			}
+		}
+	}
+
+	if len(heights) <= 1 {
+		return nil
+	}
+	slices.Sort(heights)
+
+	var keyBuf [cacheKeyLenAccountHeight]byte
+	copy(keyBuf[:22], prefix[:])
+	for i := 0; i < len(heights)-1; i++ {
+		h := heights[i]
+		binary.BigEndian.PutUint64(keyBuf[22:30], h)
+		cachePatch.Delete(keyBuf[:])
+		if batchHeights != nil {
+			st := batchHeights[prefix]
+			if st == nil {
+				st = make(map[uint64]bool, 4)
+				batchHeights[prefix] = st
+			}
+			st[h] = false
+		}
+	}
+	return nil
+}
+
+// Add extracts cache mutations from nomPatch at height == Height()+1 (skipping
+// unchanged ChainPlasma rows) and commits them atomically to VersionedStore.
 func (c *ChainCache) Add(height uint64, hash types.Hash, nomPatch *storage.Patch) error {
+	return c.AddWithPrunes(height, hash, nomPatch, nil)
+}
+
+// AddWithPrunes extracts cache mutations from nomPatch at height == Height()+1,
+// folds baseline-preserving prune deletes for prunes directly into the same
+// momentum's cache patch (so height's [0x77] rollback patch automatically
+// restores pruned keys on Pop/PopTo), and commits atomically.
+func (c *ChainCache) AddWithPrunes(height uint64, hash types.Hash, nomPatch *storage.Patch, prunes []AccountAck) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return storage.ErrClosed
 	}
-	cachePatch, err := ExtractPatch(height, nomPatch)
+	if height != c.store.Height()+1 {
+		return storage.ErrHeightMismatch
+	}
+
+	view := c.store.AcquireView()
+	if view == nil {
+		return storage.ErrClosed
+	}
+	defer view.Release()
+
+	var plasmaUpdates map[types.Address][]byte
+	var stepHeights map[[22]byte]map[uint64]bool
+	dedupPrunes := deduplicatePruneTargets(prunes)
+	if len(dedupPrunes) > 0 {
+		stepHeights = make(map[[22]byte]map[uint64]bool, 4)
+	}
+
+	cachePatch, err := extractPatch(
+		height,
+		nomPatch,
+		func(addr types.Address) ([]byte, bool, error) {
+			return c.lookupLatestPlasmaLocked(view, nil, addr)
+		},
+		func(addr types.Address, minimal []byte) {
+			if plasmaUpdates == nil {
+				plasmaUpdates = make(map[types.Address][]byte, 4)
+			}
+			plasmaUpdates[addr] = cloneMinimal(minimal)
+		},
+		func(pref [22]byte, h uint64) {
+			if stepHeights == nil {
+				return
+			}
+			st := stepHeights[pref]
+			if st == nil {
+				st = make(map[uint64]bool, 2)
+				stepHeights[pref] = st
+			}
+			st[h] = true
+		},
+	)
 	if err != nil {
 		return err
 	}
-	return c.store.Add(height, hash, cachePatch)
+
+	for addr, ackH := range dedupPrunes {
+		if err := appendInlinePrunes(view, stepHeights, BeneficiaryQsrPrefix(addr), ackH, cachePatch); err != nil {
+			return err
+		}
+		if err := appendInlinePrunes(view, stepHeights, ChainPlasmaPrefix(addr), ackH, cachePatch); err != nil {
+			return err
+		}
+	}
+
+	if err := c.store.Add(height, hash, cachePatch); err != nil {
+		return err
+	}
+	c.recordCommittedPlasmaLocked(plasmaUpdates)
+	return nil
 }
 
-// AddCoalescedBatch extracts cache mutations for each sequential step in order
-// and commits all steps to VersionedStore in a single coalesced KVBatch.
+// AddCoalescedBatch extracts cache mutations (and any per-step PruneTargets)
+// for each sequential step in order and commits all steps to VersionedStore in
+// a single coalesced KVBatch.
 func (c *ChainCache) AddCoalescedBatch(steps []CoalescedCacheStep) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -114,19 +357,67 @@ func (c *ChainCache) AddCoalescedBatch(steps []CoalescedCacheStep) error {
 	}
 	defer bc.Abort()
 
+	baseView := bc.BaseView()
+	batchPlasma := make(map[types.Address][]byte, 16)
+	hasAnyPrunes := false
+	for i := range steps {
+		if len(steps[i].PruneTargets) > 0 {
+			hasAnyPrunes = true
+			break
+		}
+	}
+	var batchHeights map[[22]byte]map[uint64]bool
+	if hasAnyPrunes {
+		batchHeights = make(map[[22]byte]map[uint64]bool, 32)
+	}
+
 	for _, step := range steps {
 		if step.Height != bc.CurrentHeight()+1 {
 			return storage.ErrHeightMismatch
 		}
-		cachePatch, err := ExtractPatch(step.Height, step.Patch)
+		cachePatch, err := extractPatch(
+			step.Height,
+			step.Patch,
+			func(addr types.Address) ([]byte, bool, error) {
+				return c.lookupLatestPlasmaLocked(baseView, batchPlasma, addr)
+			},
+			func(addr types.Address, minimal []byte) {
+				batchPlasma[addr] = cloneMinimal(minimal)
+			},
+			func(pref [22]byte, h uint64) {
+				if batchHeights == nil {
+					return
+				}
+				st := batchHeights[pref]
+				if st == nil {
+					st = make(map[uint64]bool, 4)
+					batchHeights[pref] = st
+				}
+				st[h] = true
+			},
+		)
 		if err != nil {
 			return err
 		}
-		if err := bc.Stage(step.Height, step.Hash, cachePatch); err != nil {
+		if len(step.PruneTargets) > 0 {
+			for addr, ackH := range deduplicatePruneTargets(step.PruneTargets) {
+				if err := appendInlinePrunes(baseView, batchHeights, BeneficiaryQsrPrefix(addr), ackH, cachePatch); err != nil {
+					return err
+				}
+				if err := appendInlinePrunes(baseView, batchHeights, ChainPlasmaPrefix(addr), ackH, cachePatch); err != nil {
+					return err
+				}
+			}
+		}
+		if err := bc.StageOwned(step.Height, step.Hash, cachePatch); err != nil {
 			return err
 		}
 	}
-	return bc.Commit()
+	if err := bc.Commit(); err != nil {
+		return err
+	}
+	c.recordCommittedPlasmaLocked(batchPlasma)
+	return nil
 }
 
 // Pop reverts the cache frontier by one momentum height.
@@ -136,7 +427,11 @@ func (c *ChainCache) Pop() error {
 	if c.closed {
 		return storage.ErrClosed
 	}
-	return c.store.Pop()
+	if err := c.store.Pop(); err != nil {
+		return err
+	}
+	clear(c.lastPlasma)
+	return nil
 }
 
 // PopTo reverts the cache frontier down to targetHeight atomically.
@@ -146,7 +441,11 @@ func (c *ChainCache) PopTo(targetHeight uint64) error {
 	if c.closed {
 		return storage.ErrClosed
 	}
-	return c.store.PopTo(targetHeight)
+	if err := c.store.PopTo(targetHeight); err != nil {
+		return err
+	}
+	clear(c.lastPlasma)
+	return nil
 }
 
 // Close releases the ChainCache's VersionedStore frontier view reference
@@ -158,16 +457,18 @@ func (c *ChainCache) Close() error {
 		return nil
 	}
 	c.closed = true
+	clear(c.lastPlasma)
 	return c.store.Close()
 }
 
-// findValue reverse-searches keys under prefix for the newest entry whose
-// trailing big-endian uint64 height is <= targetHeight. Never returns an entry
-// with height > targetHeight.
-func findValue(view *storage.FrontierView, prefix []byte, targetHeight uint64) ([]byte, bool, error) {
+// findValueView reverse-searches keys under prefix for the newest entry whose
+// trailing big-endian uint64 height is <= targetHeight, passing the raw value
+// slice directly to fn before closing the iterator (zero value copy, zero
+// seek-buffer heap escape). Never returns an entry with height > targetHeight.
+func findValueView(view *storage.FrontierView, prefix []byte, targetHeight uint64, fn func(val []byte) error) (bool, error) {
 	it, err := view.NewPrefixIter(prefix)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 	defer it.Close()
 
@@ -175,12 +476,13 @@ func findValue(view *storage.FrontierView, prefix []byte, targetHeight uint64) (
 	if targetHeight == math.MaxUint64 {
 		ok = it.Last()
 	} else {
-		var seekBuf [64]byte
-		seekKey := append(seekBuf[:0], prefix...)
+		sb := seekBufPool.Get().(*[64]byte)
+		seekKey := append(sb[:0], prefix...)
 		var hBuf [8]byte
 		binary.BigEndian.PutUint64(hBuf[:], targetHeight+1)
 		seekKey = append(seekKey, hBuf[:]...)
 		ok = it.SeekLT(seekKey)
+		seekBufPool.Put(sb)
 	}
 
 	wantLen := len(prefix) + 8
@@ -191,20 +493,36 @@ func findValue(view *storage.FrontierView, prefix []byte, targetHeight uint64) (
 		}
 		h := binary.BigEndian.Uint64(k[len(prefix):])
 		if h <= targetHeight {
-			v := it.Value()
-			if len(v) == 0 {
-				return []byte{}, true, nil
+			if err := fn(it.Value()); err != nil {
+				return true, err
 			}
-			cp := make([]byte, len(v))
-			copy(cp, v)
-			return cp, true, nil
+			return true, nil
 		}
 	}
 
 	if err := it.Error(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// findValue reverse-searches keys under prefix for the newest entry whose
+// trailing big-endian uint64 height is <= targetHeight, returning an owned copy.
+func findValue(view *storage.FrontierView, prefix []byte, targetHeight uint64) ([]byte, bool, error) {
+	var out []byte
+	found, err := findValueView(view, prefix, targetHeight, func(v []byte) error {
+		if len(v) == 0 {
+			out = []byte{}
+			return nil
+		}
+		out = make([]byte, len(v))
+		copy(out, v)
+		return nil
+	})
+	if err != nil || !found {
 		return nil, false, err
 	}
-	return nil, false, nil
+	return out, true, nil
 }
 
 // GetBeneficiaryFusedQsr returns the fused QSR amount for beneficiary addr at
@@ -217,11 +535,22 @@ func (c *ChainCache) GetBeneficiaryFusedQsr(addr types.Address, height uint64) (
 	defer view.Release()
 
 	pref := BeneficiaryQsrPrefix(addr)
-	val, found, err := findValue(view, pref[:], height)
-	if err != nil || !found || len(val) == 0 {
+	var out common.Uint256
+	found, err := findValueView(view, pref[:], height, func(v []byte) error {
+		if len(v) == 0 {
+			return nil
+		}
+		parsed, pErr := common.FromBytes(v)
+		if pErr != nil {
+			return pErr
+		}
+		out = parsed
+		return nil
+	})
+	if err != nil || !found {
 		return common.ZeroUint256(), err
 	}
-	return common.FromBytes(val)
+	return out, nil
 }
 
 // GetChainPlasma returns the cumulative ChainPlasma spent by addr at height
@@ -234,11 +563,22 @@ func (c *ChainCache) GetChainPlasma(addr types.Address, height uint64) (common.U
 	defer view.Release()
 
 	pref := ChainPlasmaPrefix(addr)
-	val, found, err := findValue(view, pref[:], height)
-	if err != nil || !found || len(val) == 0 {
+	var out common.Uint256
+	found, err := findValueView(view, pref[:], height, func(v []byte) error {
+		if len(v) == 0 {
+			return nil
+		}
+		parsed, pErr := common.FromBytes(v)
+		if pErr != nil {
+			return pErr
+		}
+		out = parsed
+		return nil
+	})
+	if err != nil || !found {
 		return common.ZeroUint256(), err
 	}
-	return common.FromBytes(val)
+	return out, nil
 }
 
 // GetSporkRaw returns the ABI-packed SporkInfo bytes for spork id at height,
@@ -300,20 +640,13 @@ func (c *ChainCache) GetAllSporksRaw(height uint64) (map[types.Hash][]byte, erro
 	return out, nil
 }
 
-// pruneAccountCache deletes historical height entries <= ackHeight under prefix
-// strictly preserving the single newest baseline entry <= ackHeight (entries[:len-1])
-// and never touching entries > ackHeight or other prefixes (spec/04 §3.2, spec/09 §3.2).
-// Each pruned entry's value is atomically recorded in the rollback patch of its
-// superseding height so Pop / PopTo within RollbackCacheSize restores it cleanly.
-func (c *ChainCache) pruneAccountCache(prefix []byte, ackHeight uint64) error {
-	view := c.store.AcquireView()
-	if view == nil {
-		return storage.ErrClosed
-	}
+// collectPruneEntries scans keys <= ackHeight under prefix and returns the
+// obsolete entries strictly preserving the single newest baseline entry
+// <= ackHeight (found[:len(found)-1]).
+func collectPruneEntries(view *storage.FrontierView, prefix []byte, ackHeight uint64, dst []storage.PruneFrontierEntry) ([]storage.PruneFrontierEntry, error) {
 	it, err := view.NewPrefixIter(prefix)
 	if err != nil {
-		view.Release()
-		return err
+		return dst, err
 	}
 
 	type rawHeightEntry struct {
@@ -341,39 +674,32 @@ func (c *ChainCache) pruneAccountCache(prefix []byte, ackHeight uint64) error {
 	}
 	iterErr := it.Error()
 	closeErr := it.Close()
-	view.Release()
 
 	if iterErr != nil {
-		return iterErr
+		return dst, iterErr
 	}
 	if closeErr != nil {
-		return closeErr
+		return dst, closeErr
 	}
 	pruneCount := len(found) - 1
 	if pruneCount <= 0 {
-		return nil
+		return dst, nil
 	}
 
-	pruneEntries := make([]storage.PruneFrontierEntry, pruneCount)
 	for i := 0; i < pruneCount; i++ {
-		var supH uint64
-		if i+1 < len(found) {
-			supH = found[i+1].height
-		}
-		pruneEntries[i] = storage.PruneFrontierEntry{
-			Key:          found[i].key,
-			Value:        found[i].val,
-			SupersededAt: supH,
-		}
+		dst = append(dst, storage.PruneFrontierEntry{
+			Key:   found[i].key,
+			Value: found[i].val,
+		})
 	}
-	return c.store.PruneFrontierKeysWithUndo(pruneEntries)
+	return dst, nil
 }
 
 // PruneAccountCache prunes redundant historical entries <= ackHeight for addr
 // across both BeneficiaryFusedQsr ([0x03, 0x00]) and ChainPlasma ([0x03, 0x01])
-// while strictly preserving each prefix's newest baseline entry <= ackHeight
-// and augmenting superseding rollback patches so Pop / PopTo within
-// RollbackCacheSize remains rollback-safe.
+// in a single atomic batch while strictly preserving each prefix's newest
+// baseline entry <= ackHeight and anchoring restoration into the current
+// frontier height's [0x77] rollback patch so Pop / PopTo restores pruned rows.
 func (c *ChainCache) PruneAccountCache(addr types.Address, ackHeight uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -381,12 +707,29 @@ func (c *ChainCache) PruneAccountCache(addr types.Address, ackHeight uint64) err
 		return storage.ErrClosed
 	}
 
+	view := c.store.AcquireView()
+	if view == nil {
+		return storage.ErrClosed
+	}
+
+	var pruneEntries []storage.PruneFrontierEntry
 	qsrPref := BeneficiaryQsrPrefix(addr)
-	if err := c.pruneAccountCache(qsrPref[:], ackHeight); err != nil {
+	var err error
+	pruneEntries, err = collectPruneEntries(view, qsrPref[:], ackHeight, pruneEntries)
+	if err != nil {
+		view.Release()
 		return err
 	}
 	plasmaPref := ChainPlasmaPrefix(addr)
-	return c.pruneAccountCache(plasmaPref[:], ackHeight)
+	pruneEntries, err = collectPruneEntries(view, plasmaPref[:], ackHeight, pruneEntries)
+	view.Release()
+	if err != nil {
+		return err
+	}
+	if len(pruneEntries) == 0 {
+		return nil
+	}
+	return c.store.PruneFrontierKeysWithUndo(pruneEntries)
 }
 
 // Init reconciles ChainCache against src at startup (spec/04 §3.2):
@@ -456,6 +799,8 @@ func (c *ChainCache) Init(src MomentumSource) (uint64, error) {
 				} else {
 					return 0, err
 				}
+			} else {
+				clear(c.lastPlasma)
 			}
 		}
 
@@ -463,6 +808,7 @@ func (c *ChainCache) Init(src MomentumSource) (uint64, error) {
 			if err := c.store.ResetAll(); err != nil {
 				return 0, err
 			}
+			clear(c.lastPlasma)
 			ancestor = 0
 		}
 	}
@@ -485,6 +831,7 @@ func (c *ChainCache) Init(src MomentumSource) (uint64, error) {
 }
 
 func (c *ChainCache) backfillLocked(src MomentumSource, fromHeight, toHeight uint64) (uint64, error) {
+	pruneSrc, hasPruneSrc := src.(PruneTargetSource)
 	var backfilled uint64
 	h := fromHeight
 	for h <= toHeight {
@@ -492,6 +839,13 @@ func (c *ChainCache) backfillLocked(src MomentumSource, fromHeight, toHeight uin
 		if err != nil {
 			return backfilled, err
 		}
+		baseView := bc.BaseView()
+		batchPlasma := make(map[types.Address][]byte, 32)
+		var batchHeights map[[22]byte]map[uint64]bool
+		if hasPruneSrc {
+			batchHeights = make(map[[22]byte]map[uint64]bool, 32)
+		}
+
 		chunkEnd := h + backfillBatchChunkSize - 1
 		if chunkEnd > toHeight {
 			chunkEnd = toHeight
@@ -507,12 +861,51 @@ func (c *ChainCache) backfillLocked(src MomentumSource, fromHeight, toHeight uin
 				bc.Abort()
 				return backfilled, err
 			}
-			cachePatch, err := ExtractPatch(cur, nomPatch)
+			cachePatch, err := extractPatch(
+				cur,
+				nomPatch,
+				func(addr types.Address) ([]byte, bool, error) {
+					return c.lookupLatestPlasmaLocked(baseView, batchPlasma, addr)
+				},
+				func(addr types.Address, minimal []byte) {
+					batchPlasma[addr] = cloneMinimal(minimal)
+				},
+				func(pref [22]byte, ht uint64) {
+					if batchHeights == nil {
+						return
+					}
+					st := batchHeights[pref]
+					if st == nil {
+						st = make(map[uint64]bool, 4)
+						batchHeights[pref] = st
+					}
+					st[ht] = true
+				},
+			)
 			if err != nil {
 				bc.Abort()
 				return backfilled, err
 			}
-			if err := bc.Stage(cur, hash, cachePatch); err != nil {
+			if hasPruneSrc {
+				prunes, err := pruneSrc.PruneTargetsAtHeight(cur)
+				if err != nil {
+					bc.Abort()
+					return backfilled, err
+				}
+				if len(prunes) > 0 {
+					for addr, ackH := range deduplicatePruneTargets(prunes) {
+						if err := appendInlinePrunes(baseView, batchHeights, BeneficiaryQsrPrefix(addr), ackH, cachePatch); err != nil {
+							bc.Abort()
+							return backfilled, err
+						}
+						if err := appendInlinePrunes(baseView, batchHeights, ChainPlasmaPrefix(addr), ackH, cachePatch); err != nil {
+							bc.Abort()
+							return backfilled, err
+						}
+					}
+				}
+			}
+			if err := bc.StageOwned(cur, hash, cachePatch); err != nil {
 				bc.Abort()
 				return backfilled, err
 			}
@@ -520,6 +913,7 @@ func (c *ChainCache) backfillLocked(src MomentumSource, fromHeight, toHeight uin
 		if err := bc.Commit(); err != nil {
 			return backfilled, err
 		}
+		c.recordCommittedPlasmaLocked(batchPlasma)
 		backfilled += chunkEnd - h + 1
 		h = chunkEnd + 1
 	}

@@ -5,9 +5,12 @@ import (
 	"container/list"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
@@ -145,6 +148,18 @@ type AccountPoolConfig struct {
 	MaxUncommittedBlocksTotal int
 }
 
+type cachedViewRelease struct {
+	view *storage.FrontierView
+	fn   func()
+}
+
+type accountPoolMomentumHelpers struct {
+	sporkIdx   *SporkIndex
+	chainCache *cache.ChainCache
+}
+
+func noopRelease() {}
+
 // AccountPool manages per-account uncommitted transaction chains on top of the
 // committed StableStateProvider (spec/01 §4.2, spec/04 §3.2, spec/09 §3.3).
 //
@@ -159,6 +174,9 @@ type AccountPool struct {
 	maxUncommittedAccounts    int
 	maxUncommittedBlocksTotal int
 
+	cachedRel  atomic.Pointer[cachedViewRelease]
+	momHelpers atomic.Pointer[accountPoolMomentumHelpers]
+
 	mu                sync.RWMutex
 	managers          map[types.Address]*accountManager
 	evictOrder        *list.List // front = oldest non-embedded manager, back = newest
@@ -167,6 +185,18 @@ type AccountPool struct {
 
 	listenersMu sync.RWMutex
 	listeners   []AccountEventListener
+}
+
+// attachMomentumHelpers wires MomentumPool's SporkIndex and ChainCache into ap
+// so non-forced AddAccountBlockTransaction recency checks stay lock-free/O(1).
+func (ap *AccountPool) attachMomentumHelpers(sporkIdx *SporkIndex, cc *cache.ChainCache) {
+	if ap == nil {
+		return
+	}
+	ap.momHelpers.Store(&accountPoolMomentumHelpers{
+		sporkIdx:   sporkIdx,
+		chainCache: cc,
+	})
 }
 
 // NewAccountPool constructs an AccountPool backed by stable (which may be nil
@@ -428,24 +458,63 @@ func (ap *AccountPool) OversizedReportedLen() int {
 	return ap.oversizedReported.len()
 }
 
-func (ap *AccountPool) acquireStableView() (*storage.FrontierView, func()) {
+func (ap *AccountPool) acquireRawStableView() *storage.FrontierView {
 	if ap.stable == nil {
-		return nil, func() {}
+		return nil
 	}
-	view := ap.stable.AcquireView()
+	return ap.stable.AcquireView()
+}
+
+func (ap *AccountPool) releaseFuncFor(view *storage.FrontierView) func() {
 	if view == nil {
-		return nil, func() {}
+		return noopRelease
 	}
-	return view, view.Release
+	if c := ap.cachedRel.Load(); c != nil && c.view == view {
+		return c.fn
+	}
+	fn := view.Release
+	ap.cachedRel.Store(&cachedViewRelease{view: view, fn: fn})
+	return fn
+}
+
+func (ap *AccountPool) acquireStableView() (*storage.FrontierView, func()) {
+	view := ap.acquireRawStableView()
+	if view == nil {
+		return nil, noopRelease
+	}
+	return view, ap.releaseFuncFor(view)
+}
+
+var accountFrontierKeyPool = sync.Pool{
+	New: func() any {
+		var buf [1 + types.AddressSize + 1]byte
+		buf[0] = PrefixMomentumAccountStore
+		buf[1+types.AddressSize] = KeyFrontierIdentifier
+		return &buf
+	},
 }
 
 func readCommittedFrontier(addr types.Address, view *storage.FrontierView) (types.HashHeight, error) {
 	if view == nil {
 		return types.ZeroHashHeight, nil
 	}
-	pref := AccountStorePrefix(addr)
-	as := NewAccountStoreReader(addr, view, nil, pref[:])
-	return as.Identifier()
+	keyBuf := accountFrontierKeyPool.Get().(*[1 + types.AddressSize + 1]byte)
+	copy(keyBuf[1:1+types.AddressSize], addr[:])
+
+	var hh types.HashHeight
+	ok, err := view.ViewValue(keyBuf[:], func(raw []byte) error {
+		var decErr error
+		hh, decErr = nom.DecodeHashHeightProto(raw)
+		if decErr != nil {
+			return fmt.Errorf("%w: account frontier identifier: %v", ErrCorruptEncoding, decErr)
+		}
+		return nil
+	})
+	accountFrontierKeyPool.Put(keyBuf)
+	if err != nil || !ok {
+		return types.ZeroHashHeight, err
+	}
+	return hh, nil
 }
 
 // GetFrontierAccountStore returns a read-only AccountStore at addr's latest
@@ -459,11 +528,11 @@ func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStor
 	pref := AccountStorePrefix(addr)
 
 	ap.mu.RLock()
-	view, release := ap.acquireStableView()
+	view := ap.acquireRawStableView()
 	mgr, ok := ap.managers[addr]
 	if !ok || len(mgr.entries) == 0 {
 		ap.mu.RUnlock()
-		return NewAccountStoreReader(addr, view, nil, pref[:]), release
+		return NewAccountStoreReader(addr, view, nil, pref[:]), ap.releaseFuncFor(view)
 	}
 	entries := make([]uncommittedEntry, len(mgr.entries))
 	copy(entries, mgr.entries)
@@ -471,8 +540,8 @@ func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStor
 
 	committedHH, err := readCommittedFrontier(addr, view)
 	if err != nil {
-		release()
-		return NewAccountStoreReader(addr, nil, nil, pref[:]), func() {}
+		view.Release()
+		return NewAccountStoreReader(addr, nil, nil, pref[:]), noopRelease
 	}
 
 	startIdx := 0
@@ -486,14 +555,14 @@ func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStor
 		}
 	}
 	if startIdx >= len(entries) {
-		return NewAccountStoreReader(addr, view, nil, pref[:]), release
+		return NewAccountStoreReader(addr, view, nil, pref[:]), ap.releaseFuncFor(view)
 	}
 
 	ov := storage.NewFlatOverlay(view, nil, pref[:])
 	for i := startIdx; i < len(entries); i++ {
 		applyPatchToOverlay(ov, entries[i].storedPatch)
 	}
-	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), release
+	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), ap.releaseFuncFor(view)
 }
 
 // GetAccountStore returns a read-only AccountStore positioned at exact state
@@ -502,27 +571,42 @@ func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStor
 //
 // Never mutates ap.managers on a miss.
 func (ap *AccountPool) GetAccountStore(addr types.Address, hh types.HashHeight) (*AccountStore, func(), error) {
-	pref := AccountStorePrefix(addr)
+	// Fast-reject malformed non-canonical identifiers with 0 store reads and 0 allocs.
+	if (hh.Height == 0) != (hh.Hash == types.ZeroHash) {
+		return nil, noopRelease, nil
+	}
 
 	ap.mu.RLock()
-	view, release := ap.acquireStableView()
+	view := ap.acquireRawStableView()
 	mgr, ok := ap.managers[addr]
-	var entries []uncommittedEntry
-	if ok && len(mgr.entries) > 0 {
-		entries = make([]uncommittedEntry, len(mgr.entries))
-		copy(entries, mgr.entries)
+	if !ok || len(mgr.entries) == 0 {
+		ap.mu.RUnlock()
+		committedHH, err := readCommittedFrontier(addr, view)
+		if err != nil {
+			view.Release()
+			return nil, noopRelease, err
+		}
+		if hh != committedHH {
+			view.Release()
+			return nil, noopRelease, nil
+		}
+		pref := AccountStorePrefix(addr)
+		return NewAccountStoreReader(addr, view, nil, pref[:]), ap.releaseFuncFor(view), nil
 	}
+	entries := make([]uncommittedEntry, len(mgr.entries))
+	copy(entries, mgr.entries)
 	ap.mu.RUnlock()
 
 	committedHH, err := readCommittedFrontier(addr, view)
 	if err != nil {
-		release()
-		return nil, func() {}, err
+		view.Release()
+		return nil, noopRelease, err
 	}
 
-	// Exact match on committed frontier: zero-alloc direct read-only store!
+	// Exact match on committed frontier: direct read-only store!
 	if hh == committedHH {
-		return NewAccountStoreReader(addr, view, nil, pref[:]), release, nil
+		pref := AccountStorePrefix(addr)
+		return NewAccountStoreReader(addr, view, nil, pref[:]), ap.releaseFuncFor(view), nil
 	}
 
 	startIdx := 0
@@ -545,15 +629,16 @@ func (ap *AccountPool) GetAccountStore(addr types.Address, hh types.HashHeight) 
 		}
 	}
 	if matchIdx < 0 {
-		release()
-		return nil, func() {}, nil
+		view.Release()
+		return nil, noopRelease, nil
 	}
 
+	pref := AccountStorePrefix(addr)
 	ov := storage.NewFlatOverlay(view, nil, pref[:])
 	for i := startIdx; i <= matchIdx; i++ {
 		applyPatchToOverlay(ov, entries[i].storedPatch)
 	}
-	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), release, nil
+	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), ap.releaseFuncFor(view), nil
 }
 
 // blockLinkInfo extracts the parent (prevHash, prevHeight) that block (or its
@@ -682,17 +767,9 @@ func compareUncommittedPriority(incoming, existing *nom.AccountBlock, isDP bool,
 		)
 		priceCmp = c
 	} else {
-		if incoming.BasePlasma > 0 && existing.BasePlasma > 0 {
-			lhs, _ := common.FromUint64(incoming.TotalPlasma).Mul(common.FromUint64(existing.BasePlasma))
-			rhs, _ := common.FromUint64(existing.TotalPlasma).Mul(common.FromUint64(incoming.BasePlasma))
-			priceCmp = lhs.Cmp(rhs)
-		} else {
-			if incoming.TotalPlasma > existing.TotalPlasma {
-				priceCmp = 1
-			} else if incoming.TotalPlasma < existing.TotalPlasma {
-				priceCmp = -1
-			}
-		}
+		lhs, _ := common.FromUint64(incoming.TotalPlasma).Mul(common.FromUint64(existing.BasePlasma))
+		rhs, _ := common.FromUint64(existing.TotalPlasma).Mul(common.FromUint64(incoming.BasePlasma))
+		priceCmp = lhs.Cmp(rhs)
 	}
 
 	if priceCmp < 0 {
@@ -734,17 +811,49 @@ func (ap *AccountPool) AddAccountBlockTransaction(tx *AccountBlockTransaction, i
 	var inserted []*nom.AccountBlock
 
 	ap.mu.Lock()
-	view, release := ap.acquireStableView()
+	view := ap.acquireRawStableView()
 	committedHH, err := readCommittedFrontier(addr, view)
-	release()
 	if err != nil {
+		if view != nil {
+			view.Release()
+		}
 		ap.mu.Unlock()
 		return err
 	}
 
 	if startHeight <= committedHH.Height {
+		if view != nil {
+			view.Release()
+		}
 		ap.mu.Unlock()
 		return ErrAccountHeightAlreadyConfirmed
+	}
+
+	if view != nil && view.Height > 1 && !types.IsEmbeddedAddress(addr) {
+		var sporkIdx *SporkIndex
+		var cc *cache.ChainCache
+		if h := ap.momHelpers.Load(); h != nil {
+			sporkIdx = h.sporkIdx
+			cc = h.chainCache
+		}
+		ms := NewMomentumStoreReader(view, nil, sporkIdx, nil)
+		ms.SetChainCache(cc)
+		req, reqErr := NewAcknowledgementRequirement(ms)
+		if reqErr != nil {
+			view.Release()
+			ap.mu.Unlock()
+			return reqErr
+		}
+		if req.Active() {
+			if checkErr := req.Check(incoming); checkErr != nil {
+				view.Release()
+				ap.mu.Unlock()
+				return checkErr
+			}
+		}
+	}
+	if view != nil {
+		view.Release()
 	}
 
 	mgr := ap.managers[addr]
@@ -908,9 +1017,9 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 	var inserted []*nom.AccountBlock
 
 	ap.mu.Lock()
-	view, release := ap.acquireStableView()
+	view := ap.acquireRawStableView()
 	committedHH, err := readCommittedFrontier(addr, view)
-	release()
+	view.Release()
 	if err != nil {
 		ap.mu.Unlock()
 		return err
@@ -977,19 +1086,15 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 	existing := mgr.entries[replaceIdx]
 	// Case 2: Same (Hash, Height) -> idempotent if EqualBytes && same patch;
 	// otherwise pop higher uncommitted blocks, replace with incoming, and replay
-	// higher blocks ONLY when the underlying account state patch is unchanged!
+	// all higher uncommitted blocks that still link cleanly.
 	if existing.block.Hash == incoming.Hash && existing.block.Height == incoming.Height {
 		if existing.block.EqualBytes(incoming) && bytes.Equal(existing.storedPatch.Dump(), storedPatch.Dump()) {
 			ap.mu.Unlock()
 			ap.notifyEvents(addr, deleted, nil)
 			return nil
 		}
-		sameStatePatch := bytes.Equal(
-			extractAccountStatePatch(existing.storedPatch).Dump(),
-			extractAccountStatePatch(storedPatch).Dump(),
-		)
 		var tail []uncommittedEntry
-		if sameStatePatch && replaceIdx+1 < len(mgr.entries) {
+		if replaceIdx+1 < len(mgr.entries) {
 			tail = make([]uncommittedEntry, len(mgr.entries)-(replaceIdx+1))
 			copy(tail, mgr.entries[replaceIdx+1:])
 		}
@@ -1006,7 +1111,7 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 		ap.totalBlocks += 1 - poppedCount
 		inserted = append(inserted, incoming.Copy())
 
-		// Replay higher uncommitted blocks cleanly ONLY when state patch was unchanged.
+		// Replay higher uncommitted blocks cleanly (same identifier preserves links).
 		for _, te := range tail {
 			tPrevHash, tPrevHeight, _, tErr := blockLinkInfo(te.block)
 			if tErr != nil {
@@ -1152,18 +1257,27 @@ func (ap *AccountPool) RestoreUncommitted(snap *AccountPoolSnapshot) {
 // uncommitted user accounts, evicting each account's first failing block and
 // every higher-height descendant while deleting emptied account managers.
 func (ap *AccountPool) PruneStaleUncommitted(req *AcknowledgementRequirement) int {
+	batches, totalEvicted := ap.pruneStaleUncommittedDeferred(req)
+	ap.notifyDeletionBatches(batches)
+	return totalEvicted
+}
+
+// pruneStaleUncommittedDeferred performs state eviction under ap.mu and returns
+// pending deletion notifications WITHOUT invoking listeners so callers such as
+// MomentumPool can fire callbacks strictly outside opMu and L1 AcquireInsert().
+func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequirement) ([]accountDeletionBatch, int) {
 	if req == nil || !req.Active() {
-		return 0
+		return nil, 0
 	}
 
-	type evictionBatch struct {
-		addr    types.Address
-		evicted []*nom.AccountBlock
-	}
-	var batches []evictionBatch
+	var batches []accountDeletionBatch
 	totalEvicted := 0
 
 	ap.mu.Lock()
+	if len(ap.managers) == 0 {
+		ap.mu.Unlock()
+		return nil, 0
+	}
 	for addr, mgr := range ap.managers {
 		if len(mgr.entries) == 0 || types.IsEmbeddedAddress(addr) {
 			continue
@@ -1180,7 +1294,7 @@ func (ap *AccountPool) PruneStaleUncommitted(req *AcknowledgementRequirement) in
 		for i, b := range evicted {
 			evCopy[i] = b.Copy()
 		}
-		batches = append(batches, evictionBatch{addr: addr, evicted: evCopy})
+		batches = append(batches, accountDeletionBatch{addr: addr, deleted: evCopy})
 		totalEvicted += len(evicted)
 
 		if len(kept) == 0 {
@@ -1192,11 +1306,7 @@ func (ap *AccountPool) PruneStaleUncommitted(req *AcknowledgementRequirement) in
 		}
 	}
 	ap.mu.Unlock()
-
-	for _, batch := range batches {
-		ap.notifyEvents(batch.addr, batch.evicted, nil)
-	}
-	return totalEvicted
+	return batches, totalEvicted
 }
 
 type accountDeletionBatch struct {

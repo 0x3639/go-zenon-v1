@@ -237,3 +237,24 @@ func TestBIP340RawDigestNoDoubleHashAndLiftX(t *testing.T) {
 		t.Fatal("VerifyBIP340 accepted 31-byte message")
 	}
 }
+
+var benchBIP340Bool bool
+
+func BenchmarkBIP340Verify(b *testing.B) {
+	sk := SHA3256([]byte("bench-bip340-sk"))
+	aux := SHA3256([]byte("bench-bip340-aux"))
+	msg := SHA3256([]byte("bench-bip340-msg"))
+	pk, err := BIP340Pubkey(sk[:])
+	if err != nil {
+		b.Fatal(err)
+	}
+	sig, err := SignBIP340(sk[:], msg[:], aux[:])
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		benchBIP340Bool = VerifyBIP340(pk[:], msg[:], sig[:])
+	}
+}

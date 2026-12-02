@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
@@ -34,6 +35,7 @@ type MomentumStore struct {
 	sporkIdx    *SporkIndex
 	timeIdx     *TimestampIndex
 	delegIdx    *DelegationIndex
+	chainCache  *cache.ChainCache
 	storeLoader func(types.HashHeight) (*MomentumStore, func(), error)
 }
 
@@ -98,6 +100,23 @@ func (ms *MomentumStore) DelegationIndex() *DelegationIndex {
 		return nil
 	}
 	return ms.delegIdx
+}
+
+// SetChainCache attaches an optional ChainCache accelerator for O(1) historical
+// spork lookups at arbitrary acknowledged heights.
+func (ms *MomentumStore) SetChainCache(cc *cache.ChainCache) {
+	if ms == nil {
+		return
+	}
+	ms.chainCache = cc
+}
+
+// ChainCache returns the attached ChainCache accelerator, or nil.
+func (ms *MomentumStore) ChainCache() *cache.ChainCache {
+	if ms == nil {
+		return nil
+	}
+	return ms.chainCache
 }
 
 // SetStoreLoader attaches an optional historical/staged MomentumStore resolver
@@ -187,19 +206,58 @@ func (ms *MomentumStore) newIter(lower, upper []byte) (storage.KVIterator, error
 	return emptyIterator{}, nil
 }
 
+// viewValue invokes fn on the raw value bytes for key without cloning when
+// reading from a FrontierView, FlatOverlay, HotStateCache, or KVReader.
+func (ms *MomentumStore) viewValue(key []byte, fn func([]byte) error) (bool, error) {
+	if ms.overlay != nil {
+		return ms.overlay.ViewValue(key, fn)
+	}
+	if ms.hot != nil {
+		if ok, err := ms.hot.ViewValue(key, fn); ok {
+			return true, err
+		}
+	}
+	if ms.reader == nil {
+		return false, nil
+	}
+	if view, ok := ms.reader.(*storage.FrontierView); ok && view != nil {
+		return view.ViewValue(key, fn)
+	}
+	raw, closer, err := ms.reader.Get(key)
+	if err != nil {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		if errors.Is(err, storage.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	fnErr := fn(raw)
+	closeErr := closer.Close()
+	if fnErr != nil {
+		return true, fnErr
+	}
+	if closeErr != nil {
+		return true, closeErr
+	}
+	return true, nil
+}
+
 // Identifier returns the frontier momentum's (Hash, Height) from [0x00].
 // Returns (ZeroHashHeight, nil) when the store is empty.
 func (ms *MomentumStore) Identifier() (types.HashHeight, error) {
-	raw, ok, err := ms.get([]byte{KeyFrontierIdentifier})
-	if err != nil {
+	var hh types.HashHeight
+	ok, err := ms.viewValue(frontierIdentifierKey[:], func(raw []byte) error {
+		var decErr error
+		hh, decErr = nom.DecodeHashHeightProto(raw)
+		if decErr != nil {
+			return fmt.Errorf("%w: momentum frontier identifier: %v", ErrCorruptEncoding, decErr)
+		}
+		return nil
+	})
+	if err != nil || !ok {
 		return types.ZeroHashHeight, err
-	}
-	if !ok {
-		return types.ZeroHashHeight, nil
-	}
-	hh, err := nom.DecodeHashHeightProto(raw)
-	if err != nil {
-		return types.ZeroHashHeight, fmt.Errorf("%w: momentum frontier identifier: %v", ErrCorruptEncoding, err)
 	}
 	return hh, nil
 }
@@ -462,63 +520,151 @@ func (ms *MomentumStore) GetAccountBlockByHash(blockHash types.Hash) (*nom.Accou
 	return ms.GetAccountStore(hdr.Address).ByHeight(hdr.Height)
 }
 
+// frontierIdentifierKey is a read-only 1-byte key avoiding slice heap escapes on hot reads.
+var frontierIdentifierKey = [1]byte{KeyFrontierIdentifier}
+
+// frontierFromPinnedView extracts (Hash, Height) directly from an immutable
+// *storage.FrontierView with 0 store reads and 0 heap allocations.
+func (ms *MomentumStore) frontierFromPinnedView() (types.HashHeight, bool) {
+	if ms.overlay != nil {
+		return types.ZeroHashHeight, false
+	}
+	if view, ok := ms.reader.(*storage.FrontierView); ok && view != nil {
+		return types.HashHeight{Hash: view.Hash, Height: view.Height}, true
+	}
+	return types.ZeroHashHeight, false
+}
+
+// IsSporkActiveErr reports whether spork id is active and enforced at ms's
+// frontier height (height > 1 && Activated && EnforcementHeight <= height;
+// spec/05 §1.2), propagating any underlying storage or decoding errors instead
+// of swallowing them as "inactive".
+//
+// On a FrontierView-backed read-only store whose frontier matches SporkIndex,
+// this executes with 0 store reads and 0 heap allocations.
+func (ms *MomentumStore) IsSporkActiveErr(id types.Hash) (bool, error) {
+	if hh, ok := ms.frontierFromPinnedView(); ok {
+		if hh.Height <= 1 {
+			return false, nil
+		}
+		if ms.sporkIdx != nil {
+			if active, matched := ms.sporkIdx.IsSporkActiveForFrontier(hh, id); matched {
+				return active, nil
+			}
+		}
+	}
+	hh, err := ms.Identifier()
+	if err != nil || hh.Height <= 1 {
+		return false, err
+	}
+	if ms.sporkIdx != nil && ms.overlay == nil {
+		if active, matched := ms.sporkIdx.IsSporkActiveForFrontier(hh, id); matched {
+			return active, nil
+		}
+	}
+	return ms.isSporkActiveFromStoreErr(hh.Height, id)
+}
+
 // IsSporkActive reports whether spork id is active at ms's frontier height.
 // Per spec/05 §1.2, returns false when frontier height <= 1.
 // Uses SporkIndex ONLY when its immutable snapshot atomically matches ms's
 // exact frontier (Height, Hash), falling back to ms's own MVCC snapshot otherwise.
+// Callers that must fail closed on historical storage I/O errors should use IsSporkActiveErr.
 func (ms *MomentumStore) IsSporkActive(id types.Hash) bool {
-	hh, err := ms.Identifier()
-	if err != nil || hh.Height <= 1 {
-		return false
-	}
-	if ms.sporkIdx != nil && ms.overlay == nil {
-		if active, matched := ms.sporkIdx.IsSporkActiveForFrontier(hh, id); matched {
-			return active
-		}
-	}
-	return ms.isSporkActiveFromStore(hh.Height, id)
+	active, err := ms.IsSporkActiveErr(id)
+	return err == nil && active
 }
 
-func (ms *MomentumStore) isSporkActiveFromStore(height uint64, id types.Hash) bool {
+func (ms *MomentumStore) isSporkActiveFromStoreErr(height uint64, id types.Hash) (bool, error) {
 	if height <= 1 {
-		return false
+		return false, nil
 	}
 	key := NomSporkKey(id)
-	raw, ok, err := ms.get(key[:])
+	var rec SporkRecord
+	ok, err := ms.viewValue(key[:], func(raw []byte) error {
+		var decErr error
+		rec, decErr = DecodeSporkRecord(raw)
+		return decErr
+	})
 	if err != nil || !ok {
-		return false
+		return false, err
 	}
-	rec, err := DecodeSporkRecord(raw)
+	return rec.Activated && rec.EnforcementHeight <= height, nil
+}
+
+// SporkMaskErr returns the canonical 5-bit embedded contract variant mask with
+// downward closure at ms's frontier height (0 when frontier height <= 1),
+// propagating any storage or decoding errors on historical reads.
+//
+// On a FrontierView-backed read-only store whose frontier matches SporkIndex,
+// this executes with 0 store reads and 0 heap allocations.
+func (ms *MomentumStore) SporkMaskErr() (uint8, error) {
+	if hh, ok := ms.frontierFromPinnedView(); ok {
+		if hh.Height <= 1 {
+			return 0, nil
+		}
+		if ms.sporkIdx != nil {
+			if mask, matched := ms.sporkIdx.SporkMaskForFrontier(hh); matched {
+				return mask, nil
+			}
+		}
+	}
+	hh, err := ms.Identifier()
+	if err != nil || hh.Height <= 1 {
+		return 0, err
+	}
+	if ms.sporkIdx != nil && ms.overlay == nil {
+		if mask, matched := ms.sporkIdx.SporkMaskForFrontier(hh); matched {
+			return mask, nil
+		}
+	}
+	accel, err := ms.isSporkActiveFromStoreErr(hh.Height, types.AcceleratorSpork)
 	if err != nil {
-		return false
+		return 0, err
 	}
-	return rec.Activated && rec.EnforcementHeight > 0 && rec.EnforcementHeight <= height
+	bridgeLiq, err := ms.isSporkActiveFromStoreErr(hh.Height, types.BridgeAndLiquiditySpork)
+	if err != nil {
+		return 0, err
+	}
+	htlc, err := ms.isSporkActiveFromStoreErr(hh.Height, types.HtlcSpork)
+	if err != nil {
+		return 0, err
+	}
+	dp, err := ms.isSporkActiveFromStoreErr(hh.Height, types.DynamicPlasmaSpork)
+	if err != nil {
+		return 0, err
+	}
+	ptlc, err := ms.isSporkActiveFromStoreErr(hh.Height, types.PtlcSpork)
+	if err != nil {
+		return 0, err
+	}
+	return common.SporkVariantKey(accel, bridgeLiq, htlc, dp, ptlc), nil
 }
 
 // SporkMask returns the canonical 5-bit embedded contract variant mask with
 // downward closure at ms's frontier height (0 when frontier height <= 1).
+// Callers that must fail closed on historical storage I/O errors should use SporkMaskErr.
 func (ms *MomentumStore) SporkMask() uint8 {
-	hh, err := ms.Identifier()
-	if err != nil || hh.Height <= 1 {
+	mask, err := ms.SporkMaskErr()
+	if err != nil {
 		return 0
 	}
-	if ms.sporkIdx != nil && ms.overlay == nil {
-		if mask, matched := ms.sporkIdx.SporkMaskForFrontier(hh); matched {
-			return mask
-		}
-	}
-	return common.SporkVariantKey(
-		ms.isSporkActiveFromStore(hh.Height, types.AcceleratorSpork),
-		ms.isSporkActiveFromStore(hh.Height, types.BridgeAndLiquiditySpork),
-		ms.isSporkActiveFromStore(hh.Height, types.HtlcSpork),
-		ms.isSporkActiveFromStore(hh.Height, types.DynamicPlasmaSpork),
-		ms.isSporkActiveFromStore(hh.Height, types.PtlcSpork),
-	)
+	return mask
 }
 
 // EnforcedSporks returns all sporks active and enforced at ms's frontier height,
 // sorted deterministically by ascending ID. Returns (nil, nil) when height <= 1.
 func (ms *MomentumStore) EnforcedSporks() ([]SporkRecord, error) {
+	if hh, ok := ms.frontierFromPinnedView(); ok {
+		if hh.Height <= 1 {
+			return nil, nil
+		}
+		if ms.sporkIdx != nil {
+			if enforced, matched := ms.sporkIdx.EnforcedSporksForFrontier(hh); matched {
+				return enforced, nil
+			}
+		}
+	}
 	hh, err := ms.Identifier()
 	if err != nil || hh.Height <= 1 {
 		return nil, err
@@ -549,7 +695,7 @@ func (ms *MomentumStore) EnforcedSporks() ([]SporkRecord, error) {
 			_ = it.Close()
 			return nil, fmt.Errorf("%w: spork key %s != payload %s", ErrInvalidSporkRecord, id, rec.ID)
 		}
-		if rec.Activated && rec.EnforcementHeight > 0 && rec.EnforcementHeight <= hh.Height {
+		if rec.Activated && rec.EnforcementHeight <= hh.Height {
 			enforced = append(enforced, rec)
 		}
 	}
@@ -565,6 +711,165 @@ func (ms *MomentumStore) EnforcedSporks() ([]SporkRecord, error) {
 		return a.ID.Cmp(b.ID)
 	})
 	return enforced, nil
+}
+
+// areAllSporksActiveAtHistoricalHeight verifies whether every spork in ids was
+// recorded, activated, and enforced as of targetHH's own state on the canonical
+// chain ending at frontierHH. Returns (allActive, known, err); known is false
+// only when ms is an isolated single-height overlay with no historical store,
+// ChainCache, or rollback patches.
+func (ms *MomentumStore) areAllSporksActiveAtHistoricalHeight(
+	frontierHH types.HashHeight,
+	targetHH types.HashHeight,
+	ids []types.Hash,
+) (allActive bool, known bool, err error) {
+	if len(ids) == 0 {
+		return true, true, nil
+	}
+	if targetHH.Height <= 1 {
+		return false, true, nil
+	}
+	if targetHH == frontierHH {
+		for _, id := range ids {
+			active, err := ms.IsSporkActiveErr(id)
+			if err != nil {
+				return false, true, err
+			}
+			if !active {
+				return false, true, nil
+			}
+		}
+		return true, true, nil
+	}
+
+	// Path 1: O(spork mutations) pure-RAM check via SporkIndex undo history.
+	if ms.sporkIdx != nil && ms.overlay == nil {
+		allMatched := true
+		for _, id := range ids {
+			active, matched := ms.sporkIdx.IsSporkActiveAtHistoricalHeight(frontierHH, targetHH.Height, id)
+			if !matched {
+				allMatched = false
+				break
+			}
+			if !active {
+				return false, true, nil
+			}
+		}
+		if allMatched {
+			return true, true, nil
+		}
+	}
+
+	// Path 2: Attached historical/staged store loader (e.g. Stage-4 coalesced sync).
+	if ms.storeLoader != nil {
+		histMS, rel, ok, loadErr := ms.LoadStoreAt(targetHH)
+		if loadErr != nil {
+			if rel != nil {
+				rel()
+			}
+			return false, true, loadErr
+		}
+		if ok && histMS != nil {
+			defer rel()
+			for _, id := range ids {
+				active, activeErr := histMS.IsSporkActiveErr(id)
+				if activeErr != nil {
+					return false, true, activeErr
+				}
+				if !active {
+					return false, true, nil
+				}
+			}
+			return true, true, nil
+		}
+	}
+
+	// Path 3: O(1) per-spork prefix seek via ChainCache when frontier matches
+	// ChainCache's exact canonical tip (sporks are never pruned from ChainCache).
+	if ms.chainCache != nil && ms.overlay == nil &&
+		ms.chainCache.Height() == frontierHH.Height &&
+		ms.chainCache.Hash() == frontierHH.Hash {
+		for _, id := range ids {
+			raw, found, cacheErr := ms.chainCache.GetSporkRaw(id, targetHH.Height)
+			if cacheErr != nil {
+				return false, true, cacheErr
+			}
+			if !found {
+				return false, true, nil
+			}
+			rec, decErr := DecodeSporkRecord(raw)
+			if decErr != nil {
+				return false, true, decErr
+			}
+			if !rec.Activated || rec.EnforcementHeight > targetHH.Height {
+				return false, true, nil
+			}
+		}
+		return true, true, nil
+	}
+
+	// Path 4: Rewind spork keys directly from pinned MVCC FrontierView rollback patches.
+	if ms.overlay == nil {
+		if view, ok := ms.reader.(*storage.FrontierView); ok && view != nil &&
+			view.Height == frontierHH.Height && view.Hash == frontierHH.Hash &&
+			targetHH.Height < view.Height {
+			type sporkState struct {
+				present bool
+				raw     []byte
+			}
+			keys := make(map[types.Hash][nomKeyLenSpork]byte, len(ids))
+			states := make(map[types.Hash]sporkState, len(ids))
+			for _, id := range ids {
+				k := NomSporkKey(id)
+				keys[id] = k
+				raw, found, getErr := ms.get(k[:])
+				if getErr != nil {
+					return false, true, getErr
+				}
+				states[id] = sporkState{present: found, raw: raw}
+			}
+			for h := view.Height; h > targetHH.Height; h-- {
+				rb, rbErr := view.GetRollbackPatch(h)
+				if rbErr != nil {
+					return false, true, rbErr
+				}
+				if rb == nil || rb.Len() == 0 {
+					continue
+				}
+				for _, entry := range rb.Entries() {
+					id, valid := parseNomSporkKey(entry.Key)
+					if !valid {
+						continue
+					}
+					if _, tracked := keys[id]; !tracked {
+						continue
+					}
+					if entry.Deleted {
+						states[id] = sporkState{present: false}
+					} else {
+						states[id] = sporkState{present: true, raw: entry.Value}
+					}
+				}
+			}
+			for _, id := range ids {
+				st := states[id]
+				if !st.present {
+					return false, true, nil
+				}
+				rec, decErr := DecodeSporkRecord(st.raw)
+				if decErr != nil {
+					return false, true, decErr
+				}
+				if !rec.Activated || rec.EnforcementHeight > targetHH.Height {
+					return false, true, nil
+				}
+			}
+			return true, true, nil
+		}
+	}
+
+	// Single-snapshot overlay with no historical backing store.
+	return true, false, nil
 }
 
 // ApplyAccountBlockCommit replays an account block's stored AccountPool patch

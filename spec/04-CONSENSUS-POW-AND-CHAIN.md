@@ -313,7 +313,7 @@ var RNG_COOKED = [607]int64{
    - Persist `ElectionData{Producers, Delegations}` in `consensus` DB under **`[0x0a] || proofBlock.Hash[32]`**.
 2. **`PeriodPoints` (`[0x00] || be_u64(tick)`)**:
    - `endBlock = GetMomentumBeforeTime(E_tick)`; `PrevHash = endBlock.Hash`, `EndHash = endBlock.Hash`.
-   - Query `blocks = GetMomentumsByRange([S_tick, E_tick))`. If `len(blocks) > 0`: `PrevHash = blocks[0].PreviousHash`, `EndHash = blocks[last].Hash`; increment `FactualNum` for each block's producer pillar name.
+   - Query `blocks = GetMomentumsByRange([S_tick, E_tick))` excluding height 1 (genesis momentum) from tick 0 content so `[0x00] || be_u64(0)` always has `PrevHash = genesisHash` (never `ZeroHash`) and genesis does not increment `FactualNum`. If `len(blocks) > 0`: `PrevHash = blocks[0].PreviousHash`, `EndHash = blocks[last].Hash`; increment `FactualNum` for each block's producer pillar name.
    - Increment `ExpectedNum` for each of the 30 elected slot producers; set each active pillar's `Weight = delegation.Weight`, `TotalWeight = sum(Weight)`.
    - Persist **only** when `isFinishedAt(store, tick)` (`frontier.Timestamp >= E_tick`); invalidate & overwrite if `finished && dbPoint.EndHash != endBlock.Hash`.
 3. **`CompoundPoints` / Epoch Points (`[0x01] || be_u64(epoch)`)**:
@@ -349,7 +349,7 @@ var RNG_COOKED = [607]int64{
 ### 3.1 Mailbox & Embedded FIFO Sequencer
 - **Confirming Send $S$** (`UserSend` or `ContractSend`) in momentum $H_m$:
   1. Recipient `ToAddress` mailbox writes `[0x04] || S.Hash -> be_u64(1)` and `[0x05] || S.Hash -> be_u64(1)`.
-  2. If `IsEmbeddedAddress(S.ToAddress)`: read `k = numInserted` (`[0x07]`, default `0`), write `[0x08] || be_u64(k) -> S.Header().Proto()`, and write `[0x07] -> be_u64(k + 1)`.
+  2. If `IsEmbeddedAddress(S.ToAddress)`: read `k = numInserted` (`[0x07]`, default `0`), increment `next = k + 1`, write `[0x08] || be_u64(next) -> S.Header().Proto()` (canonical 1-indexed sequencer slots `1..N`), and write `[0x07] -> be_u64(next)`. `SequencerFront(cursor)` reads `[0x08] || be_u64(cursor + 1)` and `SequencerPopFront` advances the `[0x07]` cursor (`0 -> 1 -> ... -> N`).
 - **Confirming Non-Genesis Receive $R$** (`UserReceive` or `ContractReceive` for send $S$):
   1. Sender `S.Address` mailbox writes `[0x06] || S.Hash -> R.Header().Proto()`.
   2. Recipient `R.Address` mailbox **deletes** `[0x05] || S.Hash`.

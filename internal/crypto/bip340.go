@@ -96,11 +96,19 @@ func VerifyBIP340(pk32, msg32, sig64 []byte) bool {
 	chalHash := bip340TaggedHash(bip340TagChallenge, sig64[0:32], pk32, msg32)
 	e := scSecpReduce256(fromBE32(chalHash[:]))
 
-	rx, ry, ok := jacMulAdd(s, scSecpNeg(e), px, py).toAffine()
-	if !ok {
+	R := fastMulAddPublic(s, scSecpNeg(e), feFromArr(px), feFromArr(py))
+	if R.isInf() {
 		return false
 	}
-	if ry.isOdd() || rx != r {
+	// Fast Jacobian X check (R.x == r * R.z^2) rejects invalid signatures without a field inversion.
+	z2 := feSqr(R.z)
+	if feMul(feFromArr(r), z2) != R.x {
+		return false
+	}
+	zInv := feInvPublic(R.z)
+	zInv3 := feMul(feSqr(zInv), zInv)
+	ry := feMul(R.y, zInv3)
+	if ry.isOdd() {
 		return false
 	}
 	return true

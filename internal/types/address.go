@@ -109,7 +109,8 @@ var (
 		0x31, 0xf4, 0x73, 0x5e, 0x87, 0x97, 0xb2, 0xa4, 0x71, 0x53,
 	}
 
-	embeddedContractsArray = [...]Address{
+	// embeddedContracts lists all 12 embedded contract addresses in canonical spec/03 §2.3 order.
+	embeddedContracts = [...]Address{
 		PlasmaContract,
 		PillarContract,
 		TokenContract,
@@ -124,26 +125,9 @@ var (
 		BridgeContract,
 	}
 
-	// EmbeddedContracts lists all 12 embedded contract addresses in canonical spec/03 §2.3 order.
-	// Callers must treat this slice as read-only; prefer EmbeddedContractsList() for a fresh copy.
-	EmbeddedContracts = []Address{
-		PlasmaContract,
-		PillarContract,
-		TokenContract,
-		SentinelContract,
-		SwapContract,
-		StakeContract,
-		SporkContract,
-		LiquidityContract,
-		AcceleratorContract,
-		HtlcContract,
-		PtlcContract,
-		BridgeContract,
-	}
-
-	// EmbeddedWUpdate lists the 5 embedded contracts supporting Update() in canonical Pillar
-	// updater scheduling order (spec/08 §2.3). Callers must treat this slice as read-only.
-	EmbeddedWUpdate = []Address{
+	// embeddedWUpdate lists the 5 embedded contracts supporting Update() in canonical Pillar
+	// updater scheduling order (spec/08 §2.3).
+	embeddedWUpdate = [...]Address{
 		PillarContract,
 		StakeContract,
 		SentinelContract,
@@ -154,8 +138,15 @@ var (
 
 // EmbeddedContractsList returns a fresh defensive copy of all 12 canonical embedded contract addresses.
 func EmbeddedContractsList() []Address {
-	out := make([]Address, len(embeddedContractsArray))
-	copy(out, embeddedContractsArray[:])
+	out := make([]Address, len(embeddedContracts))
+	copy(out, embeddedContracts[:])
+	return out
+}
+
+// EmbeddedWUpdateList returns a fresh defensive copy of the 5 embedded contracts supporting Update().
+func EmbeddedWUpdateList() []Address {
+	out := make([]Address, len(embeddedWUpdate))
+	copy(out, embeddedWUpdate[:])
 	return out
 }
 

@@ -20,7 +20,8 @@ var (
 type argon2Block [128]uint64
 
 // Argon2idKey derives a key using RFC 9106 Argon2id (version 0x13) with empty secret and AD.
-// Matches golang.org/x/crypto/argon2.IDKey semantics (clamping memory to >= 8*threads).
+// Matches golang.org/x/crypto/argon2.IDKey semantics: H0 hashes the caller's raw memory
+// parameter first, and the allocated block count m' is clamped to >= 8*threads afterward.
 func Argon2idKey(password, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte {
 	if time == 0 {
 		time = 1
@@ -28,11 +29,12 @@ func Argon2idKey(password, salt []byte, time, memory uint32, threads uint8, keyL
 	if threads == 0 {
 		threads = 1
 	}
+	allocMem := memory
 	minMem := 8 * uint32(threads)
-	if memory < minMem {
-		memory = minMem
+	if allocMem < minMem {
+		allocMem = minMem
 	}
-	out, err := Argon2id(password, salt, nil, nil, time, memory, threads, keyLen)
+	out, err := argon2idCore(password, salt, nil, nil, time, memory, allocMem, threads, keyLen)
 	if err != nil {
 		return nil
 	}
@@ -48,15 +50,27 @@ func Argon2id(password, salt, secret, ad []byte, time, memory uint32, threads ui
 	if memory < 8*p {
 		return nil, ErrInvalidArgon2Params
 	}
+	return argon2idCore(password, salt, secret, ad, time, memory, memory, threads, keyLen)
+}
 
-	// m' = 4 * p * floor(m / (4 * p))
+func argon2idCore(password, salt, secret, ad []byte, time, h0Memory, allocMemory uint32, threads uint8, keyLen uint32) ([]byte, error) {
+	if time < 1 || threads < 1 || keyLen < 4 {
+		return nil, ErrInvalidArgon2Params
+	}
+	p := uint32(threads)
+
+	// Per RFC 9106: hash raw caller memory into H0 first, then clamp allocated m' >= 8*p.
+	h0 := argon2InitialHash(password, salt, secret, ad, time, h0Memory, p, keyLen)
+	defer clear(h0[:])
+
+	// m' = 4 * p * floor(allocMemory / (4 * p)), clamped to >= 8*p.
 	lanes4 := argon2SyncPoints * p
-	mPrime := (memory / lanes4) * lanes4
+	mPrime := (allocMemory / lanes4) * lanes4
+	if mPrime < 2*lanes4 {
+		mPrime = 2 * lanes4
+	}
 	q := mPrime / p
 	segmentLen := q / argon2SyncPoints
-
-	h0 := argon2InitialHash(password, salt, secret, ad, time, memory, p, keyLen)
-	defer clear(h0[:])
 
 	mem := make([]argon2Block, mPrime)
 	defer clear(mem)

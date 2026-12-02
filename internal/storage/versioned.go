@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,9 @@ const (
 	PrefixMetadata byte = 0x6d // [0x6d] || metaKey
 
 	frontierLiveTag byte = 0x01 // tag prefix when PreserveEmptyValues is enabled
+
+	viewStripeMask  = 31
+	viewStripeCount = viewStripeMask + 1
 )
 
 // Internal metadata keys live under [PrefixMetadata, 0x00, ...] so they never
@@ -68,20 +72,42 @@ type VersionedOptions struct {
 	// HotCache is an optional write-through HotStateCache kept strictly
 	// coherent across Add, Pop, and BatchCommitter.Commit.
 	HotCache *HotStateCache
+
+	// KnownNewKey, when non-nil, classifies logical keys guaranteed by the
+	// caller's storage protocol to never exist in the committed store prior to
+	// a Put mutation (such as Zenon's write-once hash/height indexes). For Put
+	// mutations matching KnownNewKey (when not already staged in BatchCommitter),
+	// Add and BatchCommitter.Stage record rollback Delete(k) directly without
+	// probing HotStateCache or the backing KVEngine snapshot.
+	// Default: IsNomWriteOnceKey (via DefaultVersionedOptions).
+	KnownNewKey func(logicalKey []byte) bool
 }
 
 // DefaultVersionedOptions returns the standard options for nom VersionedStore
-// (native physical deletes enabled, forward patches persisted, unlimited history).
+// (native physical deletes enabled, forward patches persisted, unlimited
+// history, write-once nom key rollback fast path enabled).
 func DefaultVersionedOptions() VersionedOptions {
 	return VersionedOptions{
 		FullDelete:          true,
 		StoreForwardPatches: true,
+		KnownNewKey:         IsNomWriteOnceKey,
 	}
 }
 
-// FrontierView is a refcounted, lock-free MVCC read view over a committed
+type viewRefStripe struct {
+	count atomic.Int64
+	_     [56]byte // 64-byte cache-line padding
+}
+
+type viewAcquireSlot struct {
+	active atomic.Int64
+	_      [56]byte // 64-byte cache-line padding
+}
+
+// FrontierView is a lock-free striped-refcount MVCC read view over a committed
 // frontier height of VersionedStore. Readers acquire a view via AcquireView()
-// and MUST call Release() promptly (never defer Release() inside a loop).
+// with zero mutexes and zero cross-core cache-line bouncing, and MUST call
+// Release() promptly (never defer Release() inside a loop).
 //
 // FrontierView implements KVReader over the logical frontier keyspace
 // (transparently prepending PrefixFrontier and decoding PreserveEmptyValues tags).
@@ -90,49 +116,131 @@ type FrontierView struct {
 	Hash                types.Hash
 	epoch               uint64
 	snap                KVSnapshot
+	prefReader          PrefixedKVReader
+	prefViewer          PrefixedKVViewer
 	preserveEmptyValues bool
 	fullDelete          bool
-	refs                atomic.Int64
+
+	// Isolated read-mostly retirement flags (written once when superseded).
+	_          [64]byte
+	retired    atomic.Bool
+	closedFlag atomic.Bool
+	closeMu    sync.Mutex // touched ONLY after retirement or on explicit Retain
+	closed     bool
+	_          [40]byte
+
+	// Per-P cache-line-padded reader reference count deltas.
+	stripes [viewStripeCount]viewRefStripe
+}
+
+func newFrontierView(height uint64, hash types.Hash, epoch uint64, snap KVSnapshot, preserveEmpty, fullDelete bool) *FrontierView {
+	v := &FrontierView{
+		Height:              height,
+		Hash:                hash,
+		epoch:               epoch,
+		snap:                snap,
+		preserveEmptyValues: preserveEmpty,
+		fullDelete:          fullDelete,
+	}
+	if pr, ok := snap.(PrefixedKVReader); ok {
+		v.prefReader = pr
+	}
+	if pv, ok := snap.(PrefixedKVViewer); ok {
+		v.prefViewer = pv
+	}
+	return v
 }
 
 // Retain increments the reference count on v. Callers must already hold a live
 // reference to v.
 func (v *FrontierView) Retain() {
-	for {
-		cur := v.refs.Load()
-		if cur <= 0 {
+	if v == nil {
+		panic("storage: Retain called on nil FrontierView")
+	}
+	v.closeMu.Lock()
+	if v.closed {
+		v.closeMu.Unlock()
+		panic("storage: Retain called on released FrontierView")
+	}
+	if v.retired.Load() {
+		var sum int64
+		for i := range v.stripes {
+			sum += v.stripes[i].count.Load()
+		}
+		if sum <= 0 {
+			v.closeMu.Unlock()
 			panic("storage: Retain called on released FrontierView")
 		}
-		if v.refs.CompareAndSwap(cur, cur+1) {
-			return
-		}
 	}
+	v.stripes[0].count.Add(1)
+	v.closeMu.Unlock()
 }
 
 // Release decrements the reference count on v and closes its underlying
-// KVSnapshot when the last reference drops to zero.
+// KVSnapshot once retired and the last reader reference drops to zero.
 func (v *FrontierView) Release() {
 	if v == nil {
 		return
 	}
-	next := v.refs.Add(-1)
-	if next < 0 {
+	idx := acquireStripeIdx(viewStripeMask)
+	v.stripes[idx].count.Add(-1)
+	if !v.retired.Load() {
+		return
+	}
+	v.tryCloseRetired()
+}
+
+// retire marks v as superseded by a newer view (or store Close) after all
+// in-flight AcquireView slots have drained, then closes v.snap if no readers
+// remain.
+func (v *FrontierView) retire() {
+	v.retired.Swap(true)
+	v.tryCloseRetired()
+}
+
+func (v *FrontierView) tryCloseRetired() {
+	v.closeMu.Lock()
+	var sum int64
+	for i := range v.stripes {
+		sum += v.stripes[i].count.Load()
+	}
+	if sum < 0 {
+		v.closeMu.Unlock()
 		panic("storage: FrontierView released more times than retained")
 	}
-	if next == 0 && v.snap != nil {
-		_ = v.snap.Close()
+	if v.closed || sum > 0 {
+		v.closeMu.Unlock()
+		return
+	}
+	v.closed = true
+	v.closedFlag.Store(true)
+	snap := v.snap
+	v.closeMu.Unlock()
+	if snap != nil {
+		_ = snap.Close()
 	}
 }
 
-// Get retrieves logicalKey from [PrefixFrontier] || logicalKey on this snapshot.
+func (v *FrontierView) rawGetFrontier(logicalKey []byte) ([]byte, io.Closer, error) {
+	if v.prefReader != nil {
+		return v.prefReader.GetPrefixed(PrefixFrontier, logicalKey)
+	}
+	buf := borrowKeyBuf()
+	physKey := append(buf[:0], PrefixFrontier)
+	physKey = append(physKey, logicalKey...)
+	raw, closer, err := v.snap.Get(physKey)
+	releaseKeyBuf(buf)
+	return raw, closer, err
+}
+
+// Get retrieves logicalKey from [PrefixFrontier] || logicalKey on this snapshot
+// with zero heap allocations on Pebble and MemEngine snapshots.
 // Callers MUST close the returned io.Closer promptly.
 func (v *FrontierView) Get(logicalKey []byte) ([]byte, io.Closer, error) {
-	if v == nil || v.snap == nil || v.refs.Load() <= 0 {
+	if v == nil || v.snap == nil || v.closedFlag.Load() {
 		return nil, nil, ErrClosed
 	}
-	var stackBuf [128]byte
-	physKey := AppendPrefixedKey(stackBuf[:0], []byte{PrefixFrontier}, logicalKey)
-	raw, closer, err := v.snap.Get(physKey)
+	raw, closer, err := v.rawGetFrontier(logicalKey)
 	if err != nil {
 		if closer != nil {
 			_ = closer.Close()
@@ -174,16 +282,71 @@ func (v *FrontierView) GetBytes(logicalKey []byte) ([]byte, bool, error) {
 	return out, true, nil
 }
 
+// GetInto reads logicalKey into dst[:0] with zero heap allocations when
+// cap(dst) fits the value, and immediately closes the underlying io.Closer.
+func (v *FrontierView) GetInto(logicalKey, dst []byte) ([]byte, bool, error) {
+	if v == nil || v.snap == nil || v.closedFlag.Load() {
+		return nil, false, ErrClosed
+	}
+	raw, closer, err := v.Get(logicalKey)
+	if err != nil {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		if errors.Is(err, ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	out := copyInto(dst, raw)
+	if closeErr := closer.Close(); closeErr != nil {
+		return nil, false, closeErr
+	}
+	return out, true, nil
+}
+
+// ViewValue invokes fn directly on logicalKey's value bytes under the
+// snapshot's closer with zero value copies and zero heap allocations. The slice
+// passed to fn is read-only and valid only during fn.
+func (v *FrontierView) ViewValue(logicalKey []byte, fn func([]byte) error) (bool, error) {
+	if v == nil || v.snap == nil || v.closedFlag.Load() {
+		return false, ErrClosed
+	}
+	raw, closer, err := v.Get(logicalKey)
+	if err != nil {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	fnErr := fn(raw)
+	closeErr := closer.Close()
+	if fnErr != nil {
+		return true, fnErr
+	}
+	if closeErr != nil {
+		return true, closeErr
+	}
+	return true, nil
+}
+
 // NewIter opens a lexicographical iterator over logical keys in [lower, upper),
 // stripping PrefixFrontier and decoding PreserveEmptyValues tags transparently.
 func (v *FrontierView) NewIter(lower, upper []byte) (KVIterator, error) {
-	if v == nil || v.snap == nil || v.refs.Load() <= 0 {
+	if v == nil || v.snap == nil || v.closedFlag.Load() {
 		return nil, ErrClosed
 	}
-	physLower := AppendPrefixedKey(nil, []byte{PrefixFrontier}, lower)
+	physLower := make([]byte, 1+len(lower))
+	physLower[0] = PrefixFrontier
+	copy(physLower[1:], lower)
 	var physUpper []byte
 	if upper != nil {
-		physUpper = AppendPrefixedKey(nil, []byte{PrefixFrontier}, upper)
+		physUpper = make([]byte, 1+len(upper))
+		physUpper[0] = PrefixFrontier
+		copy(physUpper[1:], upper)
 	} else {
 		physUpper = []byte{PrefixFrontier + 1}
 	}
@@ -206,6 +369,7 @@ func (v *FrontierView) NewPrefixIter(prefix []byte) (KVIterator, error) {
 
 type frontierIterator struct {
 	inner               KVIterator
+	seekBuf             [128]byte
 	preserveEmptyValues bool
 	fullDelete          bool
 }
@@ -267,16 +431,18 @@ func (it *frontierIterator) Prev() bool {
 }
 
 func (it *frontierIterator) SeekGE(key []byte) bool {
-	var buf [128]byte
-	if !it.inner.SeekGE(AppendPrefixedKey(buf[:0], []byte{PrefixFrontier}, key)) {
+	k := append(it.seekBuf[:0], PrefixFrontier)
+	k = append(k, key...)
+	if !it.inner.SeekGE(k) {
 		return false
 	}
 	return it.skipForward()
 }
 
 func (it *frontierIterator) SeekLT(key []byte) bool {
-	var buf [128]byte
-	if !it.inner.SeekLT(AppendPrefixedKey(buf[:0], []byte{PrefixFrontier}, key)) {
+	k := append(it.seekBuf[:0], PrefixFrontier)
+	k = append(k, key...)
+	if !it.inner.SeekLT(k) {
 		return false
 	}
 	return it.skipBackward()
@@ -322,11 +488,11 @@ func (it *frontierIterator) Close() error {
 // FrontierView snapshots over a KVEngine.
 //
 // Concurrency model (OWNERSHIP.tsv):
-//   - Mutations (Add, Pop, PopTo, BatchCommitter.Commit, Close) serialize on
-//     commitMu (lock rank L5).
-//   - Readers call AcquireView() without ever acquiring commitMu. A tiny leaf
-//     viewMu guards only the 2-instruction pointer load + refcount Retain so
-//     an old FrontierView snapshot can never be closed while a reader retains it.
+//   - Mutations (Add, Pop, PopTo, BatchCommitter.Commit, Prune*, Close)
+//     serialize on commitMu (lock rank L5).
+//   - Readers call AcquireView() completely lock-free using atomic.Pointer and
+//     per-P cache-line-padded acquire slots + striped refcounts (zero mutexes,
+//     zero shared cache-line bouncing).
 type VersionedStore struct {
 	engine KVEngine
 	opts   VersionedOptions
@@ -336,12 +502,26 @@ type VersionedStore struct {
 	closedFlag atomic.Bool
 	height     uint64
 	hash       types.Hash
+	current    *FrontierView // writer-owned mirror of frontierPtr under commitMu
 
-	viewMu          sync.RWMutex // leaf lock guarding only current pointer + Retain
-	current         *FrontierView
+	// Writer-only scratch buffers guarded by commitMu (eliminates heap escapes
+	// when dispatching through KVBatch / KVEngine interfaces).
+	writeKeyBuf   [128]byte
+	writeValBuf   [128]byte
+	lookupScratch []byte
+	heightKeyBuf  [9]byte
+	hashMetaBuf   [11]byte
+	hhBuf         [40]byte
+
+	// Read-mostly lock-free frontier publication & epoch state (own cache line).
+	_               [64]byte
 	frontierPtr     atomic.Pointer[FrontierView]
 	mutationSeq     atomic.Uint64 // even when quiescent, odd while updating HotCache + FrontierView
 	finalizedHeight atomic.Uint64
+	_               [40]byte
+
+	// Per-P cache-line-padded reader acquire-section counters.
+	slots [viewStripeCount]viewAcquireSlot
 }
 
 // NewVersionedStore opens or initializes a VersionedStore over engine.
@@ -357,8 +537,9 @@ func NewVersionedStore(engine KVEngine, opts VersionedOptions) (*VersionedStore,
 	}
 
 	s := &VersionedStore{
-		engine: engine,
-		opts:   opts,
+		engine:        engine,
+		opts:          opts,
+		lookupScratch: make([]byte, 0, 128),
 	}
 
 	// Restore persisted frontier metadata if present.
@@ -384,14 +565,7 @@ func NewVersionedStore(engine KVEngine, opts VersionedOptions) (*VersionedStore,
 		}
 	}
 
-	view := &FrontierView{
-		Height:              s.height,
-		Hash:                s.hash,
-		snap:                engine.NewSnapshot(),
-		preserveEmptyValues: opts.PreserveEmptyValues,
-		fullDelete:          opts.FullDelete,
-	}
-	view.refs.Store(1)
+	view := newFrontierView(s.height, s.hash, 0, engine.NewSnapshot(), opts.PreserveEmptyValues, opts.FullDelete)
 	s.current = view
 	s.frontierPtr.Store(view)
 	return s, nil
@@ -428,16 +602,19 @@ func (s *VersionedStore) endHotMutation(nextEpoch uint64) {
 	s.mutationSeq.Store(nextEpoch)
 }
 
-// AcquireView returns the current committed FrontierView with its reference
-// count incremented. Readers NEVER block on commitMu. Callers MUST call
+// AcquireView returns the current committed FrontierView with its striped
+// reference count incremented. Completely lock-free: zero mutexes and zero
+// shared atomic cache-line bouncing across cores. Callers MUST call
 // view.Release() once finished. Returns nil if the store has been closed.
 func (s *VersionedStore) AcquireView() *FrontierView {
-	s.viewMu.RLock()
-	v := s.current
+	idx := acquireStripeIdx(viewStripeMask)
+	slot := &s.slots[idx]
+	slot.active.Add(1)
+	v := s.frontierPtr.Load()
 	if v != nil {
-		v.Retain()
+		v.stripes[idx].count.Add(1)
 	}
-	s.viewMu.RUnlock()
+	slot.active.Add(-1)
 	return v
 }
 
@@ -475,28 +652,25 @@ func (s *VersionedStore) FinalizedHeight() uint64 {
 	return s.finalizedHeight.Load()
 }
 
-func (s *VersionedStore) publishViewLocked(height uint64, hash types.Hash, epoch uint64) {
-	newView := &FrontierView{
-		Height:              height,
-		Hash:                hash,
-		epoch:               epoch,
-		snap:                s.engine.NewSnapshot(),
-		preserveEmptyValues: s.opts.PreserveEmptyValues,
-		fullDelete:          s.opts.FullDelete,
+func (s *VersionedStore) drainAcquireSlots() {
+	for i := range s.slots {
+		for s.slots[i].active.Load() > 0 {
+			runtime.Gosched()
+		}
 	}
-	newView.refs.Store(1)
+}
 
-	s.viewMu.Lock()
-	old := s.current
+func (s *VersionedStore) publishViewLocked(height uint64, hash types.Hash, epoch uint64) {
+	newView := newFrontierView(height, hash, epoch, s.engine.NewSnapshot(), s.opts.PreserveEmptyValues, s.opts.FullDelete)
+
+	old := s.frontierPtr.Swap(newView)
 	s.current = newView
-	s.frontierPtr.Store(newView)
-	s.viewMu.Unlock()
-
 	s.height = height
 	s.hash = hash
 
 	if old != nil {
-		old.Release()
+		s.drainAcquireSlots()
+		old.retire()
 	}
 }
 
@@ -523,14 +697,33 @@ func (s *VersionedStore) applyHotCachePatch(p *Patch) {
 	}
 }
 
+func (s *VersionedStore) heightKeyLocked(prefix byte, height uint64) []byte {
+	s.heightKeyBuf[0] = prefix
+	binary.BigEndian.PutUint64(s.heightKeyBuf[1:9], height)
+	return s.heightKeyBuf[:]
+}
+
+func (s *VersionedStore) hashMetaKeyLocked(height uint64) []byte {
+	s.hashMetaBuf[0] = PrefixMetadata
+	s.hashMetaBuf[1] = 0x00
+	s.hashMetaBuf[2] = 'h'
+	binary.BigEndian.PutUint64(s.hashMetaBuf[3:11], height)
+	return s.hashMetaBuf[:]
+}
+
+func (s *VersionedStore) hashHeightBytesLocked(hash types.Hash, height uint64) []byte {
+	hh := (types.HashHeight{Hash: hash, Height: height}).Bytes()
+	copy(s.hhBuf[:], hh[:])
+	return s.hhBuf[:]
+}
+
 func (s *VersionedStore) pruneRollbackMetadata(dst KVBatch, height uint64) error {
 	if s.opts.RollbackLimit == 0 {
 		return nil
 	}
 	if height > s.opts.RollbackLimit {
 		pruneH := height - s.opts.RollbackLimit
-		prk := makeHeightKey(PrefixRollback, pruneH)
-		if err := dst.Delete(prk[:]); err != nil {
+		if err := dst.Delete(s.heightKeyLocked(PrefixRollback, pruneH)); err != nil {
 			return err
 		}
 	}
@@ -538,8 +731,7 @@ func (s *VersionedStore) pruneRollbackMetadata(dst KVBatch, height uint64) error
 	// RollbackLimit heights still recovers the boundary height's hash.
 	if height > s.opts.RollbackLimit+1 {
 		pruneHashH := height - s.opts.RollbackLimit - 1
-		phk := makeHeightHashMetaKey(pruneHashH)
-		if err := dst.Delete(phk[:]); err != nil {
+		if err := dst.Delete(s.hashMetaKeyLocked(pruneHashH)); err != nil {
 			return err
 		}
 	}
@@ -554,8 +746,8 @@ func validateMetadataKey(key []byte) error {
 }
 
 func (s *VersionedStore) writeFrontierEntry(dst KVBatch, logicalKey []byte, val []byte, deleted bool) error {
-	var keyBuf [128]byte
-	physKey := AppendPrefixedKey(keyBuf[:0], []byte{PrefixFrontier}, logicalKey)
+	physKey := append(s.writeKeyBuf[:0], PrefixFrontier)
+	physKey = append(physKey, logicalKey...)
 	if deleted {
 		if s.opts.FullDelete || s.opts.PreserveEmptyValues {
 			return dst.Delete(physKey)
@@ -563,8 +755,8 @@ func (s *VersionedStore) writeFrontierEntry(dst KVBatch, logicalKey []byte, val 
 		return dst.Set(physKey, []byte{})
 	}
 	if s.opts.PreserveEmptyValues {
-		var valBuf [128]byte
-		tagged := AppendPrefixedKey(valBuf[:0], []byte{frontierLiveTag}, val)
+		tagged := append(s.writeValBuf[:0], frontierLiveTag)
+		tagged = append(tagged, val...)
 		return dst.Set(physKey, tagged)
 	}
 	return dst.Set(physKey, val)
@@ -580,14 +772,22 @@ func (s *VersionedStore) applyFrontierPatch(dst KVBatch, p *Patch) error {
 }
 
 // lookupFrontierLocked reads logicalKey from HotStateCache first, falling back
-// to the current committed FrontierView snapshot. Must be called under commitMu.
+// to the current committed FrontierView snapshot into s.lookupScratch.
+// Returned slice is valid until the next lookupFrontierLocked call (Patch.Put
+// copies it immediately). Must be called under commitMu.
 func (s *VersionedStore) lookupFrontierLocked(logicalKey []byte) ([]byte, bool, error) {
 	if s.opts.HotCache != nil {
-		if val, ok := s.opts.HotCache.Get(logicalKey); ok {
+		if val, ok := s.opts.HotCache.GetInto(logicalKey, s.lookupScratch); ok {
+			s.lookupScratch = val
 			return val, true, nil
 		}
 	}
-	return s.current.GetBytes(logicalKey)
+	val, ok, err := s.current.GetInto(logicalKey, s.lookupScratch)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	s.lookupScratch = val
+	return val, true, nil
 }
 
 // Add commits height == currentHeight + 1 with forward patch p, computing and
@@ -609,22 +809,31 @@ func (s *VersionedStore) Add(height uint64, hash types.Hash, patch *Patch) error
 
 	entries := patch.rawEntries()
 	rollback := NewPatchWithCap(len(entries))
+	knownNew := s.opts.KnownNewKey
 	for _, e := range entries {
-		oldVal, existed, err := s.lookupFrontierLocked(e.Key)
-		if err != nil {
-			return err
-		}
 		if s.isEffectiveDelete(e) {
+			oldVal, existed, err := s.lookupFrontierLocked(e.Key)
+			if err != nil {
+				return err
+			}
 			if existed {
 				rollback.Put(e.Key, oldVal)
 			}
 			// Deleting a nonexistent key leaves prior state unchanged (no-op rollback).
+			continue
+		}
+		if knownNew != nil && knownNew(e.Key) {
+			rollback.Delete(e.Key)
+			continue
+		}
+		oldVal, existed, err := s.lookupFrontierLocked(e.Key)
+		if err != nil {
+			return err
+		}
+		if existed {
+			rollback.Put(e.Key, oldVal)
 		} else {
-			if existed {
-				rollback.Put(e.Key, oldVal)
-			} else {
-				rollback.Delete(e.Key)
-			}
+			rollback.Delete(e.Key)
 		}
 	}
 
@@ -635,17 +844,14 @@ func (s *VersionedStore) Add(height uint64, hash types.Hash, patch *Patch) error
 		return err
 	}
 	if s.opts.StoreForwardPatches {
-		pk := makeHeightKey(PrefixPatch, height)
-		if err := batch.Set(pk[:], patch.Dump()); err != nil {
+		if err := batch.Set(s.heightKeyLocked(PrefixPatch, height), patch.Dump()); err != nil {
 			return err
 		}
 	}
-	rk := makeHeightKey(PrefixRollback, height)
-	if err := batch.Set(rk[:], rollback.Dump()); err != nil {
+	if err := batch.Set(s.heightKeyLocked(PrefixRollback, height), rollback.Dump()); err != nil {
 		return err
 	}
-	hk := makeHeightHashMetaKey(height)
-	if err := batch.Set(hk[:], hash[:]); err != nil {
+	if err := batch.Set(s.hashMetaKeyLocked(height), hash[:]); err != nil {
 		return err
 	}
 
@@ -653,8 +859,7 @@ func (s *VersionedStore) Add(height uint64, hash types.Hash, patch *Patch) error
 		return err
 	}
 
-	hhBytes := (types.HashHeight{Hash: hash, Height: height}).Bytes()
-	if err := batch.Set(metaFrontierKey, hhBytes[:]); err != nil {
+	if err := batch.Set(metaFrontierKey, s.hashHeightBytesLocked(hash, height)); err != nil {
 		return err
 	}
 
@@ -714,8 +919,7 @@ func (s *VersionedStore) readHeightHashMetaLocked(height uint64) (types.Hash, er
 	if height == 0 {
 		return types.ZeroHash, nil
 	}
-	phk := makeHeightHashMetaKey(height)
-	rawHash, hCloser, hErr := s.engine.Get(phk[:])
+	rawHash, hCloser, hErr := s.engine.Get(s.hashMetaKeyLocked(height))
 	if hErr != nil {
 		if hCloser != nil {
 			_ = hCloser.Close()
@@ -740,8 +944,7 @@ func (s *VersionedStore) popToLocked(targetHeight uint64) error {
 	var coalescedRollback *Patch
 	var targetHash types.Hash
 	for h := s.height; h > targetHeight; h-- {
-		rk := makeHeightKey(PrefixRollback, h)
-		rawRollback, closer, err := s.engine.Get(rk[:])
+		rawRollback, closer, err := s.engine.Get(s.heightKeyLocked(PrefixRollback, h))
 		if err != nil {
 			if closer != nil {
 				_ = closer.Close()
@@ -781,16 +984,13 @@ func (s *VersionedStore) popToLocked(targetHeight uint64) error {
 		return err
 	}
 	for h := targetHeight + 1; h <= s.height; h++ {
-		pk := makeHeightKey(PrefixPatch, h)
-		if err := batch.Delete(pk[:]); err != nil {
+		if err := batch.Delete(s.heightKeyLocked(PrefixPatch, h)); err != nil {
 			return err
 		}
-		rk := makeHeightKey(PrefixRollback, h)
-		if err := batch.Delete(rk[:]); err != nil {
+		if err := batch.Delete(s.heightKeyLocked(PrefixRollback, h)); err != nil {
 			return err
 		}
-		hk := makeHeightHashMetaKey(h)
-		if err := batch.Delete(hk[:]); err != nil {
+		if err := batch.Delete(s.hashMetaKeyLocked(h)); err != nil {
 			return err
 		}
 	}
@@ -800,8 +1000,7 @@ func (s *VersionedStore) popToLocked(targetHeight uint64) error {
 			return err
 		}
 	} else {
-		hhBytes := (types.HashHeight{Hash: targetHash, Height: targetHeight}).Bytes()
-		if err := batch.Set(metaFrontierKey, hhBytes[:]); err != nil {
+		if err := batch.Set(metaFrontierKey, s.hashHeightBytesLocked(targetHash, targetHeight)); err != nil {
 			return err
 		}
 	}
@@ -850,19 +1049,31 @@ func (s *VersionedStore) HashAtHeight(height uint64) (types.Hash, error) {
 		return view.Hash, nil
 	}
 
-	hk := makeHeightHashMetaKey(height)
-	raw, closer, err := view.snap.Get(hk[:])
+	buf := borrowKeyBuf()
+	buf[0] = PrefixMetadata
+	buf[1] = 0x00
+	buf[2] = 'h'
+	binary.BigEndian.PutUint64(buf[3:11], height)
+	raw, closer, err := view.snap.Get(buf[:11])
+	releaseKeyBuf(buf)
 	if err != nil {
 		if closer != nil {
 			_ = closer.Close()
 		}
 		return types.ZeroHash, err
 	}
-	buf := cloneBytes(raw)
+	var out types.Hash
+	validLen := len(raw) == types.HashSize
+	if validLen {
+		copy(out[:], raw)
+	}
 	if closeErr := closer.Close(); closeErr != nil {
 		return types.ZeroHash, closeErr
 	}
-	return types.BytesToHash(buf)
+	if !validLen {
+		return types.ZeroHash, types.ErrInvalidHashLength
+	}
+	return out, nil
 }
 
 // PruneFrontierKeys physically removes obsolete logical keys from the frontier
@@ -893,33 +1104,33 @@ func (s *VersionedStore) PruneFrontierKeys(keys [][]byte) error {
 		return err
 	}
 
-	oddSeq := s.mutationSeq.Add(1)
-	nextEpoch := oddSeq + 1
+	nextEpoch := s.beginHotMutation()
 	if s.opts.HotCache != nil {
 		for _, k := range keys {
 			s.opts.HotCache.Delete(k)
 		}
 	}
 	s.publishViewLocked(s.height, s.hash, nextEpoch)
-	s.mutationSeq.Store(nextEpoch)
+	s.endHotMutation(nextEpoch)
 	return nil
 }
 
 // PruneFrontierEntry describes an obsolete logical frontier key to delete along
-// with the superseding height whose rollback patch (if still within RollbackLimit)
-// must restore Key -> Value on Pop / PopTo.
+// with its current Value so the current frontier height's rollback patch
+// ([0x77] || be_u64(s.height)) can restore Key -> Value on Pop / PopTo.
 type PruneFrontierEntry struct {
 	Key          []byte
 	Value        []byte
-	SupersededAt uint64
+	SupersededAt uint64 // deprecated: undo is always anchored to current frontier s.height
 }
 
 // PruneFrontierKeysWithUndo atomically deletes obsolete logical keys from the
-// frontier AND augments the on-disk rollback patch at each entry's SupersededAt
-// height (if still retained within RollbackLimit) in the same KVEngine batch.
-// Thus Pop / PopTo (even after crash + reopen) restores pruned keys whenever
-// rolling back past SupersededAt while keeping height <= target < SupersededAt
-// bit-for-bit identical to an unpruned store.
+// frontier AND anchors their restoration into the current frontier height
+// s.height's on-disk rollback patch ([0x77] || be_u64(s.height)) in the same
+// KVEngine batch (preserving any pre-existing entry in rollback[s.height]).
+// Thus Pop / PopTo from s.height restores pruned keys immediately, while
+// deeper PopTo past a key's creation height cleanly applies that height's
+// rollback Delete(key).
 func (s *VersionedStore) PruneFrontierKeysWithUndo(entries []PruneFrontierEntry) error {
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
@@ -931,25 +1142,17 @@ func (s *VersionedStore) PruneFrontierKeysWithUndo(entries []PruneFrontierEntry)
 		return nil
 	}
 
-	rollbackUpdates := make(map[uint64]*Patch)
-	for _, e := range entries {
-		if e.SupersededAt == 0 {
-			continue
-		}
-		rp, loaded := rollbackUpdates[e.SupersededAt]
-		if !loaded {
-			rk := makeHeightKey(PrefixRollback, e.SupersededAt)
-			rawRollback, closer, err := s.engine.Get(rk[:])
-			if err != nil {
-				if closer != nil {
-					_ = closer.Close()
-				}
-				if errors.Is(err, ErrNotFound) {
-					rollbackUpdates[e.SupersededAt] = nil
-					continue
-				}
+	var frontierRollback *Patch
+	if s.height > 0 {
+		rawRollback, closer, err := s.engine.Get(s.heightKeyLocked(PrefixRollback, s.height))
+		if err != nil {
+			if closer != nil {
+				_ = closer.Close()
+			}
+			if !errors.Is(err, ErrNotFound) {
 				return err
 			}
+		} else {
 			rollbackBytes := cloneBytes(rawRollback)
 			if closeErr := closer.Close(); closeErr != nil {
 				return closeErr
@@ -958,27 +1161,29 @@ func (s *VersionedStore) PruneFrontierKeysWithUndo(entries []PruneFrontierEntry)
 			if err != nil {
 				return err
 			}
-			rp = decoded
-			rollbackUpdates[e.SupersededAt] = rp
+			frontierRollback = decoded
 		}
-		if rp != nil {
-			rp.Put(e.Key, e.Value)
+	}
+
+	if frontierRollback != nil {
+		for _, e := range entries {
+			// Never overwrite an existing rollback entry at s.height (which
+			// already captures the exact pre-s.height state of e.Key).
+			if !frontierRollback.Has(e.Key) {
+				frontierRollback.Put(e.Key, e.Value)
+			}
 		}
 	}
 
 	batch := s.engine.NewBatch()
 	defer batch.Close()
 
-	for supH, rp := range rollbackUpdates {
-		if rp == nil {
-			continue
-		}
-		rk := makeHeightKey(PrefixRollback, supH)
-		dumped := rp.Dump()
+	if frontierRollback != nil {
+		dumped := frontierRollback.Dump()
 		if dumped == nil {
 			dumped = []byte{}
 		}
-		if err := batch.Set(rk[:], dumped); err != nil {
+		if err := batch.Set(s.heightKeyLocked(PrefixRollback, s.height), dumped); err != nil {
 			return err
 		}
 	}
@@ -1036,13 +1241,12 @@ func (s *VersionedStore) ResetAll() error {
 		return err
 	}
 
-	oddSeq := s.mutationSeq.Add(1)
-	nextEpoch := oddSeq + 1
+	nextEpoch := s.beginHotMutation()
 	if s.opts.HotCache != nil {
 		s.opts.HotCache.Clear()
 	}
 	s.publishViewLocked(0, types.ZeroHash, nextEpoch)
-	s.mutationSeq.Store(nextEpoch)
+	s.endHotMutation(nextEpoch)
 	return nil
 }
 
@@ -1060,22 +1264,29 @@ func (v *FrontierView) GetRollbackPatch(height uint64) (*Patch, error) {
 }
 
 func (v *FrontierView) getPatchByPrefix(prefix byte, height uint64) (*Patch, error) {
-	if v == nil || v.snap == nil || v.refs.Load() <= 0 {
+	if v == nil || v.snap == nil || v.closedFlag.Load() {
 		return nil, ErrClosed
 	}
-	k := makeHeightKey(prefix, height)
-	raw, closer, err := v.snap.Get(k[:])
+	buf := borrowKeyBuf()
+	buf[0] = prefix
+	binary.BigEndian.PutUint64(buf[1:9], height)
+	raw, closer, err := v.snap.Get(buf[:9])
+	releaseKeyBuf(buf)
 	if err != nil {
 		if closer != nil {
 			_ = closer.Close()
 		}
 		return nil, err
 	}
-	buf := cloneBytes(raw)
-	if closeErr := closer.Close(); closeErr != nil {
+	decoded, decErr := DecodePatch(raw)
+	closeErr := closer.Close()
+	if decErr != nil {
+		return nil, decErr
+	}
+	if closeErr != nil {
 		return nil, closeErr
 	}
-	return DecodePatch(buf)
+	return decoded, nil
 }
 
 func (s *VersionedStore) getPatchByPrefix(prefix byte, height uint64) (*Patch, error) {
@@ -1096,9 +1307,18 @@ func (s *VersionedStore) GetMetadata(key []byte) ([]byte, error) {
 	if s.closedFlag.Load() {
 		return nil, ErrClosed
 	}
-	var buf [128]byte
-	fullKey := AppendPrefixedKey(buf[:0], []byte{PrefixMetadata}, key)
-	raw, closer, err := s.engine.Get(fullKey)
+	var raw []byte
+	var closer io.Closer
+	var err error
+	if pr, ok := s.engine.(PrefixedKVReader); ok {
+		raw, closer, err = pr.GetPrefixed(PrefixMetadata, key)
+	} else {
+		buf := borrowKeyBuf()
+		fullKey := append(buf[:0], PrefixMetadata)
+		fullKey = append(fullKey, key...)
+		raw, closer, err = s.engine.Get(fullKey)
+		releaseKeyBuf(buf)
+	}
 	if err != nil {
 		if closer != nil {
 			_ = closer.Close()
@@ -1123,8 +1343,8 @@ func (s *VersionedStore) PutMetadata(key, val []byte) error {
 	if s.closed {
 		return ErrClosed
 	}
-	var buf [128]byte
-	fullKey := AppendPrefixedKey(buf[:0], []byte{PrefixMetadata}, key)
+	fullKey := append(s.writeKeyBuf[:0], PrefixMetadata)
+	fullKey = append(fullKey, key...)
 	batch := s.engine.NewBatch()
 	defer batch.Close()
 	if err := batch.Set(fullKey, val); err != nil {
@@ -1144,8 +1364,8 @@ func (s *VersionedStore) DeleteMetadata(key []byte) error {
 	if s.closed {
 		return ErrClosed
 	}
-	var buf [128]byte
-	fullKey := AppendPrefixedKey(buf[:0], []byte{PrefixMetadata}, key)
+	fullKey := append(s.writeKeyBuf[:0], PrefixMetadata)
+	fullKey = append(fullKey, key...)
 	batch := s.engine.NewBatch()
 	defer batch.Close()
 	if err := batch.Delete(fullKey); err != nil {
@@ -1166,15 +1386,13 @@ func (s *VersionedStore) Close() error {
 	}
 	s.closed = true
 	s.closedFlag.Store(true)
-	s.viewMu.Lock()
-	old := s.current
+	old := s.frontierPtr.Swap(nil)
 	s.current = nil
-	s.frontierPtr.Store(nil)
-	s.viewMu.Unlock()
 	s.commitMu.Unlock()
 
 	if old != nil {
-		old.Release()
+		s.drainAcquireSlots()
+		old.retire()
 	}
 	return nil
 }
@@ -1184,10 +1402,10 @@ func (s *VersionedStore) Close() error {
 // -----------------------------------------------------------------------------
 
 type stagedHeight struct {
-	height   uint64
-	hash     types.Hash
-	forward  *Patch
-	rollback *Patch
+	height      uint64
+	hash        types.Hash
+	forwardDump []byte // serialized only when StoreForwardPatches == true
+	rollback    *Patch
 }
 
 // BatchCommitter stages sequential heights (h+1 .. h+k) in memory and commits
@@ -1195,16 +1413,17 @@ type stagedHeight struct {
 // forward patches, rollback patches, metadata, and HotStateCache updates as
 // committing each height individually via VersionedStore.Add.
 type BatchCommitter struct {
-	store       *VersionedStore
-	baseView    *FrontierView
-	startHeight uint64
-	startHash   types.Hash
-	startSeq    uint64
-	curHeight   uint64
-	curHash     types.Hash
-	staged      map[string]OverlayEntry
-	heights     []stagedHeight
-	done        bool
+	store         *VersionedStore
+	baseView      *FrontierView
+	startHeight   uint64
+	startHash     types.Hash
+	startSeq      uint64
+	curHeight     uint64
+	curHash       types.Hash
+	staged        map[string]OverlayEntry
+	heights       []stagedHeight
+	lookupScratch []byte
+	done          bool
 }
 
 // NewBatchCommitter begins a coalesced group commit anchored at the store's
@@ -1216,14 +1435,15 @@ func (s *VersionedStore) NewBatchCommitter() (*BatchCommitter, error) {
 		return nil, ErrClosed
 	}
 	return &BatchCommitter{
-		store:       s,
-		baseView:    view,
-		startHeight: view.Height,
-		startHash:   view.Hash,
-		startSeq:    view.epoch,
-		curHeight:   view.Height,
-		curHash:     view.Hash,
-		staged:      make(map[string]OverlayEntry, 64),
+		store:         s,
+		baseView:      view,
+		startHeight:   view.Height,
+		startHash:     view.Hash,
+		startSeq:      view.epoch,
+		curHeight:     view.Height,
+		curHash:       view.Hash,
+		staged:        make(map[string]OverlayEntry, 64),
+		lookupScratch: make([]byte, 0, 128),
 	}, nil
 }
 
@@ -1235,6 +1455,35 @@ func (bc *BatchCommitter) Len() int {
 // CurrentHeight returns the latest staged height (or startHeight if empty).
 func (bc *BatchCommitter) CurrentHeight() uint64 {
 	return bc.curHeight
+}
+
+// BaseView returns the immutable MVCC FrontierView snapshot anchored when this
+// BatchCommitter was created (nil after Commit/Abort). Callers MUST NOT call
+// Release on the returned view (owned by BatchCommitter).
+func (bc *BatchCommitter) BaseView() *FrontierView {
+	if bc.done {
+		return nil
+	}
+	return bc.baseView
+}
+
+func (bc *BatchCommitter) getFromBaseInto(logicalKey []byte) ([]byte, bool, error) {
+	if bc.store.opts.HotCache != nil {
+		if seq1 := bc.store.mutationSeq.Load(); seq1 == bc.startSeq && seq1&1 == 0 {
+			if val, ok := bc.store.opts.HotCache.GetInto(logicalKey, bc.lookupScratch); ok {
+				if bc.store.mutationSeq.Load() == bc.startSeq {
+					bc.lookupScratch = val
+					return val, true, nil
+				}
+			}
+		}
+	}
+	val, ok, err := bc.baseView.GetInto(logicalKey, bc.lookupScratch)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	bc.lookupScratch = val
+	return val, true, nil
 }
 
 // Get reads logicalKey from the cumulative staged state, falling back to the
@@ -1251,21 +1500,28 @@ func (bc *BatchCommitter) Get(logicalKey []byte) ([]byte, bool, error) {
 		}
 		return cloneBytes(entry.Value), true, nil
 	}
-	if bc.store.opts.HotCache != nil {
-		if seq1 := bc.store.mutationSeq.Load(); seq1 == bc.startSeq && seq1&1 == 0 {
-			if val, ok := bc.store.opts.HotCache.Get(logicalKey); ok {
-				if bc.store.mutationSeq.Load() == bc.startSeq {
-					return val, true, nil
-				}
-			}
-		}
+	val, ok, err := bc.getFromBaseInto(logicalKey)
+	if err != nil || !ok {
+		return nil, ok, err
 	}
-	return bc.baseView.GetBytes(logicalKey)
+	return cloneBytes(val), true, nil
 }
 
 // Stage appends height == CurrentHeight()+1 with its forward patch, computing
 // its exact per-height inverse rollback patch against cumulative staged state.
+// Safe if the caller mutates patch after Stage returns.
 func (bc *BatchCommitter) Stage(height uint64, hash types.Hash, patch *Patch) error {
+	return bc.stageInternal(height, hash, patch, false)
+}
+
+// StageOwned appends height == CurrentHeight()+1 when the caller transfers
+// read-only ownership of patch (will not mutate patch before Commit/Abort),
+// avoiding redundant value cloning into the cumulative staged map.
+func (bc *BatchCommitter) StageOwned(height uint64, hash types.Hash, patch *Patch) error {
+	return bc.stageInternal(height, hash, patch, true)
+}
+
+func (bc *BatchCommitter) stageInternal(height uint64, hash types.Hash, patch *Patch, owned bool) error {
 	if bc.done {
 		return ErrClosed
 	}
@@ -1278,21 +1534,44 @@ func (bc *BatchCommitter) Stage(height uint64, hash types.Hash, patch *Patch) er
 
 	entries := patch.rawEntries()
 	rollback := NewPatchWithCap(len(entries))
+	knownNew := bc.store.opts.KnownNewKey
 	for _, e := range entries {
-		oldVal, existed, err := bc.Get(e.Key)
+		if bc.store.isEffectiveDelete(e) {
+			if entry, inStaged := bc.staged[string(e.Key)]; inStaged {
+				if !entry.Deleted {
+					rollback.Put(e.Key, entry.Value)
+				}
+				continue
+			}
+			oldVal, existed, err := bc.getFromBaseInto(e.Key)
+			if err != nil {
+				return err
+			}
+			if existed {
+				rollback.Put(e.Key, oldVal)
+			}
+			continue
+		}
+		if entry, inStaged := bc.staged[string(e.Key)]; inStaged {
+			if entry.Deleted {
+				rollback.Delete(e.Key)
+			} else {
+				rollback.Put(e.Key, entry.Value)
+			}
+			continue
+		}
+		if knownNew != nil && knownNew(e.Key) {
+			rollback.Delete(e.Key)
+			continue
+		}
+		oldVal, existed, err := bc.getFromBaseInto(e.Key)
 		if err != nil {
 			return err
 		}
-		if bc.store.isEffectiveDelete(e) {
-			if existed {
-				rollback.Put(e.Key, oldVal)
-			}
+		if existed {
+			rollback.Put(e.Key, oldVal)
 		} else {
-			if existed {
-				rollback.Put(e.Key, oldVal)
-			} else {
-				rollback.Delete(e.Key)
-			}
+			rollback.Delete(e.Key)
 		}
 	}
 
@@ -1301,16 +1580,22 @@ func (bc *BatchCommitter) Stage(height uint64, hash types.Hash, patch *Patch) er
 		kStr := string(e.Key)
 		if bc.store.isEffectiveDelete(e) {
 			bc.staged[kStr] = OverlayEntry{Value: nil, Deleted: true}
+		} else if owned {
+			bc.staged[kStr] = OverlayEntry{Value: e.Value, Deleted: false}
 		} else {
 			bc.staged[kStr] = OverlayEntry{Value: cloneBytes(e.Value), Deleted: false}
 		}
 	}
 
+	var fwdDump []byte
+	if bc.store.opts.StoreForwardPatches {
+		fwdDump = patch.Dump()
+	}
 	bc.heights = append(bc.heights, stagedHeight{
-		height:   height,
-		hash:     hash,
-		forward:  patch.Clone(),
-		rollback: rollback,
+		height:      height,
+		hash:        hash,
+		forwardDump: fwdDump,
+		rollback:    rollback,
 	})
 	bc.curHeight = height
 	bc.curHash = hash
@@ -1365,19 +1650,17 @@ func (bc *BatchCommitter) Commit() error {
 		return err
 	}
 
-	for _, sh := range bc.heights {
+	for i := range bc.heights {
+		sh := &bc.heights[i]
 		if s.opts.StoreForwardPatches {
-			pk := makeHeightKey(PrefixPatch, sh.height)
-			if err := batch.Set(pk[:], sh.forward.Dump()); err != nil {
+			if err := batch.Set(s.heightKeyLocked(PrefixPatch, sh.height), sh.forwardDump); err != nil {
 				return err
 			}
 		}
-		rk := makeHeightKey(PrefixRollback, sh.height)
-		if err := batch.Set(rk[:], sh.rollback.Dump()); err != nil {
+		if err := batch.Set(s.heightKeyLocked(PrefixRollback, sh.height), sh.rollback.Dump()); err != nil {
 			return err
 		}
-		hk := makeHeightHashMetaKey(sh.height)
-		if err := batch.Set(hk[:], sh.hash[:]); err != nil {
+		if err := batch.Set(s.hashMetaKeyLocked(sh.height), sh.hash[:]); err != nil {
 			return err
 		}
 		if err := s.pruneRollbackMetadata(batch, sh.height); err != nil {
@@ -1385,8 +1668,7 @@ func (bc *BatchCommitter) Commit() error {
 		}
 	}
 
-	hhBytes := (types.HashHeight{Hash: bc.curHash, Height: bc.curHeight}).Bytes()
-	if err := batch.Set(metaFrontierKey, hhBytes[:]); err != nil {
+	if err := batch.Set(metaFrontierKey, s.hashHeightBytesLocked(bc.curHash, bc.curHeight)); err != nil {
 		return err
 	}
 
@@ -1394,11 +1676,10 @@ func (bc *BatchCommitter) Commit() error {
 		return err
 	}
 
-	oddSeq := s.mutationSeq.Add(1)
-	nextEpoch := oddSeq + 1
+	nextEpoch := s.beginHotMutation()
 	s.applyHotCachePatch(coalescedPatch)
 	s.publishViewLocked(bc.curHeight, bc.curHash, nextEpoch)
-	s.mutationSeq.Store(nextEpoch)
+	s.endHotMutation(nextEpoch)
 	return nil
 }
 

@@ -480,9 +480,7 @@ func decodeMomentumRLPStream(b []byte) (*Momentum, []byte, error) {
 	if raw, rem, err = rlp.SplitString(rem); err != nil {
 		return nil, nil, err
 	}
-	if len(raw) > 0 {
-		m.Data = append([]byte(nil), raw...)
-	}
+	m.Data = cloneRLPBytes(raw)
 
 	contentRaw, remAfterContent, err := rlp.SplitList(rem)
 	if err != nil {
@@ -507,15 +505,11 @@ func decodeMomentumRLPStream(b []byte) (*Momentum, []byte, error) {
 	if raw, rem, err = rlp.SplitString(rem); err != nil {
 		return nil, nil, err
 	}
-	if len(raw) > 0 {
-		m.PublicKey = append([]byte(nil), raw...)
-	}
+	m.PublicKey = cloneRLPBytes(raw)
 	if raw, rem, err = rlp.SplitString(rem); err != nil {
 		return nil, nil, err
 	}
-	if len(raw) > 0 {
-		m.Signature = append([]byte(nil), raw...)
-	}
+	m.Signature = cloneRLPBytes(raw)
 
 	// Optional elements 12 (NextFusionPrice) and 13 (NextWorkPrice).
 	if len(rem) > 0 {
@@ -551,8 +545,9 @@ var momentumJSONFields = []string{
 	"nextWorkPrice",   // 12
 }
 
-// MarshalJSON implements json.Marshaler matching spec/08 §3.1 ("timestamp",
-// non-null "" for empty data, nullable publicKey/signature, omitempty prices).
+// MarshalJSON implements json.Marshaler matching canonical Go JSON encoding
+// ("timestamp", nullable byte slices preserving nil vs []byte{}, and always
+// emitting nextFusionPrice/nextWorkPrice even when 0).
 func (m *Momentum) MarshalJSON() ([]byte, error) {
 	if m == nil {
 		return []byte("null"), nil
@@ -571,7 +566,7 @@ func (m *Momentum) MarshalJSON() ([]byte, error) {
 	out = append(out, `,"timestamp":`...)
 	out = strconv.AppendUint(out, m.TimestampUnix, 10)
 	out = append(out, `,"data":`...)
-	out = appendJSONBytesRequired(out, m.Data)
+	out = appendJSONBytesNullable(out, m.Data)
 	out = append(out, `,"content":[`...)
 	for i := range m.Content {
 		if i > 0 {
@@ -591,14 +586,10 @@ func (m *Momentum) MarshalJSON() ([]byte, error) {
 	out = appendJSONBytesNullable(out, m.PublicKey)
 	out = append(out, `,"signature":`...)
 	out = appendJSONBytesNullable(out, m.Signature)
-	if m.NextFusionPrice != 0 {
-		out = append(out, `,"nextFusionPrice":`...)
-		out = strconv.AppendUint(out, m.NextFusionPrice, 10)
-	}
-	if m.NextWorkPrice != 0 {
-		out = append(out, `,"nextWorkPrice":`...)
-		out = strconv.AppendUint(out, m.NextWorkPrice, 10)
-	}
+	out = append(out, `,"nextFusionPrice":`...)
+	out = strconv.AppendUint(out, m.NextFusionPrice, 10)
+	out = append(out, `,"nextWorkPrice":`...)
+	out = strconv.AppendUint(out, m.NextWorkPrice, 10)
 	out = append(out, '}')
 	return out, nil
 }

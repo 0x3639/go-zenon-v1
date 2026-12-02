@@ -363,14 +363,13 @@ func (s *PointStore) GetPeriodPoint(ms *chain.MomentumStore, tick uint64) (*Cons
 		}
 	}
 
-	// Collect all canonical momentums in [tickStart, tickEnd) walking backwards from endBlock.
+	// Collect all canonical momentums with height > 1 in [tickStart, tickEnd)
+	// walking backwards from endBlock (P3-03: genesis height 1 is excluded so
+	// tick 0's PrevHash anchors to genesisHash rather than ZeroHash).
 	var revBlocks []*nom.Momentum
 	cur := endBlock
-	for cur != nil && cur.TimestampUnix >= tickStart {
+	for cur != nil && cur.Height > 1 && cur.TimestampUnix >= tickStart {
 		revBlocks = append(revBlocks, cur)
-		if cur.Height <= 1 {
-			break
-		}
 		cur, err = ms.ByHeight(cur.Height - 1)
 		if err != nil {
 			return nil, err

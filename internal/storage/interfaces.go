@@ -3,6 +3,8 @@ package storage
 import (
 	"errors"
 	"io"
+	"sync"
+	"sync/atomic"
 )
 
 // Storage sentinel errors.
@@ -24,6 +26,19 @@ var (
 type KVReader interface {
 	Get(key []byte) ([]byte, io.Closer, error)
 	NewIter(lower, upper []byte) (KVIterator, error)
+}
+
+// PrefixedKVReader is an optional zero-allocation fast-path interface that
+// KVReader / KVSnapshot implementations (such as Pebble and MemEngine) may
+// provide so FrontierView.Get avoids heap-allocating a prefixed key buffer.
+type PrefixedKVReader interface {
+	GetPrefixed(prefix byte, key []byte) ([]byte, io.Closer, error)
+}
+
+// PrefixedKVViewer is an optional zero-copy read interface allowing callers to
+// inspect a prefixed key's value bytes via a callback without cloning.
+type PrefixedKVViewer interface {
+	ViewPrefixed(prefix byte, key []byte, fn func([]byte) error) error
 }
 
 // KVSnapshot is an immutable point-in-time MVCC view of a KVEngine.
@@ -71,7 +86,7 @@ type KVEngine interface {
 }
 
 // AppendPrefixedKey appends prefix and key to dst without allocating when dst
-// has sufficient spare capacity (e.g., a caller-owned [128]byte stack buffer).
+// has sufficient spare capacity (e.g., a caller-owned [128]byte buffer).
 func AppendPrefixedKey(dst, prefix, key []byte) []byte {
 	dst = append(dst, prefix...)
 	dst = append(dst, key...)
@@ -103,8 +118,64 @@ func cloneBytes(src []byte) []byte {
 	return out
 }
 
+// copyInto copies src into dst[:0] without allocating when cap(dst) >= len(src),
+// preserving a non-nil empty slice when len(src) == 0.
+func copyInto(dst, src []byte) []byte {
+	if len(src) == 0 {
+		if dst == nil {
+			return []byte{}
+		}
+		return dst[:0]
+	}
+	return append(dst[:0], src...)
+}
+
 type nopCloser struct{}
 
 func (nopCloser) Close() error { return nil }
 
 var sharedNopCloser io.Closer = nopCloser{}
+
+// keyBufPool recycles small key-assembly scratch buffers so interface-dispatched
+// KVReader/KVBatch calls avoid per-call heap escapes on keys <= 128 bytes.
+var keyBufPool = sync.Pool{
+	New: func() any {
+		return new([128]byte)
+	},
+}
+
+func borrowKeyBuf() *[128]byte {
+	return keyBufPool.Get().(*[128]byte)
+}
+
+func releaseKeyBuf(b *[128]byte) {
+	keyBufPool.Put(b)
+}
+
+// Per-P stripe index pool for zero-contention sharded refcounts and stats.
+// Backing pointers refer to a static array so Pool.New never heap-allocates
+// even under -race when sync.Pool intentionally drops entries.
+var (
+	staticStripeIDs [64]uint32
+	nextStripeID    atomic.Uint32
+)
+
+func init() {
+	for i := range staticStripeIDs {
+		staticStripeIDs[i] = uint32(i)
+	}
+}
+
+var stripeIDPool = sync.Pool{
+	New: func() any {
+		id := nextStripeID.Add(1) - 1
+		return &staticStripeIDs[id&63]
+	},
+}
+
+func acquireStripeIdx(mask uint32) uint32 {
+	p := stripeIDPool.Get().(*uint32)
+	idx := *p & mask
+	stripeIDPool.Put(p)
+	return idx
+}

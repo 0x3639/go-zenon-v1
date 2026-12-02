@@ -353,7 +353,7 @@ func TestAccountPoolForceAddUnequalBytesAndReplay(t *testing.T) {
 	}
 
 	// (b) Authoritative b1New with IDENTICAL (Hash, Height) and CHANGED state patch (pNew != pOld) ->
-	// MUST drop higher tail blocks h=2,3 so stale absolute balances are never replayed!
+	// replaces b1 in place and replays higher linked tail blocks h=2,3 (P2-13).
 	b1New := b1SameState.Copy()
 	b1New.Signature = bytes.Repeat([]byte{0x33}, 64)
 	pNew := storage.NewPatch()
@@ -363,8 +363,8 @@ func TestAccountPoolForceAddUnequalBytesAndReplay(t *testing.T) {
 		t.Fatalf("ForceAdd changed state patch: %v", err)
 	}
 	blocks = ap.GetUncommittedAccountBlocksByAddress(alice)
-	if len(blocks) != 1 || !bytes.Equal(blocks[0].Signature, b1New.Signature) {
-		t.Fatalf("after ForceAdd changed state patch: got %d blocks, want 1 ([b1New])", len(blocks))
+	if len(blocks) != 3 || !bytes.Equal(blocks[0].Signature, b1New.Signature) || blocks[1].Hash != b2.Hash || blocks[2].Hash != b3.Hash {
+		t.Fatalf("after ForceAdd changed state patch: got %d blocks, want 3 ([b1New, b2, b3])", len(blocks))
 	}
 	// Verify frontier store sees the updated patch value "new-val".
 	fs, rel := ap.GetFrontierAccountStore(alice)
@@ -432,18 +432,30 @@ func TestAccountPoolSnapshotRestorePruneAndMomentumReconcile(t *testing.T) {
 	carol := testUserAddr(3)
 
 	// Alice: h=1 (MA=12 ok), h=2 (MA=11 stale!), h=3 (MA=15 fresh, descends from h=2 -> must evict!).
+	// P2-07: non-forced AddAccountBlockTransaction rejects stale a2 & c1 with ErrABMAStale;
+	// ForceAddAccountBlockTransaction admits them so PruneStaleUncommitted can be exercised.
 	a1 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[11].Identifier(), 21_000, 0, 21_000, 21_000, 1)
 	a2 := makePricedSendBlock(alice, bob, 2, a1.Hash, moms[10].Identifier(), 21_000, 0, 21_000, 21_000, 2)
 	a3 := makePricedSendBlock(alice, bob, 3, a2.Hash, moms[14].Identifier(), 21_000, 0, 21_000, 21_000, 3)
-	for _, b := range []*nom.AccountBlock{a1, a2, a3} {
-		if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: b}, true, 1000, 1000); err != nil {
-			t.Fatalf("add alice %d: %v", b.Height, err)
-		}
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: a1}, true, 1000, 1000); err != nil {
+		t.Fatalf("add alice 1: %v", err)
 	}
-	// Carol: h=1 (MA=10 stale -> all evicted, manager deleted!).
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: a2}, true, 1000, 1000); !errors.Is(err, ErrABMAStale) {
+		t.Fatalf("non-forced stale alice 2 err = %v, want ErrABMAStale", err)
+	}
+	if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: a2}); err != nil {
+		t.Fatalf("force-add alice 2: %v", err)
+	}
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: a3}, true, 1000, 1000); err != nil {
+		t.Fatalf("add alice 3: %v", err)
+	}
+	// Carol: h=1 (MA=10 stale -> rejected by non-forced Add, admitted by ForceAdd, then evicted!).
 	c1 := makePricedSendBlock(carol, bob, 1, types.ZeroHash, moms[9].Identifier(), 21_000, 0, 21_000, 21_000, 4)
-	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: c1}, true, 1000, 1000); err != nil {
-		t.Fatalf("add carol: %v", err)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: c1}, true, 1000, 1000); !errors.Is(err, ErrABMAStale) {
+		t.Fatalf("non-forced stale carol err = %v, want ErrABMAStale", err)
+	}
+	if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: c1}); err != nil {
+		t.Fatalf("force-add carol: %v", err)
 	}
 	// Embedded PlasmaContract: h=1 (MA=1 -> EXEMPT from recency pruning!).
 	emb1 := makeReceiveBlock(types.PlasmaContract, 1, types.ZeroHash, moms[0].Identifier(), testHash(0x88))

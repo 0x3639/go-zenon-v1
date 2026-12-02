@@ -85,21 +85,25 @@ type Argon2Params struct {
 }
 
 // CryptoData stores the AES-256-GCM ciphertext, nonce, and Argon2id parameters in a Zenon KeyFile.
+// Field declaration order matches canonical on-disk keyfile JSON key order:
+// cipherName, kdf, cipherData, nonce, argon2Params.
 type CryptoData struct {
-	Argon2Params Argon2Params `json:"argon2Params"`
-	CipherData   HexBytes     `json:"cipherData"`
 	CipherName   string       `json:"cipherName"`
 	KDF          string       `json:"kdf"`
+	CipherData   HexBytes     `json:"cipherData"`
 	Nonce        HexBytes     `json:"nonce"`
+	Argon2Params Argon2Params `json:"argon2Params"`
 }
 
 // KeyFile represents the on-disk JSON wallet file format (spec/03 §1.6, spec/04 §3.4).
+// Field declaration order matches canonical on-disk keyfile JSON key order:
+// Path, baseAddress, crypto, version, timestamp.
 type KeyFile struct {
 	Path        string        `json:"Path"`
 	BaseAddress types.Address `json:"baseAddress"`
 	Crypto      CryptoData    `json:"crypto"`
-	Timestamp   int64         `json:"timestamp"`
 	Version     int           `json:"version"`
+	Timestamp   int64         `json:"timestamp"`
 }
 
 // Encrypt encrypts ks's raw entropy into a KeyFile using the current Unix timestamp.
@@ -113,7 +117,7 @@ func (ks *KeyStore) EncryptAt(password string, timestamp int64) (*KeyFile, error
 		return nil, ErrKeyStoreLocked
 	}
 	ks.mu.RLock()
-	if len(ks.Entropy) != EntropyBytes128 && len(ks.Entropy) != DefaultEntropyBytes {
+	if !isValidEntropyLength(len(ks.Entropy)) {
 		ks.mu.RUnlock()
 		return nil, ErrKeyStoreLocked
 	}
@@ -257,11 +261,10 @@ func (kf *KeyFile) Write(path string) error {
 
 	toWrite := *kf
 	toWrite.Path = cleanPath
-	data, err := json.MarshalIndent(&toWrite, "", "\t")
+	data, err := json.MarshalIndent(&toWrite, "", "    ")
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
 
 	tmp, err := os.CreateTemp(dir, ".keyfile-*.tmp")
 	if err != nil {

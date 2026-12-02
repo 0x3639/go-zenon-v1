@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
-	"math/big"
+	"math/bits"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
 )
@@ -203,10 +203,36 @@ func ComputeBasePlasma(isEmbedded bool, fusedPlasma, difficulty, basePlasma, pF,
 	return bf, basePlasma - bf
 }
 
-var bigHundred = big.NewInt(100)
+// div128By64 computes floor((hi*2^64 + lo) / d) as a 128-bit unsigned quotient
+// (qHi, qLo) without overflow or heap allocation (requires d > 0).
+func div128By64(hi, lo, d uint64) (qHi, qLo uint64) {
+	qHi, rem := bits.Div64(0, hi, d)
+	qLo, _ = bits.Div64(rem, lo, d)
+	return qHi, qLo
+}
+
+// negFloorDivMag128 computes |FloorDiv(-(hi*2^64 + lo), d)| = ceil((hi*2^64 + lo) / d)
+// for a 128-bit magnitude whose quotient fits in uint64 (requires hi < d).
+func negFloorDivMag128(hi, lo, d uint64) uint64 {
+	q, r := bits.Div64(hi, lo, d)
+	if r != 0 {
+		q++
+	}
+	return q
+}
+
+// negFloorDivMag64 computes |FloorDiv(-a, d)| = ceil(a / d) for unsigned a, d > 0.
+func negFloorDivMag64(a, d uint64) uint64 {
+	q := a / d
+	if a%d != 0 {
+		q++
+	}
+	return q
+}
 
 // NextResourcePrice computes the next momentum's fusion or work resource price
-// using exact Euclidean FloorDiv toward -infinity (spec/04 §1.2.2 equation #5, spec/10 §3 #1):
+// using exact Euclidean FloorDiv toward -infinity in fixed-width 128-bit
+// arithmetic (0 allocs/op, spec/04 §1.2.2 equation #5, spec/10 §3 #1, P2-12, P2-14):
 //
 //	n1    = FloorDiv((used - target) * price, target)
 //	delta = FloorDiv(n1, vars.PriceChangeDenominator)
@@ -214,50 +240,59 @@ var bigHundred = big.NewInt(100)
 //	pMin  = floor(price * (100 - maxPct) / 100)
 //	pMax  = floor(price * (100 + maxPct) / 100)
 //	out   = max(MinResourcePrice, min(max(p1, pMin), pMax))
+//
+// When used == target (or target == 0 / denominator == 0), returns price unchanged.
 func NextResourcePrice(price, used, target uint64, vars PlasmaVariables) uint64 {
 	if used == target || target == 0 || vars.PriceChangeDenominator == 0 {
-		if price < MinResourcePrice {
-			return MinResourcePrice
-		}
 		return price
 	}
 
-	pBig := new(big.Int).SetUint64(price)
-	uBig := new(big.Int).SetUint64(used)
-	tBig := new(big.Int).SetUint64(target)
-
-	diff := new(big.Int).Sub(uBig, tBig)
-	num := new(big.Int).Mul(diff, pBig)
-
-	n1, _ := common.FloorDivBig(num, tBig)
-	denomBig := new(big.Int).SetUint64(uint64(vars.PriceChangeDenominator))
-	delta, _ := common.FloorDivBig(n1, denomBig)
-
-	p1 := new(big.Int).Add(pBig, delta)
-
 	pct := uint64(vars.MaxPriceChangePercent)
-	if pct > uint64(MaxPriceChangePercentLimit) {
-		pct = uint64(MaxPriceChangePercentLimit)
+	denom := uint64(vars.PriceChangeDenominator)
+
+	if used < target {
+		// Step-down: diff = target - used in [1, target], so diff*price < target*2^64
+		// (numHi < target) and m1 = ceil(diff*price / target) <= price <= MaxUint64.
+		diff := target - used
+		numHi, numLo := bits.Mul64(diff, price)
+		m1 := negFloorDivMag128(numHi, numLo, target)
+		deltaMag := negFloorDivMag64(m1, denom)
+		p1 := price - deltaMag
+
+		if pct < 100 {
+			pMinHi, pMinLo := bits.Mul64(price, 100-pct)
+			pMin, _ := bits.Div64(pMinHi, pMinLo, 100)
+			if p1 < pMin {
+				p1 = pMin
+			}
+		}
+		if p1 < MinResourcePrice {
+			return MinResourcePrice
+		}
+		return p1
 	}
 
-	pMin := new(big.Int).Mul(pBig, new(big.Int).SetUint64(100-pct))
-	pMin.Div(pMin, bigHundred)
+	// Step-up: diff = used - target >= 1; full 128-bit exact division & upper-bound clamp.
+	diff := used - target
+	numHi, numLo := bits.Mul64(diff, price)
+	n1Hi, n1Lo := div128By64(numHi, numLo, target)
+	deltaHi, deltaLo := div128By64(n1Hi, n1Lo, denom)
 
-	pMax := new(big.Int).Mul(pBig, new(big.Int).SetUint64(100+pct))
-	pMax.Div(pMax, bigHundred)
+	p1Lo, carry := bits.Add64(price, deltaLo, 0)
+	p1Hi := deltaHi + carry
 
-	if p1.Cmp(pMin) < 0 {
-		p1 = pMin
+	pmHi, pmLo := bits.Mul64(price, 100+pct)
+	pMaxHi, pMaxLo := div128By64(pmHi, pmLo, 100)
+
+	outHi, outLo := p1Hi, p1Lo
+	if p1Hi > pMaxHi || (p1Hi == pMaxHi && p1Lo > pMaxLo) {
+		outHi, outLo = pMaxHi, pMaxLo
 	}
-	if p1.Cmp(pMax) > 0 {
-		p1 = pMax
-	}
-	minRes := new(big.Int).SetUint64(MinResourcePrice)
-	if p1.Cmp(minRes) < 0 {
-		p1 = minRes
-	}
-	if !p1.IsUint64() {
+	if outHi > 0 {
 		return math.MaxUint64
 	}
-	return p1.Uint64()
+	if outLo < MinResourcePrice {
+		return MinResourcePrice
+	}
+	return outLo
 }

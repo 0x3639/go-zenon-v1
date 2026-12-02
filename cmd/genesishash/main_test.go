@@ -17,6 +17,7 @@ func validGenesisJSON(t *testing.T) string {
 		"ChainIdentifier": 321,
 		"ExtraData": "zenon-devnet",
 		"GenesisTimestampSec": 1700000000,
+		"SporkAddress": "z1qpxswrfnlll355wrx868xh58j7e2gu2n2u5czv",
 		"PillarConfig": {
 			"Pillars": [
 				{

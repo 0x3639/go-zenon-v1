@@ -93,26 +93,36 @@ func AccountChangesHash(overlay *storage.FlatOverlay) types.Hash {
 //  2. Writable over an account-scoped *storage.FlatOverlay (prefix empty; base has [0x03]||addr).
 //  3. Writable over a momentum-scoped *storage.FlatOverlay (prefix [0x03] || addr[20]).
 type AccountStore struct {
-	address types.Address
-	reader  storage.KVReader
-	hot     *storage.HotStateCache
-	overlay *storage.FlatOverlay
-	prefix  []byte
+	address   types.Address
+	reader    storage.KVReader
+	hot       *storage.HotStateCache
+	overlay   *storage.FlatOverlay
+	prefix    []byte
+	prefixBuf [1 + types.AddressSize]byte
+}
+
+func (s *AccountStore) setPrefix(keyPrefix []byte) {
+	if len(keyPrefix) == 0 {
+		return
+	}
+	if len(keyPrefix) <= len(s.prefixBuf) {
+		n := copy(s.prefixBuf[:], keyPrefix)
+		s.prefix = s.prefixBuf[:n]
+		return
+	}
+	s.prefix = append([]byte(nil), keyPrefix...)
 }
 
 // NewAccountStoreReader constructs a read-only AccountStore reading through hot
 // and reader under keyPrefix (typically AccountStorePrefix(addr)).
 func NewAccountStoreReader(addr types.Address, reader storage.KVReader, hot *storage.HotStateCache, keyPrefix []byte) *AccountStore {
-	var pref []byte
-	if len(keyPrefix) > 0 {
-		pref = append([]byte(nil), keyPrefix...)
-	}
-	return &AccountStore{
+	s := &AccountStore{
 		address: addr,
 		reader:  reader,
 		hot:     hot,
-		prefix:  pref,
 	}
+	s.setPrefix(keyPrefix)
+	return s
 }
 
 // NewAccountStoreOverlay constructs a writable AccountStore backed by an
@@ -127,15 +137,12 @@ func NewAccountStoreOverlay(addr types.Address, overlay *storage.FlatOverlay) *A
 // NewAccountStorePrefixedOverlay constructs a writable AccountStore backed by a
 // parent (momentum-scoped) FlatOverlay under keyPrefix (typically [0x03]||addr).
 func NewAccountStorePrefixedOverlay(addr types.Address, overlay *storage.FlatOverlay, keyPrefix []byte) *AccountStore {
-	var pref []byte
-	if len(keyPrefix) > 0 {
-		pref = append([]byte(nil), keyPrefix...)
-	}
-	return &AccountStore{
+	s := &AccountStore{
 		address: addr,
 		overlay: overlay,
-		prefix:  pref,
 	}
+	s.setPrefix(keyPrefix)
+	return s
 }
 
 // Address returns the Zenon address owned by this AccountStore.
@@ -240,19 +247,59 @@ func (s *AccountStore) newIter(relLower, relUpper []byte, extraStrip []byte) (st
 	}, nil
 }
 
+func (s *AccountStore) viewValue(relKey []byte, fn func([]byte) error) (bool, error) {
+	var stackBuf [128]byte
+	fullKey := storage.AppendPrefixedKey(stackBuf[:0], s.prefix, relKey)
+
+	if s.overlay != nil {
+		return s.overlay.ViewValue(fullKey, fn)
+	}
+	if s.hot != nil {
+		if ok, err := s.hot.ViewValue(fullKey, fn); ok {
+			return true, err
+		}
+	}
+	if s.reader == nil {
+		return false, nil
+	}
+	if view, ok := s.reader.(*storage.FrontierView); ok && view != nil {
+		return view.ViewValue(fullKey, fn)
+	}
+	raw, closer, err := s.reader.Get(fullKey)
+	if err != nil {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		if errors.Is(err, storage.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	fnErr := fn(raw)
+	closeErr := closer.Close()
+	if fnErr != nil {
+		return true, fnErr
+	}
+	if closeErr != nil {
+		return true, closeErr
+	}
+	return true, nil
+}
+
 // Identifier returns the account's frontier (Hash, Height) from [0x00].
 // Returns (ZeroHashHeight, nil) for an account with no blocks.
 func (s *AccountStore) Identifier() (types.HashHeight, error) {
-	raw, ok, err := s.get([]byte{KeyFrontierIdentifier})
-	if err != nil {
+	var hh types.HashHeight
+	ok, err := s.viewValue(frontierIdentifierKey[:], func(raw []byte) error {
+		var decErr error
+		hh, decErr = nom.DecodeHashHeightProto(raw)
+		if decErr != nil {
+			return fmt.Errorf("%w: account frontier identifier: %v", ErrCorruptEncoding, decErr)
+		}
+		return nil
+	})
+	if err != nil || !ok {
 		return types.ZeroHashHeight, err
-	}
-	if !ok {
-		return types.ZeroHashHeight, nil
-	}
-	hh, err := nom.DecodeHashHeightProto(raw)
-	if err != nil {
-		return types.ZeroHashHeight, fmt.Errorf("%w: account frontier identifier: %v", ErrCorruptEncoding, err)
 	}
 	return hh, nil
 }
@@ -357,16 +404,20 @@ func (s *AccountStore) GetBalance(zts types.ZenonTokenStandard) (common.Uint256,
 	key[0] = PrefixAccountBalance
 	copy(key[1:], zts[:])
 
-	raw, ok, err := s.get(key[:])
+	var out common.Uint256
+	ok, err := s.viewValue(key[:], func(raw []byte) error {
+		if len(raw) != 32 {
+			return fmt.Errorf("%w: balance len=%d, want 32", ErrCorruptEncoding, len(raw))
+		}
+		var b32 [32]byte
+		copy(b32[:], raw)
+		out = common.FromBytes32(b32)
+		return nil
+	})
 	if err != nil || !ok {
 		return common.Uint256{}, err
 	}
-	if len(raw) != 32 {
-		return common.Uint256{}, fmt.Errorf("%w: balance len=%d, want 32", ErrCorruptEncoding, len(raw))
-	}
-	var b32 [32]byte
-	copy(b32[:], raw)
-	return common.FromBytes32(b32), nil
+	return out, nil
 }
 
 // SetBalance stores amt for zts at [0x03] || zts[10] as exact 32-byte big-endian

@@ -399,9 +399,9 @@ Standard Ethereum RLP item framing (single byte `0x00..0x7f`; short string `0x80
 
 1. **Iterative `AccountBlock` JSON**: Must marshal/unmarshal `descendantBlocks` iteratively up to `MaxDescendantDepth = 10,000` without overflowing goroutine stacks.
 2. **Field Formats on `AccountBlock` JSON (`AccountBlockMarshal`)**:
-   - `amount`: Base-10 ASCII decimal string (`"0"` when nil/zero). On unmarshal, **reject strings exceeding `MaxAmountDigits = 77` characters** (after optional sign, before invoking integer parsing) to prevent CPU DoS!
-   - `data`, `publicKey`, `signature`: Standard Base64 string. Empty/nil `Data` marshals as **`""` (empty string, NEVER `null`)** (`[]byte{}`), whereas `publicKey` and `signature` marshal as `""` if empty slice `[]byte{}` or `null` if `nil` (user blocks: Base64 of 32B / 64B; contract blocks: `null` or `""`).
-   - `nonce`: 16-char lowercase hex string (no `0x`).
+   - `amount`: Base-10 ASCII decimal string (`"0"` when nil/zero). On unmarshal, **reject strings exceeding `MaxAmountDigits = 77` characters** (after optional leading `'-'`; an optional leading `'+'` counts toward the 77-character cap, before invoking integer parsing) to prevent CPU DoS!
+   - `data`, `publicKey`, `signature`: Standard Base64 string matching Go `encoding/json` `[]byte` semantics: `nil` marshals as `null`, empty non-nil slice `[]byte{}` marshals as `""`, and non-empty slices marshal as Base64. Protobuf decoding leaves omitted/empty byte fields as `nil` (marshaling as `null`), whereas RLP decoding produces non-nil `[]byte{}` for empty `0x80` byte strings (marshaling as `""`). (RPC DTO wrappers in `internal/rpc` apply RPC-specific formatting independently.)
+   - `nonce`: 16-char lowercase hex string (no `0x`); required on `AccountBlock.UnmarshalJSON` (missing or `null` `nonce` rejected).
    - `hash`, `previousHash`, `fromBlockHash`, `changesHash`: 64-char lowercase hex string (no `0x`).
    - `address`, `toAddress`: 40-char Bech32 `"z1..."`.
    - `tokenStandard`: 26-char Bech32 `"zts1..."` (`ZeroTokenStandard` = `"zts1qqqqqqqqqqqqqqqqtq587y"`).

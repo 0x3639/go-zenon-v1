@@ -239,17 +239,17 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             file_rel="internal/pow/dynamic_plasma.go",
             replacements=(
                 (
-                    "\tn1, _ := common.FloorDivBig(num, tBig)",
-                    "\tn1, _ := common.TruncDivBig(num, tBig)",
+                    "\t\tm1 := negFloorDivMag128(numHi, numLo, target)",
+                    "\t\tm1, _ := bits.Div64(numHi, numLo, target)",
                 ),
                 (
-                    "\tdelta, _ := common.FloorDivBig(n1, denomBig)",
-                    "\tdelta, _ := common.TruncDivBig(n1, denomBig)",
+                    "\t\tdeltaMag := negFloorDivMag64(m1, denom)",
+                    "\t\tdeltaMag := m1 / denom",
                 ),
             ),
             go_pkg="./test/bend/...",
             test_regex="^TestBendPlasma$",
-            description="Replace Euclidean FloorDivBig with TruncDivBig in NextResourcePrice stalling negative step-down",
+            description="Replace Euclidean FloorDiv with truncating division in NextResourcePrice stalling negative step-down",
         ),
         NodeFault(
             name="pow-legacy-uses-unsigned-target",

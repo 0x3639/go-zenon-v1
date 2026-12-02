@@ -1,10 +1,10 @@
 package crypto
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"sort"
-	"strings"
 )
 
 var (
@@ -36,22 +36,61 @@ func BIP39WordIndex(word string) (int, bool) {
 	return -1, false
 }
 
+// bip39WordIndexBytes returns the 11-bit index of an English BIP-39 word without
+// allocating a string copy from the caller's mutable byte slice.
+func bip39WordIndexBytes(word []byte) (int, bool) {
+	idx := sort.Search(BIP39WordCount, func(i int) bool {
+		return compareStringBytes(bip39EnglishWords[i], word) >= 0
+	})
+	if idx < BIP39WordCount && compareStringBytes(bip39EnglishWords[idx], word) == 0 {
+		return idx, true
+	}
+	return -1, false
+}
+
+func compareStringBytes(a string, b []byte) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
+}
+
 // BIP39WordList returns a copy of the 2048-word official BIP-39 English wordlist.
 func BIP39WordList() [BIP39WordCount]string {
 	return bip39EnglishWords
 }
 
-// EntropyToMnemonic converts 16, 20, 24, 28, or 32 bytes of entropy into a BIP-39 English mnemonic.
-func EntropyToMnemonic(entropy []byte) (string, error) {
+// EntropyToMnemonicBytes converts 16, 20, 24, 28, or 32 bytes of entropy into a
+// mutable BIP-39 English mnemonic byte slice without ever allocating an immutable
+// string containing the mnemonic (so callers can zeroize it in place).
+func EntropyToMnemonicBytes(entropy []byte) ([]byte, error) {
 	entLen := len(entropy)
 	if entLen < 16 || entLen > 32 || entLen%4 != 0 {
-		return "", ErrInvalidBIP39Entropy
+		return nil, ErrInvalidBIP39Entropy
 	}
 	csBits := entLen / 4 // (entLen * 8) / 32
 	wordCount := (entLen*8 + csBits) / 11
 
 	sum := sha256.Sum256(entropy)
-	words := make([]string, wordCount)
+	defer clear(sum[:])
+
+	var indices [24]uint16
+	defer clear(indices[:])
 
 	var acc uint32
 	var bits uint
@@ -62,7 +101,7 @@ func EntropyToMnemonic(entropy []byte) (string, error) {
 		bits += 8
 		for bits >= 11 {
 			bits -= 11
-			words[wordIdx] = bip39EnglishWords[(acc>>bits)&0x7ff]
+			indices[wordIdx] = uint16((acc >> bits) & 0x7ff)
 			wordIdx++
 		}
 	}
@@ -73,16 +112,38 @@ func EntropyToMnemonic(entropy []byte) (string, error) {
 	bits += uint(csBits)
 	for bits >= 11 {
 		bits -= 11
-		words[wordIdx] = bip39EnglishWords[(acc>>bits)&0x7ff]
+		indices[wordIdx] = uint16((acc >> bits) & 0x7ff)
 		wordIdx++
 	}
 
-	return strings.Join(words, " "), nil
+	totalLen := wordCount - 1
+	for i := 0; i < wordCount; i++ {
+		totalLen += len(bip39EnglishWords[indices[i]])
+	}
+	out := make([]byte, 0, totalLen)
+	for i := 0; i < wordCount; i++ {
+		if i > 0 {
+			out = append(out, ' ')
+		}
+		out = append(out, bip39EnglishWords[indices[i]]...)
+	}
+	return out, nil
 }
 
-// MnemonicToEntropy validates a BIP-39 English mnemonic and recovers its original entropy bytes.
-func MnemonicToEntropy(mnemonic string) ([]byte, error) {
-	words := strings.Fields(mnemonic)
+// EntropyToMnemonic converts 16, 20, 24, 28, or 32 bytes of entropy into a BIP-39 English mnemonic string.
+func EntropyToMnemonic(entropy []byte) (string, error) {
+	raw, err := EntropyToMnemonicBytes(entropy)
+	if err != nil {
+		return "", err
+	}
+	defer clear(raw)
+	return string(raw), nil
+}
+
+// MnemonicBytesToEntropy validates a mutable BIP-39 English mnemonic byte slice
+// and recovers its original entropy bytes without allocating a string of the mnemonic.
+func MnemonicBytesToEntropy(mnemonic []byte) ([]byte, error) {
+	words := bytes.Fields(mnemonic)
 	wordCount := len(words)
 	if wordCount < 12 || wordCount > 24 || wordCount%3 != 0 {
 		return nil, ErrInvalidBIP39Mnemonic
@@ -95,8 +156,9 @@ func MnemonicToEntropy(mnemonic string) ([]byte, error) {
 	var bits uint
 
 	for _, w := range words {
-		idx, ok := BIP39WordIndex(w)
+		idx, ok := bip39WordIndexBytes(w)
 		if !ok {
+			clear(entropy)
 			return nil, ErrInvalidBIP39Word
 		}
 		acc = (acc << 11) | uint32(idx)
@@ -110,22 +172,54 @@ func MnemonicToEntropy(mnemonic string) ([]byte, error) {
 	gotCS := byte(acc & ((1 << uint(csBits)) - 1))
 	sum := sha256.Sum256(entropy)
 	wantCS := sum[0] >> uint(8-csBits)
+	clear(sum[:])
 	if gotCS != wantCS {
+		clear(entropy)
 		return nil, ErrInvalidBIP39Checksum
 	}
 	return entropy, nil
 }
 
+// MnemonicToEntropy validates a BIP-39 English mnemonic and recovers its original entropy bytes.
+func MnemonicToEntropy(mnemonic string) ([]byte, error) {
+	buf := []byte(mnemonic)
+	defer clear(buf)
+	return MnemonicBytesToEntropy(buf)
+}
+
+// ValidateMnemonicBytes reports whether mnemonic is a valid BIP-39 English mnemonic byte slice with a valid checksum.
+func ValidateMnemonicBytes(mnemonic []byte) bool {
+	ent, err := MnemonicBytesToEntropy(mnemonic)
+	clear(ent)
+	return err == nil
+}
+
 // ValidateMnemonic reports whether mnemonic is a valid BIP-39 English mnemonic with a valid checksum.
 func ValidateMnemonic(mnemonic string) bool {
-	_, err := MnemonicToEntropy(mnemonic)
+	ent, err := MnemonicToEntropy(mnemonic)
+	clear(ent)
 	return err == nil
+}
+
+// MnemonicBytesToSeed derives the 64-byte BIP-39 seed via PBKDF2-HMAC-SHA512 (2048 iterations)
+// strictly from mutable byte slices, scrubbing the temporary PBKDF2 salt before returning.
+func MnemonicBytesToSeed(mnemonic, passphrase []byte) []byte {
+	const prefix = "mnemonic"
+	salt := make([]byte, len(prefix)+len(passphrase))
+	copy(salt, prefix)
+	copy(salt[len(prefix):], passphrase)
+	defer clear(salt)
+	return PBKDF2SHA512(mnemonic, salt, 2048, 64)
 }
 
 // MnemonicToSeed derives the 64-byte BIP-39 seed via PBKDF2-HMAC-SHA512 (2048 iterations).
 // Zenon wallets pass an empty passphrase ("").
 func MnemonicToSeed(mnemonic, passphrase string) []byte {
-	return PBKDF2SHA512([]byte(mnemonic), []byte("mnemonic"+passphrase), 2048, 64)
+	m := []byte(mnemonic)
+	defer clear(m)
+	p := []byte(passphrase)
+	defer clear(p)
+	return MnemonicBytesToSeed(m, p)
 }
 
 var bip39EnglishWords = [BIP39WordCount]string{

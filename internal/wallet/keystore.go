@@ -20,10 +20,14 @@ const (
 )
 
 var (
-	ErrInvalidEntropyLength = errors.New("wallet: entropy must be 16 or 32 bytes")
+	ErrInvalidEntropyLength = errors.New("wallet: entropy must be 16, 20, 24, 28, or 32 bytes")
 	ErrKeyStoreLocked       = errors.New("wallet: keystore is zeroized or uninitialized")
 	ErrAddressNotFound      = errors.New("wallet: address not found within search index limit")
 )
+
+func isValidEntropyLength(n int) bool {
+	return n >= 16 && n <= 32 && n%4 == 0
+}
 
 // KeyPair holds a derived Ed25519 keypair and its corresponding Zenon user Address.
 type KeyPair struct {
@@ -57,13 +61,14 @@ func (kp *KeyPair) Zeroize() {
 	kp.Private = nil
 }
 
-// KeyStore holds decrypted BIP-39 entropy, seed, mnemonic, and BaseAddress (index 0).
+// KeyStore holds decrypted BIP-39 entropy, seed, mutable mnemonic bytes, and BaseAddress (index 0).
+// The mnemonic is held strictly as a mutable []byte (and converted to a string only on explicit
+// Mnemonic() call) so Zeroize() scrubs every byte of mnemonic memory in place.
 // Callers must invoke Zeroize() when done to wipe sensitive key material from memory.
 type KeyStore struct {
 	mu          sync.RWMutex
 	Entropy     []byte
 	Seed        []byte
-	Mnemonic    string
 	mnemonicBuf []byte
 	BaseAddress types.Address
 }
@@ -78,26 +83,25 @@ func NewRandomKeyStore() (*KeyStore, error) {
 	return NewKeyStoreFromEntropy(entropy)
 }
 
-// NewKeyStoreFromEntropy constructs a KeyStore from 16-byte or 32-byte raw BIP-39 entropy.
+// NewKeyStoreFromEntropy constructs a KeyStore from valid BIP-39 raw entropy
+// (16, 20, 24, 28, or 32 bytes corresponding to 12, 15, 18, 21, or 24 BIP-39 words).
 func NewKeyStoreFromEntropy(entropy []byte) (*KeyStore, error) {
-	if len(entropy) != EntropyBytes128 && len(entropy) != DefaultEntropyBytes {
+	if !isValidEntropyLength(len(entropy)) {
 		return nil, ErrInvalidEntropyLength
 	}
 	entCopy := make([]byte, len(entropy))
 	copy(entCopy, entropy)
 
-	mnemonic, err := crypto.EntropyToMnemonic(entCopy)
+	mnemonicBuf, err := crypto.EntropyToMnemonicBytes(entCopy)
 	if err != nil {
 		clear(entCopy)
 		return nil, err
 	}
-	mnemonicBuf := []byte(mnemonic)
-	seed := crypto.MnemonicToSeed(mnemonic, "")
+	seed := crypto.MnemonicBytesToSeed(mnemonicBuf, nil)
 
 	ks := &KeyStore{
 		Entropy:     entCopy,
 		Seed:        seed,
-		Mnemonic:    mnemonic,
 		mnemonicBuf: mnemonicBuf,
 	}
 
@@ -112,7 +116,8 @@ func NewKeyStoreFromEntropy(entropy []byte) (*KeyStore, error) {
 	return ks, nil
 }
 
-// NewKeyStoreFromMnemonic constructs a KeyStore from a valid 12-word or 24-word BIP-39 English mnemonic.
+// NewKeyStoreFromMnemonic constructs a KeyStore from a valid BIP-39 English mnemonic
+// (12, 15, 18, 21, or 24 words).
 func NewKeyStoreFromMnemonic(mnemonic string) (*KeyStore, error) {
 	entropy, err := crypto.MnemonicToEntropy(mnemonic)
 	if err != nil {
@@ -120,6 +125,47 @@ func NewKeyStoreFromMnemonic(mnemonic string) (*KeyStore, error) {
 	}
 	defer clear(entropy)
 	return NewKeyStoreFromEntropy(entropy)
+}
+
+// NewKeyStoreFromMnemonicBytes constructs a KeyStore from a mutable BIP-39 English
+// mnemonic byte slice without allocating an immutable string copy.
+func NewKeyStoreFromMnemonicBytes(mnemonic []byte) (*KeyStore, error) {
+	entropy, err := crypto.MnemonicBytesToEntropy(mnemonic)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(entropy)
+	return NewKeyStoreFromEntropy(entropy)
+}
+
+// Mnemonic returns the BIP-39 mnemonic as a string on explicit caller request,
+// or "" if ks is nil or has been zeroized.
+func (ks *KeyStore) Mnemonic() string {
+	if ks == nil {
+		return ""
+	}
+	ks.mu.RLock()
+	defer ks.mu.RUnlock()
+	if len(ks.mnemonicBuf) == 0 {
+		return ""
+	}
+	return string(ks.mnemonicBuf)
+}
+
+// MnemonicBytes returns a fresh mutable copy of the BIP-39 mnemonic bytes
+// (which callers should clear when finished), or nil if ks is nil or zeroized.
+func (ks *KeyStore) MnemonicBytes() []byte {
+	if ks == nil {
+		return nil
+	}
+	ks.mu.RLock()
+	defer ks.mu.RUnlock()
+	if len(ks.mnemonicBuf) == 0 {
+		return nil
+	}
+	out := make([]byte, len(ks.mnemonicBuf))
+	copy(out, ks.mnemonicBuf)
+	return out
 }
 
 // DeriveForIndexPath derives the SLIP-0010 Ed25519 KeyPair at m/44'/73404'/<index>'.
@@ -201,6 +247,5 @@ func (ks *KeyStore) Zeroize() {
 	ks.Entropy = nil
 	ks.Seed = nil
 	ks.mnemonicBuf = nil
-	ks.Mnemonic = ""
 	ks.BaseAddress = types.ZeroAddress
 }

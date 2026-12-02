@@ -59,6 +59,7 @@ type MomentumPoolConfig struct {
 	DelegationIndex *DelegationIndex
 	AccountPool     *AccountPool
 	Params          *common.ProtocolParams
+	FinalityHook    func(frontierHeight uint64) uint64
 }
 
 // MomentumPool coordinates canonical momentum commits, rollbacks, finality
@@ -81,12 +82,16 @@ type MomentumPool struct {
 	accountPool *AccountPool
 	params      *common.ProtocolParams
 
+	finalityHook atomic.Pointer[func(uint64) uint64]
+
 	insertMu sync.Mutex // L1: external pipeline lock (AcquireInsert / ReleaseInsert)
 	opMu     sync.Mutex // internal mutation serializer (safe with or without AcquireInsert)
 	closed   atomic.Bool
 
-	listenersMu sync.RWMutex
-	listeners   []ChainEventListener
+	listenersMu          sync.RWMutex
+	listeners            []ChainEventListener
+	hasListeners         atomic.Bool
+	hasDetailedListeners atomic.Bool
 }
 
 // NewMomentumPool constructs a MomentumPool backed by cfg.NomStore and
@@ -113,6 +118,9 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 	if delegIdx == nil {
 		delegIdx = NewDelegationIndex()
 	}
+	// Scope DelegationIndex.znnBalances strictly to delegating addresses (P3-06)
+	// before any RebuildFromStore so startup never scans non-delegating [0x08] keys.
+	delegIdx.SetBalanceStore(cfg.NomStore)
 
 	view := cfg.NomStore.AcquireView()
 	if view == nil {
@@ -166,7 +174,11 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		}
 	}
 
-	return &MomentumPool{
+	if cfg.AccountPool != nil {
+		cfg.AccountPool.attachMomentumHelpers(sporkIdx, cfg.ChainCache)
+	}
+
+	mp := &MomentumPool{
 		nomStore:    cfg.NomStore,
 		chainCache:  cfg.ChainCache,
 		sporkIdx:    sporkIdx,
@@ -174,7 +186,11 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		delegIdx:    delegIdx,
 		accountPool: cfg.AccountPool,
 		params:      params,
-	}, nil
+	}
+	if cfg.FinalityHook != nil {
+		mp.SetFinalityHook(cfg.FinalityHook)
+	}
+	return mp, nil
 }
 
 // AcquireInsert acquires the L1 pipeline write lock.
@@ -194,6 +210,7 @@ func (mp *MomentumPool) RegisterListener(l ChainEventListener) {
 	}
 	mp.listenersMu.Lock()
 	mp.listeners = append(mp.listeners, l)
+	mp.updateListenerFlagsLocked()
 	mp.listenersMu.Unlock()
 }
 
@@ -208,7 +225,20 @@ func (mp *MomentumPool) UnregisterListener(l ChainEventListener) {
 			mp.listeners = append(mp.listeners[:i], mp.listeners[i+1:]...)
 		}
 	}
+	mp.updateListenerFlagsLocked()
 	mp.listenersMu.Unlock()
+}
+
+func (mp *MomentumPool) updateListenerFlagsLocked() {
+	mp.hasListeners.Store(len(mp.listeners) > 0)
+	hasDetailed := false
+	for _, l := range mp.listeners {
+		if _, ok := l.(DetailedChainEventListener); ok {
+			hasDetailed = true
+			break
+		}
+	}
+	mp.hasDetailedListeners.Store(hasDetailed)
 }
 
 func (mp *MomentumPool) snapshotListeners() []ChainEventListener {
@@ -310,6 +340,37 @@ func (mp *MomentumPool) Hash() types.Hash {
 	return mp.nomStore.Frontier().Hash
 }
 
+// SetFinalityHook installs (or clears when fn == nil) an engine-owned finality
+// calculator invoked on every committed momentum height to advance NomStore's
+// monotonic FinalityWatermark (spec/02 §7, P3-04). When fn != nil and mp already
+// has committed momentums, advances the watermark immediately for Height().
+func (mp *MomentumPool) SetFinalityHook(fn func(frontierHeight uint64) uint64) {
+	if mp == nil {
+		return
+	}
+	if fn == nil {
+		mp.finalityHook.Store(nil)
+		return
+	}
+	mp.finalityHook.Store(&fn)
+	if h := mp.nomStore.Height(); h > 0 {
+		if fin := fn(h); fin > 0 {
+			mp.nomStore.SetFinalizedHeight(fin)
+		}
+	}
+}
+
+func (mp *MomentumPool) advanceFinalityLocked(frontierHeight uint64) {
+	if frontierHeight == 0 {
+		return
+	}
+	if p := mp.finalityHook.Load(); p != nil && *p != nil {
+		if fin := (*p)(frontierHeight); fin > 0 {
+			mp.nomStore.SetFinalizedHeight(fin)
+		}
+	}
+}
+
 // SetFinalizedHeight advances the monotonic FinalityWatermark on NomStore.
 func (mp *MomentumPool) SetFinalizedHeight(height uint64) {
 	mp.nomStore.SetFinalizedHeight(height)
@@ -343,7 +404,9 @@ func (mp *MomentumPool) GetFrontierMomentumStore() (*MomentumStore, func()) {
 	}
 	// Pass nil HotStateCache so pinned MVCC snapshots stay 100% isolated from
 	// concurrent Add/Pop mutations on live HotStateCache.
-	return NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx), view.Release
+	ms := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
+	ms.SetChainCache(mp.chainCache)
+	return ms, view.Release
 }
 
 // GetMomentumStoreAt returns a read-only MomentumStore positioned at historical
@@ -365,7 +428,9 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 	}
 
 	if view.Height == hh.Height && view.Hash == hh.Hash {
-		return NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx), view.Release, nil
+		ms := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
+		ms.SetChainCache(mp.chainCache)
+		return ms, view.Release, nil
 	}
 
 	liveMS := NewMomentumStoreReader(view, nil, nil, nil)
@@ -390,6 +455,7 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 	}
 
 	histMS := NewMomentumStoreReaderWithIndexes(&overlayKVReader{ov: ov}, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
+	histMS.SetChainCache(mp.chainCache)
 	histID, err := histMS.Identifier()
 	if err != nil {
 		view.Release()
@@ -458,6 +524,7 @@ func (mp *MomentumPool) OpenHistoricalStepper(ms *MomentumStore) (*HistoricalSte
 	}
 
 	liveMS := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
+	liveMS.SetChainCache(mp.chainCache)
 	return &HistoricalStepper{
 		mp:        mp,
 		originMS:  ms,
@@ -467,6 +534,38 @@ func (mp *MomentumPool) OpenHistoricalStepper(ms *MomentumStore) (*HistoricalSte
 		curHH:     types.HashHeight{Hash: view.Hash, Height: view.Height},
 		curMS:     liveMS,
 	}, nil
+}
+
+// UseLoader reports whether s delegates historical lookups to a custom storeLoader
+// rather than stepping rollback patches over a pinned MVCC FrontierView.
+func (s *HistoricalStepper) UseLoader() bool {
+	return s == nil || s.useLoader || s.view == nil
+}
+
+// ViewIdentifier returns the pinned FrontierView's (Hash, Height) identifier
+// (or ZeroHashHeight when using a custom storeLoader or closed).
+func (s *HistoricalStepper) ViewIdentifier() types.HashHeight {
+	if s == nil || s.view == nil {
+		return types.ZeroHashHeight
+	}
+	return types.HashHeight{Hash: s.view.Hash, Height: s.view.Height}
+}
+
+// GetRollbackPatch returns the inverse rollback patch [0x77] for height from
+// s's pinned MVCC FrontierView without allocating a FlatOverlay.
+func (s *HistoricalStepper) GetRollbackPatch(height uint64) (*storage.Patch, error) {
+	if s == nil || s.view == nil {
+		return nil, ErrMomentumPoolClosed
+	}
+	return s.view.GetRollbackPatch(height)
+}
+
+// IsCanonical reports whether hh is canonical in s's pinned MVCC snapshot.
+func (s *HistoricalStepper) IsCanonical(hh types.HashHeight) (bool, error) {
+	if s == nil || s.liveMS == nil {
+		return false, ErrMomentumPoolClosed
+	}
+	return s.liveMS.IsCanonical(hh)
 }
 
 // StepTo positions the stepper at canonical historical momentum hh and returns
@@ -539,6 +638,7 @@ func (s *HistoricalStepper) StepTo(hh types.HashHeight) (*MomentumStore, error) 
 	s.curHeight = hh.Height
 
 	histMS := NewMomentumStoreReaderWithIndexes(&overlayKVReader{ov: s.ov}, nil, s.mp.sporkIdx, s.mp.timeIdx, s.mp.delegIdx)
+	histMS.SetChainCache(s.mp.chainCache)
 	histID, err := histMS.Identifier()
 	if err != nil {
 		return nil, err
@@ -676,32 +776,40 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		return nil, fmt.Errorf("%w: momentum previous hash %s != frontier hash %s", storage.ErrHeightMismatch, m.PreviousHash, curFrontier.Hash)
 	}
 
+	// Pre-commit fail-closed unknown spork guard (P2-05, spec/02 §7, spec/04 §3.2):
+	// validate spork mutations and GotAllActiveSporksImplemented BEFORE publishing
+	// to NomStore so concurrent MVCC readers NEVER observe an unknown active spork.
+	if err := mp.validateSingleSporkBeforeCommitLocked(m.Height, fullPatch); err != nil {
+		mp.opMu.Unlock()
+		return nil, err
+	}
+
+	preView := mp.nomStore.AcquireView()
+	if preView == nil {
+		mp.opMu.Unlock()
+		return nil, ErrMomentumPoolClosed
+	}
+
 	if err := mp.nomStore.Add(m.Height, m.Hash, fullPatch); err != nil {
+		preView.Release()
 		mp.opMu.Unlock()
 		return nil, err
 	}
 
 	if err := mp.sporkIdx.ApplyPatch(m.Height, fullPatch); err != nil {
+		preView.Release()
 		rbErr := mp.rollbackNomAndIndexesLocked(curH)
 		mp.opMu.Unlock()
 		return nil, joinRollbackErr(err, rbErr)
 	}
 
-	if err := mp.delegIdx.ApplyPatch(m.Height, fullPatch); err != nil {
+	if err := mp.delegIdx.ApplyPatchWithReader(m.Height, fullPatch, preView); err != nil {
+		preView.Release()
 		rbErr := mp.rollbackNomAndIndexesLocked(curH)
 		mp.opMu.Unlock()
 		return nil, joinRollbackErr(err, rbErr)
 	}
-
-	// Fail-closed unknown spork guard (spec/02 §7, spec/04 §3.2):
-	// if any active enforced spork at m.Height is absent from ImplementedSporks,
-	// immediately Pop() m.Height back to m.Height-1 across all stores/indexes!
-	if ok, unknownID := mp.sporkIdx.GotAllActiveSporksImplemented(m.Height); !ok {
-		rbErr := mp.rollbackNomAndIndexesLocked(curH)
-		mp.opMu.Unlock()
-		orig := fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, m.Height, unknownID)
-		return nil, joinRollbackErr(orig, rbErr)
-	}
+	preView.Release()
 
 	if err := mp.timeIdx.AppendWithHash(m.Height, m.TimestampUnix, m.Hash); err != nil {
 		rbErr := mp.rollbackNomAndIndexesLocked(curH)
@@ -710,27 +818,42 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 	}
 
 	if mp.chainCache != nil {
-		if err := mp.chainCache.Add(m.Height, m.Hash, fullPatch); err != nil {
+		prunes := extractAccountAcks(tx.Detailed.AccountBlocks)
+		if err := mp.chainCache.AddWithPrunes(m.Height, m.Hash, fullPatch, prunes); err != nil {
 			rbErr := mp.rollbackNomAndIndexesLocked(curH)
 			mp.opMu.Unlock()
 			return nil, joinRollbackErr(err, rbErr)
 		}
 	}
 
+	mp.advanceFinalityLocked(m.Height)
 	mp.opMu.Unlock()
 
 	var apBatches []accountDeletionBatch
-	if mp.accountPool != nil && len(tx.Detailed.AccountBlocks) > 0 {
-		apBatches = mp.accountPool.reconcileMomentumCommitted(tx.Detailed.AccountBlocks)
+	if mp.accountPool != nil {
+		if len(tx.Detailed.AccountBlocks) > 0 {
+			apBatches = mp.accountPool.reconcileMomentumCommitted(tx.Detailed.AccountBlocks)
+		}
+		if pruned := mp.pruneStaleAccountPoolAfterCommit(m.Height); len(pruned) > 0 {
+			apBatches = append(apBatches, pruned...)
+		}
 	}
 
-	dmCopy := cloneDetailedMomentum(tx.Detailed)
-	dmCopy.Momentum = m.Copy()
+	var inserted []*nom.Momentum
+	if mp.hasListeners.Load() {
+		inserted = []*nom.Momentum{m}
+	}
+	var insertedDetailed []*nom.DetailedMomentum
+	if mp.hasDetailedListeners.Load() {
+		dmCopy := cloneDetailedMomentum(tx.Detailed)
+		dmCopy.Momentum = m.Copy()
+		insertedDetailed = []*nom.DetailedMomentum{dmCopy}
+	}
 
 	return &DeferredChainEvents{
 		mp:               mp,
-		inserted:         []*nom.Momentum{m},
-		insertedDetailed: []*nom.DetailedMomentum{dmCopy},
+		inserted:         inserted,
+		insertedDetailed: insertedDetailed,
 		apBatches:        apBatches,
 	}, nil
 }
@@ -783,52 +906,93 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 			storage.ErrHeightMismatch, first.Height, first.PreviousHash, curFrontier.Height, curFrontier.Hash)
 	}
 
-	if err := bc.Commit(); err != nil {
+	// Pre-commit fail-closed unknown spork guard (P2-05): validate every item
+	// in the coalesced batch BEFORE bc.Commit() so concurrent MVCC readers NEVER
+	// transiently observe any height >= an unknown active spork's enforcement height.
+	if err := mp.validateBatchSporksBeforeCommitLocked(items); err != nil {
+		bc.Abort()
 		mp.opMu.Unlock()
 		return nil, err
 	}
 
-	inserted := make([]*nom.Momentum, 0, len(items))
-	insertedDetailed := make([]*nom.DetailedMomentum, 0, len(items))
+	preView := mp.nomStore.AcquireView()
+	if preView == nil {
+		bc.Abort()
+		mp.opMu.Unlock()
+		return nil, ErrMomentumPoolClosed
+	}
+
+	if err := bc.Commit(); err != nil {
+		preView.Release()
+		mp.opMu.Unlock()
+		return nil, err
+	}
+
+	wantBasic := mp.hasListeners.Load()
+	wantDetailed := mp.hasDetailedListeners.Load()
+	var inserted []*nom.Momentum
+	if wantBasic {
+		inserted = make([]*nom.Momentum, 0, len(items))
+	}
+	var insertedDetailed []*nom.DetailedMomentum
+	if wantDetailed {
+		insertedDetailed = make([]*nom.DetailedMomentum, 0, len(items))
+	}
 	var cacheSteps []cache.CoalescedCacheStep
 	if mp.chainCache != nil {
 		cacheSteps = make([]cache.CoalescedCacheStep, 0, len(items))
 	}
+
+	var batchZnn *batchZnnKVReader
+	if len(items) > 1 {
+		batchZnn = &batchZnnKVReader{base: preView}
+	}
+
 	var allBlocks []*nom.AccountBlock
-	for _, item := range items {
+	lastH := items[len(items)-1].Detailed.Momentum.Height
+	for i, item := range items {
 		m := item.Detailed.Momentum
 		if err := mp.sporkIdx.ApplyPatch(m.Height, item.FullPatch); err != nil {
+			preView.Release()
 			mp.opMu.Unlock()
 			return nil, errors.Join(ErrCanonicalStateUncertain, err)
 		}
-		if ok, unknownID := mp.sporkIdx.GotAllActiveSporksImplemented(m.Height); !ok {
-			popErr := mp.nomStore.PopTo(curFrontier.Height)
-			syncErr := mp.syncIndexesAfterPopLocked(curFrontier.Height)
-			mp.opMu.Unlock()
-			orig := fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, m.Height, unknownID)
-			return nil, joinRollbackErr(orig, errors.Join(popErr, syncErr))
+		var delegReader storage.KVReader = preView
+		if batchZnn != nil {
+			delegReader = batchZnn
 		}
-		if err := mp.delegIdx.ApplyPatch(m.Height, item.FullPatch); err != nil {
+		if err := mp.delegIdx.ApplyPatchWithReader(m.Height, item.FullPatch, delegReader); err != nil {
+			preView.Release()
 			mp.opMu.Unlock()
 			return nil, errors.Join(ErrCanonicalStateUncertain, err)
+		}
+		if batchZnn != nil && i+1 < len(items) {
+			batchZnn.recordPatch(item.FullPatch)
 		}
 		if err := mp.timeIdx.AppendWithHash(m.Height, m.TimestampUnix, m.Hash); err != nil {
+			preView.Release()
 			mp.opMu.Unlock()
 			return nil, errors.Join(ErrCanonicalStateUncertain, err)
 		}
 		if mp.chainCache != nil {
 			cacheSteps = append(cacheSteps, cache.CoalescedCacheStep{
-				Height: m.Height,
-				Hash:   m.Hash,
-				Patch:  item.FullPatch,
+				Height:       m.Height,
+				Hash:         m.Hash,
+				Patch:        item.FullPatch,
+				PruneTargets: extractAccountAcks(item.Detailed.AccountBlocks),
 			})
 		}
 		if len(item.Detailed.AccountBlocks) > 0 {
 			allBlocks = append(allBlocks, item.Detailed.AccountBlocks...)
 		}
-		inserted = append(inserted, m.Copy())
-		insertedDetailed = append(insertedDetailed, cloneDetailedMomentum(item.Detailed))
+		if wantBasic {
+			inserted = append(inserted, m.Copy())
+		}
+		if wantDetailed {
+			insertedDetailed = append(insertedDetailed, cloneDetailedMomentum(item.Detailed))
+		}
 	}
+	preView.Release()
 
 	if mp.chainCache != nil && len(cacheSteps) > 0 {
 		if err := mp.chainCache.AddCoalescedBatch(cacheSteps); err != nil {
@@ -837,11 +1001,17 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		}
 	}
 
+	mp.advanceFinalityLocked(lastH)
 	mp.opMu.Unlock()
 
 	var apBatches []accountDeletionBatch
-	if mp.accountPool != nil && len(allBlocks) > 0 {
-		apBatches = mp.accountPool.reconcileMomentumCommitted(allBlocks)
+	if mp.accountPool != nil {
+		if len(allBlocks) > 0 {
+			apBatches = mp.accountPool.reconcileMomentumCommitted(allBlocks)
+		}
+		if pruned := mp.pruneStaleAccountPoolAfterCommit(lastH); len(pruned) > 0 {
+			apBatches = append(apBatches, pruned...)
+		}
 	}
 
 	return &DeferredChainEvents{
@@ -850,6 +1020,146 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		insertedDetailed: insertedDetailed,
 		apBatches:        apBatches,
 	}, nil
+}
+
+func patchHasSporkKey(p *storage.Patch) bool {
+	if p == nil || p.Len() == 0 {
+		return false
+	}
+	for _, entry := range p.Entries() {
+		if _, ok := parseNomSporkKey(entry.Key); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (mp *MomentumPool) validateSingleSporkBeforeCommitLocked(height uint64, fullPatch *storage.Patch) error {
+	if !patchHasSporkKey(fullPatch) {
+		if ok, unknownID := mp.sporkIdx.GotAllActiveSporksImplemented(height); !ok {
+			return fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, height, unknownID)
+		}
+		return nil
+	}
+	probe := mp.sporkIdx.Clone()
+	if err := probe.ApplyPatch(height, fullPatch); err != nil {
+		return err
+	}
+	if ok, unknownID := probe.GotAllActiveSporksImplemented(height); !ok {
+		return fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, height, unknownID)
+	}
+	return nil
+}
+
+func (mp *MomentumPool) validateBatchSporksBeforeCommitLocked(items []CoalescedMomentumItem) error {
+	hasSporkMut := false
+	for _, item := range items {
+		if patchHasSporkKey(item.FullPatch) {
+			hasSporkMut = true
+			break
+		}
+	}
+	if !hasSporkMut {
+		for _, item := range items {
+			h := item.Detailed.Momentum.Height
+			if ok, unknownID := mp.sporkIdx.GotAllActiveSporksImplemented(h); !ok {
+				return fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, h, unknownID)
+			}
+		}
+		return nil
+	}
+	probe := mp.sporkIdx.Clone()
+	for _, item := range items {
+		h := item.Detailed.Momentum.Height
+		if err := probe.ApplyPatch(h, item.FullPatch); err != nil {
+			return err
+		}
+		if ok, unknownID := probe.GotAllActiveSporksImplemented(h); !ok {
+			return fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, h, unknownID)
+		}
+	}
+	return nil
+}
+
+func (mp *MomentumPool) pruneStaleAccountPoolAfterCommit(newFrontierH uint64) []accountDeletionBatch {
+	if mp.accountPool == nil || newFrontierH <= 1 || mp.accountPool.UncommittedBlockCount() == 0 {
+		return nil
+	}
+	if !mp.sporkIdx.IsSporkActiveAt(newFrontierH, types.DynamicPlasmaSpork) {
+		return nil
+	}
+	ms, release := mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return nil
+	}
+	defer release()
+	req, err := NewAcknowledgementRequirement(ms)
+	if err != nil || !req.Active() {
+		return nil
+	}
+	batches, _ := mp.accountPool.pruneStaleUncommittedDeferred(req)
+	return batches
+}
+
+func extractAccountAcks(blocks []*nom.AccountBlock) []cache.AccountAck {
+	if len(blocks) == 0 {
+		return nil
+	}
+	var out []cache.AccountAck
+	for _, blk := range blocks {
+		if blk == nil || types.IsEmbeddedAddress(blk.Address) || blk.MomentumAcknowledged.Height == 0 {
+			continue
+		}
+		out = append(out, cache.AccountAck{
+			Address:   blk.Address,
+			AckHeight: blk.MomentumAcknowledged.Height,
+		})
+	}
+	return out
+}
+
+type batchZnnKVReader struct {
+	base      *storage.FrontierView
+	overrides map[types.Address]common.Uint256
+}
+
+func (b *batchZnnKVReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if addr, ok := parseNomZnnBalanceKey(key); ok && b.overrides != nil {
+		if bal, has := b.overrides[addr]; has {
+			if bal.IsZero() {
+				return nil, nil, storage.ErrNotFound
+			}
+			b32 := bal.ToBytes32()
+			return b32[:], sharedNopCloser, nil
+		}
+	}
+	return b.base.Get(key)
+}
+
+func (b *batchZnnKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	return b.base.NewIter(lower, upper)
+}
+
+func (b *batchZnnKVReader) recordPatch(p *storage.Patch) {
+	if p == nil || p.Len() == 0 {
+		return
+	}
+	for _, entry := range p.Entries() {
+		addr, ok := parseNomZnnBalanceKey(entry.Key)
+		if !ok {
+			continue
+		}
+		if b.overrides == nil {
+			b.overrides = make(map[types.Address]common.Uint256, 8)
+		}
+		if entry.Deleted {
+			b.overrides[addr] = common.ZeroUint256()
+			continue
+		}
+		if bal, err := decodeZnnBalance32(entry.Value); err == nil {
+			b.overrides[addr] = bal
+		}
+	}
 }
 
 func joinRollbackErr(origErr, rbErr error) error {
@@ -1084,6 +1394,40 @@ func (s *nomMomentumSource) HashAtHeight(height uint64) (types.Hash, error) {
 
 func (s *nomMomentumSource) ForwardPatchAtHeight(height uint64) (*storage.Patch, error) {
 	return s.store.GetForwardPatch(height)
+}
+
+// PruneTargetsAtHeight implements cache.PruneTargetSource so ChainCache.Init()
+// backfill folds per-account baseline-preserving prunes inline at every height
+// (P1-02).
+func (s *nomMomentumSource) PruneTargetsAtHeight(height uint64) ([]cache.AccountAck, error) {
+	view := s.store.AcquireView()
+	if view == nil {
+		return nil, storage.ErrClosed
+	}
+	defer view.Release()
+
+	ms := NewMomentumStoreReader(view, nil, nil, nil)
+	m, err := ms.ByHeight(height)
+	if err != nil || m == nil || len(m.Content) == 0 {
+		return nil, err
+	}
+	var out []cache.AccountAck
+	for _, hdr := range m.Content {
+		if types.IsEmbeddedAddress(hdr.Address) {
+			continue
+		}
+		blk, err := ms.GetAccountStore(hdr.Address).ByHash(hdr.Hash)
+		if err != nil {
+			return nil, err
+		}
+		if blk != nil && blk.MomentumAcknowledged.Height > 0 {
+			out = append(out, cache.AccountAck{
+				Address:   blk.Address,
+				AckHeight: blk.MomentumAcknowledged.Height,
+			})
+		}
+	}
+	return out, nil
 }
 
 // overlayKVReader adapts a *storage.FlatOverlay into a read-only storage.KVReader

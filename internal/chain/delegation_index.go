@@ -459,6 +459,212 @@ func ComputePillarBackersFullScan(ms *MomentumStore, pillarName string) (map[typ
 	return out, nil
 }
 
+// AllBackersSnapshot captures the complete pillar/backer/balance state at a
+// single momentum height for single-pass epoch settlement (P3-01).
+type AllBackersSnapshot struct {
+	PillarsByHash map[types.Hash]PillarInfoRecord
+	ActivePillars map[string]bool
+	BackerPillar  map[types.Address]string
+	BackerBalance map[types.Address]common.Uint256
+}
+
+// ComputeAllPillarBackersFullScan scans ms once over PillarContract [0x01] and
+// [0x04] and reads [0x08] ZNN balances for all delegated backers, returning a
+// complete AllBackersSnapshot in a single pass.
+func ComputeAllPillarBackersFullScan(ms *MomentumStore) (*AllBackersSnapshot, error) {
+	if ms == nil {
+		return nil, ErrNilStore
+	}
+	pillarAcct := ms.GetAccountStore(types.PillarContract)
+
+	pillarsByHash := make(map[types.Hash]PillarInfoRecord)
+	activePillars := make(map[string]bool)
+	pIter, err := pillarAcct.NewStorageIter([]byte{pillarInfoStoragePrefix})
+	if err != nil {
+		return nil, err
+	}
+	for ok := pIter.First(); ok; ok = pIter.Next() {
+		k := pIter.Key()
+		if len(k) != 1+types.HashSize || k[0] != pillarInfoStoragePrefix {
+			continue
+		}
+		var keyHash types.Hash
+		copy(keyHash[:], k[1:])
+		rec, decErr := DecodePillarInfo(pIter.Value())
+		if decErr != nil {
+			_ = pIter.Close()
+			return nil, decErr
+		}
+		if crypto.SHA3256([]byte(rec.Name)) != keyHash {
+			_ = pIter.Close()
+			return nil, fmt.Errorf("%w: pillar key hash mismatch for %q", ErrInvalidPillarRecord, rec.Name)
+		}
+		pillarsByHash[keyHash] = rec
+		if rec.IsActive() {
+			activePillars[rec.Name] = true
+		}
+	}
+	pIterErr := pIter.Error()
+	pCloseErr := pIter.Close()
+	if pIterErr != nil {
+		return nil, pIterErr
+	}
+	if pCloseErr != nil {
+		return nil, pCloseErr
+	}
+
+	backerPillar := make(map[types.Address]string)
+	backerBalance := make(map[types.Address]common.Uint256)
+	dIter, err := pillarAcct.NewStorageIter([]byte{pillarDelegationStoragePrefix})
+	if err != nil {
+		return nil, err
+	}
+	for ok := dIter.First(); ok; ok = dIter.Next() {
+		k := dIter.Key()
+		if len(k) != 1+types.AddressSize || k[0] != pillarDelegationStoragePrefix {
+			continue
+		}
+		var backer types.Address
+		copy(backer[:], k[1:])
+		pName, decErr := DecodeDelegationInfo(dIter.Value())
+		if decErr != nil {
+			_ = dIter.Close()
+			return nil, decErr
+		}
+		bal, balErr := ms.GetZnnBalance(backer)
+		if balErr != nil {
+			_ = dIter.Close()
+			return nil, balErr
+		}
+		backerPillar[backer] = pName
+		backerBalance[backer] = bal
+	}
+	dIterErr := dIter.Error()
+	dCloseErr := dIter.Close()
+	if dIterErr != nil {
+		return nil, dIterErr
+	}
+	if dCloseErr != nil {
+		return nil, dCloseErr
+	}
+
+	return &AllBackersSnapshot{
+		PillarsByHash: pillarsByHash,
+		ActivePillars: activePillars,
+		BackerPillar:  backerPillar,
+		BackerBalance: backerBalance,
+	}, nil
+}
+
+// BackerMutationKind classifies a delegation-relevant mutation inside a
+// momentum forward or rollback patch.
+type BackerMutationKind uint8
+
+const (
+	BackerMutPillarInfo BackerMutationKind = iota + 1
+	BackerMutDelegationInfo
+	BackerMutZnnBalance
+)
+
+// BackerMutation represents one decoded PillarInfo, DelegationInfo, or ZNN
+// balance entry from a storage.Patch.
+type BackerMutation struct {
+	Kind       BackerMutationKind
+	Deleted    bool
+	NameHash   types.Hash
+	Addr       types.Address
+	Pillar     PillarInfoRecord
+	PillarName string
+	ZnnBalance common.Uint256
+}
+
+// ForEachBackerMutation iterates all PillarInfo ([0x01]), DelegationInfo ([0x04]),
+// and ZNN balance ([0x08]) entries in patch without intermediate slice allocation.
+func ForEachBackerMutation(patch *storage.Patch, fn func(BackerMutation) error) error {
+	if patch == nil || patch.Len() == 0 {
+		return nil
+	}
+	for _, entry := range patch.Entries() {
+		if nameHash, ok := parseNomPillarInfoKey(entry.Key); ok {
+			if entry.Deleted {
+				if err := fn(BackerMutation{
+					Kind:     BackerMutPillarInfo,
+					Deleted:  true,
+					NameHash: nameHash,
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+			rec, err := DecodePillarInfo(entry.Value)
+			if err != nil {
+				return err
+			}
+			if crypto.SHA3256([]byte(rec.Name)) != nameHash {
+				return fmt.Errorf("%w: pillar key hash mismatch for %q", ErrInvalidPillarRecord, rec.Name)
+			}
+			if err := fn(BackerMutation{
+				Kind:     BackerMutPillarInfo,
+				NameHash: nameHash,
+				Pillar:   rec,
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if backer, ok := parseNomDelegationInfoKey(entry.Key); ok {
+			if entry.Deleted {
+				if err := fn(BackerMutation{
+					Kind:    BackerMutDelegationInfo,
+					Deleted: true,
+					Addr:    backer,
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+			pName, err := DecodeDelegationInfo(entry.Value)
+			if err != nil {
+				return err
+			}
+			if err := fn(BackerMutation{
+				Kind:       BackerMutDelegationInfo,
+				Addr:       backer,
+				PillarName: pName,
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if addr, ok := parseNomZnnBalanceKey(entry.Key); ok {
+			if entry.Deleted {
+				if err := fn(BackerMutation{
+					Kind:    BackerMutZnnBalance,
+					Deleted: true,
+					Addr:    addr,
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+			bal, err := decodeZnnBalance32(entry.Value)
+			if err != nil {
+				return err
+			}
+			if err := fn(BackerMutation{
+				Kind:       BackerMutZnnBalance,
+				Addr:       addr,
+				ZnnBalance: bal,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // -----------------------------------------------------------------------------
 // Incremental Materialized DelegationIndex (spec/02 §4.3 #3, OWNERSHIP.tsv #15)
 // -----------------------------------------------------------------------------
@@ -520,6 +726,8 @@ type delegationUndoEntry struct {
 	prevPillar     PillarInfoRecord
 	prevPillarName string
 	prevBal        common.Uint256
+	restorePrevBal bool // true when a scoped undelegation evicted addr from znnBalances
+	clearBalOnUndo bool // true when a scoped first-delegation loaded addr into znnBalances
 }
 
 type delegationUndoBlock struct {
@@ -537,6 +745,10 @@ type delegationHeightHash struct {
 // deltas and lock-free MVCC frontier snapshots (spec/02 §4.3 #3, spec/04 §2.2,
 // OWNERSHIP.tsv line 15).
 //
+// When a backing VersionedStore is attached via SetBalanceStore (or a reader is
+// supplied to ApplyPatchWithReader), znnBalances is strictly scoped to currently
+// delegating addresses so non-delegating ZNN holders consume 0 bytes in RAM.
+//
 // Lock rank: L6 (leaf). Frontier reads via DelegationsForFrontier are lock-free
 // via atomic.Pointer and verify exact (Height, Hash) match before returning.
 type DelegationIndex struct {
@@ -544,6 +756,7 @@ type DelegationIndex struct {
 	snap       atomic.Pointer[delegationSnapshot]
 
 	mu             sync.RWMutex
+	balanceStore   *storage.VersionedStore
 	baseHeight     uint64
 	baseHash       types.Hash
 	height         uint64
@@ -613,6 +826,36 @@ func (idx *DelegationIndex) BackerCount() int {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	return len(idx.backerToPillar)
+}
+
+// SetBalanceStore attaches a backing VersionedStore so znnBalances is scoped
+// strictly to currently delegating addresses (loading a backer's [0x08] ZNN
+// balance on first delegation and deleting it on undelegation).
+func (idx *DelegationIndex) SetBalanceStore(s *storage.VersionedStore) {
+	if idx == nil {
+		return
+	}
+	idx.mu.Lock()
+	idx.balanceStore = s
+	if s != nil {
+		for addr := range idx.znnBalances {
+			if _, delegated := idx.backerToPillar[addr]; !delegated {
+				delete(idx.znnBalances, addr)
+			}
+		}
+	}
+	idx.mu.Unlock()
+}
+
+// ZnnBalanceCacheLen returns the number of addresses currently stored in
+// idx.znnBalances (scoped to delegators when a balance store is attached).
+func (idx *DelegationIndex) ZnnBalanceCacheLen() int {
+	if idx == nil {
+		return 0
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return len(idx.znnBalances)
 }
 
 // SnapshotWindowLen returns the number of historical delegation snapshots
@@ -734,15 +977,37 @@ func (idx *DelegationIndex) reconstructBackersAtHeightRLocked(targetHeight uint6
 	for addr := range idx.pillarBackers[pillarName] {
 		backersAtH[addr] = struct{}{}
 	}
+	var balOverride map[types.Address]common.Uint256
 	for bIdx := len(idx.history) - 1; bIdx >= 0 && idx.history[bIdx].height > targetHeight; bIdx-- {
 		changes := idx.history[bIdx].changes
 		for cIdx := len(changes) - 1; cIdx >= 0; cIdx-- {
 			u := changes[cIdx]
-			if u.kind == undoKindDelegationInfo {
+			switch u.kind {
+			case undoKindDelegationInfo:
 				if u.hadPrev && u.prevPillarName == pillarName {
 					backersAtH[u.addr] = struct{}{}
 				} else {
 					delete(backersAtH, u.addr)
+				}
+				if u.restorePrevBal {
+					if balOverride == nil {
+						balOverride = make(map[types.Address]common.Uint256, 8)
+					}
+					balOverride[u.addr] = u.prevBal
+				} else if u.clearBalOnUndo {
+					if balOverride == nil {
+						balOverride = make(map[types.Address]common.Uint256, 8)
+					}
+					balOverride[u.addr] = common.ZeroUint256()
+				}
+			case undoKindZnnBalance:
+				if balOverride == nil {
+					balOverride = make(map[types.Address]common.Uint256, 8)
+				}
+				if u.hadPrev {
+					balOverride[u.addr] = u.prevBal
+				} else {
+					balOverride[u.addr] = common.ZeroUint256()
 				}
 			}
 		}
@@ -750,26 +1015,164 @@ func (idx *DelegationIndex) reconstructBackersAtHeightRLocked(targetHeight uint6
 
 	out := make(map[types.Address]common.Uint256, len(backersAtH))
 	for addr := range backersAtH {
+		if balOverride != nil {
+			if v, ok := balOverride[addr]; ok {
+				out[addr] = v
+				continue
+			}
+		}
 		out[addr] = idx.znnBalances[addr]
 	}
-	if len(out) > 0 {
-		for bIdx := len(idx.history) - 1; bIdx >= 0 && idx.history[bIdx].height > targetHeight; bIdx-- {
+	return out
+}
+
+// SnapshotAllBackersForFrontier returns a complete AllBackersSnapshot at
+// frontier purely from RAM whenever frontier matches idx's live tip or any
+// verified canonical ancestor within idx's undoWindow.
+func (idx *DelegationIndex) SnapshotAllBackersForFrontier(frontier types.HashHeight) (*AllBackersSnapshot, bool) {
+	if idx == nil || frontier.Height == 0 || frontier.Hash == types.ZeroHash {
+		return nil, false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	atTip := idx.height == frontier.Height && idx.hash == frontier.Hash
+	if !atTip {
+		if frontier.Height < idx.baseHeight || frontier.Height > idx.height {
+			return nil, false
+		}
+		knownHash := idx.lookupHashLocked(frontier.Height)
+		if knownHash == types.ZeroHash || knownHash != frontier.Hash {
+			return nil, false
+		}
+	}
+
+	pillarsByHash := make(map[types.Hash]PillarInfoRecord, len(idx.pillarsByHash))
+	for h, rec := range idx.pillarsByHash {
+		pillarsByHash[h] = rec
+	}
+	activePillars := make(map[string]bool, len(idx.activePillars))
+	for name := range idx.activePillars {
+		activePillars[name] = true
+	}
+	backerPillar := make(map[types.Address]string, len(idx.backerToPillar))
+	backerBalance := make(map[types.Address]common.Uint256, len(idx.backerToPillar))
+	for addr, pName := range idx.backerToPillar {
+		backerPillar[addr] = pName
+		backerBalance[addr] = idx.znnBalances[addr]
+	}
+
+	if !atTip {
+		var balOverride map[types.Address]common.Uint256
+		for bIdx := len(idx.history) - 1; bIdx >= 0 && idx.history[bIdx].height > frontier.Height; bIdx-- {
 			changes := idx.history[bIdx].changes
 			for cIdx := len(changes) - 1; cIdx >= 0; cIdx-- {
 				u := changes[cIdx]
-				if u.kind == undoKindZnnBalance {
-					if _, tracked := out[u.addr]; tracked {
-						if u.hadPrev {
-							out[u.addr] = u.prevBal
-						} else {
-							out[u.addr] = common.ZeroUint256()
+				switch u.kind {
+				case undoKindPillarInfo:
+					if prev, existed := pillarsByHash[u.nameHash]; existed {
+						delete(activePillars, prev.Name)
+					}
+					if u.hadPrev {
+						pillarsByHash[u.nameHash] = u.prevPillar
+						if u.prevPillar.IsActive() {
+							activePillars[u.prevPillar.Name] = true
 						}
+					} else {
+						delete(pillarsByHash, u.nameHash)
+					}
+				case undoKindDelegationInfo:
+					if u.hadPrev {
+						backerPillar[u.addr] = u.prevPillarName
+						if u.restorePrevBal {
+							backerBalance[u.addr] = u.prevBal
+							if balOverride == nil {
+								balOverride = make(map[types.Address]common.Uint256, 8)
+							}
+							balOverride[u.addr] = u.prevBal
+						} else if balOverride != nil {
+							if v, ok := balOverride[u.addr]; ok {
+								backerBalance[u.addr] = v
+							} else {
+								backerBalance[u.addr] = idx.znnBalances[u.addr]
+							}
+						} else {
+							backerBalance[u.addr] = idx.znnBalances[u.addr]
+						}
+					} else {
+						delete(backerPillar, u.addr)
+						delete(backerBalance, u.addr)
+						if u.clearBalOnUndo {
+							if balOverride == nil {
+								balOverride = make(map[types.Address]common.Uint256, 8)
+							}
+							balOverride[u.addr] = common.ZeroUint256()
+						}
+					}
+				case undoKindZnnBalance:
+					if balOverride == nil {
+						balOverride = make(map[types.Address]common.Uint256, 8)
+					}
+					bal := common.ZeroUint256()
+					if u.hadPrev {
+						bal = u.prevBal
+					}
+					balOverride[u.addr] = bal
+					if _, delegated := backerPillar[u.addr]; delegated {
+						backerBalance[u.addr] = bal
 					}
 				}
 			}
 		}
 	}
-	return out
+
+	return &AllBackersSnapshot{
+		PillarsByHash: pillarsByHash,
+		ActivePillars: activePillars,
+		BackerPillar:  backerPillar,
+		BackerBalance: backerBalance,
+	}, true
+}
+
+func readZnnBalanceFromReader(r storage.KVReader, addr types.Address) (common.Uint256, error) {
+	if r == nil {
+		return common.ZeroUint256(), nil
+	}
+	key := NomZnnBalanceKey(addr)
+	if fv, ok := r.(*storage.FrontierView); ok {
+		var bal common.Uint256
+		found, err := fv.ViewValue(key[:], func(raw []byte) error {
+			var decErr error
+			bal, decErr = decodeZnnBalance32(raw)
+			return decErr
+		})
+		if err != nil {
+			return common.ZeroUint256(), err
+		}
+		if !found {
+			return common.ZeroUint256(), nil
+		}
+		return bal, nil
+	}
+	raw, closer, err := r.Get(key[:])
+	if err != nil {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		if errors.Is(err, storage.ErrNotFound) {
+			return common.ZeroUint256(), nil
+		}
+		return common.ZeroUint256(), err
+	}
+	bal, decErr := decodeZnnBalance32(raw)
+	closeErr := closer.Close()
+	if decErr != nil {
+		return common.ZeroUint256(), decErr
+	}
+	if closeErr != nil {
+		return common.ZeroUint256(), closeErr
+	}
+	return bal, nil
 }
 
 // ComputePillarDelegations returns sorted active PillarDelegations for ms.
@@ -818,6 +1221,13 @@ func (idx *DelegationIndex) ComputePillarBackers(ms *MomentumStore, pillarName s
 //
 // Fully atomic: any validation or arithmetic overflow error leaves idx strictly unchanged.
 func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) error {
+	return idx.ApplyPatchWithReader(height, patch, nil)
+}
+
+// ApplyPatchWithReader applies patch at height using r (when non-nil, or the
+// attached balanceStore when set) to load pre-patch [0x08] ZNN balances on
+// first delegation while scoping znnBalances strictly to delegating addresses.
+func (idx *DelegationIndex) ApplyPatchWithReader(height uint64, patch *storage.Patch, r storage.KVReader) error {
 	if height == 0 {
 		return fmt.Errorf("%w: height must be > 0", ErrInvalidHeight)
 	}
@@ -828,6 +1238,8 @@ func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) erro
 	if height <= idx.height {
 		return fmt.Errorf("%w: patch height %d <= current delegation index height %d", ErrInvalidHeight, height, idx.height)
 	}
+
+	scoped := r != nil || idx.balanceStore != nil
 
 	// Pass 1: parse and validate every relevant entry BEFORE mutating state.
 	type parsedMut struct {
@@ -841,6 +1253,7 @@ func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) erro
 	}
 	var muts []parsedMut
 	var nextHash types.Hash
+	var delegatedInPatch map[types.Address]struct{}
 
 	if patch != nil && patch.Len() > 0 {
 		for _, entry := range patch.Entries() {
@@ -893,6 +1306,12 @@ func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) erro
 				if err != nil {
 					return err
 				}
+				if scoped {
+					if delegatedInPatch == nil {
+						delegatedInPatch = make(map[types.Address]struct{}, 4)
+					}
+					delegatedInPatch[backer] = struct{}{}
+				}
 				muts = append(muts, parsedMut{
 					kind:       undoKindDelegationInfo,
 					addr:       backer,
@@ -903,6 +1322,13 @@ func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) erro
 
 			if addr, ok := parseNomZnnBalanceKey(entry.Key); ok {
 				if entry.Deleted {
+					if scoped {
+						_, curDel := idx.backerToPillar[addr]
+						_, patchDel := delegatedInPatch[addr]
+						if !curDel && !patchDel {
+							continue
+						}
+					}
 					muts = append(muts, parsedMut{
 						kind:    undoKindZnnBalance,
 						deleted: true,
@@ -914,6 +1340,13 @@ func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) erro
 				if err != nil {
 					return err
 				}
+				if scoped {
+					_, curDel := idx.backerToPillar[addr]
+					_, patchDel := delegatedInPatch[addr]
+					if !curDel && !patchDel {
+						continue
+					}
+				}
 				muts = append(muts, parsedMut{
 					kind:   undoKindZnnBalance,
 					addr:   addr,
@@ -923,7 +1356,7 @@ func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) erro
 		}
 	}
 
-	// Fast path: no pillar, delegation, or ZNN balance changes in this momentum.
+	// Fast path: no pillar, delegation, or tracked-backer ZNN balance changes.
 	if len(muts) == 0 {
 		idx.height = height
 		idx.hash = nextHash
@@ -941,8 +1374,30 @@ func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) erro
 		return nil
 	}
 
+	// Lazily acquire a view from balanceStore only if a scoped first-delegation
+	// actually needs a pre-patch balance lookup and caller did not pass r.
+	var lazyView *storage.FrontierView
+	defer func() {
+		if lazyView != nil {
+			lazyView.Release()
+		}
+	}()
+	loadBalance := func(addr types.Address) (common.Uint256, error) {
+		reader := r
+		if reader == nil && idx.balanceStore != nil {
+			if lazyView == nil {
+				lazyView = idx.balanceStore.AcquireView()
+				if lazyView == nil {
+					return common.ZeroUint256(), storage.ErrClosed
+				}
+			}
+			reader = lazyView
+		}
+		return readZnnBalanceFromReader(reader, addr)
+	}
+
 	// Pass 2: apply validated mutations recording exact prior state for rollback
-	// (and unwinding cleanly if any uint256 weight overflow occurs).
+	// (and unwinding cleanly if any uint256 weight overflow or I/O error occurs).
 	undo := make([]delegationUndoEntry, 0, len(muts))
 	snapDirty := false
 
@@ -967,22 +1422,56 @@ func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) erro
 
 		case undoKindDelegationInfo:
 			prevName, hadPrev := idx.backerToPillar[m.addr]
+			var restorePrevBal, clearBalOnUndo bool
+			var prevBal common.Uint256
+
+			if scoped {
+				if !m.deleted && !hadPrev {
+					loadedBal, loadErr := loadBalance(m.addr)
+					if loadErr != nil {
+						_ = idx.replayUndoEntriesLocked(undo)
+						return loadErr
+					}
+					if !loadedBal.IsZero() {
+						idx.znnBalances[m.addr] = loadedBal
+					}
+					clearBalOnUndo = true
+				} else if m.deleted && hadPrev {
+					prevBal = idx.znnBalances[m.addr]
+					restorePrevBal = true
+				}
+			}
+
 			changed, err := idx.setDelegationLocked(m.addr, !m.deleted, m.pillarName)
 			if err != nil {
+				if clearBalOnUndo {
+					delete(idx.znnBalances, m.addr)
+				}
 				_ = idx.replayUndoEntriesLocked(undo)
 				return err
+			}
+			if restorePrevBal {
+				delete(idx.znnBalances, m.addr)
 			}
 			undo = append(undo, delegationUndoEntry{
 				kind:           undoKindDelegationInfo,
 				addr:           m.addr,
 				hadPrev:        hadPrev,
 				prevPillarName: prevName,
+				prevBal:        prevBal,
+				restorePrevBal: restorePrevBal,
+				clearBalOnUndo: clearBalOnUndo,
 			})
 			if changed {
 				snapDirty = true
 			}
 
 		case undoKindZnnBalance:
+			if scoped {
+				if _, delegated := idx.backerToPillar[m.addr]; !delegated {
+					continue
+				}
+			}
 			prevBal, hadPrev := idx.znnBalances[m.addr]
 			newBal := m.znnBal
 			if m.deleted {
@@ -1007,10 +1496,12 @@ func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) erro
 
 	idx.height = height
 	idx.hash = nextHash
-	idx.history = append(idx.history, delegationUndoBlock{
-		height:  height,
-		changes: undo,
-	})
+	if len(undo) > 0 {
+		idx.history = append(idx.history, delegationUndoBlock{
+			height:  height,
+			changes: undo,
+		})
+	}
 
 	var nextSnap *delegationSnapshot
 	if snapDirty {
@@ -1218,8 +1709,18 @@ func (idx *DelegationIndex) replayUndoEntriesLocked(entries []delegationUndoEntr
 				snapDirty = true
 			}
 		case undoKindDelegationInfo:
+			if u.restorePrevBal {
+				if u.prevBal.IsZero() {
+					delete(idx.znnBalances, u.addr)
+				} else {
+					idx.znnBalances[u.addr] = u.prevBal
+				}
+			}
 			if changed, _ := idx.setDelegationLocked(u.addr, u.hadPrev, u.prevPillarName); changed {
 				snapDirty = true
+			}
+			if u.clearBalOnUndo {
+				delete(idx.znnBalances, u.addr)
 			}
 		case undoKindZnnBalance:
 			bal := common.ZeroUint256()
@@ -1519,45 +2020,70 @@ func (idx *DelegationIndex) rebuildFromReaderWithHash(r storage.KVReader, height
 		return dCloseErr
 	}
 
-	// 3. Scan [0x08] || addr[20] -> 32B padded ZNN balances, accumulating weights
-	// for every backer currently delegated to an active pillar.
-	zPref := []byte{PrefixMomentumZnnBalance}
-	zIter, err := r.NewIter(zPref, storage.PrefixUpperBound(zPref))
-	if err != nil {
-		return err
-	}
-	for ok := zIter.First(); ok; ok = zIter.Next() {
-		addr, valid := parseNomZnnBalanceKey(zIter.Key())
-		if !valid {
-			continue
-		}
-		bal, decErr := decodeZnnBalance32(zIter.Value())
-		if decErr != nil {
-			_ = zIter.Close()
-			return decErr
-		}
-		if bal.IsZero() {
-			continue
-		}
-		znnBalances[addr] = bal
-		if pName, delegated := backerToPillar[addr]; delegated {
+	// 3. Load [0x08] || addr[20] -> 32B padded ZNN balances and accumulate active
+	// pillar weights. When balanceStore is attached, strictly scope to delegating
+	// addresses via point lookups (O(backers), 0 RAM for non-delegating holders).
+	idx.mu.RLock()
+	scoped := idx.balanceStore != nil
+	idx.mu.RUnlock()
+
+	if scoped {
+		for backer, pName := range backerToPillar {
+			bal, balErr := readZnnBalanceFromReader(r, backer)
+			if balErr != nil {
+				return balErr
+			}
+			if bal.IsZero() {
+				continue
+			}
+			znnBalances[backer] = bal
 			if ap, active := activePillars[pName]; active {
 				next, overflow := ap.weight.Add(bal)
 				if overflow {
-					_ = zIter.Close()
 					return fmt.Errorf("%w: rebuild pillar %q", ErrDelegationWeightOverflow, pName)
 				}
 				ap.weight = next
 			}
 		}
-	}
-	zIterErr := zIter.Error()
-	zCloseErr := zIter.Close()
-	if zIterErr != nil {
-		return zIterErr
-	}
-	if zCloseErr != nil {
-		return zCloseErr
+	} else {
+		zPref := []byte{PrefixMomentumZnnBalance}
+		zIter, err := r.NewIter(zPref, storage.PrefixUpperBound(zPref))
+		if err != nil {
+			return err
+		}
+		for ok := zIter.First(); ok; ok = zIter.Next() {
+			addr, valid := parseNomZnnBalanceKey(zIter.Key())
+			if !valid {
+				continue
+			}
+			bal, decErr := decodeZnnBalance32(zIter.Value())
+			if decErr != nil {
+				_ = zIter.Close()
+				return decErr
+			}
+			if bal.IsZero() {
+				continue
+			}
+			znnBalances[addr] = bal
+			if pName, delegated := backerToPillar[addr]; delegated {
+				if ap, active := activePillars[pName]; active {
+					next, overflow := ap.weight.Add(bal)
+					if overflow {
+						_ = zIter.Close()
+						return fmt.Errorf("%w: rebuild pillar %q", ErrDelegationWeightOverflow, pName)
+					}
+					ap.weight = next
+				}
+			}
+		}
+		zIterErr := zIter.Error()
+		zCloseErr := zIter.Close()
+		if zIterErr != nil {
+			return zIterErr
+		}
+		if zCloseErr != nil {
+			return zCloseErr
+		}
 	}
 
 	idx.mu.Lock()

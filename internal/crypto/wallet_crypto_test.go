@@ -106,6 +106,28 @@ func TestArgon2idRFC9106AndZenonParams(t *testing.T) {
 	if _, err := Argon2id(p, s, nil, nil, 1, 16, 4, 32); err != ErrInvalidArgon2Params {
 		t.Fatalf("m<8*p err = %v", err)
 	}
+
+	// P0-11 (RFC 9106): Argon2idKey must hash caller's raw memory into H0 BEFORE clamping
+	// allocated block count m' to >= 8*threads. Thus memory=1 with threads=4 differs from
+	// memory=32 with threads=4, and matches argon2idCore(..., h0Memory=1, allocMemory=32).
+	gotRaw1 := Argon2idKey([]byte("pw"), salt16, 1, 1, 4, 32)
+	gotMem32 := Argon2idKey([]byte("pw"), salt16, 1, 32, 4, 32)
+	if bytes.Equal(gotRaw1, gotMem32) {
+		t.Fatal("P0-11 regression: Argon2idKey(memory=1, threads=4) must hash raw memory=1 into H0 before clamping m' to 32")
+	}
+	wantRaw1, err := argon2idCore([]byte("pw"), salt16, nil, nil, 1, 1, 32, 4, 32)
+	if err != nil {
+		t.Fatalf("argon2idCore: %v", err)
+	}
+	if !bytes.Equal(gotRaw1, wantRaw1) {
+		t.Fatalf("P0-11 mismatch: Argon2idKey(memory=1, threads=4) = %x, want %x", gotRaw1, wantRaw1)
+	}
+	// Memory=0 with threads=1 also hashes raw memory=0 into H0 while clamping m'=8.
+	gotRaw0 := Argon2idKey([]byte("pw"), salt16, 1, 0, 1, 32)
+	gotMem8 := Argon2idKey([]byte("pw"), salt16, 1, 8, 1, 32)
+	if bytes.Equal(gotRaw0, gotMem8) {
+		t.Fatal("P0-11 regression: Argon2idKey(memory=0, threads=1) must differ from memory=8")
+	}
 }
 
 func TestPBKDF2SHA512MultiBlock(t *testing.T) {
@@ -288,6 +310,47 @@ func TestBIP39WordlistChecksumAndVectors(t *testing.T) {
 		if hex.EncodeToString(gotSeed) != tc.seed {
 			t.Fatalf("seed = %x, want %s", gotSeed, tc.seed)
 		}
+
+		// P0-07: mutable byte-slice BIP-39 APIs match string APIs byte-for-byte.
+		gotMnemBytes, err := EntropyToMnemonicBytes(ent)
+		if err != nil || string(gotMnemBytes) != tc.mnemonic {
+			t.Fatalf("EntropyToMnemonicBytes(%s) = (%q, %v), want %q", tc.entropy, gotMnemBytes, err, tc.mnemonic)
+		}
+		if !ValidateMnemonicBytes(gotMnemBytes) {
+			t.Fatalf("ValidateMnemonicBytes rejected %q", gotMnemBytes)
+		}
+		backEntBytes, err := MnemonicBytesToEntropy(gotMnemBytes)
+		if err != nil || !bytes.Equal(backEntBytes, ent) {
+			t.Fatalf("MnemonicBytesToEntropy round-trip failed: err=%v", err)
+		}
+		gotSeedBytes := MnemonicBytesToSeed(gotMnemBytes, []byte("TREZOR"))
+		if hex.EncodeToString(gotSeedBytes) != tc.seed {
+			t.Fatalf("MnemonicBytesToSeed = %x, want %s", gotSeedBytes, tc.seed)
+		}
+		clear(gotMnemBytes)
+		clear(backEntBytes)
+	}
+
+	// Verify all 5 valid BIP-39 entropy sizes (16, 20, 24, 28, 32 bytes -> 12, 15, 18, 21, 24 words).
+	for _, entLen := range []int{16, 20, 24, 28, 32} {
+		ent := make([]byte, entLen)
+		for i := range ent {
+			ent[i] = byte(i*13 + entLen)
+		}
+		mnemBytes, err := EntropyToMnemonicBytes(ent)
+		if err != nil {
+			t.Fatalf("EntropyToMnemonicBytes(len=%d): %v", entLen, err)
+		}
+		wantWords := (entLen*8 + entLen/4) / 11
+		if gotWords := len(bytes.Fields(mnemBytes)); gotWords != wantWords {
+			t.Fatalf("len=%d produced %d words, want %d", entLen, gotWords, wantWords)
+		}
+		back, err := MnemonicBytesToEntropy(mnemBytes)
+		if err != nil || !bytes.Equal(back, ent) {
+			t.Fatalf("len=%d MnemonicBytesToEntropy round-trip failed: err=%v", entLen, err)
+		}
+		clear(mnemBytes)
+		clear(back)
 	}
 
 	// Verify Zenon devnet 24-word mnemonic from spec/08 §4.2.

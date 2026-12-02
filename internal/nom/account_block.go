@@ -174,6 +174,14 @@ func cloneBytesPreserveNil(b []byte) []byte {
 	return out
 }
 
+// cloneRLPBytes copies RLP byte-string payloads into a fresh non-nil slice
+// (preserving canonical RLP decode semantics where 0x80 decodes to []byte{}).
+func cloneRLPBytes(b []byte) []byte {
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out
+}
+
 // Copy returns a deep copy of ab using an iterative explicit heap stack (zero
 // recursion, safe up to arbitrary depth including MaxDescendantDepth = 10,000).
 func (ab *AccountBlock) Copy() *AccountBlock {
@@ -1018,9 +1026,7 @@ func decodeAccountBlockRLPStream(b []byte) (*AccountBlock, []byte, error) {
 		if raw, rem, err = rlp.SplitString(rem); err != nil {
 			return nil, nil, err
 		}
-		if len(raw) > 0 {
-			blk.Data = append([]byte(nil), raw...)
-		}
+		blk.Data = cloneRLPBytes(raw)
 		if blk.FusedPlasma, rem, err = rlp.DecodeUint64(rem); err != nil {
 			return nil, nil, err
 		}
@@ -1045,15 +1051,11 @@ func decodeAccountBlockRLPStream(b []byte) (*AccountBlock, []byte, error) {
 		if raw, rem, err = rlp.SplitString(rem); err != nil {
 			return nil, nil, err
 		}
-		if len(raw) > 0 {
-			blk.PublicKey = append([]byte(nil), raw...)
-		}
+		blk.PublicKey = cloneRLPBytes(raw)
 		if raw, rem, err = rlp.SplitString(rem); err != nil {
 			return nil, nil, err
 		}
-		if len(raw) > 0 {
-			blk.Signature = append([]byte(nil), raw...)
-		}
+		blk.Signature = cloneRLPBytes(raw)
 		if len(rem) != 0 {
 			return nil, nil, ErrInvalidAccountBlockRLP
 		}
@@ -1107,7 +1109,6 @@ var accountBlockJSONFields = []string{
 }
 
 func appendJSONBytesRequired(dst []byte, b []byte) []byte {
-	// Empty/nil Data always marshals as "" (NEVER null), spec/03 §3.3.
 	dst = append(dst, '"')
 	if len(b) > 0 {
 		encodedLen := base64.StdEncoding.EncodedLen(len(b))
@@ -1194,7 +1195,7 @@ func (ab *AccountBlock) MarshalJSON() ([]byte, error) {
 		}
 
 		out = append(out, `],"data":`...)
-		out = appendJSONBytesRequired(out, b.Data)
+		out = appendJSONBytesNullable(out, b.Data)
 		out = append(out, `,"fusedPlasma":`...)
 		out = strconv.AppendUint(out, b.FusedPlasma, 10)
 		out = append(out, `,"difficulty":`...)
@@ -1269,7 +1270,7 @@ func (ab *AccountBlock) UnmarshalJSON(data []byte) error {
 	}
 	trimmed := bytes.TrimSpace(data)
 	if bytes.Equal(trimmed, []byte("null")) {
-		return nil
+		return ErrInvalidNonceHex
 	}
 
 	// Each descendant level adds 2 JSON containers ({ and [), plus 2 for leaf fields/momentumAcknowledged.
@@ -1284,9 +1285,10 @@ func (ab *AccountBlock) UnmarshalJSON(data []byte) error {
 	}
 
 	type unmarshalFrame struct {
-		blk     *AccountBlock
-		inArray bool
-		depth   int
+		blk      *AccountBlock
+		inArray  bool
+		depth    int
+		hasNonce bool
 	}
 
 	*ab = AccountBlock{}
@@ -1337,6 +1339,9 @@ func (ab *AccountBlock) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		if !ok {
+			if !stack[topIdx].hasNonce {
+				return ErrInvalidNonceHex
+			}
 			stack = stack[:topIdx]
 			continue
 		}
@@ -1469,9 +1474,15 @@ func (ab *AccountBlock) UnmarshalJSON(data []byte) error {
 				}
 			}
 		case 16:
+			if isNull {
+				f.blk.Nonce = Nonce{}
+				stack[topIdx].hasNonce = false
+				continue
+			}
 			if err := f.blk.Nonce.UnmarshalJSON(raw); err != nil {
 				return err
 			}
+			stack[topIdx].hasNonce = true
 		case 17:
 			if !isNull {
 				if err := json.Unmarshal(raw, &f.blk.BasePlasma); err != nil {

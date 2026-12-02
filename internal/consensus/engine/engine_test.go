@@ -322,17 +322,21 @@ func TestLegacyDposV1VerifySealHistoricalWeightsAndEpochProviders(t *testing.T) 
 		}
 	}
 
-	// 6. GetPillarWeights returns live frontier weights (9999 / 200).
+	// 6. GetPillarWeights returns period point weights for last completed tick
+	//    max(tick(frontier) - 1, 0) = max(2 - 1, 0) = 1 -> alpha=301, beta=200 (NOT frontier 9999; P3-02).
 	weights, err := dpos.GetPillarWeights(ms)
 	if err != nil {
 		t.Fatalf("GetPillarWeights: %v", err)
 	}
-	if weights["alpha"] != common.FromUint64(9999) || weights["beta"] != common.FromUint64(200) {
-		t.Fatalf("unexpected frontier GetPillarWeights: %+v", weights)
+	if weights["alpha"] != common.FromUint64(301) || weights["beta"] != common.FromUint64(200) {
+		t.Fatalf("unexpected period-point GetPillarWeights: %+v, want alpha=301 beta=200", weights)
 	}
 
-	// 7. EpochStats & GetPillarDelegationsByEpoch on live unfinished epoch 0 (3 started ticks:
-	//    alpha weights = 301 + 301 + 303 = 905 -> TruncDiv(905, 3) = 301, NOT frontier 9999 and NOT 905/4=226!).
+	// 7. EpochStats on live unfinished epoch 0 averages the 3 present ticks
+	//    (301 + 301 + 303 = 905 -> TruncDiv(905, 3) = 301), while
+	//    GetPillarDelegationsByEpoch evaluates all TicksPerEpoch = 4 ticks
+	//    (tick 0: 301, tick 1: 301, tick 2: 303, tick 3 proofBlock=h3: 9999 ->
+	//    TruncDiv(10904, 4) = 2726; P3-05).
 	stats, err := dpos.EpochStats(ms, 0)
 	if err != nil || stats == nil {
 		t.Fatalf("EpochStats(0) = (%v, %v)", stats, err)
@@ -344,8 +348,8 @@ func TestLegacyDposV1VerifySealHistoricalWeightsAndEpochProviders(t *testing.T) 
 	if err != nil || epDels == nil {
 		t.Fatalf("GetPillarDelegationsByEpoch(0) = (%v, %v)", epDels, err)
 	}
-	if epDels["alpha"].Weight != common.FromUint64(301) || epDels["alpha"].Backers[pA.backer] != common.FromUint64(301) {
-		t.Fatalf("alpha epoch delegation read frontier instead of historical proofBlock: %+v", epDels["alpha"])
+	if epDels["alpha"].Weight != common.FromUint64(2726) || epDels["alpha"].Backers[pA.backer] != common.FromUint64(2726) {
+		t.Fatalf("alpha epoch delegation unexpected: %+v, want 2726", epDels["alpha"])
 	}
 	if epDels["beta"].Weight != common.FromUint64(200) || epDels["beta"].Backers[pB.backer] != common.FromUint64(200) {
 		t.Fatalf("beta epoch delegation unexpected: %+v", epDels["beta"])

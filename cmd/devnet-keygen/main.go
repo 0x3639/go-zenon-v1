@@ -261,6 +261,7 @@ func BuildDevnetGenesis(accounts []*wallet.KeyPair, genesisTs int64) (*genesis.G
 		PlasmaConfig: &genesis.PlasmaGenesisConfig{
 			Fusions: fusions,
 		},
+		SwapConfig: &genesis.SwapGenesisConfig{},
 		SporkConfig: &genesis.SporkGenesisConfig{
 			Sporks: sporks,
 		},

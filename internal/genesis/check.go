@@ -15,6 +15,8 @@ const PillarStakeAmount uint64 = 15_000 * 100_000_000
 // CheckGenesis sentinel errors.
 var (
 	ErrNilGenesisConfig        = errors.New("genesis: nil config")
+	ErrMissingSporkAddress     = errors.New("genesis: missing spork address")
+	ErrMissingSwapConfig       = errors.New("genesis: missing swap config")
 	ErrInvalidChainIdentifier  = errors.New("genesis: chain identifier must be non-zero")
 	ErrInvalidGenesisTimestamp = errors.New("genesis: timestamp must be non-negative")
 	ErrNilGenesisBlock         = errors.New("genesis: nil genesis block config")
@@ -52,11 +54,11 @@ func CheckGenesis(cfg *GenesisConfig) error {
 	if cfg == nil {
 		return ErrNilGenesisConfig
 	}
-	if cfg.ChainIdentifier == 0 {
-		return ErrInvalidChainIdentifier
+	if cfg.SporkAddress == nil {
+		return ErrMissingSporkAddress
 	}
-	if cfg.GenesisTimestampSec < 0 {
-		return ErrInvalidGenesisTimestamp
+	if cfg.SwapConfig == nil {
+		return ErrMissingSwapConfig
 	}
 
 	// 1. Validate GenesisBlocks uniqueness and accumulate distributed supply per ZTS.
@@ -100,7 +102,6 @@ func CheckGenesis(cfg *GenesisConfig) error {
 	totalFusedQsr := common.ZeroUint256()
 
 	if cfg.PlasmaConfig != nil {
-		seenFusionIDs := make(map[types.Hash]struct{}, len(cfg.PlasmaConfig.Fusions))
 		for i, f := range cfg.PlasmaConfig.Fusions {
 			if f == nil {
 				return fmt.Errorf("%w: nil at index %d", ErrInvalidFusion, i)
@@ -108,10 +109,6 @@ func CheckGenesis(cfg *GenesisConfig) error {
 			if f.Owner == types.ZeroAddress || f.Beneficiary == types.ZeroAddress {
 				return fmt.Errorf("%w: zero owner or beneficiary at index %d", ErrInvalidFusion, i)
 			}
-			if _, dup := seenFusionIDs[f.Id]; dup {
-				return fmt.Errorf("%w: %s", ErrDuplicateFusionID, f.Id)
-			}
-			seenFusionIDs[f.Id] = struct{}{}
 
 			if f.Amount.Cmp(minFusion) < 0 {
 				return fmt.Errorf("%w: fusion %s has %s", ErrInvalidFusionAmount, f.Id, f.Amount)
@@ -138,7 +135,6 @@ func CheckGenesis(cfg *GenesisConfig) error {
 	totalPillarZnn := common.ZeroUint256()
 
 	if cfg.PillarConfig != nil {
-		seenNames := make(map[string]struct{}, len(cfg.PillarConfig.Pillars))
 		seenProducers := make(map[types.Address]struct{}, len(cfg.PillarConfig.Pillars))
 
 		for i, p := range cfg.PillarConfig.Pillars {
@@ -148,10 +144,6 @@ func CheckGenesis(cfg *GenesisConfig) error {
 			if p.Name == "" {
 				return fmt.Errorf("%w: empty name at index %d", ErrInvalidPillar, i)
 			}
-			if _, dup := seenNames[p.Name]; dup {
-				return fmt.Errorf("%w: %q", ErrDuplicatePillarName, p.Name)
-			}
-			seenNames[p.Name] = struct{}{}
 
 			if p.BlockProducingAddress == types.ZeroAddress ||
 				p.RewardWithdrawAddress == types.ZeroAddress ||
@@ -165,10 +157,6 @@ func CheckGenesis(cfg *GenesisConfig) error {
 
 			if p.Amount.Cmp(wantPillarStake) != 0 {
 				return fmt.Errorf("%w: pillar %q has %s", ErrInvalidPillarAmount, p.Name, p.Amount)
-			}
-			if p.GiveBlockRewardPercentage > 100 || p.GiveDelegateRewardPercentage > 100 {
-				return fmt.Errorf("%w: pillar %q (%d/%d)",
-					ErrInvalidPillarPercentage, p.Name, p.GiveBlockRewardPercentage, p.GiveDelegateRewardPercentage)
 			}
 			var overflow bool
 			totalPillarZnn, overflow = totalPillarZnn.Add(p.Amount)
@@ -186,9 +174,6 @@ func CheckGenesis(cfg *GenesisConfig) error {
 				return fmt.Errorf("%w: %s", ErrDuplicateDelegation, d.Backer)
 			}
 			seenBackers[d.Backer] = struct{}{}
-			if _, ok := seenNames[d.Name]; !ok {
-				return fmt.Errorf("%w: %q", ErrUnknownDelegationPillar, d.Name)
-			}
 		}
 
 		seenLegacy := make(map[types.Hash]struct{}, len(cfg.PillarConfig.LegacyPillars))

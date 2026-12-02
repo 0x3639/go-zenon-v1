@@ -289,25 +289,41 @@ func (t *TokenGenesisInfo) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// UnmarshalJSON parses FusionGenesisInfo enforcing <= 77-digit decimal amount bounds.
+// UnmarshalJSON parses FusionGenesisInfo enforcing <= 77-digit decimal amount
+// bounds and accepting both canonical JSON keys ("withdrawHeight",
+// "beneficiaryAddress") and struct-field aliases ("ExpirationHeight",
+// "Beneficiary") case-insensitively (P2-03).
 func (f *FusionGenesisInfo) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		Owner            types.Address `json:"Owner"`
-		Id               types.Hash    `json:"Id"`
-		Amount           jsonAmount    `json:"Amount"`
-		ExpirationHeight uint64        `json:"ExpirationHeight"`
-		Beneficiary      types.Address `json:"Beneficiary"`
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
 	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	var out FusionGenesisInfo
+	err := jsonx.IterObject(trimmed, maxGenesisJSONDepth, func(k string, rawVal []byte) error {
+		switch {
+		case jsonx.EqualFoldASCII(k, "Owner"):
+			return json.Unmarshal(rawVal, &out.Owner)
+		case jsonx.EqualFoldASCII(k, "Id"):
+			return json.Unmarshal(rawVal, &out.Id)
+		case jsonx.EqualFoldASCII(k, "Amount"):
+			var amt jsonAmount
+			if err := amt.UnmarshalJSON(rawVal); err != nil {
+				return err
+			}
+			out.Amount = amt.val
+			return nil
+		case jsonx.EqualFoldASCII(k, "withdrawHeight"), jsonx.EqualFoldASCII(k, "ExpirationHeight"):
+			return json.Unmarshal(rawVal, &out.ExpirationHeight)
+		case jsonx.EqualFoldASCII(k, "beneficiaryAddress"), jsonx.EqualFoldASCII(k, "Beneficiary"):
+			return json.Unmarshal(rawVal, &out.Beneficiary)
+		default:
+			return nil
+		}
+	})
+	if err != nil {
 		return err
 	}
-	*f = FusionGenesisInfo{
-		Owner:            raw.Owner,
-		Id:               raw.Id,
-		Amount:           raw.Amount.val,
-		ExpirationHeight: raw.ExpirationHeight,
-		Beneficiary:      raw.Beneficiary,
-	}
+	*f = out
 	return nil
 }
 
@@ -574,11 +590,11 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 		Tokens []jsonToken `json:"Tokens"`
 	}
 	type jsonFusion struct {
-		Owner            types.Address `json:"Owner"`
-		Id               types.Hash    `json:"Id"`
-		Amount           string        `json:"Amount"`
-		ExpirationHeight uint64        `json:"ExpirationHeight"`
-		Beneficiary      types.Address `json:"Beneficiary"`
+		Owner              types.Address `json:"Owner"`
+		Id                 types.Hash    `json:"Id"`
+		Amount             string        `json:"Amount"`
+		WithdrawHeight     uint64        `json:"withdrawHeight"`
+		BeneficiaryAddress types.Address `json:"beneficiaryAddress"`
 	}
 	type jsonPlasmaCfg struct {
 		Fusions []jsonFusion `json:"Fusions"`
@@ -595,6 +611,9 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 		Address     types.Address     `json:"Address"`
 		BalanceList map[string]string `json:"BalanceList"`
 	}
+	type jsonGenesisBlocks struct {
+		Blocks []jsonBlock `json:"Blocks"`
+	}
 	type jsonGenesis struct {
 		ChainIdentifier     uint64              `json:"ChainIdentifier"`
 		ExtraData           string              `json:"ExtraData"`
@@ -605,7 +624,7 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 		PlasmaConfig        *jsonPlasmaCfg      `json:"PlasmaConfig,omitempty"`
 		SwapConfig          *jsonSwapCfg        `json:"SwapConfig,omitempty"`
 		SporkConfig         *SporkGenesisConfig `json:"SporkConfig,omitempty"`
-		GenesisBlocks       []jsonBlock         `json:"GenesisBlocks"`
+		GenesisBlocks       jsonGenesisBlocks   `json:"GenesisBlocks"`
 	}
 
 	out := jsonGenesis{
@@ -710,11 +729,11 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 				return nil, fmt.Errorf("fusion %s amount: %w", f.Id, err)
 			}
 			plc.Fusions = append(plc.Fusions, jsonFusion{
-				Owner:            f.Owner,
-				Id:               f.Id,
-				Amount:           amtStr,
-				ExpirationHeight: f.ExpirationHeight,
-				Beneficiary:      f.Beneficiary,
+				Owner:              f.Owner,
+				Id:                 f.Id,
+				Amount:             amtStr,
+				WithdrawHeight:     f.ExpirationHeight,
+				BeneficiaryAddress: f.Beneficiary,
 			})
 		}
 		out.PlasmaConfig = plc
@@ -745,7 +764,7 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 		out.SwapConfig = sc
 	}
 
-	out.GenesisBlocks = make([]jsonBlock, 0, len(cfg.GenesisBlocks))
+	out.GenesisBlocks.Blocks = make([]jsonBlock, 0, len(cfg.GenesisBlocks))
 	for i, b := range cfg.GenesisBlocks {
 		if b == nil {
 			return nil, fmt.Errorf("%w at index %d", ErrNilGenesisBlock, i)
@@ -758,7 +777,7 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 			}
 			bm[zts.String()] = amtStr
 		}
-		out.GenesisBlocks = append(out.GenesisBlocks, jsonBlock{
+		out.GenesisBlocks.Blocks = append(out.GenesisBlocks.Blocks, jsonBlock{
 			Address:     b.Address,
 			BalanceList: bm,
 		})

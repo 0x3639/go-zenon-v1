@@ -30,6 +30,7 @@ type AcknowledgementRequirement struct {
 	frontierHH   types.HashHeight
 	active       bool
 	minAckHeight uint64
+	enforcedIDs  []types.Hash
 }
 
 // NewAcknowledgementRequirement builds an AcknowledgementRequirement anchored
@@ -43,14 +44,23 @@ func NewAcknowledgementRequirement(store *MomentumStore) (*AcknowledgementRequir
 		return nil, err
 	}
 
-	active := frontierHH.Height > 1 && store.IsSporkActive(types.DynamicPlasmaSpork)
+	var active bool
+	if frontierHH.Height > 1 {
+		active, err = store.IsSporkActiveErr(types.DynamicPlasmaSpork)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var minAckHeight uint64
+	var enforcedIDs []types.Hash
 	if active {
 		enforced, err := store.EnforcedSporks()
 		if err != nil {
 			return nil, err
 		}
-		for _, rec := range enforced {
+		enforcedIDs = make([]types.Hash, len(enforced))
+		for i, rec := range enforced {
+			enforcedIDs[i] = rec.ID
 			if rec.EnforcementHeight > minAckHeight {
 				minAckHeight = rec.EnforcementHeight
 			}
@@ -62,6 +72,7 @@ func NewAcknowledgementRequirement(store *MomentumStore) (*AcknowledgementRequir
 		frontierHH:   frontierHH,
 		active:       active,
 		minAckHeight: minAckHeight,
+		enforcedIDs:  enforcedIDs,
 	}, nil
 }
 
@@ -116,6 +127,26 @@ func (r *AcknowledgementRequirement) Check(block *nom.AccountBlock) error {
 	// Rule 5: MomentumAcknowledged must not predate any spork enforced at frontier.
 	if block.MomentumAcknowledged.Height < r.minAckHeight {
 		return ErrABMAStale
+	}
+	// Rule 5b: Every spork enforced at frontier must also be active/enforced as of
+	// MomentumAcknowledged's own state (handles sporks with EnforcementHeight == 0
+	// against M.Height <= 1, and spork records landing at a height h > M.Height
+	// whose EnforcementHeight <= M.Height).
+	if len(r.enforcedIDs) > 0 {
+		if block.MomentumAcknowledged.Height <= 1 {
+			return ErrABMAStale
+		}
+		allActive, known, err := r.store.areAllSporksActiveAtHistoricalHeight(
+			r.frontierHH,
+			block.MomentumAcknowledged,
+			r.enforcedIDs,
+		)
+		if err != nil {
+			return err
+		}
+		if known && !allActive {
+			return ErrABMAStale
+		}
 	}
 	return nil
 }

@@ -435,7 +435,7 @@ func TestAccountBlockProtoRLPJSONAndTag16Skip(t *testing.T) {
 		t.Fatalf("DecodeAccountBlockRLP(2^255) err = %v, want rlp.ErrUintOverflow", err)
 	}
 
-	// 3. JSON round-trip + schema checks (Data "" never null, PublicKey/Signature null vs "", usedPlasma, >77 digits, case-folding).
+	// 3. JSON round-trip + schema checks (nil vs empty []byte, proto->null vs RLP->"", usedPlasma, required nonce, >77 digits, case-folding).
 	js, err := ab.MarshalJSON()
 	if err != nil {
 		t.Fatalf("MarshalJSON: %v", err)
@@ -443,13 +443,13 @@ func TestAccountBlockProtoRLPJSONAndTag16Skip(t *testing.T) {
 	if !jsonx.IsValidJSONBytes(js) {
 		t.Fatalf("AccountBlock JSON is invalid: %s", js)
 	}
-	// Verify child with nil Data marshals `"data":""`, and nil PublicKey/Signature marshal `null`.
+	// Verify child with nil Data/PublicKey/Signature marshals null (Go encoding/json semantics).
 	childJS, err := child.MarshalJSON()
 	if err != nil {
 		t.Fatalf("child MarshalJSON: %v", err)
 	}
-	if !strings.Contains(string(childJS), `"data":""`) {
-		t.Fatalf("nil Data must marshal as \"\", got: %s", childJS)
+	if !strings.Contains(string(childJS), `"data":null`) {
+		t.Fatalf("nil Data must marshal as null, got: %s", childJS)
 	}
 	if !strings.Contains(string(childJS), `"publicKey":null`) || !strings.Contains(string(childJS), `"signature":null`) {
 		t.Fatalf("nil PublicKey/Signature must marshal as null, got: %s", childJS)
@@ -457,13 +457,52 @@ func TestAccountBlockProtoRLPJSONAndTag16Skip(t *testing.T) {
 	if !strings.Contains(string(childJS), `"usedPlasma":52600`) {
 		t.Fatalf("TotalPlasma must marshal as usedPlasma, got: %s", childJS)
 	}
-	// Empty non-nil PublicKey/Signature marshal as "".
+	// Proto round-trip of empty Data/PublicKey/Signature leaves nil -> marshals null.
+	childPB, err := child.SerializeProto()
+	if err != nil {
+		t.Fatalf("child.SerializeProto: %v", err)
+	}
+	childFromPB, err := DeserializeAccountBlockProto(childPB)
+	if err != nil {
+		t.Fatalf("DeserializeAccountBlockProto(child): %v", err)
+	}
+	childFromPBJS, err := childFromPB.MarshalJSON()
+	if err != nil {
+		t.Fatalf("childFromPB.MarshalJSON: %v", err)
+	}
+	if !strings.Contains(string(childFromPBJS), `"data":null`) ||
+		!strings.Contains(string(childFromPBJS), `"publicKey":null`) ||
+		!strings.Contains(string(childFromPBJS), `"signature":null`) {
+		t.Fatalf("proto empty byte slices must marshal null, got: %s", childFromPBJS)
+	}
+	// RLP round-trip of empty Data/PublicKey/Signature yields []byte{} -> marshals "".
+	childRLP, err := child.EncodeRLP()
+	if err != nil {
+		t.Fatalf("child.EncodeRLP: %v", err)
+	}
+	childFromRLP, err := DecodeAccountBlockRLP(childRLP)
+	if err != nil {
+		t.Fatalf("DecodeAccountBlockRLP(child): %v", err)
+	}
+	childFromRLPJS, err := childFromRLP.MarshalJSON()
+	if err != nil {
+		t.Fatalf("childFromRLP.MarshalJSON: %v", err)
+	}
+	if !strings.Contains(string(childFromRLPJS), `"data":""`) ||
+		!strings.Contains(string(childFromRLPJS), `"publicKey":""`) ||
+		!strings.Contains(string(childFromRLPJS), `"signature":""`) {
+		t.Fatalf("RLP empty byte slices must marshal \"\", got: %s", childFromRLPJS)
+	}
+	// Empty non-nil Data/PublicKey/Signature marshal as "".
 	emptySliceBlk := child.Copy()
+	emptySliceBlk.Data = []byte{}
 	emptySliceBlk.PublicKey = []byte{}
 	emptySliceBlk.Signature = []byte{}
 	emptySliceJS, _ := emptySliceBlk.MarshalJSON()
-	if !strings.Contains(string(emptySliceJS), `"publicKey":""`) || !strings.Contains(string(emptySliceJS), `"signature":""`) {
-		t.Fatalf("empty slice PublicKey/Signature must marshal as \"\", got: %s", emptySliceJS)
+	if !strings.Contains(string(emptySliceJS), `"data":""`) ||
+		!strings.Contains(string(emptySliceJS), `"publicKey":""`) ||
+		!strings.Contains(string(emptySliceJS), `"signature":""`) {
+		t.Fatalf("empty slice Data/PublicKey/Signature must marshal as \"\", got: %s", emptySliceJS)
 	}
 
 	var gotJSON AccountBlock
@@ -474,16 +513,41 @@ func TestAccountBlockProtoRLPJSONAndTag16Skip(t *testing.T) {
 		t.Fatalf("JSON roundtrip mismatch")
 	}
 
-	// Case-insensitive keys, duplicate last-wins, and >77-digit amount rejection.
-	foldedJSON := []byte(`{"VERSION": 1, "version": 2, "AMOUNT": "10", "amount": "99", "USEDPLASMA": 777, "unknownField": {"a":1}}`)
+	// Case-insensitive keys, duplicate last-wins, required nonce, and >77-char amount rejection.
+	foldedJSON := []byte(`{"VERSION": 1, "version": 2, "AMOUNT": "10", "amount": "99", "USEDPLASMA": 777, "NONCE": "0123456789abcdef", "unknownField": {"a":1}}`)
 	var folded AccountBlock
 	if err := folded.UnmarshalJSON(foldedJSON); err != nil {
 		t.Fatalf("folded UnmarshalJSON: %v", err)
 	}
-	if folded.Version != 2 || folded.Amount != common.FromUint64(99) || folded.TotalPlasma != 777 {
-		t.Fatalf("folded block = (v=%d, amt=%s, total=%d)", folded.Version, folded.Amount, folded.TotalPlasma)
+	if folded.Version != 2 || folded.Amount != common.FromUint64(99) || folded.TotalPlasma != 777 || folded.Nonce.String() != "0123456789abcdef" {
+		t.Fatalf("folded block = (v=%d, amt=%s, total=%d, nonce=%s)", folded.Version, folded.Amount, folded.TotalPlasma, folded.Nonce)
 	}
-	tooManyDigits := []byte(`{"amount":"` + strings.Repeat("9", 78) + `"}`)
+	// P0-08: Require nonce on AccountBlock.UnmarshalJSON (missing/null nonce, {}, null, {} descendant).
+	badNonceJSONs := []string{
+		`{}`,
+		`null`,
+		`{"version":1}`,
+		`{"nonce":null}`,
+		`{"nonce":"0123456789abcdef","nonce":null}`,
+		`{"nonce":"0123456789abcdef","descendantBlocks":[{}]}`,
+		`{"nonce":"0123456789abcdef","descendantBlocks":[{"nonce":null}]}`,
+	}
+	for _, raw := range badNonceJSONs {
+		if err := (&AccountBlock{}).UnmarshalJSON([]byte(raw)); !errors.Is(err, ErrInvalidNonceHex) {
+			t.Fatalf("AccountBlock.UnmarshalJSON(%s) err = %v, want ErrInvalidNonceHex", raw, err)
+		}
+	}
+	// Leading '+' counts toward 77-char MaxAmountDigits cap.
+	plus76 := []byte(`{"nonce":"0000000000000000","amount":"+` + strings.Repeat("9", 76) + `"}`)
+	var okPlus AccountBlock
+	if err := okPlus.UnmarshalJSON(plus76); err != nil || okPlus.Amount.String() != strings.Repeat("9", 76) {
+		t.Fatalf("+76 nines UnmarshalJSON = (%s, %v)", okPlus.Amount, err)
+	}
+	plus77 := []byte(`{"nonce":"0000000000000000","amount":"+` + strings.Repeat("9", 77) + `"}`)
+	if err := (&AccountBlock{}).UnmarshalJSON(plus77); !errors.Is(err, jsonx.ErrAmountTooManyDigits) {
+		t.Fatalf("+77 nines amount err = %v, want ErrAmountTooManyDigits", err)
+	}
+	tooManyDigits := []byte(`{"nonce":"0000000000000000","amount":"` + strings.Repeat("9", 78) + `"}`)
 	if err := (&AccountBlock{}).UnmarshalJSON(tooManyDigits); !errors.Is(err, jsonx.ErrAmountTooManyDigits) {
 		t.Fatalf("78-digit amount err = %v, want ErrAmountTooManyDigits", err)
 	}
@@ -782,13 +846,48 @@ func TestMomentumComputeHashOptionalRLPAndGenesisWireStrip(t *testing.T) {
 		t.Fatalf("14-element Momentum RLP err = %v, want ErrInvalidMomentumRLP", err)
 	}
 
-	// Momentum JSON round-trip.
+	// Momentum JSON round-trip (P0-05: always emit nextFusionPrice/nextWorkPrice, nil vs []byte{} parity).
 	mJS, err := mV2.MarshalJSON()
 	if err != nil {
 		t.Fatalf("Momentum.MarshalJSON: %v", err)
 	}
-	if !strings.Contains(string(mJS), `"timestamp":1700000000`) || !strings.Contains(string(mJS), `"data":""`) {
+	if !strings.Contains(string(mJS), `"timestamp":1700000000`) || !strings.Contains(string(mJS), `"data":null`) {
 		t.Fatalf("Momentum JSON formatting: %s", mJS)
+	}
+	// v1 Momentum with 0 prices MUST still emit "nextFusionPrice":0 and "nextWorkPrice":0!
+	mV1JS, err := m.MarshalJSON()
+	if err != nil {
+		t.Fatalf("v1 Momentum.MarshalJSON: %v", err)
+	}
+	if !strings.Contains(string(mV1JS), `"nextFusionPrice":0`) || !strings.Contains(string(mV1JS), `"nextWorkPrice":0`) {
+		t.Fatalf("v1 Momentum JSON must always emit 0 prices, got: %s", mV1JS)
+	}
+	// Proto vs RLP empty byte slice round-trip parity on Momentum.
+	mEmpty := m.Copy()
+	mEmpty.Data = nil
+	mEmpty.PublicKey = nil
+	mEmpty.Signature = nil
+	mEmptyPB, _ := mEmpty.SerializeProto()
+	mFromPB, err := DeserializeMomentumProto(mEmptyPB)
+	if err != nil {
+		t.Fatalf("DeserializeMomentumProto(empty): %v", err)
+	}
+	mFromPBJS, _ := mFromPB.MarshalJSON()
+	if !strings.Contains(string(mFromPBJS), `"data":null`) ||
+		!strings.Contains(string(mFromPBJS), `"publicKey":null`) ||
+		!strings.Contains(string(mFromPBJS), `"signature":null`) {
+		t.Fatalf("Momentum proto empty bytes must marshal null, got: %s", mFromPBJS)
+	}
+	mEmptyRLP, _ := mEmpty.EncodeRLP()
+	mFromRLP, err := DecodeMomentumRLP(mEmptyRLP)
+	if err != nil {
+		t.Fatalf("DecodeMomentumRLP(empty): %v", err)
+	}
+	mFromRLPJS, _ := mFromRLP.MarshalJSON()
+	if !strings.Contains(string(mFromRLPJS), `"data":""`) ||
+		!strings.Contains(string(mFromRLPJS), `"publicKey":""`) ||
+		!strings.Contains(string(mFromRLPJS), `"signature":""`) {
+		t.Fatalf("Momentum RLP empty bytes must marshal \"\", got: %s", mFromRLPJS)
 	}
 	var mFromJS Momentum
 	if err := mFromJS.UnmarshalJSON(mJS); err != nil {

@@ -9,8 +9,54 @@ const (
 	// DefaultHotCacheBytes is the default total memory budget for HotStateCache (128 MiB).
 	DefaultHotCacheBytes int64 = 128 << 20
 	hotCacheNumShards          = 256
+	hotCacheCounterMask        = 63
+	hotCacheCounterCount       = hotCacheCounterMask + 1
 	minShardBytes        int64 = 1024
 )
+
+// IsNomWriteOnceKey reports whether logicalKey matches one of Zenon's canonical
+// write-once historical MomentumStore key layouts (spec/03 §4.2):
+//   - [0x01] || momHash[32]                        (33B: momentum heightByHash)
+//   - [0x02] || be_u64(momHeight)                  ( 9B: momentum entryByHeight)
+//   - [0x03] || addr[20] || [0x01] || blkHash[32]  (54B: account heightByHash)
+//   - [0x03] || addr[20] || [0x02] || be_u64(h)    (30B: account entryByHeight)
+//   - [0x03] || addr[20] || [0x06] || sendHash[32] (54B: receivedBlockPrefix)
+//   - [0x04] || addr[20] || [0x04] || sendHash[32] (54B: mailbox unreceivedBlockPrefix)
+//   - [0x04] || addr[20] || [0x06] || sendHash[32] (54B: mailbox blockWhichReceives)
+//   - [0x05] || blkHash[32]                        (33B: blockConfirmationHeightPrefix)
+//   - [0x09] || blkHash[32]                        (33B: accountHeaderByHashPrefix)
+//
+// Mutable hot state ([0x00], [0x03]||addr||[0x00]/[0x03]/[0x04]/[0x05]/[0x07],
+// [0x04]||addr||[0x05]/[0x07]/[0x08], [0x08]||addr) and non-nom keys return false.
+func IsNomWriteOnceKey(logicalKey []byte) bool {
+	switch len(logicalKey) {
+	case 9:
+		return logicalKey[0] == 0x02
+	case 30:
+		return logicalKey[0] == 0x03 && logicalKey[1] <= 0x01 && logicalKey[21] == 0x02
+	case 33:
+		b := logicalKey[0]
+		return b == 0x01 || b == 0x05 || b == 0x09
+	case 54:
+		if logicalKey[1] > 0x01 {
+			return false
+		}
+		if logicalKey[0] == 0x03 {
+			return logicalKey[21] == 0x01 || logicalKey[21] == 0x06
+		}
+		if logicalKey[0] == 0x04 {
+			return logicalKey[21] == 0x04 || logicalKey[21] == 0x06
+		}
+	}
+	return false
+}
+
+// IsNomHotKey reports whether logicalKey belongs to a frequently re-read
+// mutable state class suitable for HotStateCache residency (skipping write-once
+// historical blobs/indexes so HotStateCache stays hot and compact).
+func IsNomHotKey(logicalKey []byte) bool {
+	return !IsNomWriteOnceKey(logicalKey)
+}
 
 // HotCacheStats reports point-in-time usage and lifetime counters for HotStateCache.
 type HotCacheStats struct {
@@ -23,44 +69,66 @@ type HotCacheStats struct {
 }
 
 type hotCacheNode struct {
-	key  string
-	val  []byte
-	size int64
-	prev *hotCacheNode
-	next *hotCacheNode
+	key      string
+	val      []byte // immutable once inserted
+	size     int64
+	accessed atomic.Bool
+	prev     *hotCacheNode
+	next     *hotCacheNode
 }
 
 type hotCacheShard struct {
-	mu       sync.RWMutex // lock rank L6 (leaf)
+	// Lock-free hot slot checked before RLock so concurrent reads of shared
+	// hot keys avoid even RWMutex readerCount cache-line bouncing.
+	fast atomic.Pointer[hotCacheNode]
+	_    [56]byte // isolate fast slot onto its own 64B cache line
+
+	mu       sync.RWMutex // lock rank L6 (leaf); Get uses RLock-only
 	maxBytes int64
 	used     int64
 	entries  map[string]*hotCacheNode
-	head     *hotCacheNode // oldest entry (evicted first)
+	head     *hotCacheNode // clock-sweep hand / oldest entry
 	tail     *hotCacheNode // newest entry
+	_        [16]byte      // pad shard away from adjacent shard's fast slot
+}
+
+type hotCounterStripe struct {
+	hits      atomic.Uint64
+	misses    atomic.Uint64
+	evictions atomic.Uint64
+	_         [40]byte // 64-byte cache-line padding
 }
 
 // HotStateCache is a 256-shard write-through cache for hot frontier state
-// (account frontiers, balances, ZNN weights, active fusions) with bounded
-// memory usage.
+// (account frontiers, balances, ZNN weights, active fusions, pending mailboxes)
+// with bounded memory usage and write-once key filtering.
 //
 // Concurrency model (OWNERSHIP.tsv):
-//   - Get uses a shard RLock fast path for misses and MRU-tail hits, upgrading
-//     to shard Lock only when promoting a non-tail hit to MRU so eviction at
-//     s.head is true LRU.
+//   - Get / GetInto / ViewValue NEVER take an exclusive shard Lock: repeated
+//     shared-key hits read a lock-free per-shard atomic pointer (zero mutexes),
+//     and other hits use shard RLock + clock-sweep accessed bit (written only on
+//     false -> true) with 64-stripe cache-line-padded stats counters.
 //   - Put / Delete / ApplyPatch are driven by the single writer under L1/L5 and
 //     rewind deterministically on VersionedStore.Pop() before publishing the
 //     rolled-back FrontierView so stale values are never served after Pop().
 type HotStateCache struct {
-	shards    [hotCacheNumShards]hotCacheShard
-	maxBytes  int64
-	hits      atomic.Uint64
-	misses    atomic.Uint64
-	evictions atomic.Uint64
+	shards   [hotCacheNumShards]hotCacheShard
+	counters [hotCacheCounterCount]hotCounterStripe
+	maxBytes int64
+	filter   atomic.Pointer[func([]byte) bool]
 }
 
-// NewHotStateCache constructs a 256-shard HotStateCache capped at maxBytes.
+// NewHotStateCache constructs a 256-shard HotStateCache capped at maxBytes with
+// the default IsNomHotKey filter (skipping write-once historical nom keys while
+// caching all hot mutable state and generic/test keys).
 // When maxBytes <= 0, DefaultHotCacheBytes (128 MiB) is used.
 func NewHotStateCache(maxBytes int64) *HotStateCache {
+	return NewHotStateCacheWithFilter(maxBytes, IsNomHotKey)
+}
+
+// NewHotStateCacheWithFilter constructs a 256-shard HotStateCache capped at
+// maxBytes with a custom admissibility predicate (nil caches all keys).
+func NewHotStateCacheWithFilter(maxBytes int64, filter func([]byte) bool) *HotStateCache {
 	if maxBytes <= 0 {
 		maxBytes = DefaultHotCacheBytes
 	}
@@ -75,7 +143,30 @@ func NewHotStateCache(maxBytes int64) *HotStateCache {
 		c.shards[i].maxBytes = shardCap
 		c.shards[i].entries = make(map[string]*hotCacheNode)
 	}
+	c.SetFilter(filter)
 	return c
+}
+
+// SetFilter updates the key-admissibility predicate (nil caches all keys).
+// Should be configured before concurrent use.
+func (c *HotStateCache) SetFilter(fn func([]byte) bool) {
+	if c == nil {
+		return
+	}
+	if fn == nil {
+		c.filter.Store(nil)
+		return
+	}
+	f := fn
+	c.filter.Store(&f)
+}
+
+func (c *HotStateCache) allowsKey(key []byte) bool {
+	fp := c.filter.Load()
+	if fp == nil {
+		return true
+	}
+	return (*fp)(key)
 }
 
 // shardIndex computes a fast FNV-1a hash distributing keys evenly across all
@@ -98,49 +189,88 @@ func hotCacheEntrySize(keyLen, valLen int) int64 {
 	return int64(keyLen) + int64(valLen) + 64
 }
 
-// Get retrieves a copy of key's cached value if present, promoting hits to the
-// shard's MRU tail so eviction at s.head follows true LRU ordering.
-func (c *HotStateCache) Get(key []byte) ([]byte, bool) {
-	if c == nil {
-		return nil, false
+func (c *HotStateCache) recordHit() {
+	c.counters[acquireStripeIdx(hotCacheCounterMask)].hits.Add(1)
+}
+
+func (c *HotStateCache) recordMiss() {
+	c.counters[acquireStripeIdx(hotCacheCounterMask)].misses.Add(1)
+}
+
+func (c *HotStateCache) recordEviction() {
+	c.counters[acquireStripeIdx(hotCacheCounterMask)].evictions.Add(1)
+}
+
+// lookupNode returns the immutable cached node for key without ever acquiring
+// an exclusive shard lock. Returns nil on miss or filtered-out key.
+func (c *HotStateCache) lookupNode(key []byte) *hotCacheNode {
+	if c == nil || !c.allowsKey(key) {
+		return nil
 	}
 	s := &c.shards[hotCacheShardIndex(key)]
+
+	// Lock-free fast path for the shard's hot slot (0 mutexes, 0 shared writes
+	// once accessed is set).
+	if n := s.fast.Load(); n != nil && len(n.key) == len(key) && n.key == string(key) {
+		if !n.accessed.Load() {
+			n.accessed.Store(true)
+		}
+		c.recordHit()
+		return n
+	}
+
 	s.mu.RLock()
 	node, ok := s.entries[string(key)]
 	if !ok {
 		s.mu.RUnlock()
-		c.misses.Add(1)
-		return nil, false
+		c.recordMiss()
+		return nil
 	}
-	if node == s.tail {
-		out := cloneBytes(node.val)
-		s.mu.RUnlock()
-		c.hits.Add(1)
-		return out, true
+	if !node.accessed.Load() {
+		node.accessed.Store(true)
+		// Promote to lock-free fast slot once per clock cycle to avoid bouncing.
+		s.fast.Store(node)
 	}
 	s.mu.RUnlock()
-
-	s.mu.Lock()
-	node, ok = s.entries[string(key)]
-	if !ok {
-		s.mu.Unlock()
-		c.misses.Add(1)
-		return nil, false
-	}
-	if node != s.tail {
-		s.removeNodeLocked(node)
-		s.appendTailLocked(node)
-	}
-	out := cloneBytes(node.val)
-	s.mu.Unlock()
-	c.hits.Add(1)
-	return out, true
+	c.recordHit()
+	return node
 }
 
-// Put inserts or replaces key -> value in the cache, evicting oldest entries in
-// the shard if needed to remain within the shard memory budget.
+// Get retrieves an independent copy of key's cached value if present.
+func (c *HotStateCache) Get(key []byte) ([]byte, bool) {
+	node := c.lookupNode(key)
+	if node == nil {
+		return nil, false
+	}
+	return cloneBytes(node.val), true
+}
+
+// GetInto retrieves key's cached value into dst[:0] without allocating when
+// cap(dst) >= len(value).
+func (c *HotStateCache) GetInto(key, dst []byte) ([]byte, bool) {
+	node := c.lookupNode(key)
+	if node == nil {
+		return nil, false
+	}
+	return copyInto(dst, node.val), true
+}
+
+// ViewValue invokes fn directly on key's immutable cached value bytes with
+// zero value copies and zero heap allocations. Callers MUST NOT mutate the
+// slice passed to fn.
+func (c *HotStateCache) ViewValue(key []byte, fn func([]byte) error) (bool, error) {
+	node := c.lookupNode(key)
+	if node == nil {
+		return false, nil
+	}
+	return true, fn(node.val)
+}
+
+// Put inserts or replaces key -> value in the cache (if accepted by the key
+// filter), evicting cold entries via second-chance clock sweep if needed to
+// remain within the shard memory budget.
 func (c *HotStateCache) Put(key, value []byte) {
-	if c == nil {
+	if c == nil || !c.allowsKey(key) {
 		return
 	}
 	s := &c.shards[hotCacheShardIndex(key)]
@@ -155,6 +285,9 @@ func (c *HotStateCache) Put(key, value []byte) {
 		s.removeNodeLocked(existing)
 		delete(s.entries, kStr)
 		s.used -= existing.size
+		if s.fast.Load() == existing {
+			s.fast.Store(nil)
+		}
 	}
 
 	if sz > s.maxBytes {
@@ -162,12 +295,26 @@ func (c *HotStateCache) Put(key, value []byte) {
 		return
 	}
 
+	// Second-chance clock-sweep eviction: entries accessed since the last sweep
+	// get their accessed bit cleared and move to the tail; unaccessed entries at
+	// head are evicted immediately.
 	for s.used+sz > s.maxBytes && s.head != nil {
 		victim := s.head
+		if victim.accessed.Load() {
+			victim.accessed.Store(false)
+			if victim != s.tail {
+				s.removeNodeLocked(victim)
+				s.appendTailLocked(victim)
+			}
+			continue
+		}
 		s.removeNodeLocked(victim)
 		delete(s.entries, victim.key)
 		s.used -= victim.size
-		c.evictions.Add(1)
+		if s.fast.Load() == victim {
+			s.fast.Store(nil)
+		}
+		c.recordEviction()
 	}
 
 	node := &hotCacheNode{
@@ -178,12 +325,13 @@ func (c *HotStateCache) Put(key, value []byte) {
 	s.appendTailLocked(node)
 	s.entries[kStr] = node
 	s.used += sz
+	s.fast.Store(node)
 }
 
 // Delete removes key from the cache so subsequent reads fall through to the
 // underlying snapshot (preventing stale values after Delete or Pop).
 func (c *HotStateCache) Delete(key []byte) {
-	if c == nil {
+	if c == nil || !c.allowsKey(key) {
 		return
 	}
 	s := &c.shards[hotCacheShardIndex(key)]
@@ -192,6 +340,9 @@ func (c *HotStateCache) Delete(key []byte) {
 		s.removeNodeLocked(node)
 		delete(s.entries, node.key)
 		s.used -= node.size
+		if s.fast.Load() == node {
+			s.fast.Store(nil)
+		}
 	}
 	s.mu.Unlock()
 }
@@ -219,6 +370,7 @@ func (c *HotStateCache) Clear() {
 	for i := range c.shards {
 		s := &c.shards[i]
 		s.mu.Lock()
+		s.fast.Store(nil)
 		clear(s.entries)
 		s.head = nil
 		s.tail = nil
@@ -241,13 +393,19 @@ func (c *HotStateCache) Stats() HotCacheStats {
 		used += s.used
 		s.mu.RUnlock()
 	}
+	var hits, misses, evictions uint64
+	for i := range c.counters {
+		hits += c.counters[i].hits.Load()
+		misses += c.counters[i].misses.Load()
+		evictions += c.counters[i].evictions.Load()
+	}
 	return HotCacheStats{
 		Entries:   entries,
 		Bytes:     used,
 		MaxBytes:  c.maxBytes,
-		Hits:      c.hits.Load(),
-		Misses:    c.misses.Load(),
-		Evictions: c.evictions.Load(),
+		Hits:      hits,
+		Misses:    misses,
+		Evictions: evictions,
 	}
 }
 

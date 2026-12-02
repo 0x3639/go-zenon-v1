@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 	"sync/atomic"
 
 	cpebble "github.com/cockroachdb/pebble/v2"
@@ -17,6 +18,39 @@ var (
 	// ErrClosed is returned when an operation is attempted on a closed DB, Snapshot, Batch, or Iterator.
 	ErrClosed = errors.New("pebble: closed")
 )
+
+const (
+	pointIterPoolSize = 32
+	pointIterPoolMask = pointIterPoolSize - 1
+
+	slotIdle   int32 = 0
+	slotBusy   int32 = 1
+	slotClosed int32 = 2
+)
+
+var (
+	staticPointSlotIDs [pointIterPoolSize]uint32
+	nextPointSlotHint  atomic.Uint32
+	pointSlotHintPool  = sync.Pool{
+		New: func() any {
+			id := nextPointSlotHint.Add(1) - 1
+			return &staticPointSlotIDs[id&pointIterPoolMask]
+		},
+	}
+)
+
+func init() {
+	for i := range staticPointSlotIDs {
+		staticPointSlotIDs[i] = uint32(i)
+	}
+}
+
+func acquirePointSlotStart() uint32 {
+	p := pointSlotHintPool.Get().(*uint32)
+	start := *p & pointIterPoolMask
+	pointSlotHintPool.Put(p)
+	return start
+}
 
 // DB wraps a CockroachDB Pebble v2 database with lock-free MVCC snapshot creation,
 // zero-copy point reads, atomic batches, and safe idempotent lifecycle closing.
@@ -179,10 +213,124 @@ func (d *DB) Close() error {
 	return d.raw.Close()
 }
 
+// pointIterCloser is embedded directly inside pointIterSlot so returning
+// slot.closerIface from Snapshot.Get allocates zero heap objects.
+type pointIterCloser struct {
+	slot *pointIterSlot
+}
+
+func (c *pointIterCloser) Close() error {
+	return c.slot.release()
+}
+
+type pointIterSlot struct {
+	state       atomic.Int32
+	snap        *Snapshot
+	it          *cpebble.Iterator
+	closer      pointIterCloser
+	closerIface io.Closer
+	keyBuf      [128]byte
+	_           [64]byte // prevent cross-core false sharing between adjacent slots
+}
+
+func (slot *pointIterSlot) release() error {
+	// Dekker protocol paired with Snapshot.Close: transition Busy -> Idle first,
+	// then check snap.closed so Snapshot.Close and release never leak or double-close.
+	slot.state.Store(slotIdle)
+	if slot.snap.closed.Load() {
+		if slot.state.CompareAndSwap(slotIdle, slotClosed) {
+			it := slot.it
+			slot.it = nil
+			if it != nil {
+				return it.Close()
+			}
+		}
+	}
+	return nil
+}
+
+type pointIterPool struct {
+	slots [pointIterPoolSize]pointIterSlot
+}
+
 // Snapshot is an immutable, lock-free MVCC point-in-time reader over a Pebble DB.
+// It maintains a lazily allocated, Snapshot-owned bounded pool of reusable
+// point-lookup iterators (SeekPrefixGE + UseL6Filters) so repeated point and
+// negative Bloom lookups bypass DB.loadReadState lock/atomic contention and
+// per-call fileCache/twoLevelIterator creation, while deterministically closing
+// every pooled iterator inside Snapshot.Close().
 type Snapshot struct {
 	raw    *cpebble.Snapshot
+	pool   atomic.Pointer[pointIterPool]
 	closed atomic.Bool
+}
+
+func (s *Snapshot) getOrInitPool() *pointIterPool {
+	if p := s.pool.Load(); p != nil {
+		return p
+	}
+	p := new(pointIterPool)
+	for i := range p.slots {
+		sl := &p.slots[i]
+		sl.snap = s
+		sl.closer.slot = sl
+		sl.closerIface = &sl.closer
+	}
+	if s.pool.CompareAndSwap(nil, p) {
+		return p
+	}
+	return s.pool.Load()
+}
+
+func (s *Snapshot) acquirePointSlot() *pointIterSlot {
+	p := s.getOrInitPool()
+	start := acquirePointSlotStart()
+	for i := uint32(0); i < pointIterPoolSize; i++ {
+		sl := &p.slots[(start+i)&pointIterPoolMask]
+		if sl.state.CompareAndSwap(slotIdle, slotBusy) {
+			if s.closed.Load() {
+				it := sl.it
+				sl.it = nil
+				sl.state.Store(slotClosed)
+				if it != nil {
+					_ = it.Close()
+				}
+				return nil
+			}
+			return sl
+		}
+	}
+	return nil
+}
+
+var pointLookupIterOpts = cpebble.IterOptions{
+	KeyTypes:     cpebble.IterKeyTypePointsOnly,
+	UseL6Filters: true,
+}
+
+func (s *Snapshot) getWithSlot(slot *pointIterSlot, key []byte) ([]byte, io.Closer, error) {
+	if slot.it == nil {
+		opts := pointLookupIterOpts
+		it, err := s.raw.NewIter(&opts)
+		if err != nil {
+			_ = slot.release()
+			return nil, nil, err
+		}
+		slot.it = it
+	}
+	if !slot.it.SeekPrefixGE(key) {
+		err := slot.it.Error()
+		_ = slot.release()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, ErrNotFound
+	}
+	if !bytes.Equal(slot.it.Key(), key) {
+		_ = slot.release()
+		return nil, nil, ErrNotFound
+	}
+	return slot.it.Value(), slot.closerIface, nil
 }
 
 // Get retrieves key from the snapshot with zero locks and zero byte-slice copy.
@@ -191,7 +339,44 @@ func (s *Snapshot) Get(key []byte) ([]byte, io.Closer, error) {
 	if s == nil || s.closed.Load() {
 		return nil, nil, ErrClosed
 	}
+	// Empty keys and overflow past pointIterPoolSize concurrent open closers
+	// fall back cleanly to raw Pebble Get.
+	if len(key) > 0 {
+		if slot := s.acquirePointSlot(); slot != nil {
+			return s.getWithSlot(slot, key)
+		}
+		if s.closed.Load() {
+			return nil, nil, ErrClosed
+		}
+	}
 	val, closer, err := s.raw.Get(key)
+	if err != nil {
+		if errors.Is(err, cpebble.ErrNotFound) {
+			return nil, nil, ErrNotFound
+		}
+		return nil, nil, err
+	}
+	return val, closer, nil
+}
+
+// GetPrefixed retrieves [prefix] || key from the snapshot with zero heap
+// allocations (assembling the prefixed key inside the borrowed slot's keyBuf).
+func (s *Snapshot) GetPrefixed(prefix byte, key []byte) ([]byte, io.Closer, error) {
+	if s == nil || s.closed.Load() {
+		return nil, nil, ErrClosed
+	}
+	if slot := s.acquirePointSlot(); slot != nil {
+		physKey := append(slot.keyBuf[:0], prefix)
+		physKey = append(physKey, key...)
+		return s.getWithSlot(slot, physKey)
+	}
+	if s.closed.Load() {
+		return nil, nil, ErrClosed
+	}
+	physKey := make([]byte, 1+len(key))
+	physKey[0] = prefix
+	copy(physKey[1:], key)
+	val, closer, err := s.raw.Get(physKey)
 	if err != nil {
 		if errors.Is(err, cpebble.ErrNotFound) {
 			return nil, nil, ErrNotFound
@@ -217,7 +402,8 @@ func (s *Snapshot) NewIter(lower, upper []byte) (*Iterator, error) {
 	return &Iterator{raw: raw}, nil
 }
 
-// Close releases the snapshot. Idempotent.
+// Close releases all pooled point-lookup iterators and closes the underlying
+// Pebble snapshot. Idempotent.
 func (s *Snapshot) Close() error {
 	if s == nil {
 		return nil
@@ -225,10 +411,28 @@ func (s *Snapshot) Close() error {
 	if s.closed.Swap(true) {
 		return nil
 	}
-	if s.raw == nil {
-		return nil
+	var firstErr error
+	if p := s.pool.Load(); p != nil {
+		for i := range p.slots {
+			sl := &p.slots[i]
+			if sl.state.CompareAndSwap(slotIdle, slotClosed) {
+				it := sl.it
+				sl.it = nil
+				if it != nil {
+					if err := it.Close(); err != nil && firstErr == nil {
+						firstErr = err
+					}
+				}
+			}
+		}
 	}
-	return s.raw.Close()
+	if s.raw == nil {
+		return firstErr
+	}
+	if err := s.raw.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
 
 // Batch buffers atomic Set, Delete, and DeleteRange mutations against a Pebble DB.

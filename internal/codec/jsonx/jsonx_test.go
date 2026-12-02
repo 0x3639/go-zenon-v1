@@ -40,6 +40,7 @@ func TestCaseFoldingAndFieldMatching(t *testing.T) {
 func TestAmountMaxDigits77Vs78(t *testing.T) {
 	t.Parallel()
 
+	d76 := strings.Repeat("9", 76)
 	d77 := strings.Repeat("9", 77)
 	u, err := ParseAmountUint256(d77)
 	if err != nil || u.String() != d77 {
@@ -49,13 +50,15 @@ func TestAmountMaxDigits77Vs78(t *testing.T) {
 	if err != nil || bi.String() != "-"+d77 {
 		t.Fatalf("ParseAmountBigInt(-77 nines) = (%v, %v)", bi, err)
 	}
-	biPlus, err := ParseAmountBigInt("+" + d77)
-	if err != nil || biPlus.String() != d77 {
-		t.Fatalf("ParseAmountBigInt(+77 nines) = (%v, %v)", biPlus, err)
+	// Leading '+' counts toward the 77-character cap: "+" + 76 digits (77 chars) passes,
+	// while "+" + 77 digits (78 chars) is rejected!
+	biPlus76, err := ParseAmountBigInt("+" + d76)
+	if err != nil || biPlus76.String() != d76 {
+		t.Fatalf("ParseAmountBigInt(+76 nines) = (%v, %v)", biPlus76, err)
 	}
-	uPlus, err := ParseAmountUint256("+" + d77)
-	if err != nil || uPlus != u {
-		t.Fatalf("ParseAmountUint256(+77 nines) = (%s, %v)", uPlus, err)
+	uPlus76, err := ParseAmountUint256("+" + d76)
+	if err != nil || uPlus76.String() != d76 {
+		t.Fatalf("ParseAmountUint256(+76 nines) = (%s, %v)", uPlus76, err)
 	}
 
 	// Optional '+' and "-0" / "-00" accepted cleanly.
@@ -81,12 +84,15 @@ func TestAmountMaxDigits77Vs78(t *testing.T) {
 		}
 	}
 
-	// All 78-digit strings (including after '+' or '-') must be rejected BEFORE integer parsing.
+	// All over-cap strings (>77 chars without '-', '+' counting toward 77, >77 digits after '-')
+	// must be rejected BEFORE integer parsing.
 	tooLong := []string{
 		strings.Repeat("0", 78),
 		"1" + strings.Repeat("0", 77),
 		strings.Repeat("9", 78),
 		common.MaxUint256().String(), // 78 digits
+		"+" + strings.Repeat("0", 77),
+		"+" + d77,
 		"+" + strings.Repeat("0", 78),
 		"+" + strings.Repeat("9", 78),
 		"-" + strings.Repeat("0", 78),

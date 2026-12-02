@@ -99,8 +99,6 @@ func TestABITypeGrammarRejection(t *testing.T) {
 		"int",
 		"uint0",
 		"int0",
-		"uint7",
-		"uint257",
 		"uint08",
 		"int016",
 		"bytes0",
@@ -127,8 +125,8 @@ func TestABITypeGrammarRejection(t *testing.T) {
 
 	valid := []string{
 		"bool", "address", "tokenStandard", "hash", "string", "bytes",
-		"uint8", "uint16", "uint24", "uint32", "uint64", "uint128", "uint256",
-		"int8", "int16", "int24", "int32", "int64", "int128", "int256",
+		"uint1", "uint7", "uint8", "uint16", "uint24", "uint32", "uint64", "uint128", "uint256", "uint257", "uint512",
+		"int1", "int7", "int8", "int16", "int24", "int32", "int64", "int128", "int256", "int257", "int512",
 		"bytes1", "bytes4", "bytes20", "bytes32",
 		"address[]", "hash[]", "bytes[]", "string[]", "uint256[3]", "string[2]", "bytes[2]",
 	}
@@ -550,107 +548,204 @@ func TestABIQuirk6MethodVariableGuardsAndTrailingBytes(t *testing.T) {
 func TestABIDynamicArrayMultiArgTuples(t *testing.T) {
 	t.Parallel()
 
+	// Helper to build expected ABI words cleanly.
+	uword := func(v uint64) []byte {
+		w := packWordUint64(v)
+		return w[:]
+	}
+	pstr := func(s string) []byte {
+		out := append([]byte(nil), uword(uint64(len(s)))...)
+		return append(out, padRight32([]byte(s))...)
+	}
+	pbytes := func(b []byte) []byte {
+		out := append([]byte(nil), uword(uint64(len(b)))...)
+		return append(out, padRight32(b)...)
+	}
+	concat := func(chunks ...[]byte) []byte {
+		var out []byte
+		for _, c := range chunks {
+			out = append(out, c...)
+		}
+		return out
+	}
+	addrWord := func(a types.Address) []byte {
+		var w [32]byte
+		copy(w[12:32], a[:])
+		return w[:]
+	}
+
 	parsed, err := ParseJSON([]byte(`[
-		{"type":"function","name":"PrefixScalar","inputs":[{"name":"x","type":"uint256"},{"name":"arr","type":"string[2]"}]},
-		{"type":"function","name":"SuffixScalar","inputs":[{"name":"arr","type":"string[2]"},{"name":"x","type":"uint256"}]},
-		{"type":"function","name":"SuffixString","inputs":[{"name":"arr","type":"string[2]"},{"name":"tail","type":"string"}]},
-		{"type":"function","name":"MidBytesArr","inputs":[{"name":"tag","type":"uint8"},{"name":"blobs","type":"bytes[2]"},{"name":"addr","type":"address"}]},
+		{"type":"function","name":"S1_SingleStrArr","inputs":[{"name":"arr","type":"string[2]"}]},
+		{"type":"function","name":"S2_SingleBytesArr","inputs":[{"name":"arr","type":"bytes[2]"}]},
+		{"type":"function","name":"S3_ScalarStrArr","inputs":[{"name":"a","type":"uint256"},{"name":"b","type":"string[2]"}]},
+		{"type":"function","name":"S4_StrArrScalar","inputs":[{"name":"b","type":"string[2]"},{"name":"x","type":"uint256"}]},
+		{"type":"function","name":"S5_StrArrStr","inputs":[{"name":"b","type":"string[2]"},{"name":"tail","type":"string"}]},
+		{"type":"function","name":"S6_StrStrArr","inputs":[{"name":"head","type":"string"},{"name":"b","type":"string[2]"}]},
+		{"type":"function","name":"S7_ScalarBytesArrAddr","inputs":[{"name":"tag","type":"uint8"},{"name":"blobs","type":"bytes[2]"},{"name":"addr","type":"address"}]},
+		{"type":"function","name":"S8_ScalarBytesArrStr","inputs":[{"name":"a","type":"uint256"},{"name":"blobs","type":"bytes[2]"},{"name":"s","type":"string"}]},
+		{"type":"function","name":"S9_TwoDynArrs","inputs":[{"name":"ss","type":"string[2]"},{"name":"bs","type":"bytes[2]"}]},
+		{"type":"function","name":"S10_ScalarStaticArrStr","inputs":[{"name":"a","type":"uint256"},{"name":"arr","type":"address[2]"},{"name":"s","type":"string"}]},
+		{"type":"function","name":"S11_DynSliceScalar","inputs":[{"name":"ss","type":"string[]"},{"name":"x","type":"uint256"}]},
+		{"type":"function","name":"S12_ScalarDynSliceBytes","inputs":[{"name":"a","type":"uint256"},{"name":"ss","type":"string[]"},{"name":"b","type":"bytes"}]},
+		{"type":"function","name":"S13_EmptyDynArr","inputs":[{"name":"bs","type":"bytes[3]"}]},
 		{"type":"function","name":"PrefixAlias","inputs":[{"name":"x","type":"uint256"},{"name":"arr","type":"string[4]"}]}
 	]`))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. (uint256, string[2])
-	type prefixStruct struct {
-		X   common.Uint256
-		Arr [2]string
-	}
-	in1 := prefixStruct{X: common.FromUint64(42), Arr: [2]string{"hello", "world"}}
-	p1, err := parsed.PackMethod("PrefixScalar", in1.X, in1.Arr)
-	if err != nil {
-		t.Fatalf("PackMethod(PrefixScalar): %v", err)
-	}
-	var out1 prefixStruct
-	if err := parsed.UnpackMethod(&out1, "PrefixScalar", p1); err != nil {
-		t.Fatalf("UnpackMethod(PrefixScalar): %v", err)
-	}
-	if out1 != in1 {
-		t.Fatalf("PrefixScalar mismatch: got %+v want %+v", out1, in1)
-	}
-	m1 := parsed.Methods["PrefixScalar"]
-	if tr, err := HasTrailingBytes(&m1, p1); err != nil || tr {
-		t.Fatalf("HasTrailingBytes(PrefixScalar canonical) = (%v, %v)", tr, err)
-	}
-	if tr, err := HasTrailingBytes(&m1, append(append([]byte(nil), p1...), make([]byte, 32)...)); err != nil || !tr {
-		t.Fatalf("HasTrailingBytes(PrefixScalar +32B) = (%v, %v)", tr, err)
+	s33 := strings.Repeat("a", 33) // padded payload = 64B => total element = 96B
+	p33 := pstr(s33)
+	if len(p33) != 96 {
+		t.Fatalf("expected 96B packed 33-byte string, got %d", len(p33))
 	}
 
-	// 2. (string[2], uint256)
-	type suffixStruct struct {
-		Arr [2]string
-		X   common.Uint256
-	}
-	in2 := suffixStruct{Arr: [2]string{"foo", "barbaz"}, X: common.FromUint64(999999)}
-	p2, err := parsed.PackMethod("SuffixScalar", in2.Arr, in2.X)
-	if err != nil {
-		t.Fatalf("PackMethod(SuffixScalar): %v", err)
-	}
-	var out2 suffixStruct
-	if err := parsed.UnpackMethod(&out2, "SuffixScalar", p2); err != nil {
-		t.Fatalf("UnpackMethod(SuffixScalar): %v", err)
-	}
-	if out2 != in2 {
-		t.Fatalf("SuffixScalar mismatch: got %+v want %+v", out2, in2)
-	}
-	m2 := parsed.Methods["SuffixScalar"]
-	if tr, err := HasTrailingBytes(&m2, p2); err != nil || tr {
-		t.Fatalf("HasTrailingBytes(SuffixScalar canonical) = (%v, %v)", tr, err)
+	// Fixed byte vectors for all 13 shapes verifying Quirk 1 canonical Pack layout:
+	// T[N] of dynamic elements writes N array-relative offsets starting at 32*N followed
+	// inline in head by its N elements, while later length-prefixed args compute offsets
+	// as if T[N] occupied 32*N bytes.
+	shapes := []struct {
+		name      string
+		args      []any
+		wantBody  []byte
+		roundTrip bool
+	}{
+		{
+			name:      "S1_SingleStrArr",
+			args:      []any{[2]string{"ab", "cd"}},
+			wantBody:  concat(uword(64), uword(128), pstr("ab"), pstr("cd")),
+			roundTrip: true,
+		},
+		{
+			name:      "S2_SingleBytesArr",
+			args:      []any{[2][]byte{{0x01, 0x02}, {0xaa, 0xbb, 0xcc}}},
+			wantBody:  concat(uword(64), uword(128), pbytes([]byte{0x01, 0x02}), pbytes([]byte{0xaa, 0xbb, 0xcc})),
+			roundTrip: true,
+		},
+		{
+			// Exact P0-03 vector: (uint256 a, string[2] b) -> [a][64][160][len0][e0...][len1][e1...]
+			name:     "S3_ScalarStrArr",
+			args:     []any{common.FromUint64(42), [2]string{s33, "bb"}},
+			wantBody: concat(uword(42), uword(64), uword(160), p33, pstr("bb")),
+		},
+		{
+			// (string[2], uint256) -> inline array followed immediately by scalar in head
+			name:     "S4_StrArrScalar",
+			args:     []any{[2]string{"foo", "barbaz"}, common.FromUint64(999999)},
+			wantBody: concat(uword(64), uword(128), pstr("foo"), pstr("barbaz"), uword(999999)),
+		},
+		{
+			// (string[2], string) -> inline array, then offset=96 (64 + 32, NOT len(head)), then tail string
+			name:     "S5_StrArrStr",
+			args:     []any{[2]string{"one", "two"}, "three"},
+			wantBody: concat(uword(64), uword(128), pstr("one"), pstr("two"), uword(96), pstr("three")),
+		},
+		{
+			// (string, string[2]) -> offset=96 (32 + 64), inline array in head, first string in tail
+			name:     "S6_StrStrArr",
+			args:     []any{"head", [2]string{"x", "y"}},
+			wantBody: concat(uword(96), uword(64), uword(128), pstr("x"), pstr("y"), pstr("head")),
+		},
+		{
+			// (uint8, bytes[2], address) -> [tag][64][128][b0][b1][addr]
+			name: "S7_ScalarBytesArrAddr",
+			args: []any{uint8(7), [2][]byte{{0xde, 0xad}, {0xbe, 0xef, 0x01}}, types.BridgeContract},
+			wantBody: concat(
+				uword(7),
+				uword(64), uword(128), pbytes([]byte{0xde, 0xad}), pbytes([]byte{0xbe, 0xef, 0x01}),
+				addrWord(types.BridgeContract),
+			),
+		},
+		{
+			// (uint256, bytes[2], string) -> [a][64][128][b0][b1][offset=128][s]
+			name: "S8_ScalarBytesArrStr",
+			args: []any{common.FromUint64(5), [2][]byte{{0x11}, {0x22, 0x33}}, "tail"},
+			wantBody: concat(
+				uword(5),
+				uword(64), uword(128), pbytes([]byte{0x11}), pbytes([]byte{0x22, 0x33}),
+				uword(128), pstr("tail"),
+			),
+		},
+		{
+			// (string[2], bytes[2]) -> two inline dynamic fixed arrays back-to-back in head
+			name: "S9_TwoDynArrs",
+			args: []any{[2]string{"a", "b"}, [2][]byte{{0x01}, {0x02}}},
+			wantBody: concat(
+				uword(64), uword(128), pstr("a"), pstr("b"),
+				uword(64), uword(128), pbytes([]byte{0x01}), pbytes([]byte{0x02}),
+			),
+		},
+		{
+			// (uint256, address[2], string) -> static fixed array occupies 64B, string offset = 128
+			name: "S10_ScalarStaticArrStr",
+			args: []any{common.FromUint64(99), [2]types.Address{types.PlasmaContract, types.PillarContract}, "zenon"},
+			wantBody: concat(
+				uword(99),
+				addrWord(types.PlasmaContract), addrWord(types.PillarContract),
+				uword(128), pstr("zenon"),
+			),
+			roundTrip: true,
+		},
+		{
+			// (string[], uint256) -> length-prefixed slice offset=64, scalar, then slice len+offsets+elems
+			name: "S11_DynSliceScalar",
+			args: []any{[]string{"aa", "bb"}, common.FromUint64(7)},
+			wantBody: concat(
+				uword(64), uword(7),
+				uword(2), uword(64), uword(128), pstr("aa"), pstr("bb"),
+			),
+			roundTrip: true,
+		},
+		{
+			// (uint256, string[], bytes) -> [a][96][96+len(slice)][slice][bytes]
+			name: "S12_ScalarDynSliceBytes",
+			args: []any{common.FromUint64(1), []string{"k"}, []byte{0xab, 0xcd}},
+			wantBody: concat(
+				uword(1), uword(96), uword(96+128),
+				uword(1), uword(32), pstr("k"),
+				pbytes([]byte{0xab, 0xcd}),
+			),
+			roundTrip: true,
+		},
+		{
+			// (bytes[3]) with empty elements -> empty element takes 32B (length word only)
+			name: "S13_EmptyDynArr",
+			args: []any{[3][]byte{{}, {0x42}, {}}},
+			wantBody: concat(
+				uword(96), uword(128), uword(192),
+				pbytes(nil), pbytes([]byte{0x42}), pbytes(nil),
+			),
+			roundTrip: true,
+		},
 	}
 
-	// 3. (string[2], string)
-	type strStrStruct struct {
-		Arr  [2]string
-		Tail string
-	}
-	in3 := strStrStruct{Arr: [2]string{"one", "two"}, Tail: "three"}
-	p3, err := parsed.PackMethod("SuffixString", in3.Arr, in3.Tail)
-	if err != nil {
-		t.Fatalf("PackMethod(SuffixString): %v", err)
-	}
-	var out3 strStrStruct
-	if err := parsed.UnpackMethod(&out3, "SuffixString", p3); err != nil {
-		t.Fatalf("UnpackMethod(SuffixString): %v", err)
-	}
-	if out3 != in3 {
-		t.Fatalf("SuffixString mismatch: got %+v want %+v", out3, in3)
-	}
-	m3 := parsed.Methods["SuffixString"]
-	if tr, err := HasTrailingBytes(&m3, p3); err != nil || tr {
-		t.Fatalf("HasTrailingBytes(SuffixString canonical) = (%v, %v)", tr, err)
-	}
-
-	// 4. (uint8, bytes[2], address)
-	type midStruct struct {
-		Tag   uint8
-		Blobs [2][]byte
-		Addr  types.Address
-	}
-	in4 := midStruct{Tag: 7, Blobs: [2][]byte{{0xde, 0xad}, {0xbe, 0xef, 0x01}}, Addr: types.BridgeContract}
-	p4, err := parsed.PackMethod("MidBytesArr", in4.Tag, in4.Blobs, in4.Addr)
-	if err != nil {
-		t.Fatalf("PackMethod(MidBytesArr): %v", err)
-	}
-	var out4 midStruct
-	if err := parsed.UnpackMethod(&out4, "MidBytesArr", p4); err != nil {
-		t.Fatalf("UnpackMethod(MidBytesArr): %v", err)
-	}
-	if out4.Tag != in4.Tag || out4.Addr != in4.Addr ||
-		!bytes.Equal(out4.Blobs[0], in4.Blobs[0]) || !bytes.Equal(out4.Blobs[1], in4.Blobs[1]) {
-		t.Fatalf("MidBytesArr mismatch: got %+v want %+v", out4, in4)
+	for _, tc := range shapes {
+		packed, err := parsed.PackMethod(tc.name, tc.args...)
+		if err != nil {
+			t.Fatalf("%s PackMethod failed: %v", tc.name, err)
+		}
+		m := parsed.Methods[tc.name]
+		id := m.Id()
+		wantFull := concat(id[:], tc.wantBody)
+		if !bytes.Equal(packed, wantFull) {
+			t.Fatalf("%s packed mismatch:\n got (%dB): %x\nwant (%dB): %x", tc.name, len(packed), packed, len(wantFull), wantFull)
+		}
+		if tc.roundTrip {
+			var vals []any
+			if err := parsed.UnpackMethod(&vals, tc.name, packed); err != nil {
+				t.Fatalf("%s UnpackMethod failed: %v", tc.name, err)
+			}
+			repacked, err := parsed.PackMethod(tc.name, vals...)
+			if err != nil || !bytes.Equal(repacked, packed) {
+				t.Fatalf("%s canonical repack mismatch: err=%v", tc.name, err)
+			}
+			if tr, err := HasTrailingBytes(&m, packed); err != nil || tr {
+				t.Fatalf("%s HasTrailingBytes(canonical) = (%v, %v)", tc.name, tr, err)
+			}
+		}
 	}
 
-	// 5. Quirk 5 aliasing attack inside (uint256, string[4]):
+	// Quirk 5 aliasing attack inside (uint256, string[4]):
 	// head = 1*32 + 4*32 = 160; payload at 160 has len=96 + 96B body => total output 288B, 4*96 = 384 > 288!
 	mAlias := parsed.Methods["PrefixAlias"]
 	idA := mAlias.Id()
@@ -671,6 +766,128 @@ func TestABIDynamicArrayMultiArgTuples(t *testing.T) {
 	}
 	if err := parsed.UnpackMethod(&outAlias, "PrefixAlias", attack); !errors.Is(err, ErrAliasedDynamicElements) {
 		t.Fatalf("PrefixAlias err = %v, want ErrAliasedDynamicElements", err)
+	}
+}
+
+func TestABIPhase0Regressions(t *testing.T) {
+	t.Parallel()
+
+	parsed, err := ParseJSON([]byte(`[
+		{"type":"function","name":"U64","inputs":[{"name":"x","type":"uint64"}]},
+		{"type":"function","name":"Str","inputs":[{"name":"s","type":"string"}]},
+		{"type":"function","name":"Byt","inputs":[{"name":"b","type":"bytes"}]},
+		{"type":"function","name":"StrSlice","inputs":[{"name":"ss","type":"string[]"}]},
+		{"type":"function","name":"U256","inputs":[{"name":"x","type":"uint256"}]},
+		{"type":"function","name":"I256","inputs":[{"name":"x","type":"int256"}]},
+		{"type":"function","name":"OddWidths","inputs":[{"name":"a","type":"uint7"},{"name":"b","type":"int257"}]}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// P0-01: Remove len%32 != 0 precondition so decoding succeeds whenever all read words/payloads
+	// exist and HasTrailingBytes returns (true, nil) on 1..31 stray bytes and truncated tail padding.
+	mU64 := parsed.Methods["U64"]
+	u64Canon, err := parsed.PackMethod("U64", uint64(0x123456789abcdef0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every stray trailing length 1..31 (including exact 33-byte argument input) must unpack and flag trailing!
+	for extra := 1; extra <= 31; extra++ {
+		withStray := append(append([]byte(nil), u64Canon...), bytes.Repeat([]byte{0xaa}, extra)...)
+		var got uint64
+		if err := parsed.UnpackMethod(&got, "U64", withStray); err != nil || got != 0x123456789abcdef0 {
+			t.Fatalf("U64 +%dB unpack = (%x, %v)", extra, got, err)
+		}
+		if tr, err := HasTrailingBytes(&mU64, withStray); err != nil || !tr {
+			t.Fatalf("HasTrailingBytes(U64 +%dB) = (%v, %v), want (true, nil)", extra, tr, err)
+		}
+	}
+	// Truncated word (31 argument bytes) must still fail cleanly.
+	if _, err := HasTrailingBytes(&mU64, u64Canon[:len(u64Canon)-1]); err == nil {
+		t.Fatal("HasTrailingBytes(truncated 31B word) unexpectedly succeeded")
+	}
+
+	// Truncated tail padding on dynamic string ("a" = 1B payload, 31 padding bytes omitted -> 4+32+32+1 = 69B).
+	mStr := parsed.Methods["Str"]
+	strCanon, err := parsed.PackMethod("Str", "a")
+	if err != nil || len(strCanon) != 4+96 {
+		t.Fatalf("Str canonical = (%dB, %v)", len(strCanon), err)
+	}
+	strTruncPad := strCanon[:4+64+1]
+	var gotStr string
+	if err := parsed.UnpackMethod(&gotStr, "Str", strTruncPad); err != nil || gotStr != "a" {
+		t.Fatalf("Str truncated padding unpack = (%q, %v)", gotStr, err)
+	}
+	if tr, err := HasTrailingBytes(&mStr, strTruncPad); err != nil || !tr {
+		t.Fatalf("HasTrailingBytes(Str truncated tail padding) = (%v, %v), want (true, nil)", tr, err)
+	}
+	// Missing actual payload byte (4+64+0 bytes when declared length == 1) must fail.
+	if err := parsed.UnpackMethod(&gotStr, "Str", strCanon[:4+64]); err == nil {
+		t.Fatal("Str missing payload byte unexpectedly succeeded")
+	}
+
+	// Truncated tail padding on bytes and string[].
+	mByt := parsed.Methods["Byt"]
+	bytCanon, _ := parsed.PackMethod("Byt", []byte{1, 2, 3})
+	bytTruncPad := bytCanon[:4+64+3]
+	if tr, err := HasTrailingBytes(&mByt, bytTruncPad); err != nil || !tr {
+		t.Fatalf("HasTrailingBytes(Byt truncated padding) = (%v, %v), want (true, nil)", tr, err)
+	}
+	mSlice := parsed.Methods["StrSlice"]
+	sliceCanon, _ := parsed.PackMethod("StrSlice", []string{"ab", "c"})
+	// Last element "c" has 31 trailing zero padding bytes; strip 31 bytes so payload ends right after 'c'.
+	sliceTruncPad := sliceCanon[:len(sliceCanon)-31]
+	var gotSlice []string
+	if err := parsed.UnpackMethod(&gotSlice, "StrSlice", sliceTruncPad); err != nil || len(gotSlice) != 2 || gotSlice[0] != "ab" || gotSlice[1] != "c" {
+		t.Fatalf("StrSlice truncated padding unpack = (%v, %v)", gotSlice, err)
+	}
+	if tr, err := HasTrailingBytes(&mSlice, sliceTruncPad); err != nil || !tr {
+		t.Fatalf("HasTrailingBytes(StrSlice truncated padding) = (%v, %v), want (true, nil)", tr, err)
+	}
+
+	// P0-09: Signed/big integer packing wraps mod 2^256 cleanly (uint256(-1) -> 32*0xff, etc.).
+	allFF := bytes.Repeat([]byte{0xff}, 32)
+	allZero := make([]byte, 32)
+	two256 := new(big.Int).Lsh(big.NewInt(1), 256)
+	two256Plus7 := new(big.Int).Add(two256, big.NewInt(7))
+	negTwo255Minus1 := new(big.Int).Sub(new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), 255)), big.NewInt(1))
+
+	if p, err := parsed.PackMethod("U256", big.NewInt(-1)); err != nil || !bytes.Equal(p[4:], allFF) {
+		t.Fatalf("U256(-1) = (%x, %v), want 32*0xff", p, err)
+	}
+	if p, err := parsed.PackMethod("U256", big.NewInt(-2)); err != nil || p[35] != 0xfe || !bytes.Equal(p[4:35], allFF[:31]) {
+		t.Fatalf("U256(-2) = (%x, %v)", p, err)
+	}
+	if p, err := parsed.PackMethod("U256", two256); err != nil || !bytes.Equal(p[4:], allZero) {
+		t.Fatalf("U256(2^256) = (%x, %v), want 32*0x00", p, err)
+	}
+	if p, err := parsed.PackMethod("U256", two256Plus7); err != nil || p[35] != 7 || !bytes.Equal(p[4:35], allZero[:31]) {
+		t.Fatalf("U256(2^256+7) = (%x, %v)", p, err)
+	}
+	wantNegWrap := append([]byte{0x7f}, bytes.Repeat([]byte{0xff}, 31)...)
+	if p, err := parsed.PackMethod("I256", negTwo255Minus1); err != nil || !bytes.Equal(p[4:], wantNegWrap) {
+		t.Fatalf("I256(-2^255-1) = (%x, %v), want %x", p, err, wantNegWrap)
+	}
+
+	// P0-10: Any non-zero uintM/intM (e.g. uint7, int257) parses, computes selector, packs & unpacks cleanly.
+	mOdd := parsed.Methods["OddWidths"]
+	if mOdd.Sig() != "OddWidths(uint7,int257)" {
+		t.Fatalf("OddWidths sig = %q", mOdd.Sig())
+	}
+	pOdd, err := parsed.PackMethod("OddWidths", big.NewInt(77), big.NewInt(-1))
+	if err != nil {
+		t.Fatalf("PackMethod(OddWidths): %v", err)
+	}
+	var oddOut struct {
+		A *big.Int
+		B *big.Int
+	}
+	if err := parsed.UnpackMethod(&oddOut, "OddWidths", pOdd); err != nil {
+		t.Fatalf("UnpackMethod(OddWidths): %v", err)
+	}
+	if oddOut.A.Cmp(big.NewInt(77)) != 0 || oddOut.B.Cmp(maxU256) != 0 {
+		t.Fatalf("OddWidths unpacked = (%s, %s), want (77, 2^256-1)", oddOut.A, oddOut.B)
 	}
 }
 

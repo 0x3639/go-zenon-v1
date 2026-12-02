@@ -350,6 +350,7 @@ func BuildTestGenesis(
 		PlasmaConfig: &genesis.PlasmaGenesisConfig{
 			Fusions: fusions,
 		},
+		SwapConfig: &genesis.SwapGenesisConfig{},
 		SporkConfig: &genesis.SporkGenesisConfig{
 			Sporks: sporks,
 		},

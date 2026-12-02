@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"slices"
+	"sync/atomic"
 
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -26,8 +27,7 @@ type PatchEntry struct {
 // conforming to spec/03 §4.1.
 type Patch struct {
 	entries map[string]PatchEntry
-	ordered []PatchEntry
-	sorted  bool
+	ordered atomic.Pointer[[]PatchEntry]
 }
 
 // NewPatch constructs an empty Patch.
@@ -55,11 +55,12 @@ func newPreorderedPatch(ordered []PatchEntry) *Patch {
 	for _, e := range ordered {
 		m[string(e.Key)] = e
 	}
-	return &Patch{
+	p := &Patch{
 		entries: m,
-		ordered: ordered,
-		sorted:  true,
 	}
+	cp := ordered
+	p.ordered.Store(&cp)
+	return p
 }
 
 // Put records a Put(key, value) mutation, replacing any prior entry for key.
@@ -74,8 +75,7 @@ func (p *Patch) Put(key, value []byte) {
 		Value:   vCopy,
 		Deleted: false,
 	}
-	p.sorted = false
-	p.ordered = nil
+	p.ordered.Store(nil)
 }
 
 // Delete records a Delete(key) mutation, replacing any prior entry for key.
@@ -89,8 +89,7 @@ func (p *Patch) Delete(key []byte) {
 		Value:   nil,
 		Deleted: true,
 	}
-	p.sorted = false
-	p.ordered = nil
+	p.ordered.Store(nil)
 }
 
 // Get returns a copy of the mutation recorded for key, if present.
@@ -135,9 +134,10 @@ func (p *Patch) Clone() *Patch {
 		return NewPatch()
 	}
 	cp := NewPatchWithCap(len(p.entries))
-	if p.sorted {
-		cp.ordered = make([]PatchEntry, len(p.ordered))
-		for i, e := range p.ordered {
+	if ptr := p.ordered.Load(); ptr != nil {
+		src := *ptr
+		ord := make([]PatchEntry, len(src))
+		for i, e := range src {
 			ec := PatchEntry{
 				Key:     cloneBytes(e.Key),
 				Deleted: e.Deleted,
@@ -145,10 +145,10 @@ func (p *Patch) Clone() *Patch {
 			if !e.Deleted {
 				ec.Value = cloneBytes(e.Value)
 			}
-			cp.ordered[i] = ec
+			ord[i] = ec
 			cp.entries[string(ec.Key)] = ec
 		}
-		cp.sorted = true
+		cp.ordered.Store(&ord)
 		return cp
 	}
 	for k, e := range p.entries {
@@ -194,8 +194,7 @@ func (p *Patch) RemoveKeys(keys ...[]byte) *Patch {
 		}
 	}
 	if removed {
-		p.sorted = false
-		p.ordered = nil
+		p.ordered.Store(nil)
 	}
 	return p
 }
@@ -252,13 +251,15 @@ func (p *Patch) ExcludePrefixes(prefixes ...[]byte) *Patch {
 }
 
 // rawEntries returns entries in canonical ascending key order without copying
-// the individual key/value slices (internal read-only helper).
+// the individual key/value slices (internal read-only helper). Memoized safely
+// via atomic.Pointer so repeated callers (Dump, PatchHash, ApplyTo, ForEach)
+// sort at most once even under concurrent read-only access.
 func (p *Patch) rawEntries() []PatchEntry {
 	if p == nil || len(p.entries) == 0 {
 		return nil
 	}
-	if p.sorted {
-		return p.ordered
+	if ptr := p.ordered.Load(); ptr != nil {
+		return *ptr
 	}
 	out := make([]PatchEntry, 0, len(p.entries))
 	for _, e := range p.entries {
@@ -267,7 +268,24 @@ func (p *Patch) rawEntries() []PatchEntry {
 	slices.SortFunc(out, func(a, b PatchEntry) int {
 		return bytes.Compare(a.Key, b.Key)
 	})
+	p.ordered.Store(&out)
 	return out
+}
+
+// ForEach invokes fn for every mutation in p in strict ascending bytes.Compare
+// key order without cloning key or value slices. Callers MUST treat key and
+// value as read-only and copy them before retaining past fn's return.
+// Iteration stops immediately if fn returns a non-nil error.
+func (p *Patch) ForEach(fn func(key, value []byte, deleted bool) error) error {
+	if p == nil || len(p.entries) == 0 {
+		return nil
+	}
+	for _, e := range p.rawEntries() {
+		if err := fn(e.Key, e.Value, e.Deleted); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Entries returns all mutations in strict ascending bytes.Compare key order
@@ -402,18 +420,49 @@ func DecodePatch(data []byte) (*Patch, error) {
 	return newPreorderedPatch(ordered), nil
 }
 
-// PatchHash computes the canonical FIPS-202 SHA3-256 digest of p.Dump().
-// An empty patch hashes to SHA3-256("").
+// PatchHash computes the canonical FIPS-202 SHA3-256 digest of p.Dump() by
+// streaming directly into a stack-allocated SHA3-256 sponge with zero heap
+// allocations on already-ordered patches. An empty patch hashes to SHA3-256("").
 func (p *Patch) PatchHash() types.Hash {
-	return types.Hash(crypto.SHA3256(p.Dump()))
+	h := crypto.NewSHA3256()
+	entries := p.rawEntries()
+	var uvar [binary.MaxVarintLen64]byte
+	for _, e := range entries {
+		if e.Deleted {
+			_ = h.WriteByte(patchTagDelete)
+			n := binary.PutUvarint(uvar[:], uint64(len(e.Key)))
+			_, _ = h.Write(uvar[:n])
+			_, _ = h.Write(e.Key)
+		} else {
+			_ = h.WriteByte(patchTagPut)
+			n := binary.PutUvarint(uvar[:], uint64(len(e.Key)))
+			_, _ = h.Write(uvar[:n])
+			_, _ = h.Write(e.Key)
+			n = binary.PutUvarint(uvar[:], uint64(len(e.Value)))
+			_, _ = h.Write(uvar[:n])
+			_, _ = h.Write(e.Value)
+		}
+	}
+	return types.Hash(h.Sum())
 }
 
 // ApplyTo writes all mutations in p to dst in canonical sorted key order,
-// prepending prefix to every logical key.
+// prepending prefix to every logical key without allocating per-entry buffers
+// on the heap for keys <= 128 bytes.
 func (p *Patch) ApplyTo(dst KVBatch, prefix []byte) error {
-	var keyBuf [128]byte
-	for _, e := range p.rawEntries() {
-		fullKey := AppendPrefixedKey(keyBuf[:0], prefix, e.Key)
+	entries := p.rawEntries()
+	if len(entries) == 0 {
+		return nil
+	}
+	keyBuf := borrowKeyBuf()
+	defer releaseKeyBuf(keyBuf)
+	for _, e := range entries {
+		var fullKey []byte
+		if len(prefix) == 0 {
+			fullKey = e.Key
+		} else {
+			fullKey = AppendPrefixedKey(keyBuf[:0], prefix, e.Key)
+		}
 		if e.Deleted {
 			if err := dst.Delete(fullKey); err != nil {
 				return err

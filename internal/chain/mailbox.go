@@ -37,41 +37,48 @@ func AccountMailboxPrefix(addr types.Address) [1 + types.AddressSize]byte {
 // outgoing receive confirmations, and (for embedded contracts) the strict FIFO
 // receive sequencer queue (spec/03 §4.2, spec/04 §3.1).
 type AccountMailbox struct {
-	address types.Address
-	reader  storage.KVReader
-	hot     *storage.HotStateCache
-	overlay *storage.FlatOverlay
-	prefix  []byte
+	address   types.Address
+	reader    storage.KVReader
+	hot       *storage.HotStateCache
+	overlay   *storage.FlatOverlay
+	prefix    []byte
+	prefixBuf [1 + types.AddressSize]byte
+}
+
+func (m *AccountMailbox) setPrefix(keyPrefix []byte) {
+	if len(keyPrefix) == 0 {
+		return
+	}
+	if len(keyPrefix) <= len(m.prefixBuf) {
+		n := copy(m.prefixBuf[:], keyPrefix)
+		m.prefix = m.prefixBuf[:n]
+		return
+	}
+	m.prefix = append([]byte(nil), keyPrefix...)
 }
 
 // NewAccountMailboxReader constructs a read-only AccountMailbox backed by hot
 // and reader under keyPrefix (typically AccountMailboxPrefix(addr)).
 func NewAccountMailboxReader(addr types.Address, reader storage.KVReader, hot *storage.HotStateCache, keyPrefix []byte) *AccountMailbox {
-	var pref []byte
-	if len(keyPrefix) > 0 {
-		pref = append([]byte(nil), keyPrefix...)
-	}
-	return &AccountMailbox{
+	m := &AccountMailbox{
 		address: addr,
 		reader:  reader,
 		hot:     hot,
-		prefix:  pref,
 	}
+	m.setPrefix(keyPrefix)
+	return m
 }
 
 // NewAccountMailboxOverlay constructs a writable AccountMailbox backed by
 // overlay under keyPrefix (typically AccountMailboxPrefix(addr), or empty for
 // a standalone mailbox overlay).
 func NewAccountMailboxOverlay(addr types.Address, overlay *storage.FlatOverlay, keyPrefix []byte) *AccountMailbox {
-	var pref []byte
-	if len(keyPrefix) > 0 {
-		pref = append([]byte(nil), keyPrefix...)
-	}
-	return &AccountMailbox{
+	m := &AccountMailbox{
 		address: addr,
 		overlay: overlay,
-		prefix:  pref,
 	}
+	m.setPrefix(keyPrefix)
+	return m
 }
 
 // Address returns the account address owning this mailbox.

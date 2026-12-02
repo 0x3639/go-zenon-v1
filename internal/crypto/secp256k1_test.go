@@ -548,3 +548,240 @@ func TestSecp256k1ConstantTimeScalarMultEdgeCases(t *testing.T) {
 		t.Fatal("[n+2]G != 2G")
 	}
 }
+
+func TestSecp256k1FastArithmeticAndGLVRegressions(t *testing.T) {
+	t.Parallel()
+
+	// 1. Algebraic endomorphism invariants: beta^3 == 1 mod p, lambda^3 == 1 mod n, (beta*Gx, Gy) == [lambda]G.
+	if feMul(feSqr(feBeta), feBeta) != feOne || feBeta == feOne {
+		t.Fatal("beta is not a primitive cube root of unity mod p")
+	}
+	lam2 := scSecpMul(secpLambda, secpLambda)
+	lam3 := scSecpMul(lam2, secpLambda)
+	if lam3 != (scSecp{1, 0, 0, 0}) || secpLambda == (scSecp{1, 0, 0, 0}) {
+		t.Fatal("lambda is not a primitive cube root of unity mod n")
+	}
+	lamPt := fastScalarBaseMultCT(secpLambda)
+	lx, ly, ok := lamPt.toAffine()
+	if !ok || lx != feMul(feGx, feBeta) || ly != feGy {
+		t.Fatal("[lambda]G != (beta*Gx, Gy)")
+	}
+
+	// 2. feMulPow2 (k=1,2,3) boundary agreement against repeated feAdd.
+	pMinus1 := fe{secpP[0] - 1, secpP[1], secpP[2], secpP[3]}
+	feBoundaries := []fe{
+		{},
+		feOne,
+		{2, 0, 0, 0},
+		feGx,
+		feGy,
+		feBeta,
+		pMinus1,
+		{secpP[0] - 2, secpP[1], secpP[2], secpP[3]},
+		{^uint64(0), ^uint64(0), ^uint64(0), (uint64(1) << 61) - 1}, // 2^253 - 1
+		{0, 0, 0, uint64(1) << 61},                                 // 2^253
+		{^uint64(0), ^uint64(0), ^uint64(0), (uint64(1) << 62) - 1}, // 2^254 - 1
+		{^uint64(0), ^uint64(0), ^uint64(0), (uint64(1) << 63) - 1}, // 2^255 - 1
+		{^uint64(0), ^uint64(0), ^uint64(0), 0},                     // 2^192 - 1
+	}
+	for i, x := range feBoundaries {
+		want2 := feAdd(x, x)
+		want4 := feAdd(want2, want2)
+		want8 := feAdd(want4, want4)
+		if got := feMulPow2(x, 1); got != want2 {
+			t.Fatalf("feMulPow2(boundaries[%d], 1) mismatch", i)
+		}
+		if got := feMulPow2(x, 2); got != want4 {
+			t.Fatalf("feMulPow2(boundaries[%d], 2) mismatch", i)
+		}
+		if got := feMulPow2(x, 3); got != want8 {
+			t.Fatalf("feMulPow2(boundaries[%d], 3) mismatch", i)
+		}
+		// 3. feInvPublic matches constant-time feInv and satisfies x * x^-1 == 1 mod p.
+		invCT := feInv(x)
+		invPub := feInvPublic(x)
+		if invCT != invPub {
+			t.Fatalf("feInvPublic(boundaries[%d]) != feInv", i)
+		}
+		if !x.isZero() && feMul(x, invPub) != feOne {
+			t.Fatalf("x * feInvPublic(x) != 1 at boundaries[%d]", i)
+		}
+	}
+
+	// 4. scInvPublic matches constant-time scSecpInv on edge and pseudorandom scalars.
+	nMinus1, _ := sub256(secpN, [4]uint64{1, 0, 0, 0})
+	nMinus2, _ := sub256(secpN, [4]uint64{2, 0, 0, 0})
+	scalars := []scSecp{
+		{},
+		{1, 0, 0, 0},
+		{2, 0, 0, 0},
+		{3, 0, 0, 0},
+		{7, 0, 0, 0},
+		{8, 0, 0, 0},
+		{15, 0, 0, 0},
+		{16, 0, 0, 0},
+		{17, 0, 0, 0},
+		{^uint64(0), ^uint64(0), 0, 0},       // 2^128 - 1
+		{0, 0, 1, 0},                         // 2^128
+		{1, 0, 1, 0},                         // 2^128 + 1
+		secpLambda,
+		scSecpAdd(secpLambda, scSecp{1, 0, 0, 0}),
+		scSecpNeg(secpLambda),
+		lam2,
+		scSecp(nMinus2),
+		scSecp(nMinus1),
+	}
+	for i := 0; i < 48; i++ {
+		h := SHA3256([]byte("secp256k1-glv-test"), []byte{byte(i)})
+		scalars = append(scalars, scSecpReduce256(fromBE32(h[:])))
+	}
+
+	for i, k := range scalars {
+		// scInvPublic vs scSecpInv
+		if scInvPublic(scFromArr(k)).toArr() != scSecpInv(k) {
+			t.Fatalf("scInvPublic mismatch at scalar[%d]", i)
+		}
+
+		// glvSplit vs glvSplitCT + reconstruction (±k1) + (±k2)*lambda == k (mod n)
+		k1, neg1, k2, neg2 := glvSplit(k)
+		k1CT, neg1CT, k2CT, neg2CT := glvSplitCT(k)
+		if k1 != k1CT || k2 != k2CT || (neg1 != (neg1CT == 1)) || (neg2 != (neg2CT == 1)) {
+			t.Fatalf("glvSplitCT diverged from glvSplit at scalar[%d]", i)
+		}
+		s1 := scSecp{k1[0], k1[1], 0, 0}
+		if neg1 {
+			s1 = scSecpNeg(s1)
+		}
+		s2 := scSecp{k2[0], k2[1], 0, 0}
+		if neg2 {
+			s2 = scSecpNeg(s2)
+		}
+		if got := scSecpAdd(s1, scSecpMul(s2, secpLambda)); got != k {
+			t.Fatalf("glvSplit reconstruction failed at scalar[%d]", i)
+		}
+
+		// Cross-check ALL 3 scalar mult engines:
+		// (a) fastScalarBaseMultCT(k)
+		// (b) fastScalarMultAffineCT(k, G)
+		// (c) fastMulAddPublic(k, 0, G) and fastMulAddPublic(0, k, G)
+		ap := fastScalarBaseMultCT(k)
+		bp := fastScalarMultAffineCT(k, feGx, feGy)
+		cp := fastMulAddPublic(k, scSecp{}, feGx, feGy)
+		dp := fastMulAddPublic(scSecp{}, k, feGx, feGy)
+		ax, ay, aok := ap.toAffine()
+		bx, by, bok := bp.toAffine()
+		cx, cy, cok := cp.toAffinePublic()
+		dx, dy, dok := dp.toAffinePublic()
+		if aok != bok || aok != cok || aok != dok {
+			t.Fatalf("infinity mismatch at scalar[%d]: %v %v %v %v", i, aok, bok, cok, dok)
+		}
+		if aok && (ax != bx || ay != by || ax != cx || ay != cy || ax != dx || ay != dy) {
+			t.Fatalf("scalar mult engine mismatch at scalar[%d]", i)
+		}
+	}
+
+	// 5. fastMulAddPublic cancellation ([u]G + [n-u]G == O) and doubling ([u]G + [u]G == [2u]G) + general [u1]G + [u2]P.
+	pSeed := SHA3256([]byte("secp256k1-p-point"))
+	pKey := scSecpReduce256(fromBE32(pSeed[:]))
+	pPt := fastScalarBaseMultCT(pKey)
+	px, py, ok := pPt.toAffine()
+	if !ok {
+		t.Fatal("expected valid P")
+	}
+	for i := 1; i < 20; i++ {
+		u1 := scalars[len(scalars)-i]
+		u2 := scalars[len(scalars)-i-1]
+		// Cancellation
+		cancelPt := fastMulAddPublic(u1, scSecpNeg(u1), feGx, feGy)
+		if !cancelPt.isInf() {
+			t.Fatalf("fastMulAddPublic cancellation failed at %d", i)
+		}
+		// Doubling
+		gPt := fastMulAddPublic(u1, u1, feGx, feGy)
+		wPt := fastScalarBaseMultCT(scSecpAdd(u1, u1))
+		gx, gy, gok := gPt.toAffinePublic()
+		wx, wy, wok := wPt.toAffine()
+		if gok != wok || gx != wx || gy != wy {
+			t.Fatalf("fastMulAddPublic doubling failed at %d", i)
+		}
+		// General [u1]G + [u2]P == [u1 + u2*pKey]G
+		mPt := fastMulAddPublic(u1, u2, px, py)
+		comb := scSecpAdd(u1, scSecpMul(u2, pKey))
+		ePt := fastScalarBaseMultCT(comb)
+		mx, my, mok := mPt.toAffinePublic()
+		ex, ey, eok := ePt.toAffine()
+		if mok != eok || mx != ex || my != ey {
+			t.Fatalf("fastMulAddPublic general [u1]G + [u2]P mismatch at %d", i)
+		}
+	}
+}
+
+var (
+	benchSecpPub65 [65]byte
+	benchSecp32    [32]byte
+	benchSecpFE    feSecp
+	benchSecpBool  bool
+)
+
+func BenchmarkSecp256k1ScalarBaseMult(b *testing.B) {
+	priv := SHA3256([]byte("bench-secp-priv"))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		benchSecpPub65, _ = ScalarBaseMult(priv)
+	}
+}
+
+func BenchmarkSecp256k1ECDHX(b *testing.B) {
+	privA := SHA3256([]byte("bench-ecdh-a"))
+	privB := SHA3256([]byte("bench-ecdh-b"))
+	pubB, _ := ScalarBaseMult(privB)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		benchSecp32, _ = ECDHX(privA, pubB[:])
+	}
+}
+
+func BenchmarkSecp256k1RecoverPubkey(b *testing.B) {
+	priv := SHA3256([]byte("bench-recover-priv"))
+	msg := SHA3256([]byte("bench-recover-msg"))
+	sig, err := SignRecoverable(msg[:], priv[:])
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		benchSecpPub65, _ = RecoverPubkey(msg[:], sig[:])
+	}
+}
+
+func BenchmarkSecp256k1FieldInv(b *testing.B) {
+	x := secpGx
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		x = feSecpInv(x)
+	}
+	benchSecpFE = x
+}
+
+func BenchmarkSecp256k1FieldInvPublic(b *testing.B) {
+	x := feGx
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		x = feInvPublic(x)
+	}
+	benchSecpFE = x.toArr()
+}
+
+func BenchmarkSecp256k1FieldSqrt(b *testing.B) {
+	rhs := feSecpAdd(feSecpMul(feSecpSqr(secpGx), secpGx), feSecpSeven)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		benchSecpFE, benchSecpBool = feSecpSqrt(rhs)
+	}
+}
