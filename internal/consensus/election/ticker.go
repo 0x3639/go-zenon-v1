@@ -2,6 +2,8 @@ package election
 
 import (
 	"errors"
+	"math"
+	"math/bits"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
 )
@@ -101,52 +103,71 @@ func (t Ticker) ToEpoch(tsUnix uint64) (uint64, error) {
 	return (tsUnix - t.GenesisTs) / t.EpochDuration, nil
 }
 
-// TickStart returns the inclusive start timestamp S_tick = T0 + tick*TickDuration.
+func satMul64(a, b uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	if hi != 0 {
+		return math.MaxUint64
+	}
+	return lo
+}
+
+func satAdd64(a, b uint64) uint64 {
+	sum, carry := bits.Add64(a, b, 0)
+	if carry != 0 {
+		return math.MaxUint64
+	}
+	return sum
+}
+
+// TickStart returns the inclusive start timestamp S_tick = T0 + tick*TickDuration,
+// saturating at math.MaxUint64 on uint64 overflow.
 func (t Ticker) TickStart(tick uint64) uint64 {
-	return t.GenesisTs + tick*t.TickDuration
+	return satAdd64(t.GenesisTs, satMul64(tick, t.TickDuration))
 }
 
-// TickEnd returns the exclusive end timestamp E_tick = T0 + (tick+1)*TickDuration.
+// TickEnd returns the exclusive end timestamp E_tick = T0 + (tick+1)*TickDuration,
+// saturating at math.MaxUint64 on uint64 overflow.
 func (t Ticker) TickEnd(tick uint64) uint64 {
-	return t.GenesisTs + (tick+1)*t.TickDuration
+	return satAdd64(t.GenesisTs, satMul64(satAdd64(tick, 1), t.TickDuration))
 }
 
-// SlotStart returns the exact on-grid start timestamp S_tick + slotIdx*BlockTime.
-// Returns 0 if slotIdx < 0.
+// SlotStart returns the exact on-grid start timestamp S_tick + slotIdx*BlockTime,
+// saturating at math.MaxUint64 on uint64 overflow. Returns 0 if slotIdx < 0.
 func (t Ticker) SlotStart(tick uint64, slotIdx int) uint64 {
 	if slotIdx < 0 {
 		return 0
 	}
-	return t.TickStart(tick) + uint64(slotIdx)*t.BlockTime
+	return satAdd64(t.TickStart(tick), satMul64(uint64(slotIdx), t.BlockTime))
 }
 
 // SlotBounds returns the half-open slot window [start, end) for slotIdx within tick:
-// start = S_tick + slotIdx*BlockTime, end = start + BlockTime.
+// start = S_tick + slotIdx*BlockTime, end = start + BlockTime (saturating at math.MaxUint64).
 // Returns (0, 0) if slotIdx < 0.
 func (t Ticker) SlotBounds(tick uint64, slotIdx int) (start, end uint64) {
 	if slotIdx < 0 {
 		return 0, 0
 	}
-	start = t.TickStart(tick) + uint64(slotIdx)*t.BlockTime
-	return start, start + t.BlockTime
+	start = satAdd64(t.TickStart(tick), satMul64(uint64(slotIdx), t.BlockTime))
+	return start, satAdd64(start, t.BlockTime)
 }
 
 // GenProofTime returns the canonical proof-block timestamp cutoff for tick
-// (spec/04 §2.1):
+// (spec/04 §2.1), saturating at math.MaxUint64 on uint64 overflow:
 //   - tick == 0 || tick == 1: GenesisTs + 1
 //   - tick >= 2:              GenesisTs + (tick - 1) * TickDuration
 func (t Ticker) GenProofTime(tick uint64) uint64 {
 	if tick == 0 || tick == 1 {
-		return t.GenesisTs + 1
+		return satAdd64(t.GenesisTs, 1)
 	}
-	return t.GenesisTs + (tick-1)*t.TickDuration
+	return satAdd64(t.GenesisTs, satMul64(tick-1, t.TickDuration))
 }
 
 // EpochToTicks returns the half-open range of election ticks [startTick, endTick)
-// belonging to epoch (288 ticks per epoch on Alphanet: [epoch*288, (epoch+1)*288)).
+// belonging to epoch (288 ticks per epoch on Alphanet: [epoch*288, (epoch+1)*288)),
+// saturating at math.MaxUint64 on uint64 overflow.
 func (t Ticker) EpochToTicks(epoch uint64) (startTick, endTick uint64) {
 	tpe := t.TicksPerEpoch()
-	startTick = epoch * tpe
-	endTick = (epoch + 1) * tpe
+	startTick = satMul64(epoch, tpe)
+	endTick = satMul64(satAdd64(epoch, 1), tpe)
 	return startTick, endTick
 }

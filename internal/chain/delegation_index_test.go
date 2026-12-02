@@ -1074,3 +1074,171 @@ func BenchmarkDelegationIndexApplyPatchZnnTransfer(b *testing.B) {
 		}
 	}
 }
+
+func TestDelegationIndexHistoricalWindowAndUndoBackers(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	const window = uint64(12)
+	idx := NewDelegationIndexWithUndoWindow(window)
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:        vs,
+		DelegationIndex: idx,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	prod1 := testDelAddr(0x10, 1)
+	prod2 := testDelAddr(0x10, 2)
+	prod3 := testDelAddr(0x10, 3)
+	b1 := testDelAddr(0x20, 1)
+	b2 := testDelAddr(0x20, 2)
+	b3 := testDelAddr(0x20, 3)
+	allPillars := []string{"Alpha", "Beta", "Gamma", "Absent"}
+
+	var moms []*nom.Momentum
+	var prevHash types.Hash
+	for h := uint64(1); h <= 20; h++ {
+		p := storage.NewPatch()
+		switch h {
+		case 1:
+			testPutPillar(t, p, PillarInfoRecord{Name: "Alpha", BlockProducingAddress: prod1, RevokeTime: 0})
+			testPutPillar(t, p, PillarInfoRecord{Name: "Beta", BlockProducingAddress: prod2, RevokeTime: 0})
+			testPutZnn(p, b1, common.FromUint64(1_000))
+			testPutZnn(p, b2, common.FromUint64(2_000))
+			testPutDelegation(t, p, b1, "Alpha")
+			testPutDelegation(t, p, b2, "Beta")
+		case 9:
+			testPutZnn(p, b1, common.FromUint64(1_500))
+			testPutZnn(p, b3, common.FromUint64(750))
+			testPutDelegation(t, p, b3, "Alpha")
+		case 12:
+			// Re-delegate b1 Alpha -> Beta; register Gamma.
+			testPutDelegation(t, p, b1, "Beta")
+			testPutPillar(t, p, PillarInfoRecord{Name: "Gamma", BlockProducingAddress: prod3, RevokeTime: 0})
+		case 15:
+			// Zero b3 balance while keeping delegation to Alpha; delegate b2 -> Gamma.
+			testPutZnn(p, b3, common.ZeroUint256())
+			testPutDelegation(t, p, b2, "Gamma")
+		case 17:
+			// Revoke Alpha (must still reconstruct active Alpha & its backers at heights 8..16!).
+			testPutPillar(t, p, PillarInfoRecord{Name: "Alpha", BlockProducingAddress: prod1, RevokeTime: 1700})
+		case 19:
+			// Undelegate b1 completely and credit b2.
+			dk := NomDelegationInfoKey(b1)
+			p.Delete(dk[:])
+			testPutZnn(p, b2, common.FromUint64(4_200))
+		}
+
+		m := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: 1,
+			Height:          h,
+			PreviousHash:    prevHash,
+			TimestampUnix:   1_000 + h*10,
+		}
+		m.Hash = m.ComputeHash()
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			t.Fatalf("AddMomentumTransaction(%d): %v", h, err)
+		}
+		moms = append(moms, m)
+		prevHash = m.Hash
+	}
+
+	// BaseHeight must be 20 - 12 = 8, and SnapshotWindowLen bounded by window + 1 (13).
+	if gotBase := idx.BaseHeight(); gotBase != 8 {
+		t.Fatalf("BaseHeight = %d, want 8", gotBase)
+	}
+	if winLen := idx.SnapshotWindowLen(); winLen > int(window)+1 {
+		t.Fatalf("SnapshotWindowLen = %d exceeds bound %d", winLen, window+1)
+	}
+
+	// Heights < BaseHeight (1..7) MUST miss both DelegationsForFrontier & GetPillarBackersForFrontier.
+	for h := uint64(1); h < 8; h++ {
+		hh := moms[h-1].Identifier()
+		if _, ok := idx.DelegationsForFrontier(hh); ok {
+			t.Fatalf("pruned height %d unexpectedly matched DelegationsForFrontier", h)
+		}
+		if _, ok := idx.GetPillarBackersForFrontier(hh, "Alpha"); ok {
+			t.Fatalf("pruned height %d unexpectedly matched GetPillarBackersForFrontier", h)
+		}
+	}
+
+	// Every canonical height in [BaseHeight .. Height] (8..20) MUST hit 100% in RAM
+	// and match FullScan on a clean store without DelegationIndex attached!
+	view := vs.AcquireView()
+	defer view.Release()
+	for h := uint64(8); h <= 20; h++ {
+		hh := moms[h-1].Identifier()
+
+		// Wrong hash at valid height MUST return (_, false).
+		wrongHH := types.HashHeight{Hash: testDelMomHash(h, 999), Height: h}
+		if _, ok := idx.DelegationsForFrontier(wrongHH); ok {
+			t.Fatalf("wrong hash at height %d matched DelegationsForFrontier", h)
+		}
+		if _, ok := idx.GetPillarBackersForFrontier(wrongHH, "Alpha"); ok {
+			t.Fatalf("wrong hash at height %d matched GetPillarBackersForFrontier", h)
+		}
+
+		// Reconstruct raw overlay without indexes to run FullScan oracle.
+		ov := storage.NewFlatOverlay(view, nil, nil)
+		for step := uint64(20); step > h; step-- {
+			rb, err := view.GetRollbackPatch(step)
+			if err != nil {
+				t.Fatalf("GetRollbackPatch(%d): %v", step, err)
+			}
+			applyPatchToOverlay(ov, rb)
+		}
+		oracleMS := NewMomentumStoreReader(&overlayKVReader{ov: ov}, nil, nil, nil)
+
+		gotDels, ok := idx.DelegationsForFrontier(hh)
+		if !ok {
+			t.Fatalf("height %d within undoWindow missed DelegationsForFrontier", h)
+		}
+		wantDels, err := ComputePillarDelegationsFullScan(oracleMS)
+		if err != nil {
+			t.Fatalf("height %d ComputePillarDelegationsFullScan: %v", h, err)
+		}
+		assertDelegationsEqual(t, fmt.Sprintf("window-dels-h=%d", h), gotDels, wantDels)
+
+		for _, name := range allPillars {
+			gotBackers, bOK := idx.GetPillarBackersForFrontier(hh, name)
+			if !bOK {
+				t.Fatalf("height %d pillar %q missed GetPillarBackersForFrontier", h, name)
+			}
+			wantBackers, err := ComputePillarBackersFullScan(oracleMS, name)
+			if err != nil {
+				t.Fatalf("height %d ComputePillarBackersFullScan(%q): %v", h, name, err)
+			}
+			assertBackersEqual(t, fmt.Sprintf("window-backers-h=%d-%s", h, name), gotBackers, wantBackers)
+		}
+	}
+
+	// RollbackTo(14) prunes heights 15..20 from snapshot window and un-revokes Alpha!
+	if err := mp.RollbackTo(14); err != nil {
+		t.Fatalf("RollbackTo(14): %v", err)
+	}
+	for h := uint64(15); h <= 20; h++ {
+		if _, ok := idx.DelegationsForFrontier(moms[h-1].Identifier()); ok {
+			t.Fatalf("rolled-back height %d remained in snapshot window", h)
+		}
+	}
+	if _, ok := idx.DelegationsForFrontier(moms[13].Identifier()); !ok {
+		t.Fatal("height 14 should remain in snapshot window after RollbackTo(14)")
+	}
+
+	idx.Reset()
+	if idx.SnapshotWindowLen() != 0 {
+		t.Fatalf("SnapshotWindowLen after Reset = %d, want 0", idx.SnapshotWindowLen())
+	}
+}

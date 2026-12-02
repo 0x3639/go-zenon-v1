@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
@@ -560,4 +561,153 @@ func TestEmptyStalledPastTickReorgInvalidationAndConcurrency(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+type countingHistResolver struct {
+	inner HistoricalStoreResolver
+	calls atomic.Int64
+}
+
+func (c *countingHistResolver) GetMomentumStoreAt(hh types.HashHeight) (*chain.MomentumStore, func(), error) {
+	c.calls.Add(1)
+	return c.inner.GetMomentumStoreAt(hh)
+}
+
+func TestPointStoreCoalescedSyncStoreLoaderAndDelegationIndexWindowHit(t *testing.T) {
+	const T0 uint64 = 1_700_000_000
+	tk := election.NewTicker(T0)
+	pubA, addrA := testPillarKey(11)
+	pubB, addrB := testPillarKey(12)
+	pillars := []testPillarInit{
+		{name: "alpha", pub: pubA, addr: addrA, weight: 500},
+		{name: "beta", pub: pubB, addr: addrB, weight: 300},
+	}
+
+	// Commit only height 1 (at T0) into MomentumPool; heights 2 and 3 will be uncommitted staged overlays!
+	mp, _, cleanup := buildTestChainPool(t, T0, pillars, []testMomentumSpec{
+		{tsUnix: T0, pub: pubA, salt: 1},
+	})
+	defer cleanup()
+
+	// 1. Verify DelegationIndex window hit avoids calling histStores.GetMomentumStoreAt completely!
+	mpAdv, msAdv, cleanupAdv := buildTestChainPool(t, T0, pillars, []testMomentumSpec{
+		{tsUnix: T0, pub: pubA, salt: 1},
+		{tsUnix: T0 + 100, pub: pubB, salt: 2, weightUpdates: map[int]uint64{0: 800}},
+		{tsUnix: T0 + 400, pub: pubA, salt: 3},
+	})
+	defer cleanupAdv()
+
+	counter := &countingHistResolver{inner: mpAdv}
+	consDB := storage.NewMemEngine()
+	defer consDB.Close()
+	elStore, _ := election.NewElectionStore(consDB, 16)
+	psFast, err := NewPointStore(consDB, elStore, tk, mpAdv.DelegationIndex(), counter, 16)
+	if err != nil {
+		t.Fatalf("NewPointStore: %v", err)
+	}
+	ed2, proof2, err := psFast.ResolveElection(msAdv, 2)
+	if err != nil || ed2 == nil || proof2 == nil || proof2.Height != 2 {
+		t.Fatalf("ResolveElection(2) = (%v, %v, %v)", ed2, proof2, err)
+	}
+	if counter.calls.Load() != 0 {
+		t.Fatalf("DelegationIndex window hit still called GetMomentumStoreAt %d times, want 0", counter.calls.Load())
+	}
+
+	// 2. Stage-4 coalesced sync simulation ([CRIT-01]):
+	//    Stage height 2 (T0+150, weight(alpha)=900) and height 3 (T0+620) in an uncommitted
+	//    FlatOverlay BEFORE BatchCommitter.Commit so mp.GetMomentumStoreAt(h=2) returns ErrMomentumNotFound!
+	baseMS, relBase := mp.GetFrontierMomentumStore()
+	defer relBase()
+
+	backerA := types.Address{0x00, 0xee}
+	binary.BigEndian.PutUint64(backerA[12:20], 1)
+
+	makeStagedStore := func(moms []*nom.Momentum, alphaW uint64) *chain.MomentumStore {
+		tmpEng := storage.NewMemEngine()
+		t.Cleanup(func() { _ = tmpEng.Close() })
+		tmpVS, err := storage.NewVersionedStore(tmpEng, storage.DefaultVersionedOptions())
+		if err != nil {
+			t.Fatalf("NewVersionedStore: %v", err)
+		}
+		t.Cleanup(func() { _ = tmpVS.Close() })
+
+		ov := storage.NewFlatOverlay(nil, nil, nil)
+		wMS := chain.NewMomentumStoreOverlay(ov, nil, nil)
+		// Copy genesis pillars & delegations from baseMS.
+		for idx, p := range pillars {
+			rec := chain.PillarInfoRecord{
+				Name:                  p.name,
+				BlockProducingAddress: p.addr,
+				RewardWithdrawAddress: p.addr,
+				StakeAddress:          p.addr,
+				Amount:                common.FromUint64(1_500_000_000_000),
+				RegistrationTime:      int64(T0),
+			}
+			encP, _ := rec.EncodeABI()
+			pk := chain.NomPillarInfoKey(p.name)
+			ov.Put(pk[:], encP)
+
+			var bAddr types.Address
+			bAddr[0] = 0x00
+			bAddr[1] = 0xee
+			binary.BigEndian.PutUint64(bAddr[12:20], uint64(idx+1))
+			encD, _ := chain.EncodeDelegationInfo(p.name)
+			dk := chain.NomDelegationInfoKey(bAddr)
+			ov.Put(dk[:], encD)
+			w := p.weight
+			if idx == 0 {
+				w = alphaW
+			}
+			_ = wMS.SetZnnBalance(bAddr, common.FromUint64(w))
+		}
+		for _, m := range moms {
+			_ = wMS.SetFrontier(m)
+		}
+		last := moms[len(moms)-1]
+		if err := tmpVS.Add(1, last.Hash, wMS.FullChanges()); err != nil {
+			t.Fatalf("tmpVS.Add: %v", err)
+		}
+		v := tmpVS.AcquireView()
+		t.Cleanup(v.Release)
+		return chain.NewMomentumStoreReader(v, nil, nil, nil)
+	}
+
+	h1Mom, _ := baseMS.ByHeight(1)
+	m2Staged := &nom.Momentum{Version: 1, ChainIdentifier: 1, Height: 2, PreviousHash: h1Mom.Hash, TimestampUnix: T0 + 150, PublicKey: pubB}
+	m2Staged.Hash = m2Staged.ComputeHash()
+	m3Staged := &nom.Momentum{Version: 1, ChainIdentifier: 1, Height: 3, PreviousHash: m2Staged.Hash, TimestampUnix: T0 + 620, PublicKey: pubA}
+	m3Staged.Hash = m3Staged.ComputeHash()
+
+	stagedH2 := makeStagedStore([]*nom.Momentum{h1Mom, m2Staged}, 900)
+	stagedParent := makeStagedStore([]*nom.Momentum{h1Mom, m2Staged, m3Staged}, 1200)
+
+	// Confirm mp.GetMomentumStoreAt(m2Staged) fails with ErrMomentumNotFound before commit.
+	if _, _, err := mp.GetMomentumStoreAt(m2Staged.Identifier()); !errors.Is(err, chain.ErrMomentumNotFound) {
+		t.Fatalf("expected uncommitted m2Staged to be absent from mp, got %v", err)
+	}
+
+	loaderReleased := false
+	stagedParent.SetStoreLoader(func(hh types.HashHeight) (*chain.MomentumStore, func(), error) {
+		if hh == m2Staged.Identifier() {
+			return stagedH2, func() { loaderReleased = true }, nil
+		}
+		return mp.GetMomentumStoreAt(hh)
+	})
+
+	consDBSync := storage.NewMemEngine()
+	defer consDBSync.Close()
+	elSync, _ := election.NewElectionStore(consDBSync, 16)
+	psSync, _ := NewPointStore(consDBSync, elSync, tk, mp.DelegationIndex(), mp, 16)
+
+	// Tick 2 has GenProofTime(2) = T0 + 300 -> proofBlock is uncommitted m2Staged (height 2, alpha=900, NOT frontier 1200)!
+	pt2, err := psSync.GetPeriodPoint(stagedParent, 2)
+	if err != nil || pt2 == nil {
+		t.Fatalf("Stage-4 GetPeriodPoint(2) via SetStoreLoader failed: (%v, %v)", pt2, err)
+	}
+	if pt2.Content["alpha"].Weight != common.FromUint64(900) {
+		t.Fatalf("Stage-4 proofBlock weight(alpha) = %s, want 900", pt2.Content["alpha"].Weight.String())
+	}
+	if !loaderReleased {
+		t.Fatal("staged storeLoader release function was not invoked")
+	}
 }

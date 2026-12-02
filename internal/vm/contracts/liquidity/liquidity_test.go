@@ -667,3 +667,101 @@ func TestLiquidityCustomCtxParamsOverrides(t *testing.T) {
 		t.Fatalf("SetTokenTuple(ctx.Params()==nil, m.params denom=1000) err = %v, want ErrInvalidPercentages", err)
 	}
 }
+
+type liqIterSpyCtx struct {
+	*liqVmCtx
+	lastPrefix  []byte
+	visitedKeys [][]byte
+}
+
+type liqSpyIter struct {
+	storage.KVIterator
+	spy *liqIterSpyCtx
+}
+
+func (it *liqSpyIter) First() bool {
+	ok := it.KVIterator.First()
+	if ok {
+		it.spy.visitedKeys = append(it.spy.visitedKeys, append([]byte(nil), it.Key()...))
+	}
+	return ok
+}
+
+func (it *liqSpyIter) Next() bool {
+	ok := it.KVIterator.Next()
+	if ok {
+		it.spy.visitedKeys = append(it.spy.visitedKeys, append([]byte(nil), it.Key()...))
+	}
+	return ok
+}
+
+func (c *liqIterSpyCtx) NewStorageIter(prefix []byte) (storage.KVIterator, error) {
+	c.lastPrefix = append([]byte(nil), prefix...)
+	c.visitedKeys = nil
+	it, err := c.liqVmCtx.NewStorageIter(prefix)
+	if err != nil {
+		return nil, err
+	}
+	return &liqSpyIter{KVIterator: it, spy: c}, nil
+}
+
+func TestListLiquidityStakeEntriesByAddressBoundedPrefix(t *testing.T) {
+	t.Parallel()
+	ctx := newLiqVmCtx(10, 1_700_000_000, nil)
+
+	var addrBefore, targetAddr, addrAfter, unseenAddr types.Address
+	addrBefore[19] = 0x29
+	targetAddr[19] = 0x2a
+	addrAfter[19] = 0x2b
+	unseenAddr[19] = 0x88
+
+	zts := liqZTS(0x71)
+	idB := liqHash(2)
+	idA := liqHash(1)
+	if err := SaveLiquidityStakeEntry(ctx, &LiquidityStakeEntry{
+		StakeAddress: targetAddr, Id: idB, Amount: common.FromUint64(500), TokenStandard: zts, WeightedAmount: common.FromUint64(750), StartTime: 10, ExpirationTime: 20,
+	}); err != nil {
+		t.Fatalf("SaveLiquidityStakeEntry B: %v", err)
+	}
+	if err := SaveLiquidityStakeEntry(ctx, &LiquidityStakeEntry{
+		StakeAddress: targetAddr, Id: idA, Amount: common.FromUint64(300), TokenStandard: zts, WeightedAmount: common.FromUint64(300), StartTime: 10, ExpirationTime: 20,
+	}); err != nil {
+		t.Fatalf("SaveLiquidityStakeEntry A: %v", err)
+	}
+
+	// Seed corrupt non-ABI values on immediately adjacent addresses addrBefore and addrAfter:
+	// global ListLiquidityStakeEntries MUST fail decoding them, while ListLiquidityStakeEntriesByAddress(targetAddr) MUST NOT touch them!
+	kBefore := LiquidityStakeEntryKey(addrBefore, liqHash(99))
+	kAfter := LiquidityStakeEntryKey(addrAfter, liqHash(0))
+	if err := ctx.SetStorage(kBefore[:], []byte("corrupt-before")); err != nil {
+		t.Fatalf("SetStorage before: %v", err)
+	}
+	if err := ctx.SetStorage(kAfter[:], []byte("corrupt-after")); err != nil {
+		t.Fatalf("SetStorage after: %v", err)
+	}
+	if _, err := ListLiquidityStakeEntries(ctx); err == nil {
+		t.Fatalf("expected global ListLiquidityStakeEntries to fail on corrupt neighbor entries")
+	}
+
+	spy := &liqIterSpyCtx{liqVmCtx: ctx}
+	got, err := ListLiquidityStakeEntriesByAddress(spy, targetAddr)
+	if err != nil {
+		t.Fatalf("ListLiquidityStakeEntriesByAddress(targetAddr) unexpectedly touched neighbor entry: %v", err)
+	}
+	wantPrefix := append([]byte{PrefixLiquidityStakeEntry}, targetAddr[:]...)
+	if !bytes.Equal(spy.lastPrefix, wantPrefix) {
+		t.Fatalf("iterator prefix = %x, want %x", spy.lastPrefix, wantPrefix)
+	}
+	if len(spy.visitedKeys) != 2 || len(got) != 2 {
+		t.Fatalf("visited=%d got=%d, want 2 exact matches", len(spy.visitedKeys), len(got))
+	}
+	if got[0].StakeAddress != targetAddr || got[0].Id != idA || got[0].Amount != common.FromUint64(300) ||
+		got[1].StakeAddress != targetAddr || got[1].Id != idB || got[1].Amount != common.FromUint64(500) {
+		t.Fatalf("unexpected entries: %+v, %+v", got[0], got[1])
+	}
+
+	empty, err := ListLiquidityStakeEntriesByAddress(spy, unseenAddr)
+	if err != nil || len(empty) != 0 || len(spy.visitedKeys) != 0 {
+		t.Fatalf("unseenAddr: empty=%d visited=%d err=%v, want 0/0/nil", len(empty), len(spy.visitedKeys), err)
+	}
+}

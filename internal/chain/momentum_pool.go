@@ -43,6 +43,13 @@ type ChainEventListener interface {
 	DeleteMomentum(m *nom.Momentum)
 }
 
+// DetailedChainEventListener is an optional extension of ChainEventListener for
+// subscribers (such as RPC WebSocket SubscriptionManager) that also need the
+// committed AccountBlocks and DescendantBlocks of each inserted momentum.
+type DetailedChainEventListener interface {
+	InsertDetailedMomentum(dm *nom.DetailedMomentum)
+}
+
 // MomentumPoolConfig configures a MomentumPool instance.
 type MomentumPoolConfig struct {
 	NomStore        *storage.VersionedStore
@@ -60,11 +67,11 @@ type MomentumPoolConfig struct {
 //
 // Concurrency model (OWNERSHIP.tsv):
 //   - insertMu (L1): pipeline-level write serialization acquired via AcquireInsert/ReleaseInsert.
-//   - opMu: internal mutation lock serializing AddMomentumTransaction, Pop, RollbackTo, Close,
-//     and historical (< frontier) [0x77] rollback-patch reconstruction in GetMomentumStoreAt.
+//   - opMu: internal mutation lock serializing AddMomentumTransaction, CommitCoalescedBatch,
+//     Pop, RollbackTo, and Close. Never nests AccountPool.mu (L4).
 //   - listenersMu (L2): copied under RLock and released BEFORE invoking listener callbacks.
-//   - Frontier readers (GetFrontierMomentumStore, Frontier, Height, Hash, and the frontier
-//     fast path of GetMomentumStoreAt) never acquire insertMu or opMu.
+//   - Readers (GetFrontierMomentumStore, GetMomentumStoreAt, OpenHistoricalStepper,
+//     Frontier, Height, Hash) are completely lock-free via pinned MVCC FrontierViews.
 type MomentumPool struct {
 	nomStore    *storage.VersionedStore
 	chainCache  *cache.ChainCache
@@ -130,7 +137,7 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 				return nil, err
 			}
 		}
-		if timeIdx.Height() != view.Height {
+		if timeIdx.Identifier() != frontierHH {
 			if err := timeIdx.RebuildFromReader(view, view.Height); err != nil {
 				view.Release()
 				return nil, err
@@ -216,12 +223,46 @@ func (mp *MomentumPool) snapshotListeners() []ChainEventListener {
 	return out
 }
 
+func cloneDetailedMomentum(dm *nom.DetailedMomentum) *nom.DetailedMomentum {
+	if dm == nil {
+		return nil
+	}
+	var momCopy *nom.Momentum
+	if dm.Momentum != nil {
+		momCopy = dm.Momentum.Copy()
+	}
+	var blocksCopy []*nom.AccountBlock
+	if len(dm.AccountBlocks) > 0 {
+		blocksCopy = make([]*nom.AccountBlock, len(dm.AccountBlocks))
+		for i, blk := range dm.AccountBlocks {
+			if blk != nil {
+				blocksCopy[i] = blk.Copy()
+			}
+		}
+	}
+	return &nom.DetailedMomentum{
+		Momentum:      momCopy,
+		AccountBlocks: blocksCopy,
+	}
+}
+
 func (mp *MomentumPool) notifyInsert(m *nom.Momentum) {
 	if m == nil {
 		return
 	}
 	for _, l := range mp.snapshotListeners() {
 		l.InsertMomentum(m.Copy())
+	}
+}
+
+func (mp *MomentumPool) notifyInsertDetailed(dm *nom.DetailedMomentum) {
+	if dm == nil || dm.Momentum == nil {
+		return
+	}
+	for _, l := range mp.snapshotListeners() {
+		if dl, ok := l.(DetailedChainEventListener); ok {
+			dl.InsertDetailedMomentum(cloneDetailedMomentum(dm))
+		}
 	}
 }
 
@@ -308,10 +349,9 @@ func (mp *MomentumPool) GetFrontierMomentumStore() (*MomentumStore, func()) {
 // GetMomentumStoreAt returns a read-only MomentumStore positioned at historical
 // canonical momentum hh together with its release function.
 //
-// For hh matching the live frontier, returns the lock-free MVCC FrontierView
-// directly. For an earlier canonical height, reconstructs the exact historical
-// snapshot by applying inverse rollback patches [0x77] onto a read-only overlay
-// over the pinned FrontierView without mutating NomStore.
+// Completely lock-free: acquires an immutable MVCC FrontierView snapshot and
+// reads inverse rollback patches [0x77] directly from view.GetRollbackPatch(h)
+// without acquiring insertMu or opMu.
 func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore, func(), error) {
 	if mp.closed.Load() {
 		return nil, func() {}, ErrMomentumPoolClosed
@@ -327,52 +367,29 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 	if view.Height == hh.Height && view.Hash == hh.Hash {
 		return NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx), view.Release, nil
 	}
-	view.Release()
-
-	// Historical reconstruction (< frontier) serializes with opMu while reading
-	// [0x77] rollback patches so a concurrent reorg cannot overwrite [0x77]
-	// entries underneath the pinned FrontierView.
-	mp.opMu.Lock()
-	if mp.closed.Load() {
-		mp.opMu.Unlock()
-		return nil, func() {}, ErrMomentumPoolClosed
-	}
-	view = mp.nomStore.AcquireView()
-	if view == nil {
-		mp.opMu.Unlock()
-		return nil, func() {}, ErrMomentumPoolClosed
-	}
-	if view.Height == hh.Height && view.Hash == hh.Hash {
-		mp.opMu.Unlock()
-		return NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx), view.Release, nil
-	}
 
 	liveMS := NewMomentumStoreReader(view, nil, nil, nil)
 	canon, err := liveMS.IsCanonical(hh)
 	if err != nil {
-		mp.opMu.Unlock()
 		view.Release()
 		return nil, func() {}, err
 	}
 	if !canon {
-		mp.opMu.Unlock()
 		view.Release()
 		return nil, func() {}, ErrMomentumNotFound
 	}
 
 	ov := storage.NewFlatOverlay(view, nil, nil)
 	for h := view.Height; h > hh.Height; h-- {
-		rb, err := mp.nomStore.GetRollbackPatch(h)
+		rb, err := view.GetRollbackPatch(h)
 		if err != nil {
-			mp.opMu.Unlock()
 			view.Release()
 			return nil, func() {}, fmt.Errorf("chain: reconstruct historical store at height %d (rollback %d): %w", hh.Height, h, err)
 		}
 		applyPatchToOverlay(ov, rb)
 	}
-	mp.opMu.Unlock()
 
-	histMS := NewMomentumStoreReader(&overlayKVReader{ov: ov}, nil, nil, nil)
+	histMS := NewMomentumStoreReaderWithIndexes(&overlayKVReader{ov: ov}, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 	histID, err := histMS.Identifier()
 	if err != nil {
 		view.Release()
@@ -383,6 +400,173 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 		return nil, func() {}, ErrMomentumNotFound
 	}
 	return histMS, view.Release, nil
+}
+
+// HistoricalStepper pins an immutable MVCC FrontierView (or delegates to ms's
+// staged storeLoader) and steps a single FlatOverlay monotonically backwards
+// via view.GetRollbackPatch(h) in O(Delta H) total work across multi-tick queries.
+//
+// Callers MUST invoke Close() when finished to release the pinned FrontierView.
+type HistoricalStepper struct {
+	mp          *MomentumPool
+	originMS    *MomentumStore
+	originHH    types.HashHeight
+	useLoader   bool
+	stepRelease func()
+
+	view      *storage.FrontierView
+	liveMS    *MomentumStore
+	ov        *storage.FlatOverlay
+	curHeight uint64
+	curHH     types.HashHeight
+	curMS     *MomentumStore
+}
+
+// OpenHistoricalStepper opens an incremental backward historical store stepper
+// anchored to ms's MVCC snapshot (or to mp's current FrontierView if ms is not
+// directly backed by a FrontierView). If ms has a custom storeLoader attached,
+// StepTo delegates to ms.LoadStoreAt cleanly.
+func (mp *MomentumPool) OpenHistoricalStepper(ms *MomentumStore) (*HistoricalStepper, error) {
+	if ms != nil && ms.HasStoreLoader() {
+		originHH, err := ms.Identifier()
+		if err != nil {
+			return nil, err
+		}
+		return &HistoricalStepper{
+			mp:        mp,
+			originMS:  ms,
+			originHH:  originHH,
+			useLoader: true,
+		}, nil
+	}
+	if mp == nil || mp.closed.Load() {
+		return nil, ErrMomentumPoolClosed
+	}
+
+	var view *storage.FrontierView
+	if ms != nil && ms.overlay == nil {
+		if v, ok := ms.reader.(*storage.FrontierView); ok && v != nil {
+			v.Retain()
+			view = v
+		}
+	}
+	if view == nil {
+		view = mp.nomStore.AcquireView()
+		if view == nil {
+			return nil, ErrMomentumPoolClosed
+		}
+	}
+
+	liveMS := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
+	return &HistoricalStepper{
+		mp:        mp,
+		originMS:  ms,
+		view:      view,
+		liveMS:    liveMS,
+		curHeight: view.Height,
+		curHH:     types.HashHeight{Hash: view.Hash, Height: view.Height},
+		curMS:     liveMS,
+	}, nil
+}
+
+// StepTo positions the stepper at canonical historical momentum hh and returns
+// a read-only MomentumStore valid until the next StepTo or Close call.
+func (s *HistoricalStepper) StepTo(hh types.HashHeight) (*MomentumStore, error) {
+	if s == nil {
+		return nil, ErrMomentumPoolClosed
+	}
+	if hh.Height == 0 || hh.Hash == types.ZeroHash {
+		return nil, ErrMomentumNotFound
+	}
+	if s.useLoader {
+		if s.stepRelease != nil {
+			s.stepRelease()
+			s.stepRelease = nil
+		}
+		if s.originMS != nil && hh == s.originHH {
+			return s.originMS, nil
+		}
+		loadedMS, rel, ok, err := s.originMS.LoadStoreAt(hh)
+		if !ok {
+			if s.mp == nil {
+				return nil, ErrMomentumNotFound
+			}
+			loadedMS, rel, err = s.mp.GetMomentumStoreAt(hh)
+		}
+		if err != nil {
+			if rel != nil {
+				rel()
+			}
+			return nil, err
+		}
+		s.stepRelease = rel
+		return loadedMS, nil
+	}
+
+	if s.view == nil {
+		return nil, ErrMomentumPoolClosed
+	}
+	if s.curMS != nil && s.curHH == hh {
+		return s.curMS, nil
+	}
+	if hh.Height == s.view.Height && hh.Hash == s.view.Hash {
+		return s.liveMS, nil
+	}
+
+	canon, err := s.liveMS.IsCanonical(hh)
+	if err != nil {
+		return nil, err
+	}
+	if !canon {
+		return nil, ErrMomentumNotFound
+	}
+
+	if s.ov == nil || hh.Height > s.curHeight {
+		s.ov = storage.NewFlatOverlay(s.view, nil, nil)
+		s.curHeight = s.view.Height
+	}
+	for h := s.curHeight; h > hh.Height; h-- {
+		rb, err := s.view.GetRollbackPatch(h)
+		if err != nil {
+			s.ov = nil
+			s.curHeight = s.view.Height
+			s.curHH = types.ZeroHashHeight
+			s.curMS = nil
+			return nil, fmt.Errorf("chain: step historical store to height %d (rollback %d): %w", hh.Height, h, err)
+		}
+		applyPatchToOverlay(s.ov, rb)
+	}
+	s.curHeight = hh.Height
+
+	histMS := NewMomentumStoreReaderWithIndexes(&overlayKVReader{ov: s.ov}, nil, s.mp.sporkIdx, s.mp.timeIdx, s.mp.delegIdx)
+	histID, err := histMS.Identifier()
+	if err != nil {
+		return nil, err
+	}
+	if histID != hh {
+		return nil, ErrMomentumNotFound
+	}
+	s.curHH = hh
+	s.curMS = histMS
+	return histMS, nil
+}
+
+// Close releases any pinned FrontierView or staged loader resources held by s.
+func (s *HistoricalStepper) Close() {
+	if s == nil {
+		return
+	}
+	if s.stepRelease != nil {
+		s.stepRelease()
+		s.stepRelease = nil
+	}
+	if s.view != nil {
+		s.view.Release()
+		s.view = nil
+	}
+	s.ov = nil
+	s.liveMS = nil
+	s.curMS = nil
 }
 
 // CoalescedMomentumItem holds one staged momentum and its complete frontier
@@ -397,10 +581,11 @@ type CoalescedMomentumItem struct {
 // invoke Notify() strictly AFTER releasing L1 (Unlock-Before-Callback Law,
 // spec/02 §6) and discard tentative side-chain notifications if a reorg rolls back.
 type DeferredChainEvents struct {
-	mp        *MomentumPool
-	deleted   []*nom.Momentum
-	inserted  []*nom.Momentum
-	apBatches []accountDeletionBatch
+	mp               *MomentumPool
+	deleted          []*nom.Momentum
+	inserted         []*nom.Momentum
+	insertedDetailed []*nom.DetailedMomentum
+	apBatches        []accountDeletionBatch
 }
 
 // Append merges other's captured events into d. Safe on nil receiver or argument.
@@ -414,11 +599,12 @@ func (d *DeferredChainEvents) Append(other *DeferredChainEvents) {
 	d.deleted = append(d.deleted, other.deleted...)
 	d.apBatches = append(d.apBatches, other.apBatches...)
 	d.inserted = append(d.inserted, other.inserted...)
+	d.insertedDetailed = append(d.insertedDetailed, other.insertedDetailed...)
 }
 
-// Notify delivers all captured DeleteMomentum, AccountPool deletion, and
-// InsertMomentum notifications in order. Callers MUST NOT hold opMu or L1
-// AcquireInsert(). Safe on nil receiver.
+// Notify delivers all captured DeleteMomentum, AccountPool deletion,
+// InsertMomentum, and InsertDetailedMomentum notifications in order. Callers
+// MUST NOT hold opMu or L1 AcquireInsert(). Safe on nil receiver.
 func (d *DeferredChainEvents) Notify() {
 	if d == nil || d.mp == nil {
 		return
@@ -429,8 +615,16 @@ func (d *DeferredChainEvents) Notify() {
 	if d.mp.accountPool != nil && len(d.apBatches) > 0 {
 		d.mp.accountPool.notifyDeletionBatches(d.apBatches)
 	}
-	for _, m := range d.inserted {
+	for i, m := range d.inserted {
 		d.mp.notifyInsert(m)
+		if i < len(d.insertedDetailed) && d.insertedDetailed[i] != nil {
+			d.mp.notifyInsertDetailed(d.insertedDetailed[i])
+		}
+	}
+	for i := len(d.inserted); i < len(d.insertedDetailed); i++ {
+		if d.insertedDetailed[i] != nil {
+			d.mp.notifyInsertDetailed(d.insertedDetailed[i])
+		}
 	}
 }
 
@@ -509,7 +703,7 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		return nil, joinRollbackErr(orig, rbErr)
 	}
 
-	if err := mp.timeIdx.Append(m.Height, m.TimestampUnix); err != nil {
+	if err := mp.timeIdx.AppendWithHash(m.Height, m.TimestampUnix, m.Hash); err != nil {
 		rbErr := mp.rollbackNomAndIndexesLocked(curH)
 		mp.opMu.Unlock()
 		return nil, joinRollbackErr(err, rbErr)
@@ -523,25 +717,29 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		}
 	}
 
+	mp.opMu.Unlock()
+
 	var apBatches []accountDeletionBatch
 	if mp.accountPool != nil && len(tx.Detailed.AccountBlocks) > 0 {
 		apBatches = mp.accountPool.reconcileMomentumCommitted(tx.Detailed.AccountBlocks)
 	}
 
-	mp.opMu.Unlock()
+	dmCopy := cloneDetailedMomentum(tx.Detailed)
+	dmCopy.Momentum = m.Copy()
 
 	return &DeferredChainEvents{
-		mp:        mp,
-		inserted:  []*nom.Momentum{m},
-		apBatches: apBatches,
+		mp:               mp,
+		inserted:         []*nom.Momentum{m},
+		insertedDetailed: []*nom.DetailedMomentum{dmCopy},
+		apBatches:        apBatches,
 	}, nil
 }
 
 // CommitCoalescedBatch atomically commits a staged VersionedStore.BatchCommitter
-// and updates SporkIndex, DelegationIndex, TimestampIndex, ChainCache, and
-// AccountPool strictly under opMu (serializing cleanly with GetMomentumStoreAt
-// and Close), returning DeferredChainEvents so callers invoke Notify() outside
-// both opMu and L1 AcquireInsert() (Unlock-Before-Callback Law, spec/02 §6).
+// and updates SporkIndex, DelegationIndex, TimestampIndex, and ChainCache under
+// opMu, reconciles AccountPool outside opMu (respecting OWNERSHIP.tsv lock rank),
+// and returns DeferredChainEvents so callers invoke Notify() outside both opMu
+// and L1 AcquireInsert() (Unlock-Before-Callback Law, spec/02 §6).
 func (mp *MomentumPool) CommitCoalescedBatch(
 	bc *storage.BatchCommitter,
 	items []CoalescedMomentumItem,
@@ -591,6 +789,11 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	}
 
 	inserted := make([]*nom.Momentum, 0, len(items))
+	insertedDetailed := make([]*nom.DetailedMomentum, 0, len(items))
+	var cacheSteps []cache.CoalescedCacheStep
+	if mp.chainCache != nil {
+		cacheSteps = make([]cache.CoalescedCacheStep, 0, len(items))
+	}
 	var allBlocks []*nom.AccountBlock
 	for _, item := range items {
 		m := item.Detailed.Momentum
@@ -609,33 +812,43 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 			mp.opMu.Unlock()
 			return nil, errors.Join(ErrCanonicalStateUncertain, err)
 		}
-		if err := mp.timeIdx.Append(m.Height, m.TimestampUnix); err != nil {
+		if err := mp.timeIdx.AppendWithHash(m.Height, m.TimestampUnix, m.Hash); err != nil {
 			mp.opMu.Unlock()
 			return nil, errors.Join(ErrCanonicalStateUncertain, err)
 		}
 		if mp.chainCache != nil {
-			if err := mp.chainCache.Add(m.Height, m.Hash, item.FullPatch); err != nil {
-				mp.opMu.Unlock()
-				return nil, errors.Join(ErrCanonicalStateUncertain, err)
-			}
+			cacheSteps = append(cacheSteps, cache.CoalescedCacheStep{
+				Height: m.Height,
+				Hash:   m.Hash,
+				Patch:  item.FullPatch,
+			})
 		}
 		if len(item.Detailed.AccountBlocks) > 0 {
 			allBlocks = append(allBlocks, item.Detailed.AccountBlocks...)
 		}
 		inserted = append(inserted, m.Copy())
+		insertedDetailed = append(insertedDetailed, cloneDetailedMomentum(item.Detailed))
 	}
+
+	if mp.chainCache != nil && len(cacheSteps) > 0 {
+		if err := mp.chainCache.AddCoalescedBatch(cacheSteps); err != nil {
+			mp.opMu.Unlock()
+			return nil, errors.Join(ErrCanonicalStateUncertain, err)
+		}
+	}
+
+	mp.opMu.Unlock()
 
 	var apBatches []accountDeletionBatch
 	if mp.accountPool != nil && len(allBlocks) > 0 {
 		apBatches = mp.accountPool.reconcileMomentumCommitted(allBlocks)
 	}
 
-	mp.opMu.Unlock()
-
 	return &DeferredChainEvents{
-		mp:        mp,
-		inserted:  inserted,
-		apBatches: apBatches,
+		mp:               mp,
+		inserted:         inserted,
+		insertedDetailed: insertedDetailed,
+		apBatches:        apBatches,
 	}, nil
 }
 

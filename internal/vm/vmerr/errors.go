@@ -307,7 +307,16 @@ func InternalError(err error) error {
 	if err == nil {
 		return ErrVerifierInternal
 	}
+	if IsInternalError(err) {
+		return err
+	}
 	return &internalErr{err: err}
+}
+
+// IsInternalError reports whether err is or wraps ErrVerifierInternal (including
+// any error constructed via InternalError).
+func IsInternalError(err error) bool {
+	return err != nil && errors.Is(err, ErrVerifierInternal)
 }
 
 type descendantVerifyErr struct {

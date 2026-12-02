@@ -461,9 +461,17 @@ func VerifyWitness(pointType uint8, pointLock []byte, msg32 [32]byte, witness []
 	}
 }
 
-func resolveChainID(params *common.ProtocolParams, sendBlock *nom.AccountBlock) uint64 {
-	if params != nil && params.ChainIdentifier() != 0 {
-		return params.ChainIdentifier()
+func resolveChainID(ctx abi_common.VmContext, fallback *common.ProtocolParams, sendBlock *nom.AccountBlock) uint64 {
+	if ctx != nil {
+		if fm := ctx.FrontierMomentum(); fm != nil && fm.ChainIdentifier != 0 {
+			return fm.ChainIdentifier
+		}
+		if p := ctx.Params(); p != nil && p.ChainIdentifier() != 0 {
+			return p.ChainIdentifier()
+		}
+	}
+	if fallback != nil && fallback.ChainIdentifier() != 0 {
+		return fallback.ChainIdentifier()
 	}
 	if sendBlock != nil && sendBlock.ChainIdentifier != 0 {
 		return sendBlock.ChainIdentifier
@@ -680,7 +688,7 @@ func (m *CreateWithReclaimLockMethod) ReceiveBlock(ctx abi_common.VmContext, sen
 // receiveUnlock executes the shared Unlock / ProxyUnlock receive path (spec/07 §4).
 func receiveUnlock(
 	ctx abi_common.VmContext,
-	params *common.ProtocolParams,
+	fallbackParams *common.ProtocolParams,
 	sendBlock *nom.AccountBlock,
 	id types.Hash,
 	dest types.Address,
@@ -689,9 +697,6 @@ func receiveUnlock(
 	frontier := ctx.FrontierMomentum()
 	if frontier == nil {
 		return nil, vmerr.ErrInvalidArguments
-	}
-	if ctx.Params() != nil {
-		params = ctx.Params()
 	}
 
 	entry, err := GetPtlcInfo(ctx, id)
@@ -709,7 +714,7 @@ func receiveUnlock(
 		return nil, vmerr.ErrExpired
 	}
 
-	chainID := resolveChainID(params, sendBlock)
+	chainID := resolveChainID(ctx, fallbackParams, sendBlock)
 	msg32 := UnlockMessageHash(chainID, entry.PointType, id, dest)
 	if err := VerifyWitness(entry.PointType, entry.PointLock, msg32, signature); err != nil {
 		return nil, err
@@ -952,10 +957,6 @@ func (m *ReclaimWithSignatureMethod) ReceiveBlock(ctx abi_common.VmContext, send
 	if frontier == nil {
 		return nil, vmerr.ErrInvalidArguments
 	}
-	params := m.params
-	if ctx.Params() != nil {
-		params = ctx.Params()
-	}
 
 	entry, err := GetPtlcInfo(ctx, param.Id)
 	if err != nil {
@@ -979,7 +980,7 @@ func (m *ReclaimWithSignatureMethod) ReceiveBlock(ctx abi_common.VmContext, send
 		return nil, vmerr.ErrInvalidPointType
 	}
 
-	chainID := resolveChainID(params, sendBlock)
+	chainID := resolveChainID(ctx, m.params, sendBlock)
 	msg32 := ReclaimMessageHash(chainID, reclaimLock.PointType, entry)
 	if err := VerifyWitness(reclaimLock.PointType, reclaimLock.PointLock, msg32, param.Signature); err != nil {
 		return nil, err

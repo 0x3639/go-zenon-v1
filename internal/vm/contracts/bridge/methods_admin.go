@@ -761,15 +761,14 @@ func (m *ChangeTssECDSAPubKeyMethod) ReceiveBlock(ctx abi_common.VmContext, send
 		if !bi.AllowKeyGen {
 			return nil, vmerr.ErrNotAllowedToChangeTss
 		}
-		if bi.CompressedTssECDSAPubKey == "" {
-			return nil, vmerr.ErrBridgeNotInitialized
-		}
 		msgHash, err := ChangeTssMessageHash(resolveChainID(ctx, m.params), bi.TssNonce, pubBytes)
 		if err != nil {
 			return nil, err
 		}
-		if err := verifyTSSSignatureB64Key(bi.CompressedTssECDSAPubKey, p.OldPubKeySignature, msgHash); err != nil {
-			return nil, err
+		if bi.CompressedTssECDSAPubKey != "" {
+			if err := verifyTSSSignatureB64Key(bi.CompressedTssECDSAPubKey, p.OldPubKeySignature, msgHash); err != nil {
+				return nil, err
+			}
 		}
 		if err := verifyTSSSignature(pubBytes, p.NewPubKeySignature, msgHash); err != nil {
 			return nil, err

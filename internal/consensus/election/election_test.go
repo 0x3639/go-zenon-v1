@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -642,5 +643,49 @@ func TestVerifySlotProducerOnGridVsOffGrid(t *testing.T) {
 	}
 	if VerifySlotProducer(nil, tk, tick, tk.SlotStart(tick, 0), prods[0]) {
 		t.Fatal("accepted nil ElectionData")
+	}
+}
+
+func TestTickerUint64OverflowSaturation(t *testing.T) {
+	const T0 uint64 = 1_637_755_200
+	tk := NewTicker(T0)
+
+	// Multiplication overflow in TickStart / TickEnd / GenProofTime saturates to MaxUint64.
+	hugeTick := math.MaxUint64/tk.TickDuration + 5
+	if got := tk.TickStart(hugeTick); got != math.MaxUint64 {
+		t.Fatalf("TickStart(overflow) = %d, want MaxUint64", got)
+	}
+	if got := tk.TickEnd(hugeTick); got != math.MaxUint64 {
+		t.Fatalf("TickEnd(overflow) = %d, want MaxUint64", got)
+	}
+	if got := tk.TickEnd(math.MaxUint64); got != math.MaxUint64 {
+		t.Fatalf("TickEnd(MaxUint64) = %d, want MaxUint64 (must not wrap tick+1 to 0)", got)
+	}
+	if got := tk.GenProofTime(math.MaxUint64); got != math.MaxUint64 {
+		t.Fatalf("GenProofTime(MaxUint64) = %d, want MaxUint64", got)
+	}
+	if s, e := tk.SlotBounds(math.MaxUint64, 10); s != math.MaxUint64 || e != math.MaxUint64 {
+		t.Fatalf("SlotBounds(MaxUint64) = (%d, %d), want (MaxUint64, MaxUint64)", s, e)
+	}
+
+	// Addition overflow near MaxUint64 with GenesisTs.
+	nearMaxTk := NewTicker(math.MaxUint64 - 100)
+	if got := nearMaxTk.TickStart(1); got != math.MaxUint64 {
+		t.Fatalf("nearMax TickStart(1) = %d, want MaxUint64", got)
+	}
+	maxGenTk := NewTicker(math.MaxUint64)
+	if got := maxGenTk.GenProofTime(0); got != math.MaxUint64 {
+		t.Fatalf("maxGen GenProofTime(0) = %d, want MaxUint64", got)
+	}
+
+	// EpochToTicks overflow saturates at MaxUint64 without wrapping epoch+1 or epoch*tpe.
+	hugeEpoch := math.MaxUint64/tk.TicksPerEpoch() + 2
+	st, en := tk.EpochToTicks(hugeEpoch)
+	if st != math.MaxUint64 || en != math.MaxUint64 {
+		t.Fatalf("EpochToTicks(hugeEpoch) = (%d, %d), want (MaxUint64, MaxUint64)", st, en)
+	}
+	stMax, enMax := tk.EpochToTicks(math.MaxUint64)
+	if stMax != math.MaxUint64 || enMax != math.MaxUint64 {
+		t.Fatalf("EpochToTicks(MaxUint64) = (%d, %d), want (MaxUint64, MaxUint64)", stMax, enMax)
 	}
 }

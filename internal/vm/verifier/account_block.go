@@ -165,6 +165,20 @@ func (c *Context) Params() *common.ProtocolParams {
 	return c.params
 }
 
+// AccountPool returns the AccountPool configured on ctx (may be nil).
+func (c *Context) AccountPool() *chain.AccountPool {
+	if c == nil {
+		return nil
+	}
+	return c.accountPool
+}
+
+// HasStoreLoader reports whether ctx can resolve historical MomentumStores
+// beyond pinnedStore (via an explicit storeLoader or momentumPool).
+func (c *Context) HasStoreLoader() bool {
+	return c != nil && (c.storeLoader != nil || c.momentumPool != nil)
+}
+
 // WithMomentumStoreLoader returns a shallow copy of ctx with a custom
 // historical MomentumStoreLoader.
 func (c *Context) WithMomentumStoreLoader(loader MomentumStoreLoader) *Context {

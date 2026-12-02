@@ -901,3 +901,151 @@ func TestBridgeCustomCtxParamsOverrides(t *testing.T) {
 		t.Fatalf("NominateGuardians(ctx.Params()==nil, m.params Max=4) err = %v, want ErrInvalidGuardians", err)
 	}
 }
+
+func TestBridgeIsJSONFloatOverflowAndInitialOrEmergencyNonAdminChangeTss(t *testing.T) {
+	t.Parallel()
+	c := NewContract(nil)
+	admin := types.InitialBridgeAdministrator
+
+	// 1. IsJSON uses jsonx.IsValidJSON: rejects float64-overflowing numbers (spec/03 §3.3).
+	for _, bad := range []string{"", `{"a":1e309}`, `{"a":-1e309}`, `[1e500]`, `{}` + `{}`} {
+		if IsJSON(bad) {
+			t.Fatalf("IsJSON(%q) = true, want false", bad)
+		}
+	}
+	for _, good := range []string{`{}`, `{"decimals":18,"symbol":"wZNN"}`, `{"max":1e308}`} {
+		if !IsJSON(good) {
+			t.Fatalf("IsJSON(%q) = false, want true", good)
+		}
+	}
+
+	setNetM, _ := c.GetMethod(SelectorSetNetwork)
+	setNetMetaM, _ := c.GetMethod(SelectorSetNetworkMetadata)
+	setPairM, _ := c.GetMethod(SelectorSetTokenPair)
+	setBridgeMetaM, _ := c.GetMethod(SelectorSetBridgeMetadata)
+
+	badNetData, _ := ABI().PackMethod("SetNetwork", NetworkClassEVM, uint32(1), "EthMain", "0x1111111111111111111111111111111111111111", `{"a":1e309}`)
+	if err := setNetM.ValidateSendBlock(&nom.AccountBlock{Address: admin, Data: badNetData}); !errors.Is(err, vmerr.ErrInvalidJsonContent) {
+		t.Fatalf("SetNetwork ValidateSendBlock(1e309) = %v, want ErrInvalidJsonContent", err)
+	}
+	badNetMetaData, _ := ABI().PackMethod("SetNetworkMetadata", NetworkClassEVM, uint32(1), `{"a":1e309}`)
+	if err := setNetMetaM.ValidateSendBlock(&nom.AccountBlock{Address: admin, Data: badNetMetaData}); !errors.Is(err, vmerr.ErrInvalidJsonContent) {
+		t.Fatalf("SetNetworkMetadata ValidateSendBlock(1e309) = %v, want ErrInvalidJsonContent", err)
+	}
+	badPairData, _ := ABI().PackMethod("SetTokenPair", NetworkClassEVM, uint32(1), types.ZnnTokenStandard, "0x1111111111111111111111111111111111111111", true, true, false, common.FromUint64(1), uint32(100), uint32(5), `{"a":1e309}`)
+	if err := setPairM.ValidateSendBlock(&nom.AccountBlock{Address: admin, Data: badPairData}); !errors.Is(err, vmerr.ErrInvalidJsonContent) {
+		t.Fatalf("SetTokenPair ValidateSendBlock(1e309) = %v, want ErrInvalidJsonContent", err)
+	}
+	badBridgeMetaData, _ := ABI().PackMethod("SetBridgeMetadata", `{"a":1e309}`)
+	if err := setBridgeMetaM.ValidateSendBlock(&nom.AccountBlock{Address: admin, Data: badBridgeMetaData}); !errors.Is(err, vmerr.ErrInvalidJsonContent) {
+		t.Fatalf("SetBridgeMetadata ValidateSendBlock(1e309) = %v, want ErrInvalidJsonContent", err)
+	}
+
+	// 2. Initial non-admin ChangeTssECDSAPubKey when CompressedTssECDSAPubKey == "" after SetAllowKeyGen(true).
+	ctx := newTestVmCtx(20_000, 1_700_200_000, nil)
+	ctx.sporks[types.DynamicPlasmaSpork] = true
+	guardians := []types.Address{makeAddr(1), makeAddr(2), makeAddr(3), makeAddr(4), makeAddr(5)}
+	nomData, _ := ABI().PackMethod("NominateGuardians", guardians)
+	if _, err := execMethod(t, c, ctx, SelectorNominateGuardians, &nom.AccountBlock{Address: admin, Data: nomData}); err != nil {
+		t.Fatalf("NominateGuardians start: %v", err)
+	}
+	ctx.frontier.Height += abi_common.DefaultAdministratorDelay + 1
+	if _, err := execMethod(t, c, ctx, SelectorNominateGuardians, &nom.AccountBlock{Address: admin, Data: nomData}); err != nil {
+		t.Fatalf("NominateGuardians finalize: %v", err)
+	}
+	orchData, _ := ABI().PackMethod("SetOrchestratorInfo", uint64(360), uint32(15), uint32(3), uint32(10))
+	if _, err := execMethod(t, c, ctx, SelectorSetOrchestratorInfo, &nom.AccountBlock{Address: admin, Data: orchData}); err != nil {
+		t.Fatalf("SetOrchestratorInfo: %v", err)
+	}
+
+	tssPriv1, tssPub1, pub1B64 := makeTSSKey(t, 0x11)
+	relayer := makeAddr(900)
+	msgH0, err := ChangeTssMessageHash(1, 0, tssPub1[:])
+	if err != nil {
+		t.Fatalf("ChangeTssMessageHash(0): %v", err)
+	}
+	initKeyGenData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", pub1B64, "", signTSS(t, tssPriv1, msgH0))
+
+	// Without AllowKeyGen -> ErrNotAllowedToChangeTss.
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: initKeyGenData}); !errors.Is(err, vmerr.ErrNotAllowedToChangeTss) {
+		t.Fatalf("ChangeTss without AllowKeyGen = %v, want ErrNotAllowedToChangeTss", err)
+	}
+
+	akgTrue, _ := ABI().PackMethod("SetAllowKeyGen", true)
+	if _, err := execMethod(t, c, ctx, SelectorSetAllowKeyGen, &nom.AccountBlock{Address: admin, Data: akgTrue}); err != nil {
+		t.Fatalf("SetAllowKeyGen(true) initial: %v", err)
+	}
+
+	// Bad NewPubKeySignature must still fail even when OldPubKeySignature is skipped.
+	badInitData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", pub1B64, "", "")
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: badInitData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("initial ChangeTss with empty new sig = %v, want ErrInvalidECDSASignature", err)
+	}
+
+	// Valid NewPubKeySignature with empty OldPubKeySignature succeeds, increments TssNonce -> 1, clears AllowKeyGen!
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: initKeyGenData}); err != nil {
+		t.Fatalf("initial non-admin ChangeTss failed: %v", err)
+	}
+	bi1, err := GetBridgeInfo(ctx)
+	if err != nil {
+		t.Fatalf("GetBridgeInfo: %v", err)
+	}
+	if bi1.CompressedTssECDSAPubKey != pub1B64 || bi1.TssNonce != 1 || bi1.AllowKeyGen {
+		t.Fatalf("post-initial BridgeInfo = %+v, want pub=%s nonce=1 allowKeyGen=false", bi1, pub1B64)
+	}
+	if _, err := CanPerformAction(ctx); err != nil {
+		t.Fatalf("CanPerformAction after initial non-admin keygen: %v", err)
+	}
+
+	// 3. Post-Emergency() recovery: CompressedTssECDSAPubKey is cleared to "", TssNonce stays 1.
+	emgData, _ := ABI().PackMethod("Emergency")
+	if _, err := execMethod(t, c, ctx, SelectorEmergency, &nom.AccountBlock{Address: admin, Data: emgData}); err != nil {
+		t.Fatalf("Emergency: %v", err)
+	}
+	newAdmin := makeAddr(901)
+	propData, _ := ABI().PackMethod("ProposeAdministrator", newAdmin)
+	for _, g := range guardians[:3] {
+		if _, err := execMethod(t, c, ctx, SelectorProposeAdministrator, &nom.AccountBlock{Address: g, Data: propData}); err != nil {
+			t.Fatalf("ProposeAdministrator(%s): %v", g, err)
+		}
+	}
+	unhaltData, _ := ABI().PackMethod("Unhalt")
+	if _, err := execMethod(t, c, ctx, SelectorUnhalt, &nom.AccountBlock{Address: newAdmin, Data: unhaltData}); err != nil {
+		t.Fatalf("Unhalt: %v", err)
+	}
+	biEmg, _ := GetBridgeInfo(ctx)
+	ctx.frontier.Height += biEmg.UnhaltDurationInMomentums + 1
+
+	if _, err := execMethod(t, c, ctx, SelectorSetAllowKeyGen, &nom.AccountBlock{Address: newAdmin, Data: akgTrue}); err != nil {
+		t.Fatalf("SetAllowKeyGen(true) post-Emergency: %v", err)
+	}
+
+	tssPriv2, tssPub2, pub2B64 := makeTSSKey(t, 0x22)
+	msgH1, err := ChangeTssMessageHash(1, 1, tssPub2[:])
+	if err != nil {
+		t.Fatalf("ChangeTssMessageHash(1): %v", err)
+	}
+	recovKeyGenData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", pub2B64, "", signTSS(t, tssPriv2, msgH1))
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: recovKeyGenData}); err != nil {
+		t.Fatalf("post-Emergency non-admin ChangeTss failed: %v", err)
+	}
+	bi2, _ := GetBridgeInfo(ctx)
+	if bi2.CompressedTssECDSAPubKey != pub2B64 || bi2.TssNonce != 2 || bi2.AllowKeyGen {
+		t.Fatalf("post-Emergency BridgeInfo = %+v, want pub=%s nonce=2 allowKeyGen=false", bi2, pub2B64)
+	}
+
+	// 4. Once CompressedTssECDSAPubKey != "", OldPubKeySignature IS strictly required again!
+	if _, err := execMethod(t, c, ctx, SelectorSetAllowKeyGen, &nom.AccountBlock{Address: newAdmin, Data: akgTrue}); err != nil {
+		t.Fatalf("SetAllowKeyGen(true) rotation: %v", err)
+	}
+	tssPriv3, tssPub3, pub3B64 := makeTSSKey(t, 0x33)
+	msgH2, _ := ChangeTssMessageHash(1, 2, tssPub3[:])
+	missingOldSigData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", pub3B64, "", signTSS(t, tssPriv3, msgH2))
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: missingOldSigData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("rotation with missing OldPubKeySignature = %v, want ErrInvalidECDSASignature", err)
+	}
+	withOldSigData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", pub3B64, signTSS(t, tssPriv2, msgH2), signTSS(t, tssPriv3, msgH2))
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: withOldSigData}); err != nil {
+		t.Fatalf("rotation with valid OldPubKeySignature + NewPubKeySignature failed: %v", err)
+	}
+}

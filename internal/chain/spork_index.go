@@ -465,8 +465,8 @@ func (idx *SporkIndex) ApplyPatch(height uint64, patch *storage.Patch) error {
 
 	idx.height = height
 	idx.hash = nextHash
-	idx.recordRecentHashLocked(height, nextHash)
 	if len(muts) == 0 {
+		idx.recordRecentHashLocked(height, nextHash)
 		// Fast path: advance snapshot height/hash without rebuilding spork map/slice.
 		prevSnap := idx.snap.Load()
 		idx.snap.Store(&sporkSnapshot{
@@ -496,6 +496,7 @@ func (idx *SporkIndex) ApplyPatch(height uint64, patch *storage.Patch) error {
 		height:  height,
 		changes: undo,
 	})
+	idx.recordRecentHashLocked(height, nextHash)
 	idx.snap.Store(newSporkSnapshot(height, nextHash, idx.current))
 	return nil
 }
@@ -507,6 +508,20 @@ func (idx *SporkIndex) recordRecentHashLocked(height uint64, hash types.Hash) {
 	idx.recentHashes = append(idx.recentHashes, sporkHeightHash{height: height, hash: hash})
 	if len(idx.recentHashes) > maxSporkRecentHashes {
 		excess := len(idx.recentHashes) - maxSporkRecentHashes
+		lastDropped := idx.recentHashes[excess-1]
+		if lastDropped.height > idx.baseHeight {
+			idx.baseHeight = lastDropped.height
+			idx.baseHash = lastDropped.hash
+			dropHist := 0
+			for dropHist < len(idx.history) && idx.history[dropHist].height <= idx.baseHeight {
+				dropHist++
+			}
+			if dropHist > 0 {
+				copy(idx.history, idx.history[dropHist:])
+				clear(idx.history[len(idx.history)-dropHist:])
+				idx.history = idx.history[:len(idx.history)-dropHist]
+			}
+		}
 		copy(idx.recentHashes, idx.recentHashes[excess:])
 		idx.recentHashes = idx.recentHashes[:maxSporkRecentHashes]
 	}

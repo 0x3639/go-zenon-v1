@@ -45,6 +45,13 @@ type HistoricalStoreResolver interface {
 	GetMomentumStoreAt(hh types.HashHeight) (*chain.MomentumStore, func(), error)
 }
 
+// HistoricalStepperProvider is an optional extension of HistoricalStoreResolver
+// (implemented natively by *chain.MomentumPool) that opens a reusable O(Delta H)
+// backward historical store stepper over a pinned MVCC FrontierView.
+type HistoricalStepperProvider interface {
+	OpenHistoricalStepper(ms *chain.MomentumStore) (*chain.HistoricalStepper, error)
+}
+
 // PeriodPointKey returns the canonical 9-byte DB key [0x00] || be_u64(tick).
 func PeriodPointKey(tick uint64) [9]byte {
 	var key [9]byte
@@ -233,19 +240,49 @@ func (s *PointStore) delegationsAt(ms *chain.MomentumStore, proofBlock *nom.Mome
 	if err != nil {
 		return nil, err
 	}
+	if proofHH != msHH && s.histStores == nil && !ms.HasStoreLoader() {
+		return nil, fmt.Errorf("%w: proof height %d != frontier height %d",
+			ErrHistoricalStoreUnavailable, proofHH.Height, msHH.Height)
+	}
+
+	// Fast O(P) RAM path: check DelegationIndex snapshot window first before
+	// opening or reconstructing any historical store.
+	if s.delegations == nil {
+		if idx := ms.DelegationIndex(); idx != nil && ms.ReadOnly() {
+			if dels, matched := idx.DelegationsForFrontier(proofHH); matched {
+				return dels, nil
+			}
+		}
+	} else if idx, ok := s.delegations.(*chain.DelegationIndex); ok && idx != nil {
+		if dels, matched := idx.DelegationsForFrontier(proofHH); matched {
+			return dels, nil
+		}
+	}
+
 	target := ms
 	var release func()
 	if proofHH != msHH {
-		if s.histStores == nil {
-			return nil, fmt.Errorf("%w: proof height %d != frontier height %d",
-				ErrHistoricalStoreUnavailable, proofHH.Height, msHH.Height)
+		if histMS, rel, ok, err := ms.LoadStoreAt(proofHH); ok {
+			if err != nil {
+				if rel != nil {
+					rel()
+				}
+				return nil, err
+			}
+			target = histMS
+			release = rel
+		} else {
+			if s.histStores == nil {
+				return nil, fmt.Errorf("%w: proof height %d != frontier height %d",
+					ErrHistoricalStoreUnavailable, proofHH.Height, msHH.Height)
+			}
+			histMS, rel, err := s.histStores.GetMomentumStoreAt(proofHH)
+			if err != nil {
+				return nil, err
+			}
+			target = histMS
+			release = rel
 		}
-		histMS, rel, err := s.histStores.GetMomentumStoreAt(proofHH)
-		if err != nil {
-			return nil, err
-		}
-		target = histMS
-		release = rel
 	}
 	if release != nil {
 		defer release()

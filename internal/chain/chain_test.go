@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"io"
 	"sync"
 	"testing"
 
@@ -1674,5 +1675,181 @@ func TestMomentumStoreMVCCSnapshotIsolationAcrossReorg(t *testing.T) {
 	reqB, err := NewAcknowledgementRequirement(msB)
 	if err != nil || !reqB.Active() || reqB.MinAcknowledgedHeight() != 9 {
 		t.Fatalf("Fork B recency = (active=%v, minAck=%d, err=%v), want (true, 9, nil)", reqB.Active(), reqB.MinAcknowledgedHeight(), err)
+	}
+}
+
+type countingKVReader struct {
+	inner storage.KVReader
+	gets  int
+}
+
+func (r *countingKVReader) Get(key []byte) ([]byte, io.Closer, error) {
+	r.gets++
+	return r.inner.Get(key)
+}
+
+func (r *countingKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	return r.inner.NewIter(lower, upper)
+}
+
+func TestMomentumStoreLoaderAndAtomicTimestampFastPath(t *testing.T) {
+	// 1. SetStoreLoader / LoadStoreAt behavior on nil, unset, and custom loader.
+	var nilMS *MomentumStore
+	nilMS.SetStoreLoader(func(types.HashHeight) (*MomentumStore, func(), error) { return nil, nil, nil })
+	if nilMS.HasStoreLoader() {
+		t.Fatal("nil MomentumStore must report HasStoreLoader() == false")
+	}
+	if s, rel, ok, err := nilMS.LoadStoreAt(types.ZeroHashHeight); s != nil || rel != nil || ok || err != nil {
+		t.Fatalf("nil LoadStoreAt = (%v, %v, %v, %v), want (nil, nil, false, nil)", s, rel != nil, ok, err)
+	}
+
+	plainMS := NewMomentumStoreReader(nil, nil, nil, nil)
+	if plainMS.HasStoreLoader() {
+		t.Fatal("unset MomentumStore must report HasStoreLoader() == false")
+	}
+	if s, rel, ok, err := plainMS.LoadStoreAt(types.HashHeight{Hash: testHash(1), Height: 1}); s != nil || rel != nil || ok || err != nil {
+		t.Fatalf("unset LoadStoreAt = (%v, %v, %v, %v), want (nil, nil, false, nil)", s, rel != nil, ok, err)
+	}
+
+	released := false
+	wantHH := types.HashHeight{Hash: testHash(7), Height: 7}
+	plainMS.SetStoreLoader(func(hh types.HashHeight) (*MomentumStore, func(), error) {
+		if hh != wantHH {
+			return nil, func() {}, ErrMomentumNotFound
+		}
+		return plainMS, func() { released = true }, nil
+	})
+	if !plainMS.HasStoreLoader() {
+		t.Fatal("SetStoreLoader did not enable HasStoreLoader()")
+	}
+	loaded, rel, ok, err := plainMS.LoadStoreAt(wantHH)
+	if !ok || err != nil || loaded != plainMS || rel == nil {
+		t.Fatalf("LoadStoreAt(wantHH) = (%v, %v, %v, %v)", loaded, rel != nil, ok, err)
+	}
+	rel()
+	if !released {
+		t.Fatal("LoadStoreAt release callback was not invoked")
+	}
+
+	// 2. Atomic TimestampIndex frontier match eliminates redundant second ByHeight(h+1) DB read!
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	tiMatched := NewTimestampIndex()
+	tiUnhashed := NewTimestampIndex()
+	prev := types.ZeroHash
+	for h := uint64(1); h <= 5; h++ {
+		m := makeMomentum(h, 1000+h*10, prev, types.ZeroHash)
+		prev = m.Hash
+		ov := storage.NewFlatOverlay(nil, nil, nil)
+		ms := NewMomentumStoreOverlay(ov, nil, nil)
+		if err := ms.SetFrontier(m); err != nil {
+			t.Fatalf("SetFrontier(%d): %v", h, err)
+		}
+		if err := vs.Add(h, m.Hash, ms.FullChanges()); err != nil {
+			t.Fatalf("vs.Add(%d): %v", h, err)
+		}
+		if err := tiMatched.AppendWithHash(h, m.TimestampUnix, m.Hash); err != nil {
+			t.Fatalf("AppendWithHash(%d): %v", h, err)
+		}
+		if err := tiUnhashed.Append(h, m.TimestampUnix); err != nil {
+			t.Fatalf("Append(%d): %v", h, err)
+		}
+	}
+
+	view := vs.AcquireView()
+	defer view.Release()
+
+	// Matched frontier: only 2 Get calls ([0x00] Identifier + [0x02]||2 ByHeight(2); NO ByHeight(3)!).
+	crMatched := &countingKVReader{inner: view}
+	msMatched := NewMomentumStoreReader(crMatched, nil, nil, tiMatched)
+	m2, err := msMatched.GetMomentumBeforeTime(1025)
+	if err != nil || m2 == nil || m2.Height != 2 {
+		t.Fatalf("msMatched.GetMomentumBeforeTime(1025) = (%v, %v), want h=2", m2, err)
+	}
+	if crMatched.gets != 2 {
+		t.Fatalf("frontier-matched GetMomentumBeforeTime DB gets = %d, want 2 (no ByHeight(h+1) read)", crMatched.gets)
+	}
+
+	// Pre-genesis timestamp on matched frontier: only 1 Get call ([0x00] Identifier; NO ByHeight(1)!).
+	crBeforeGen := &countingKVReader{inner: view}
+	msBeforeGen := NewMomentumStoreReader(crBeforeGen, nil, nil, tiMatched)
+	mNil, err := msBeforeGen.GetMomentumBeforeTime(1010)
+	if err != nil || mNil != nil {
+		t.Fatalf("msBeforeGen.GetMomentumBeforeTime(1010) = (%v, %v), want (nil, nil)", mNil, err)
+	}
+	if crBeforeGen.gets != 1 {
+		t.Fatalf("frontier-matched pre-genesis GetMomentumBeforeTime DB gets = %d, want 1", crBeforeGen.gets)
+	}
+
+	// Unhashed/historical fallback still performs ByHeight(h+1) verification (3 Get calls).
+	crFallback := &countingKVReader{inner: view}
+	msFallback := NewMomentumStoreReader(crFallback, nil, nil, tiUnhashed)
+	m2Fb, err := msFallback.GetMomentumBeforeTime(1025)
+	if err != nil || m2Fb == nil || m2Fb.Height != 2 {
+		t.Fatalf("msFallback.GetMomentumBeforeTime(1025) = (%v, %v), want h=2", m2Fb, err)
+	}
+	if crFallback.gets != 3 {
+		t.Fatalf("unmatched fallback DB gets = %d, want 3 (includes ByHeight(h+1))", crFallback.gets)
+	}
+}
+
+func TestSporkIndexBaseHeightAdvancesPastRecentHashWindow(t *testing.T) {
+	idx := NewSporkIndex(nil)
+	const totalHeights = uint64(maxSporkRecentHashes + 88) // 600 heights
+
+	hashes := make([]types.Hash, totalHeights+1)
+	for h := uint64(1); h <= totalHeights; h++ {
+		var hhHash types.Hash
+		binary.BigEndian.PutUint64(hhHash[24:32], h)
+		hashes[h] = hhHash
+
+		p := storage.NewPatch()
+		p.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(types.HashHeight{
+			Hash:   hhHash,
+			Height: h,
+		}))
+		if h == 10 {
+			recBytes, err := (SporkRecord{
+				ID:                types.AcceleratorSpork,
+				Name:              "accel",
+				Activated:         true,
+				EnforcementHeight: 20,
+			}).EncodeABI()
+			if err != nil {
+				t.Fatalf("EncodeABI: %v", err)
+			}
+			k := NomSporkKey(types.AcceleratorSpork)
+			p.Put(k[:], recBytes)
+		}
+		if err := idx.ApplyPatch(h, p); err != nil {
+			t.Fatalf("ApplyPatch(%d): %v", h, err)
+		}
+	}
+
+	wantBase := totalHeights - maxSporkRecentHashes // 88
+	if got := idx.BaseHeight(); got != wantBase {
+		t.Fatalf("SporkIndex.BaseHeight() = %d, want %d", got, wantBase)
+	}
+
+	// Rollback below new baseHeight MUST fail closed with ErrSporkRollbackBelowBase!
+	if err := idx.RollbackTo(wantBase - 1); !errors.Is(err, ErrSporkRollbackBelowBase) {
+		t.Fatalf("RollbackTo(%d) below base=%d err = %v, want ErrSporkRollbackBelowBase", wantBase-1, wantBase, err)
+	}
+	if idx.Height() != totalHeights {
+		t.Fatalf("failed RollbackTo mutated height to %d", idx.Height())
+	}
+
+	// Rollback to exact baseHeight succeeds and restores exact baseHash!
+	if err := idx.RollbackTo(wantBase); err != nil {
+		t.Fatalf("RollbackTo(%d) at baseHeight failed: %v", wantBase, err)
+	}
+	if idx.Identifier() != (types.HashHeight{Hash: hashes[wantBase], Height: wantBase}) {
+		t.Fatalf("Identifier after RollbackTo(%d) = %+v, want hash %s", wantBase, idx.Identifier(), hashes[wantBase])
 	}
 }

@@ -555,6 +555,7 @@ type DelegationIndex struct {
 	znnBalances    map[types.Address]common.Uint256
 	history        []delegationUndoBlock
 	recentHashes   []delegationHeightHash
+	snapshots      map[uint64]*delegationSnapshot
 }
 
 // NewDelegationIndex constructs an empty DelegationIndex retaining
@@ -576,6 +577,7 @@ func NewDelegationIndexWithUndoWindow(window uint64) *DelegationIndex {
 		backerToPillar: make(map[types.Address]string),
 		pillarBackers:  make(map[string]map[types.Address]struct{}),
 		znnBalances:    make(map[types.Address]common.Uint256),
+		snapshots:      make(map[uint64]*delegationSnapshot),
 	}
 	idx.snap.Store(&delegationSnapshot{})
 	return idx
@@ -613,6 +615,14 @@ func (idx *DelegationIndex) BackerCount() int {
 	return len(idx.backerToPillar)
 }
 
+// SnapshotWindowLen returns the number of historical delegation snapshots
+// currently retained in RAM (bounded by undoWindow + 1).
+func (idx *DelegationIndex) SnapshotWindowLen() int {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return len(idx.snapshots)
+}
+
 // Reset clears idx back to an empty height-0 state.
 func (idx *DelegationIndex) Reset() {
 	idx.mu.Lock()
@@ -628,33 +638,47 @@ func (idx *DelegationIndex) Reset() {
 	idx.znnBalances = make(map[types.Address]common.Uint256)
 	idx.history = nil
 	idx.recentHashes = nil
+	idx.snapshots = make(map[uint64]*delegationSnapshot)
 	idx.snap.Store(&delegationSnapshot{})
 }
 
-// DelegationsForFrontier atomically verifies that idx's published snapshot
-// matches frontier (Height, Hash) and returns a fresh cloned slice of sorted
-// PillarDelegations. Returns (nil, false) on any height or hash mismatch so
-// historical or pre-reorg MVCC readers fall back to full scan safely.
+func cloneDelegationSlice(src []types.PillarDelegation) []types.PillarDelegation {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]types.PillarDelegation, len(src))
+	copy(out, src)
+	return out
+}
+
+// DelegationsForFrontier verifies that idx holds an immutable snapshot matching
+// frontier (Height, Hash) — lock-free at the live tip and O(P) in RAM for any
+// canonical height within undoWindow of the frontier — and returns a fresh
+// cloned slice of sorted PillarDelegations. Returns (nil, false) on any height
+// or hash mismatch so older historical or pre-reorg MVCC readers fall back to
+// full scan safely.
 func (idx *DelegationIndex) DelegationsForFrontier(frontier types.HashHeight) ([]types.PillarDelegation, bool) {
-	if idx == nil {
+	if idx == nil || frontier.Height == 0 || frontier.Hash == types.ZeroHash {
 		return nil, false
 	}
 	s := idx.snap.Load()
-	if !s.matchesFrontier(frontier) {
-		return nil, false
+	if s.matchesFrontier(frontier) {
+		return cloneDelegationSlice(s.delegations), true
 	}
-	if len(s.delegations) == 0 {
-		return nil, true
+	idx.mu.RLock()
+	histSnap := idx.snapshots[frontier.Height]
+	idx.mu.RUnlock()
+	if histSnap != nil && histSnap.matchesFrontier(frontier) {
+		return cloneDelegationSlice(histSnap.delegations), true
 	}
-	out := make([]types.PillarDelegation, len(s.delegations))
-	copy(out, s.delegations)
-	return out, true
+	return nil, false
 }
 
 // GetPillarBackersForFrontier verifies that idx matches frontier (Height, Hash)
-// and returns a fresh map of every backer currently delegated to pillarName
-// along with its ZNN balance (returns (nil, true) if pillarName is absent or
-// revoked; returns (nil, false) if frontier does not match).
+// — either at the live tip or at any canonical ancestor within idx's undoWindow
+// — and returns a fresh map of every backer delegated to pillarName along with
+// its ZNN balance at frontier (returns (nil, true) if pillarName is absent or
+// revoked; returns (nil, false) if frontier is outside the verified window).
 func (idx *DelegationIndex) GetPillarBackersForFrontier(frontier types.HashHeight, pillarName string) (map[types.Address]common.Uint256, bool) {
 	if idx == nil || frontier.Height == 0 || frontier.Hash == types.ZeroHash {
 		return nil, false
@@ -662,18 +686,90 @@ func (idx *DelegationIndex) GetPillarBackersForFrontier(frontier types.HashHeigh
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	if idx.height != frontier.Height || idx.hash == types.ZeroHash || idx.hash != frontier.Hash {
+	if idx.height == frontier.Height && idx.hash == frontier.Hash {
+		if _, active := idx.activePillars[pillarName]; !active {
+			return nil, true
+		}
+		backers := idx.pillarBackers[pillarName]
+		out := make(map[types.Address]common.Uint256, len(backers))
+		for addr := range backers {
+			out[addr] = idx.znnBalances[addr]
+		}
+		return out, true
+	}
+
+	if frontier.Height < idx.baseHeight || frontier.Height > idx.height {
 		return nil, false
 	}
-	if _, active := idx.activePillars[pillarName]; !active {
-		return nil, true
+	knownHash := idx.lookupHashLocked(frontier.Height)
+	if knownHash == types.ZeroHash || knownHash != frontier.Hash {
+		return nil, false
 	}
-	backers := idx.pillarBackers[pillarName]
-	out := make(map[types.Address]common.Uint256, len(backers))
-	for addr := range backers {
+
+	return idx.reconstructBackersAtHeightRLocked(frontier.Height, pillarName), true
+}
+
+// reconstructBackersAtHeightRLocked reconstructs pillarName's backer -> ZNN
+// balance map at targetHeight (< idx.height) purely in RAM by walking
+// idx.history undo entries backwards from idx.height down to targetHeight+1
+// without mutating idx. Caller must hold idx.mu.RLock().
+func (idx *DelegationIndex) reconstructBackersAtHeightRLocked(targetHeight uint64, pillarName string) map[types.Address]common.Uint256 {
+	targetNameHash := crypto.SHA3256([]byte(pillarName))
+	_, isActive := idx.activePillars[pillarName]
+
+	for bIdx := len(idx.history) - 1; bIdx >= 0 && idx.history[bIdx].height > targetHeight; bIdx-- {
+		changes := idx.history[bIdx].changes
+		for cIdx := len(changes) - 1; cIdx >= 0; cIdx-- {
+			u := changes[cIdx]
+			if u.kind == undoKindPillarInfo && u.nameHash == targetNameHash {
+				isActive = u.hadPrev && u.prevPillar.Name == pillarName && u.prevPillar.IsActive()
+			}
+		}
+	}
+	if !isActive {
+		return nil
+	}
+
+	backersAtH := make(map[types.Address]struct{}, len(idx.pillarBackers[pillarName]))
+	for addr := range idx.pillarBackers[pillarName] {
+		backersAtH[addr] = struct{}{}
+	}
+	for bIdx := len(idx.history) - 1; bIdx >= 0 && idx.history[bIdx].height > targetHeight; bIdx-- {
+		changes := idx.history[bIdx].changes
+		for cIdx := len(changes) - 1; cIdx >= 0; cIdx-- {
+			u := changes[cIdx]
+			if u.kind == undoKindDelegationInfo {
+				if u.hadPrev && u.prevPillarName == pillarName {
+					backersAtH[u.addr] = struct{}{}
+				} else {
+					delete(backersAtH, u.addr)
+				}
+			}
+		}
+	}
+
+	out := make(map[types.Address]common.Uint256, len(backersAtH))
+	for addr := range backersAtH {
 		out[addr] = idx.znnBalances[addr]
 	}
-	return out, true
+	if len(out) > 0 {
+		for bIdx := len(idx.history) - 1; bIdx >= 0 && idx.history[bIdx].height > targetHeight; bIdx-- {
+			changes := idx.history[bIdx].changes
+			for cIdx := len(changes) - 1; cIdx >= 0; cIdx-- {
+				u := changes[cIdx]
+				if u.kind == undoKindZnnBalance {
+					if _, tracked := out[u.addr]; tracked {
+						if u.hadPrev {
+							out[u.addr] = u.prevBal
+						} else {
+							out[u.addr] = common.ZeroUint256()
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 // ComputePillarDelegations returns sorted active PillarDelegations for ms.
@@ -831,13 +927,17 @@ func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) erro
 	if len(muts) == 0 {
 		idx.height = height
 		idx.hash = nextHash
-		idx.recordRecentHashAndPruneLocked(height, nextHash)
 		prevSnap := idx.snap.Load()
-		idx.snap.Store(&delegationSnapshot{
+		nextSnap := &delegationSnapshot{
 			height:      height,
 			hash:        nextHash,
 			delegations: prevSnap.delegations,
-		})
+		}
+		if nextHash != types.ZeroHash {
+			idx.snapshots[height] = nextSnap
+		}
+		idx.recordRecentHashAndPruneLocked(height, nextHash)
+		idx.snap.Store(nextSnap)
 		return nil
 	}
 
@@ -911,18 +1011,23 @@ func (idx *DelegationIndex) ApplyPatch(height uint64, patch *storage.Patch) erro
 		height:  height,
 		changes: undo,
 	})
-	idx.recordRecentHashAndPruneLocked(height, nextHash)
 
+	var nextSnap *delegationSnapshot
 	if snapDirty {
-		idx.snap.Store(newDelegationSnapshot(height, nextHash, idx.activePillars))
+		nextSnap = newDelegationSnapshot(height, nextHash, idx.activePillars)
 	} else {
 		prevSnap := idx.snap.Load()
-		idx.snap.Store(&delegationSnapshot{
+		nextSnap = &delegationSnapshot{
 			height:      height,
 			hash:        nextHash,
 			delegations: prevSnap.delegations,
-		})
+		}
 	}
+	if nextHash != types.ZeroHash {
+		idx.snapshots[height] = nextSnap
+	}
+	idx.recordRecentHashAndPruneLocked(height, nextHash)
+	idx.snap.Store(nextSnap)
 	return nil
 }
 
@@ -1134,11 +1239,12 @@ func (idx *DelegationIndex) recordRecentHashAndPruneLocked(height uint64, hash t
 		idx.recentHashes = append(idx.recentHashes, delegationHeightHash{height: height, hash: hash})
 	}
 
-	// Enforce bounded undo history while advancing baseHeight/baseHash monotonically
-	// so RollbackTo below the pruned window fails closed with ErrDelegationRollbackBelowBase.
+	// Enforce bounded undo history & snapshot window while advancing baseHeight/baseHash
+	// monotonically so RollbackTo below the pruned window fails closed with ErrDelegationRollbackBelowBase.
 	if height > idx.undoWindow {
 		cutoff := height - idx.undoWindow
 		if cutoff > idx.baseHeight {
+			oldBase := idx.baseHeight
 			idx.baseHash = idx.lookupHashLocked(cutoff)
 			idx.baseHeight = cutoff
 
@@ -1160,6 +1266,18 @@ func (idx *DelegationIndex) recordRecentHashAndPruneLocked(height uint64, hash t
 				copy(idx.recentHashes, idx.recentHashes[dropHash:])
 				idx.recentHashes = idx.recentHashes[:len(idx.recentHashes)-dropHash]
 			}
+
+			if cutoff-oldBase <= uint64(len(idx.snapshots)) {
+				for h := oldBase; h < cutoff; h++ {
+					delete(idx.snapshots, h)
+				}
+			} else {
+				for h := range idx.snapshots {
+					if h < cutoff {
+						delete(idx.snapshots, h)
+					}
+				}
+			}
 		}
 	}
 }
@@ -1180,6 +1298,7 @@ func (idx *DelegationIndex) lookupHashLocked(height uint64) types.Hash {
 }
 
 func (idx *DelegationIndex) unwindLocked(targetHeight uint64) {
+	oldHeight := idx.height
 	snapDirty := false
 	for len(idx.history) > 0 && idx.history[len(idx.history)-1].height > targetHeight {
 		blk := idx.history[len(idx.history)-1]
@@ -1194,19 +1313,38 @@ func (idx *DelegationIndex) unwindLocked(targetHeight uint64) {
 		idx.recentHashes = idx.recentHashes[:len(idx.recentHashes)-1]
 	}
 
+	if oldHeight > targetHeight {
+		if oldHeight-targetHeight <= uint64(len(idx.snapshots)) {
+			for h := targetHeight + 1; h <= oldHeight; h++ {
+				delete(idx.snapshots, h)
+			}
+		} else {
+			for h := range idx.snapshots {
+				if h > targetHeight {
+					delete(idx.snapshots, h)
+				}
+			}
+		}
+	}
+
 	restoredHash := idx.lookupHashLocked(targetHeight)
 	idx.height = targetHeight
 	idx.hash = restoredHash
+	var restoredSnap *delegationSnapshot
 	if snapDirty {
-		idx.snap.Store(newDelegationSnapshot(targetHeight, restoredHash, idx.activePillars))
-		return
+		restoredSnap = newDelegationSnapshot(targetHeight, restoredHash, idx.activePillars)
+	} else {
+		prevSnap := idx.snap.Load()
+		restoredSnap = &delegationSnapshot{
+			height:      targetHeight,
+			hash:        restoredHash,
+			delegations: prevSnap.delegations,
+		}
 	}
-	prevSnap := idx.snap.Load()
-	idx.snap.Store(&delegationSnapshot{
-		height:      targetHeight,
-		hash:        restoredHash,
-		delegations: prevSnap.delegations,
-	})
+	if targetHeight > 0 && restoredHash != types.ZeroHash {
+		idx.snapshots[targetHeight] = restoredSnap
+	}
+	idx.snap.Store(restoredSnap)
 }
 
 // RollbackTo rewinds all delegation, pillar, and ZNN balance mutations applied
@@ -1435,6 +1573,11 @@ func (idx *DelegationIndex) rebuildFromReaderWithHash(r storage.KVReader, height
 	idx.znnBalances = znnBalances
 	idx.history = nil
 	idx.recentHashes = nil
-	idx.snap.Store(newDelegationSnapshot(height, hash, activePillars))
+	rebuiltSnap := newDelegationSnapshot(height, hash, activePillars)
+	idx.snapshots = make(map[uint64]*delegationSnapshot, 1)
+	if height > 0 && hash != types.ZeroHash {
+		idx.snapshots[height] = rebuiltSnap
+	}
+	idx.snap.Store(rebuiltSnap)
 	return nil
 }

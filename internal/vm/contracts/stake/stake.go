@@ -143,7 +143,18 @@ func DeleteStakeInfo(ctx abi_common.VmContext, stakeAddress types.Address, id ty
 
 // ListStakeEntries returns all [0x01] || stakeAddress || id records in ascending KV key order.
 func ListStakeEntries(ctx abi_common.VmContext) ([]*StakeInfo, error) {
-	it, err := ctx.NewStorageIter([]byte{PrefixStakeInfo})
+	return listStakeEntriesWithPrefix(ctx, []byte{PrefixStakeInfo})
+}
+
+// ListStakeEntriesByAddress returns all [0x01] || addr || id records for addr
+// in ascending KV key order by iterating strictly over [0x01] || addr[20].
+func ListStakeEntriesByAddress(ctx abi_common.VmContext, addr types.Address) ([]*StakeInfo, error) {
+	prefix := append([]byte{PrefixStakeInfo}, addr[:]...)
+	return listStakeEntriesWithPrefix(ctx, prefix)
+}
+
+func listStakeEntriesWithPrefix(ctx abi_common.VmContext, prefix []byte) ([]*StakeInfo, error) {
+	it, err := ctx.NewStorageIter(prefix)
 	if err != nil {
 		return nil, err
 	}

@@ -299,7 +299,18 @@ func DeleteLiquidityStakeEntry(ctx abi_common.VmContext, stakeAddress types.Addr
 
 // ListLiquidityStakeEntries returns all [0x02] stake entries in ascending KV key order.
 func ListLiquidityStakeEntries(ctx abi_common.VmContext) ([]*LiquidityStakeEntry, error) {
-	it, err := ctx.NewStorageIter([]byte{PrefixLiquidityStakeEntry})
+	return listLiquidityStakeEntriesWithPrefix(ctx, []byte{PrefixLiquidityStakeEntry})
+}
+
+// ListLiquidityStakeEntriesByAddress returns all [0x02] || addr || id stake entries
+// for addr in ascending KV key order by iterating strictly over [0x02] || addr[20].
+func ListLiquidityStakeEntriesByAddress(ctx abi_common.VmContext, addr types.Address) ([]*LiquidityStakeEntry, error) {
+	prefix := append([]byte{PrefixLiquidityStakeEntry}, addr[:]...)
+	return listLiquidityStakeEntriesWithPrefix(ctx, prefix)
+}
+
+func listLiquidityStakeEntriesWithPrefix(ctx abi_common.VmContext, prefix []byte) ([]*LiquidityStakeEntry, error) {
+	it, err := ctx.NewStorageIter(prefix)
 	if err != nil {
 		return nil, err
 	}

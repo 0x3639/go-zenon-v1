@@ -205,13 +205,16 @@ func (s *ConsensusSwitcher) VerifySeal(parent *chain.MomentumStore, m *nom.Momen
 
 // MaxReorgDepth returns v1's FinalityWatermark-clamped depth before ConsensusV2Spork
 // activates and 0 once ConsensusV2Spork is active (delegating to v2 when configured,
-// or returning 0 fail-closed if unconfigured).
+// or returning 0 fail-closed if v2 or SporkHeightChecker is unconfigured).
 func (s *ConsensusSwitcher) MaxReorgDepth(frontierHeight, finalizedHeight uint64) uint64 {
+	if s.sporkID != types.ZeroHash && s.sporks == nil {
+		return 0
+	}
 	s.mu.RLock()
 	v1, v2 := s.v1, s.v2
 	s.mu.RUnlock()
 
-	if s.sporkID != types.ZeroHash && frontierHeight > 1 && s.sporks != nil && s.sporks.IsSporkActiveAt(frontierHeight, s.sporkID) {
+	if s.sporkID != types.ZeroHash && frontierHeight > 1 && s.sporks.IsSporkActiveAt(frontierHeight, s.sporkID) {
 		if v2 == nil {
 			return 0
 		}

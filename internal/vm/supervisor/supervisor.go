@@ -246,7 +246,17 @@ func (s *Supervisor) GenerateContractReceive(
 	}
 	defer releaseFrontier()
 
-	baseAS := frontierStore.GetAccountStore(contractAddr)
+	var baseAS *chain.AccountStore
+	if ap := vctx.AccountPool(); ap != nil {
+		poolAS, releaseAS := ap.GetFrontierAccountStore(contractAddr)
+		if releaseAS != nil {
+			defer releaseAS()
+		}
+		baseAS = poolAS
+	}
+	if baseAS == nil {
+		baseAS = frontierStore.GetAccountStore(contractAddr)
+	}
 	vmCtx := NewAccountVmContext(AccountVmContextConfig{
 		Address:          contractAddr,
 		BaseAccountStore: baseAS,
@@ -305,6 +315,28 @@ func (s *Supervisor) VerifyAndApplyContractReceive(
 		if err := verifier.VerifyAccountBlock(vctx, external, opts.StrictPoW); err != nil {
 			return nil, err
 		}
+	}
+
+	// Cheap O(1) static pre-checks on external BEFORE running VM execution so
+	// forged ContractReceive spam cannot trigger expensive contract methods
+	// (e.g. Pillar.Update()).
+	if !types.IsEmbeddedAddress(external.Address) {
+		return nil, vmerr.ErrABTypeMustBeUser
+	}
+	if external.Hash == types.ZeroHash {
+		return nil, vmerr.ErrABHashMissing
+	}
+	if external.ComputeHash() != external.Hash {
+		return nil, vmerr.ErrABHashInvalid
+	}
+	if len(external.PublicKey) != 0 {
+		return nil, vmerr.ErrABPublicKeyMustBeZero
+	}
+	if len(external.Signature) != 0 {
+		return nil, vmerr.ErrABSignatureMustBeZero
+	}
+	if opts.ContractReceiveRules && (external.BasePlasma != 0 || external.TotalPlasma != 0) {
+		return nil, vmerr.ErrABPlasmaMustBeZero
 	}
 
 	frontierStore, releaseFrontier, err := vctx.FrontierStore()
@@ -378,10 +410,6 @@ func (s *Supervisor) VerifyAndApplyContractReceive(
 		)
 	}
 
-	tx := &chain.AccountBlockTransaction{
-		Block:   external.Copy(),
-		Changes: generated.Changes,
-	}
 	if !opts.SkipVerify {
 		verifyTx := &chain.AccountBlockTransaction{
 			Block:   external,
@@ -390,6 +418,15 @@ func (s *Supervisor) VerifyAndApplyContractReceive(
 		if err := verifier.VerifyAccountBlockTransaction(vctx, verifyTx, opts.ContractReceiveRules, opts.StrictPoW); err != nil {
 			return nil, err
 		}
+	}
+
+	outBlock := external.Copy()
+	if opts.ContractReceiveRules {
+		outBlock = generated.Block.Copy()
+	}
+	tx := &chain.AccountBlockTransaction{
+		Block:   outBlock,
+		Changes: generated.Changes,
 	}
 
 	return tx, nil
@@ -406,7 +443,7 @@ func (s *Supervisor) effectiveStoreLoader(vctx *verifier.Context, explicit verif
 	if explicit != nil {
 		return explicit
 	}
-	if vctx != nil {
+	if vctx != nil && vctx.HasStoreLoader() {
 		return vctx.MomentumStoreAt
 	}
 	return nil

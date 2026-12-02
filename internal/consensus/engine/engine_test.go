@@ -570,6 +570,17 @@ func TestConsensusSwitcherCutoverReplayEpochDispatchAndFailClosed(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewConsensusSwitcher(nil sporks): %v", err)
 	}
+	// MaxReorgDepth MUST fail closed (0) when sporkID != ZeroHash && sporks == nil!
+	if got := swNoIdx.MaxReorgDepth(100, 0); got != 0 {
+		t.Fatalf("swNoIdx.MaxReorgDepth(100, 0) with sporks==nil = %d, want 0 (fail-closed)", got)
+	}
+	swZeroSpork, err := NewConsensusSwitcher(v1, types.ZeroHash, nil)
+	if err != nil {
+		t.Fatalf("NewConsensusSwitcher(ZeroHash, nil): %v", err)
+	}
+	if got := swZeroSpork.MaxReorgDepth(100, 0); got != 30 {
+		t.Fatalf("swZeroSpork.MaxReorgDepth(100, 0) = %d, want 30", got)
+	}
 	if err := swNoIdx.VerifySeal(ms, preMom); err != nil {
 		t.Fatalf("store-backed pre-cutover h=5 failed: %v", err)
 	}
@@ -606,4 +617,277 @@ func TestConsensusSwitcherCutoverReplayEpochDispatchAndFailClosed(t *testing.T) 
 	if v2.started.Load() {
 		t.Fatal("expected v2 engine Stop() to be called")
 	}
+}
+
+// plainHistResolver hides OpenHistoricalStepper so baseline LegacyDposV1 uses
+// per-tick GetMomentumStoreAt + full scans as an independent reference oracle.
+type plainHistResolver struct {
+	mp    *chain.MomentumPool
+	calls atomic.Int64
+}
+
+func (r *plainHistResolver) GetMomentumStoreAt(hh types.HashHeight) (*chain.MomentumStore, func(), error) {
+	r.calls.Add(1)
+	ms, rel, err := r.mp.GetMomentumStoreAt(hh)
+	if err != nil {
+		return nil, rel, err
+	}
+	// Return a copy without DelegationIndex would require internal fields; passing
+	// nil BackerResolver on baseline still exercises non-stepper GetMomentumStoreAt!
+	return ms, rel, nil
+}
+
+func assertEpochDelegationsIdentical(
+	t *testing.T,
+	label string,
+	got, want map[string]*PillarDelegationDetail,
+) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: pillar count = %d, want %d", label, len(got), len(want))
+	}
+	for name, wDet := range want {
+		gDet, ok := got[name]
+		if !ok || gDet == nil {
+			t.Fatalf("%s: missing pillar %q", label, name)
+		}
+		if gDet.Name != wDet.Name || gDet.Weight != wDet.Weight {
+			t.Fatalf("%s: pillar %q weight = %s, want %s", label, name, gDet.Weight.String(), wDet.Weight.String())
+		}
+		if len(gDet.Backers) != len(wDet.Backers) {
+			t.Fatalf("%s: pillar %q backer count = %d, want %d", label, name, len(gDet.Backers), len(wDet.Backers))
+		}
+		for addr, wBal := range wDet.Backers {
+			gBal, ok := gDet.Backers[addr]
+			if !ok || gBal != wBal {
+				t.Fatalf("%s: pillar %q backer %s = (%s, %v), want %s", label, name, addr, gBal.String(), ok, wBal.String())
+			}
+		}
+	}
+}
+
+func TestLegacyDposV1IncrementalEpochSettlementLRUCacheAndRevocations(t *testing.T) {
+	const T0 uint64 = 1_700_000_000
+	tk := election.Ticker{
+		GenesisTs:     T0,
+		TickDuration:  300,
+		BlockTime:     10,
+		NodeCount:     30,
+		RandCount:     15,
+		EpochDuration: 1800, // 6 ticks per epoch
+	}
+
+	pA := makePillarSpec(21, "alpha", 1_000)
+	pB := makePillarSpec(22, "beta", 2_000)
+	pC := makePillarSpec(23, "gamma", 1_500)
+	extraBacker := types.Address{0x00, 0xcc, 19: 0x99}
+	pillars := []testPillarSpec{pA, pB, pC}
+
+	// Use tiny DelegationIndex undoWindow=4 so Epoch 0 (heights 1..12) falls OUTSIDE
+	// undoWindow once Epoch 1 advances to height 20 — exercising BOTH DelegationIndex
+	// undo reconstruction AND HistoricalStepper monotonic stepping!
+	nomKV := storage.NewMemEngine()
+	defer nomKV.Close()
+	vs, err := storage.NewVersionedStore(nomKV, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	smallDelegIdx := chain.NewDelegationIndexWithUndoWindow(4)
+	mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
+		NomStore:        vs,
+		DelegationIndex: smallDelegIdx,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	putPillar := func(p *storage.Patch, spec testPillarSpec, revokeTime int64) {
+		rec := chain.PillarInfoRecord{
+			Name:                  spec.name,
+			BlockProducingAddress: spec.addr,
+			RewardWithdrawAddress: spec.addr,
+			StakeAddress:          spec.addr,
+			Amount:                common.FromUint64(15_000),
+			RegistrationTime:      int64(T0),
+			RevokeTime:            revokeTime,
+		}
+		enc, _ := rec.EncodeABI()
+		k := chain.NomPillarInfoKey(spec.name)
+		p.Put(k[:], enc)
+	}
+	putDel := func(p *storage.Patch, backer types.Address, name string) {
+		enc, _ := chain.EncodeDelegationInfo(name)
+		k := chain.NomDelegationInfoKey(backer)
+		p.Put(k[:], enc)
+	}
+	putZnn := func(p *storage.Patch, addr types.Address, amt uint64) {
+		k := chain.NomZnnBalanceKey(addr)
+		b32 := common.FromUint64(amt).ToBytes32()
+		p.Put(k[:], b32[:])
+	}
+
+	// Build 20 momentums across Epoch 0 [T0, T0+1800) and Epoch 1 [T0+1800, T0+3600)
+	// with multi-tick ZNN transfers, re-delegations, new delegators, and pillar revocation!
+	var prevHash types.Hash
+	for i := uint64(0); i < 20; i++ {
+		h := i + 1
+		ts := T0 + i*120 // 120s spacing -> covers ticks 0..7 (finishing Epoch 0 at i=15, ts=T0+1800!)
+		patch := storage.NewPatch()
+		switch h {
+		case 1:
+			for _, sp := range pillars {
+				putPillar(patch, sp, 0)
+				putDel(patch, sp.backer, sp.name)
+				putZnn(patch, sp.backer, sp.weight)
+			}
+		case 3:
+			// Add extraBacker -> alpha (777 ZNN), transfer ZNN on beta's backer.
+			putDel(patch, extraBacker, "alpha")
+			putZnn(patch, extraBacker, 777)
+			putZnn(patch, pB.backer, 2_505)
+		case 6:
+			// Re-delegate extraBacker alpha -> gamma, and adjust balance!
+			putDel(patch, extraBacker, "gamma")
+			putZnn(patch, extraBacker, 999)
+		case 9:
+			// Revoke gamma mid-Epoch 0!
+			putPillar(patch, pC, int64(ts))
+		case 12:
+			// Credit alpha's backer and undelegate extraBacker.
+			putZnn(patch, pA.backer, 3_333)
+			dk := chain.NomDelegationInfoKey(extraBacker)
+			patch.Delete(dk[:])
+		case 17:
+			// Epoch 1 mutation after Epoch 0 finished (must NOT affect Epoch 0!).
+			putZnn(patch, pA.backer, 50_000)
+		}
+
+		m := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: 1,
+			Height:          h,
+			PreviousHash:    prevHash,
+			TimestampUnix:   ts,
+			PublicKey:       append([]byte(nil), pA.pub...),
+		}
+		m.Hash = m.ComputeHash()
+		if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  patch,
+		}); err != nil {
+			t.Fatalf("AddMomentumTransaction(%d): %v", h, err)
+		}
+		prevHash = m.Hash
+	}
+
+	msLive, relLive := mp.GetFrontierMomentumStore()
+	defer relLive()
+
+	// Engine 1 (Fast): MomentumPool HistoricalStepper + DelegationIndex + finished-epoch LRU cache.
+	dbFast := storage.NewMemEngine()
+	defer dbFast.Close()
+	elFast, _ := election.NewElectionStore(dbFast, 64)
+	ptFast, _ := points.NewPointStore(dbFast, elFast, tk, smallDelegIdx, mp, 64)
+	dposFast, _ := NewLegacyDposV1(elFast, ptFast, tk, smallDelegIdx, smallDelegIdx, mp)
+
+	// Engine 2 (Baseline Oracle): plain GetMomentumStoreAt resolver + full-scanComputePillarBackersFullScan!
+	plainHist := &plainHistResolver{mp: mp}
+	dbBase := storage.NewMemEngine()
+	defer dbBase.Close()
+	elBase, _ := election.NewElectionStore(dbBase, 64)
+	ptBase, _ := points.NewPointStore(dbBase, elBase, tk, nil, plainHist, 64)
+	dposBase, _ := NewLegacyDposV1(elBase, ptBase, tk, nil, backerFullScanOracle{}, plainHist)
+
+	// 1. Finished Epoch 0 (older than undoWindow=4 -> steps HistoricalStepper across all 6 ticks!):
+	//    MUST match baseline oracle 100% across every pillar and backer AND populate LRU cache!
+	gotEp0, err := dposFast.GetPillarDelegationsByEpoch(msLive, 0)
+	if err != nil || gotEp0 == nil {
+		t.Fatalf("dposFast.GetPillarDelegationsByEpoch(0) = (%v, %v)", gotEp0, err)
+	}
+	wantEp0, err := dposBase.GetPillarDelegationsByEpoch(msLive, 0)
+	if err != nil || wantEp0 == nil {
+		t.Fatalf("dposBase.GetPillarDelegationsByEpoch(0) = (%v, %v)", wantEp0, err)
+	}
+	assertEpochDelegationsIdentical(t, "finished-epoch-0", gotEp0, wantEp0)
+	if dposFast.EpochDelegationsCacheLen() != 1 {
+		t.Fatalf("EpochDelegationsCacheLen after finished epoch 0 = %d, want 1", dposFast.EpochDelegationsCacheLen())
+	}
+
+	// Mutate caller's returned map and re-query -> LRU cache MUST return uncorrupted deep clone!
+	gotEp0["alpha"].Weight = common.FromUint64(999_999_999)
+	gotEp0["alpha"].Backers[pA.backer] = common.FromUint64(888_888_888)
+	gotEp0Cached, err := dposFast.GetPillarDelegationsByEpoch(msLive, 0)
+	if err != nil {
+		t.Fatalf("cached GetPillarDelegationsByEpoch(0): %v", err)
+	}
+	assertEpochDelegationsIdentical(t, "cached-deep-clone-epoch-0", gotEp0Cached, wantEp0)
+
+	// 2. Unfinished Epoch 1 (within undoWindow=4 -> hits DelegationIndex RAM undo lookup!):
+	//    MUST match baseline oracle 100% AND MUST NOT be cached in EpochDelegationsCache!
+	gotEp1, err := dposFast.GetPillarDelegationsByEpoch(msLive, 1)
+	if err != nil || gotEp1 == nil {
+		t.Fatalf("dposFast.GetPillarDelegationsByEpoch(1) = (%v, %v)", gotEp1, err)
+	}
+	wantEp1, err := dposBase.GetPillarDelegationsByEpoch(msLive, 1)
+	if err != nil || wantEp1 == nil {
+		t.Fatalf("dposBase.GetPillarDelegationsByEpoch(1) = (%v, %v)", wantEp1, err)
+	}
+	assertEpochDelegationsIdentical(t, "unfinished-epoch-1", gotEp1, wantEp1)
+	if dposFast.EpochDelegationsCacheLen() != 1 {
+		t.Fatalf("unfinished epoch 1 polluted EpochDelegationsCacheLen = %d, want 1", dposFast.EpochDelegationsCacheLen())
+	}
+
+	// 3. Reorg changing Epoch 0's lastEndBlockHash invalidates the cached entry automatically!
+	if err := mp.RollbackTo(14); err != nil {
+		t.Fatalf("RollbackTo(14): %v", err)
+	}
+	parent14, rel14 := mp.GetFrontierMomentumStore()
+	m14, _ := parent14.Frontier()
+	rel14()
+	prevFork := m14.Hash
+	for h := uint64(15); h <= 16; h++ {
+		pFork := storage.NewPatch()
+		if h == 15 {
+			putZnn(pFork, pA.backer, 9_999)
+		}
+		mFork := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: 1,
+			Height:          h,
+			PreviousHash:    prevFork,
+			TimestampUnix:   T0 + (h-1)*120 + 5, // h=15 at T0+1685 (new endBlock of Epoch 0!), h=16 at T0+1805 (finishes Epoch 0!)
+			PublicKey:       append([]byte(nil), pB.pub...),
+		}
+		mFork.Hash = mFork.ComputeHash()
+		if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: mFork},
+			Changes:  pFork,
+		}); err != nil {
+			t.Fatalf("Add fork(%d): %v", h, err)
+		}
+		prevFork = mFork.Hash
+	}
+	msFork, relFork := mp.GetFrontierMomentumStore()
+	defer relFork()
+	gotFork0, err := dposFast.GetPillarDelegationsByEpoch(msFork, 0)
+	if err != nil {
+		t.Fatalf("post-reorg dposFast.GetPillarDelegationsByEpoch(0): %v", err)
+	}
+	wantFork0, err := dposBase.GetPillarDelegationsByEpoch(msFork, 0)
+	if err != nil {
+		t.Fatalf("post-reorg dposBase.GetPillarDelegationsByEpoch(0): %v", err)
+	}
+	assertEpochDelegationsIdentical(t, "post-reorg-epoch-0", gotFork0, wantFork0)
+	if dposFast.EpochDelegationsCacheLen() != 2 {
+		t.Fatalf("EpochDelegationsCacheLen after fork = %d, want 2 (distinct endBlockHash key)", dposFast.EpochDelegationsCacheLen())
+	}
+}
+
+type backerFullScanOracle struct{}
+
+func (backerFullScanOracle) ComputePillarBackers(ms *chain.MomentumStore, pillarName string) (map[types.Address]common.Uint256, error) {
+	return chain.ComputePillarBackersFullScan(ms, pillarName)
 }

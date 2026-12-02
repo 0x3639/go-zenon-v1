@@ -29,12 +29,13 @@ const (
 // momentum state (momentums, account stores, mailboxes, confirmation heights,
 // cached ZNN balances, account headers, sporks, and timestamp binary search).
 type MomentumStore struct {
-	reader   storage.KVReader
-	hot      *storage.HotStateCache
-	overlay  *storage.FlatOverlay
-	sporkIdx *SporkIndex
-	timeIdx  *TimestampIndex
-	delegIdx *DelegationIndex
+	reader      storage.KVReader
+	hot         *storage.HotStateCache
+	overlay     *storage.FlatOverlay
+	sporkIdx    *SporkIndex
+	timeIdx     *TimestampIndex
+	delegIdx    *DelegationIndex
+	storeLoader func(types.HashHeight) (*MomentumStore, func(), error)
 }
 
 // NewMomentumStoreReader constructs a read-only MomentumStore over reader
@@ -94,7 +95,34 @@ func (ms *MomentumStore) Overlay() *storage.FlatOverlay {
 
 // DelegationIndex returns the attached DelegationIndex accelerator, or nil.
 func (ms *MomentumStore) DelegationIndex() *DelegationIndex {
+	if ms == nil {
+		return nil
+	}
 	return ms.delegIdx
+}
+
+// SetStoreLoader attaches an optional historical/staged MomentumStore resolver
+// (e.g. during Stage-4 coalesced sync before BatchCommitter.Commit).
+func (ms *MomentumStore) SetStoreLoader(fn func(types.HashHeight) (*MomentumStore, func(), error)) {
+	if ms == nil {
+		return
+	}
+	ms.storeLoader = fn
+}
+
+// HasStoreLoader reports whether ms has a custom storeLoader attached.
+func (ms *MomentumStore) HasStoreLoader() bool {
+	return ms != nil && ms.storeLoader != nil
+}
+
+// LoadStoreAt invokes ms's attached storeLoader for hh when present, returning
+// (store, release, true, err). Returns (nil, nil, false, nil) when unset.
+func (ms *MomentumStore) LoadStoreAt(hh types.HashHeight) (*MomentumStore, func(), bool, error) {
+	if ms != nil && ms.storeLoader != nil {
+		s, rel, err := ms.storeLoader(hh)
+		return s, rel, true, err
+	}
+	return nil, nil, false, nil
 }
 
 // ComputePillarDelegations returns sorted active PillarDelegations for ms,
@@ -267,14 +295,14 @@ func (ms *MomentumStore) GetMomentumBeforeTime(tUnix uint64) (*nom.Momentum, err
 		return nil, err
 	}
 	if ms.timeIdx != nil && ms.overlay == nil {
-		h, ok := ms.timeIdx.GetHeightBeforeTime(tUnix, hh.Height)
+		h, ok, frontierMatched := ms.timeIdx.GetHeightBeforeTimeForFrontier(tUnix, hh)
 		if ok {
 			m, err := ms.ByHeight(h)
 			if err != nil {
 				return nil, err
 			}
 			if m != nil && m.TimestampUnix < tUnix {
-				if h == hh.Height {
+				if frontierMatched || h == hh.Height {
 					return m, nil
 				}
 				nextM, err := ms.ByHeight(h + 1)
@@ -285,6 +313,8 @@ func (ms *MomentumStore) GetMomentumBeforeTime(tUnix uint64) (*nom.Momentum, err
 					return m, nil
 				}
 			}
+		} else if frontierMatched {
+			return nil, nil
 		} else {
 			m1, err := ms.ByHeight(1)
 			if err != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
@@ -583,6 +584,25 @@ func (vm *VM) GenerateEmbeddedReceive(
 		return nil, nil, vmerr.ErrABSequencerNotNext
 	}
 
+	// Anchor cross-account MomentumStore reads (e.g. AcceleratorContract reading
+	// PillarContract) strictly at targetMA whenever ms is ahead of targetMA.
+	if msHH, idErr := ms.Identifier(); idErr == nil && msHH != targetMA && ctx.storeLoader != nil {
+		maStore, releaseMA, lErr := ctx.storeLoader(targetMA)
+		if lErr != nil {
+			return nil, nil, vmerr.InternalError(lErr)
+		}
+		if maStore != nil {
+			if releaseMA != nil {
+				defer releaseMA()
+			}
+			origMS := ctx.momentumStore
+			ctx.momentumStore = maStore
+			defer func() { ctx.momentumStore = origMS }()
+		} else if releaseMA != nil {
+			releaseMA()
+		}
+	}
+
 	// Step 2: Post-EmbeddedRefundSpork contract-to-contract empty-data refund deposit.
 	if ctx.IsSporkActive(types.EmbeddedRefundSpork) &&
 		types.IsEmbeddedAddress(sendBlock.Address) &&
@@ -607,12 +627,20 @@ func (vm *VM) GenerateEmbeddedReceive(
 	ctx.Save()
 	if sendBlock.TokenStandard != types.ZeroTokenStandard {
 		if err := ctx.AddBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
+			if isInternalReceiveErr(err) {
+				ctx.Reset()
+				return nil, err, vmerr.InternalError(err)
+			}
 			tx, rErr := vm.rollbackEmbedded(ctx, sendBlock, targetMA, err)
 			return tx, err, rErr
 		}
 	}
 	descendants, err := method.ReceiveBlock(ctx, sendBlock)
 	if err != nil {
+		if isInternalReceiveErr(err) {
+			ctx.Reset()
+			return nil, err, vmerr.InternalError(err)
+		}
 		tx, rErr := vm.rollbackEmbedded(ctx, sendBlock, targetMA, err)
 		return tx, err, rErr
 	}
@@ -770,6 +798,17 @@ func (vm *VM) finalizeEmbedded(
 		Block:   parent,
 		Changes: changes,
 	}, nil
+}
+
+func isInternalReceiveErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return vmerr.IsInternalError(err) ||
+		errors.Is(err, chain.ErrMomentumNotFound) ||
+		errors.Is(err, chain.ErrMomentumPoolClosed) ||
+		errors.Is(err, chain.ErrNilStore) ||
+		errors.Is(err, storage.ErrClosed)
 }
 
 func resolveChainID(ctx *AccountVmContext) uint64 {

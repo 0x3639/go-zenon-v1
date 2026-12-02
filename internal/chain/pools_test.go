@@ -15,6 +15,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
 func indexedUserAddr(i uint32) types.Address {
@@ -331,30 +332,40 @@ func TestAccountPoolForceAddUnequalBytesAndReplay(t *testing.T) {
 		}
 	}
 
-	// Build authoritative b1New with IDENTICAL (Hash, Height) (Signature is excluded from ComputeHash!)
-	// but different Signature bytes (!EqualBytes) and updated patch!
-	b1New := b1Old.Copy()
-	b1New.Signature = bytes.Repeat([]byte{0x22}, 64)
-	if b1New.Hash != b1Old.Hash || b1New.EqualBytes(b1Old) {
+	// (a) Authoritative b1SameState with IDENTICAL (Hash, Height) (Signature is excluded from ComputeHash!),
+	// different Signature bytes (!EqualBytes), and UNCHANGED state patch -> replays higher blocks h=2,3!
+	b1SameState := b1Old.Copy()
+	b1SameState.Signature = bytes.Repeat([]byte{0x22}, 64)
+	if b1SameState.Hash != b1Old.Hash || b1SameState.EqualBytes(b1Old) {
 		t.Fatal("test setup failed: expected same Hash with !EqualBytes")
 	}
-	pNew := storage.NewPatch()
-	pNew.Put([]byte{PrefixAccountContractStorage, 0x01}, []byte("new-val"))
-
-	if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: b1New, Changes: pNew}); err != nil {
-		t.Fatalf("ForceAdd unequal bytes: %v", err)
+	if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: b1SameState, Changes: pOld}); err != nil {
+		t.Fatalf("ForceAdd unequal bytes same state: %v", err)
 	}
-
-	// Verify h=1 now holds b1New (Signature 0x22..) AND h=2, h=3 were replayed cleanly!
 	blocks := ap.GetUncommittedAccountBlocksByAddress(alice)
 	if len(blocks) != 3 {
-		t.Fatalf("after ForceAdd replay: got %d blocks, want 3", len(blocks))
+		t.Fatalf("after ForceAdd replay (same state patch): got %d blocks, want 3", len(blocks))
 	}
-	if !bytes.Equal(blocks[0].Signature, b1New.Signature) {
+	if !bytes.Equal(blocks[0].Signature, b1SameState.Signature) {
 		t.Fatal("ForceAdd did not replace height 1 with authoritative Signature bytes")
 	}
 	if blocks[1].Hash != b2.Hash || blocks[2].Hash != b3.Hash {
 		t.Fatalf("ForceAdd did not replay higher blocks h=2,3: got %s, %s", blocks[1].Hash, blocks[2].Hash)
+	}
+
+	// (b) Authoritative b1New with IDENTICAL (Hash, Height) and CHANGED state patch (pNew != pOld) ->
+	// MUST drop higher tail blocks h=2,3 so stale absolute balances are never replayed!
+	b1New := b1SameState.Copy()
+	b1New.Signature = bytes.Repeat([]byte{0x33}, 64)
+	pNew := storage.NewPatch()
+	pNew.Put([]byte{PrefixAccountContractStorage, 0x01}, []byte("new-val"))
+
+	if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: b1New, Changes: pNew}); err != nil {
+		t.Fatalf("ForceAdd changed state patch: %v", err)
+	}
+	blocks = ap.GetUncommittedAccountBlocksByAddress(alice)
+	if len(blocks) != 1 || !bytes.Equal(blocks[0].Signature, b1New.Signature) {
+		t.Fatalf("after ForceAdd changed state patch: got %d blocks, want 1 ([b1New])", len(blocks))
 	}
 	// Verify frontier store sees the updated patch value "new-val".
 	fs, rel := ap.GetFrontierAccountStore(alice)
@@ -1487,5 +1498,315 @@ func TestMomentumPoolCommitCoalescedBatchAndDeferredEvents(t *testing.T) {
 	defer l.mu.Unlock()
 	if len(l.deleted) != 2 || l.deleted[0] != 4 || l.deleted[1] != 3 {
 		t.Fatalf("deleted = %v, want [4 3]", l.deleted)
+	}
+}
+
+type detailedEventProbeListener struct {
+	mu       sync.Mutex
+	inserted []uint64
+	detailed []*nom.DetailedMomentum
+}
+
+func (l *detailedEventProbeListener) InsertMomentum(m *nom.Momentum) {
+	l.mu.Lock()
+	l.inserted = append(l.inserted, m.Height)
+	l.mu.Unlock()
+}
+
+func (l *detailedEventProbeListener) DeleteMomentum(_ *nom.Momentum) {}
+
+func (l *detailedEventProbeListener) InsertDetailedMomentum(dm *nom.DetailedMomentum) {
+	l.mu.Lock()
+	l.detailed = append(l.detailed, dm)
+	l.mu.Unlock()
+}
+
+func TestMomentumPoolHistoricalStepperDetailedEventsAndCoalescedCache(t *testing.T) {
+	nomEng := storage.NewMemEngine()
+	defer nomEng.Close()
+	nomStore, err := storage.NewVersionedStore(nomEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	cacheEng := storage.NewMemEngine()
+	defer cacheEng.Close()
+	cc, err := cache.NewChainCache(cacheEng)
+	if err != nil {
+		t.Fatalf("NewChainCache: %v", err)
+	}
+
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:   nomStore,
+		ChainCache: cc,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	dl := &detailedEventProbeListener{}
+	mp.RegisterListener(dl)
+
+	alice := testUserAddr(1)
+	bob := testUserAddr(2)
+
+	// Height 1 via AddMomentumTransaction with an AccountBlock + DescendantBlock.
+	m1 := makeMomentum(1, 1000, types.ZeroHash, types.ZeroHash)
+	desc1 := makeSendBlock(types.PlasmaContract, bob, 1, types.ZeroHash, types.ZeroHashHeight, types.QsrTokenStandard, 50)
+	blk1 := makeReceiveBlock(types.PlasmaContract, 2, desc1.Hash, types.ZeroHashHeight, testHash(0x31))
+	blk1.DescendantBlocks = []*nom.AccountBlock{desc1}
+	blk1.Hash = blk1.ComputeHash()
+	p1 := storage.NewPatch()
+	testPutZnn(p1, alice, common.FromUint64(100))
+
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{
+			Momentum:      m1,
+			AccountBlocks: []*nom.AccountBlock{blk1},
+		},
+		Changes: p1,
+	}); err != nil {
+		t.Fatalf("AddMomentumTransaction(1): %v", err)
+	}
+
+	// Heights 2..8 via CommitCoalescedBatch with ChainCache attached!
+	bc, err := nomStore.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("NewBatchCommitter: %v", err)
+	}
+	moms := []*nom.Momentum{m1}
+	prev := m1.Hash
+	var items []CoalescedMomentumItem
+	for h := uint64(2); h <= 8; h++ {
+		p := storage.NewPatch()
+		testPutZnn(p, alice, common.FromUint64(h*100))
+		// Also write ChainPlasma on alice so ChainCache.AddCoalescedBatch extracts real entries!
+		acctPref := AccountStorePrefix(alice)
+		var cpKey [1 + types.AddressSize + 1]byte
+		copy(cpKey[:21], acctPref[:])
+		cpKey[21] = KeyAccountChainPlasma
+		b32 := common.FromUint64(h * 21_000).ToBytes32()
+		p.Put(cpKey[:], b32[:])
+
+		m := makeMomentum(h, 1000+h*10, prev, types.ZeroHash)
+		fp, err := ensureMomentumFrontierPatch(m, p)
+		if err != nil {
+			bc.Abort()
+			t.Fatalf("ensureMomentumFrontierPatch(%d): %v", h, err)
+		}
+		if err := bc.Stage(h, m.Hash, fp); err != nil {
+			bc.Abort()
+			t.Fatalf("bc.Stage(%d): %v", h, err)
+		}
+		items = append(items, CoalescedMomentumItem{
+			Detailed:  &nom.DetailedMomentum{Momentum: m},
+			FullPatch: fp,
+		})
+		moms = append(moms, m)
+		prev = m.Hash
+	}
+
+	ev, err := mp.CommitCoalescedBatch(bc, items)
+	if err != nil {
+		t.Fatalf("CommitCoalescedBatch: %v", err)
+	}
+	ev.Notify()
+
+	if cc.Height() != 8 {
+		t.Fatalf("ChainCache height after coalesced batch = %d, want 8", cc.Height())
+	}
+	for h := uint64(2); h <= 8; h++ {
+		gotCP, err := cc.GetChainPlasma(alice, h)
+		if err != nil || gotCP != common.FromUint64(h*21_000) {
+			t.Fatalf("ChainCache.GetChainPlasma(%d) = (%s, %v), want %d", h, gotCP.String(), err, h*21_000)
+		}
+	}
+
+	// Verify DetailedChainEventListener received all 8 DetailedMomentums including blk1 + desc1!
+	dl.mu.Lock()
+	if len(dl.detailed) != 8 || len(dl.inserted) != 8 {
+		dl.mu.Unlock()
+		t.Fatalf("detailed=%d inserted=%d, want 8 each", len(dl.detailed), len(dl.inserted))
+	}
+	if len(dl.detailed[0].AccountBlocks) != 1 || len(dl.detailed[0].AccountBlocks[0].DescendantBlocks) != 1 {
+		dl.mu.Unlock()
+		t.Fatalf("detailed[0] missing AccountBlocks or DescendantBlocks: %+v", dl.detailed[0])
+	}
+	dl.mu.Unlock()
+
+	// Verify HistoricalStepper steps monotonically 8 -> 7 -> ... -> 1 (plus repeated height + upward jump)!
+	frontierMS, relF := mp.GetFrontierMomentumStore()
+	defer relF()
+	stepper, err := mp.OpenHistoricalStepper(frontierMS)
+	if err != nil {
+		t.Fatalf("OpenHistoricalStepper: %v", err)
+	}
+	defer stepper.Close()
+
+	for _, h := range []uint64{8, 7, 7, 5, 3, 1, 6, 2} {
+		hh := moms[h-1].Identifier()
+		stMS, err := stepper.StepTo(hh)
+		if err != nil {
+			t.Fatalf("StepTo(%d): %v", h, err)
+		}
+		gotBal, err := stMS.GetZnnBalance(alice)
+		if err != nil || gotBal != common.FromUint64(h*100) {
+			t.Fatalf("StepTo(%d) balance = (%s, %v), want %d", h, gotBal.String(), err, h*100)
+		}
+	}
+	if _, err := stepper.StepTo(types.HashHeight{Hash: testHash(0xde), Height: 4}); !errors.Is(err, ErrMomentumNotFound) {
+		t.Fatalf("non-canonical StepTo err = %v, want ErrMomentumNotFound", err)
+	}
+}
+
+func TestAccountPoolGlobalBoundsDynamicPlasmaPriceGateAndEmbeddedCanonicalize(t *testing.T) {
+	// 1. Global MaxUncommittedAccounts & MaxUncommittedBlocksTotal eviction + embedded protection.
+	ap := NewAccountPoolWithConfig(AccountPoolConfig{
+		MaxUncommittedPerAccount:  10,
+		MaxUncommittedAccounts:    3,
+		MaxUncommittedBlocksTotal: 4,
+	})
+	evictedAddrs := make([]types.Address, 0)
+	ap.RegisterListener(&funcAccountListener{
+		onDelete: func(addr types.Address, _ *nom.AccountBlock) {
+			evictedAddrs = append(evictedAddrs, addr)
+		},
+	})
+
+	ma := types.HashHeight{Hash: testHash(1), Height: 1}
+	bob := indexedUserAddr(999)
+
+	// Add 1 embedded contract block -> must NEVER be evicted by user spam!
+	emb := makeReceiveBlock(types.PlasmaContract, 1, types.ZeroHash, ma, testHash(0x11))
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: emb}, true, 1000, 1000); err != nil {
+		t.Fatalf("add embedded: %v", err)
+	}
+
+	// Fill remaining 2 account slots with u1 (2 blocks) and u2 (1 block) -> 3 accounts, 4 total blocks.
+	u1, u2, u3 := indexedUserAddr(1), indexedUserAddr(2), indexedUserAddr(3)
+	u1b1 := makePricedSendBlock(u1, bob, 1, types.ZeroHash, ma, 21_000, 0, 21_000, 21_000, 1)
+	u1b2 := makePricedSendBlock(u1, bob, 2, u1b1.Hash, ma, 21_000, 0, 21_000, 21_000, 2)
+	u2b1 := makePricedSendBlock(u2, bob, 1, types.ZeroHash, ma, 21_000, 0, 21_000, 21_000, 3)
+	for _, b := range []*nom.AccountBlock{u1b1, u1b2, u2b1} {
+		if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: b}, true, 1000, 1000); err != nil {
+			t.Fatalf("seed block: %v", err)
+		}
+	}
+	if ap.UncommittedAccountCount() != 3 || ap.UncommittedBlockCount() != 4 {
+		t.Fatalf("counts = (%d, %d), want (3, 4)", ap.UncommittedAccountCount(), ap.UncommittedBlockCount())
+	}
+
+	// Adding u3b1 overflows both MaxUncommittedAccounts(3) and MaxUncommittedBlocksTotal(4) ->
+	// MUST evict oldest non-embedded manager u1 (2 blocks) while preserving PlasmaContract and u2!
+	u3b1 := makePricedSendBlock(u3, bob, 1, types.ZeroHash, ma, 21_000, 0, 21_000, 21_000, 4)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: u3b1}, true, 1000, 1000); err != nil {
+		t.Fatalf("add u3b1 with eviction: %v", err)
+	}
+	if ap.HasUncommittedBlocks(u1) {
+		t.Fatal("oldest user manager u1 should have been evicted")
+	}
+	if !ap.HasUncommittedBlocks(types.PlasmaContract) || !ap.HasUncommittedBlocks(u2) || !ap.HasUncommittedBlocks(u3) {
+		t.Fatal("PlasmaContract, u2, and u3 must all be present")
+	}
+	if ap.UncommittedAccountCount() != 3 || ap.UncommittedBlockCount() != 3 {
+		t.Fatalf("post-eviction counts = (%d, %d), want (3, 3)", ap.UncommittedAccountCount(), ap.UncommittedBlockCount())
+	}
+	if len(evictedAddrs) != 2 || evictedAddrs[0] != u1 || evictedAddrs[1] != u1 {
+		t.Fatalf("evicted listener events = %v, want [u1, u1]", evictedAddrs)
+	}
+
+	// Non-evictable pool (MaxUncommittedAccounts=1 occupied by embedded contract) rejects user block cleanly.
+	apOnlyEmb := NewAccountPoolWithConfig(AccountPoolConfig{
+		MaxUncommittedAccounts:    1,
+		MaxUncommittedBlocksTotal: 10,
+	})
+	if err := apOnlyEmb.AddAccountBlockTransaction(&AccountBlockTransaction{Block: emb}, true, 1000, 1000); err != nil {
+		t.Fatalf("apOnlyEmb add emb: %v", err)
+	}
+	if err := apOnlyEmb.AddAccountBlockTransaction(&AccountBlockTransaction{Block: u1b1}, true, 1000, 1000); !errors.Is(err, ErrUncommittedPoolFull) {
+		t.Fatalf("non-evictable pool err = %v, want ErrUncommittedPoolFull", err)
+	}
+	if !apOnlyEmb.HasUncommittedBlocks(types.PlasmaContract) {
+		t.Fatal("embedded manager must never be evicted")
+	}
+
+	// 2. Dynamic Plasma fast-forward ValidPrice gate in AddAccountBlockTransaction Case 1.
+	apPrice := NewAccountPool(nil)
+	underpriced := makePricedSendBlock(u1, bob, 1, types.ZeroHash, ma, 21_000, 0, 21_000, 21_000, 77)
+	// At pF=2000, pW=1000, BasePlasma=21_000 requires FusedPlasma >= 42_000 -> 21_000 must fail with ErrMBlockPriceTooSmall!
+	err := apPrice.AddAccountBlockTransaction(&AccountBlockTransaction{Block: underpriced}, true, 2000, 1000)
+	if !errors.Is(err, vmerr.ErrMBlockPriceTooSmall) {
+		t.Fatalf("underpriced DP block err = %v, want vmerr.ErrMBlockPriceTooSmall", err)
+	}
+	if apPrice.UncommittedAccountCount() != 0 {
+		t.Fatal("rejected underpriced block polluted ap.managers")
+	}
+	validPriced := makePricedSendBlock(u1, bob, 1, types.ZeroHash, ma, 42_000, 0, 21_000, 42_000, 78)
+	if err := apPrice.AddAccountBlockTransaction(&AccountBlockTransaction{Block: validPriced}, true, 2000, 1000); err != nil {
+		t.Fatalf("valid-priced DP block failed: %v", err)
+	}
+
+	// 3. Same-hash embedded ContractReceive canonicalization of poisoned plasma fields.
+	apCanon := NewAccountPool(nil)
+	crCanonical := makeReceiveBlock(types.TokenContract, 1, types.ZeroHash, ma, testHash(0x61))
+	crCanonical.ChangesHash = testHash(0xab)
+	crCanonical.BasePlasma = 0
+	crCanonical.TotalPlasma = 0
+	crCanonical.Hash = crCanonical.ComputeHash()
+
+	crPoisoned := crCanonical.Copy()
+	crPoisoned.BasePlasma = 21_000
+	crPoisoned.TotalPlasma = 21_000
+	// BasePlasma & TotalPlasma are unhashed, so crPoisoned.Hash == crCanonical.Hash!
+	if crPoisoned.ComputeHash() != crCanonical.Hash {
+		t.Fatal("expected identical hash on unhashed plasma fields")
+	}
+
+	crNext := makeReceiveBlock(types.TokenContract, 2, crCanonical.Hash, ma, testHash(0x62))
+	crNext.ChangesHash = testHash(0xac)
+	crNext.Hash = crNext.ComputeHash()
+
+	if err := apCanon.AddAccountBlockTransaction(&AccountBlockTransaction{Block: crPoisoned}, true, 1000, 1000); err != nil {
+		t.Fatalf("add crPoisoned: %v", err)
+	}
+	if err := apCanon.AddAccountBlockTransaction(&AccountBlockTransaction{Block: crNext}, true, 1000, 1000); err != nil {
+		t.Fatalf("add crNext: %v", err)
+	}
+
+	// Adding crCanonical at replaceIdx=0 MUST canonicalize BasePlasma/TotalPlasma to 0 WITHOUT dropping crNext!
+	if err := apCanon.AddAccountBlockTransaction(&AccountBlockTransaction{Block: crCanonical}, true, 1000, 1000); err != nil {
+		t.Fatalf("canonicalize crCanonical failed: %v", err)
+	}
+	gotToken := apCanon.GetUncommittedAccountBlocksByAddress(types.TokenContract)
+	if len(gotToken) != 2 || gotToken[0].BasePlasma != 0 || gotToken[0].TotalPlasma != 0 || gotToken[1].Hash != crNext.Hash {
+		t.Fatalf("after canonicalize: len=%d h1=(base=%d,total=%d) h2=%s",
+			len(gotToken), gotToken[0].BasePlasma, gotToken[0].TotalPlasma, gotToken[1].Hash)
+	}
+	fsTok, relTok := apCanon.GetFrontierAccountStore(types.TokenContract)
+	storedH1, err := fsTok.ByHeight(1)
+	relTok()
+	if err != nil || storedH1 == nil || storedH1.BasePlasma != 0 || storedH1.TotalPlasma != 0 {
+		t.Fatalf("stored AccountStore ByHeight(1) still had non-zero plasma: (%+v, %v)", storedH1, err)
+	}
+	// Repeating crCanonical now returns ErrBlockAlreadyInPool idempotently.
+	if err := apCanon.AddAccountBlockTransaction(&AccountBlockTransaction{Block: crCanonical}, true, 1000, 1000); !errors.Is(err, ErrBlockAlreadyInPool) {
+		t.Fatalf("second canonical add err = %v, want ErrBlockAlreadyInPool", err)
+	}
+}
+
+type funcAccountListener struct {
+	onInsert func(types.Address, *nom.AccountBlock)
+	onDelete func(types.Address, *nom.AccountBlock)
+}
+
+func (l *funcAccountListener) InsertAccountBlock(a types.Address, b *nom.AccountBlock) {
+	if l.onInsert != nil {
+		l.onInsert(a, b)
+	}
+}
+
+func (l *funcAccountListener) DeleteAccountBlock(a types.Address, b *nom.AccountBlock) {
+	if l.onDelete != nil {
+		l.onDelete(a, b)
 	}
 }

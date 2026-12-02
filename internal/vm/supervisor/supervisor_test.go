@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
@@ -18,6 +19,8 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/accelerator"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/pillar"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/spork"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
@@ -973,8 +976,19 @@ func TestContractReceiveRollbackRefundSporkAndIssue239(t *testing.T) {
 		t.Fatalf("tampered ChangesHash: got %v, want validation AutoReceiveMismatchError(ChangesHash)", err)
 	}
 
+	badRawH := txDirty.Block.Copy()
+	badRawH.Hash[0] ^= 0xff
+	err = func() error {
+		_, e := sup.VerifyAndApplyContractReceive(vctx2, badRawH, DefaultApplyOptions())
+		return e
+	}()
+	if !errors.Is(err, vmerr.ErrABHashInvalid) || !vmerr.IsValidationError(err) {
+		t.Fatalf("inconsistent raw Hash: got %v, want ErrABHashInvalid", err)
+	}
+
 	badH := txDirty.Block.Copy()
-	badH.Hash[0] ^= 0xff
+	badH.Data = []byte{0, 0, 0, 0, 0, 0, 0, 1} // self-consistent Hash, matching ChangesHash, differing Data -> differing Hash!
+	badH.Hash = badH.ComputeHash()
 	err = func() error { _, e := sup.VerifyAndApplyContractReceive(vctx2, badH, DefaultApplyOptions()); return e }()
 	if !errors.Is(err, vmerr.ErrAutoReceiveHashMismatch) || !vmerr.IsValidationError(err) {
 		t.Fatalf("tampered Hash: got %v, want validation AutoReceiveMismatchError(Hash)", err)
@@ -1709,5 +1723,605 @@ func TestPrefixAddIteratorSeekBoundsAndFlatOverlay(t *testing.T) {
 	}
 	if ovIt.SeekLT([]byte{0x03}) || ovIt.Valid() {
 		t.Fatalf("FlatOverlay SeekLT(0x03) leaked stale key=%x valid=%v", ovIt.Key(), ovIt.Valid())
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 7. Remediations: Cross-Account targetMA Anchor (M_100 -> M_102 -> M_105),
+//    Internal Receive Error Guard (Issue #239), O(1) Pre-Checks, Canonical
+//    ContractReceive Block & Chained Uncommitted AccountPool Lookup
+// -----------------------------------------------------------------------------
+
+func writePillarInfo(t *testing.T, ms *chain.MomentumStore, info pillar.PillarInfo) {
+	t.Helper()
+	packed, err := pillar.ABI().PackVariable(
+		"pillarInfo",
+		info.Name,
+		info.BlockProducingAddress,
+		info.RewardWithdrawAddress,
+		info.StakeAddress,
+		info.Amount,
+		info.RegistrationTime,
+		info.RevokeTime,
+		info.GiveBlockRewardPercentage,
+		info.GiveDelegateRewardPercentage,
+		info.PillarType,
+	)
+	if err != nil {
+		t.Fatalf("PackVariable pillarInfo: %v", err)
+	}
+	key := pillar.PillarInfoKey(info.Name)
+	if err := ms.GetAccountStore(types.PillarContract).SetStorage(key[:], packed); err != nil {
+		t.Fatalf("SetStorage pillarInfo: %v", err)
+	}
+}
+
+func TestAcceleratorTargetMACrossAccountAnchor(t *testing.T) {
+	t.Parallel()
+	sporkKP := newKP(0x99)
+	customParams, err := common.AlphanetParams().WithGenesis(1_700_000_000, [20]byte(sporkKP.addr)).With(func(c *common.ProtocolParamsConfig) {
+		c.UpdateMinMomentumHeightDiff = 10
+	})
+	if err != nil {
+		t.Fatalf("customParams: %v", err)
+	}
+	h := newSupHarness(t, customParams)
+	sup := NewSupervisor(SupervisorConfig{
+		Registry:   NewFullRegistry(h.params),
+		Params:     h.params,
+		ChainCache: h.chainCache,
+	})
+	mvm := NewMomentumVM(sup)
+
+	owner := newKP(0xa1)
+	stakeKP1 := newKP(0xa2)
+	prodKP1 := newKP(0xa3)
+	stakeKP2 := newKP(0xa4)
+	prodKP2 := newKP(0xa5)
+
+	// Genesis M_1: activate AcceleratorSpork & DynamicPlasmaSpork at height 2,
+	// seed PillarOne as the sole active pillar, and fund owner for CreateProject.
+	m1 := h.commitGenesis(func(ms *chain.MomentumStore) {
+		seedSpork(t, ms, types.AcceleratorSpork, "AcceleratorSpork", true, 2)
+		seedSpork(t, ms, types.DynamicPlasmaSpork, "DynamicPlasmaSpork", true, 2)
+		seedBalance(t, ms, owner.addr, types.ZnnTokenStandard, common.FromUint64(1_000_000_000_000))
+		writePillarInfo(t, ms, pillar.PillarInfo{
+			Name:                  "PillarOne",
+			BlockProducingAddress: prodKP1.addr,
+			RewardWithdrawAddress: stakeKP1.addr,
+			StakeAddress:          stakeKP1.addr,
+			Amount:                common.FromUint64(1_500_000_000_000),
+			RegistrationTime:      1_700_000_000,
+			RevokeTime:            0,
+			PillarType:            pillar.PillarTypeNormal,
+		})
+	})
+
+	// Advance empty momentums up to M_97.
+	var curMom = m1
+	for curMom.Height < 97 {
+		curMom = h.commitCustomMomentum(1_700_000_000+curMom.Height*10, 2, 1000, 1000, nil)
+	}
+
+	// M_98: Owner sends Accelerator.CreateProject (fee = 1 ZNN).
+	fee := h.params.Config().AcceleratorProjectCreationFeeZnn
+	cpData, err := accelerator.ABI().PackMethod(
+		"CreateProject",
+		"ZenonSDK",
+		"Deterministic cross-account targetMA test project",
+		"https://zenon.network",
+		common.FromUint64(10_000_000_000),
+		common.FromUint64(0),
+	)
+	if err != nil {
+		t.Fatalf("PackMethod CreateProject: %v", err)
+	}
+	bCreateProj := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Height: 1, MomentumAcknowledged: curMom.Identifier(),
+		Address: owner.addr, ToAddress: types.AcceleratorContract,
+		Amount: fee, TokenStandard: types.ZnnTokenStandard, Data: cpData,
+	}
+	signAB(bCreateProj, owner)
+	m98 := h.commitCustomMomentum(1_700_000_980, 2, 1000, 1000, func(ms *chain.MomentumStore) {
+		if err := ms.GetAccountStore(owner.addr).SetFrontier(bCreateProj); err != nil {
+			t.Fatalf("SetFrontier: %v", err)
+		}
+		if err := ms.ApplyAccountBlockCommit(bCreateProj, nil, 98); err != nil {
+			t.Fatalf("ApplyAccountBlockCommit: %v", err)
+		}
+	})
+
+	// M_99: Confirm Accelerator's ContractReceive for CreateProject so project enters StatusVoting!
+	vctx98 := verifier.NewPoolContext(h.mp, h.ap, h.params).WithMomentumStoreLoader(h.mp.GetMomentumStoreAt)
+	crCreate, rbCreate, fErrCreate := sup.GenerateContractReceive(vctx98, types.AcceleratorContract, bCreateProj.Hash, m98.Identifier(), h.mp.GetMomentumStoreAt)
+	if fErrCreate != nil || rbCreate != nil || crCreate == nil {
+		t.Fatalf("CreateProject ContractReceive failed: rb=%v err=%v", rbCreate, fErrCreate)
+	}
+	ms98, rel98 := h.mp.GetFrontierMomentumStore()
+	m99Cand := &nom.Momentum{
+		Version: 2, ChainIdentifier: 1, PreviousHash: m98.Hash, Height: 99, TimestampUnix: 1_700_000_990,
+		NextFusionPrice: 1000, NextWorkPrice: 1000,
+		Content: nom.NewMomentumContent([]*nom.AccountBlock{crCreate.Block}),
+	}
+	m99Tx, err := mvm.ApplyMomentum(ms98, &nom.DetailedMomentum{Momentum: m99Cand, AccountBlocks: []*nom.AccountBlock{crCreate.Block}}, ApplyMomentumOptions{
+		BuildChangesHash: true, SkipHeaderVerify: true, StoreLoader: h.mp.GetMomentumStoreAt,
+	})
+	rel98()
+	if err != nil {
+		t.Fatalf("ApplyMomentum M_99: %v", err)
+	}
+	signMom(m99Tx.Detailed.Momentum, h.producer)
+	if err := h.mp.AddMomentumTransaction(m99Tx); err != nil {
+		t.Fatalf("AddMomentumTransaction M_99: %v", err)
+	}
+	m99 := m99Tx.Detailed.Momentum
+
+	// M_100: Confirm Accelerator.VoteByName(projID, "PillarOne", VoteYes) from stakeKP1,
+	// Accelerator.VoteByProdAddress(projID, VoteYes) from prodKP1, and Accelerator.Update()!
+	voteByNameData, err := accelerator.ABI().PackMethod("VoteByName", bCreateProj.Hash, "PillarOne", accelerator.VoteYes)
+	if err != nil {
+		t.Fatalf("PackMethod VoteByName: %v", err)
+	}
+	bVoteName := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Height: 1, MomentumAcknowledged: m99.Identifier(),
+		Address: stakeKP1.addr, ToAddress: types.AcceleratorContract, Data: voteByNameData,
+	}
+	signAB(bVoteName, stakeKP1)
+
+	voteByProdData, err := accelerator.ABI().PackMethod("VoteByProdAddress", bCreateProj.Hash, accelerator.VoteYes)
+	if err != nil {
+		t.Fatalf("PackMethod VoteByProdAddress: %v", err)
+	}
+	bVoteProd := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Height: 1, MomentumAcknowledged: m99.Identifier(),
+		Address: prodKP1.addr, ToAddress: types.AcceleratorContract, Data: voteByProdData,
+	}
+	signAB(bVoteProd, prodKP1)
+
+	bUpdate := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Height: 2, PreviousHash: bCreateProj.Hash, MomentumAcknowledged: m99.Identifier(),
+		Address: owner.addr, ToAddress: types.AcceleratorContract, Data: abi_common.PackUpdate(),
+	}
+	signAB(bUpdate, owner)
+
+	m100 := h.commitCustomMomentum(1_700_005_000, 2, 1000, 1000, func(ms *chain.MomentumStore) {
+		for _, b := range []*nom.AccountBlock{bVoteName, bVoteProd, bUpdate} {
+			if err := ms.GetAccountStore(b.Address).SetFrontier(b); err != nil {
+				t.Fatalf("SetFrontier: %v", err)
+			}
+			if err := ms.ApplyAccountBlockCommit(b, nil, 100); err != nil {
+				t.Fatalf("ApplyAccountBlockCommit: %v", err)
+			}
+		}
+	})
+	if m100.Height != 100 {
+		t.Fatalf("expected M_100 height 100, got %d", m100.Height)
+	}
+
+	// Generate ALL THREE ContractReceives (VoteByName -> VoteByProdAddress -> Update) AT M_100 (targetMA = M_100),
+	// recording their exact M_100 ChangesHash and Hash, then restore AccountPool so M_105 re-generates & verifies them from scratch!
+	vctx100 := verifier.NewPoolContext(h.mp, h.ap, h.params).WithMomentumStoreLoader(h.mp.GetMomentumStoreAt)
+	emptyPoolSnap := h.ap.SnapshotUncommitted()
+
+	crVoteAt100, rbV100, fErrV100 := sup.GenerateContractReceive(vctx100, types.AcceleratorContract, bVoteName.Hash, m100.Identifier(), h.mp.GetMomentumStoreAt)
+	if fErrV100 != nil || rbV100 != nil || crVoteAt100 == nil || binary.BigEndian.Uint64(crVoteAt100.Block.Data) != 1 {
+		t.Fatalf("GenerateContractReceive(VoteByName) at M_100: rb=%v err=%v", rbV100, fErrV100)
+	}
+	if err := h.ap.AddAccountBlockTransaction(crVoteAt100, true, 1000, 1000); err != nil {
+		t.Fatalf("AddAccountBlockTransaction(crVoteAt100): %v", err)
+	}
+
+	crVoteProdAt100, rbVP100, fErrVP100 := sup.GenerateContractReceive(vctx100, types.AcceleratorContract, bVoteProd.Hash, m100.Identifier(), h.mp.GetMomentumStoreAt)
+	if fErrVP100 != nil || rbVP100 != nil || crVoteProdAt100 == nil || binary.BigEndian.Uint64(crVoteProdAt100.Block.Data) != 1 {
+		t.Fatalf("GenerateContractReceive(VoteByProdAddress) at M_100: rb=%v err=%v", rbVP100, fErrVP100)
+	}
+	if err := h.ap.AddAccountBlockTransaction(crVoteProdAt100, true, 1000, 1000); err != nil {
+		t.Fatalf("AddAccountBlockTransaction(crVoteProdAt100): %v", err)
+	}
+
+	crUpdateAt100, rbUpd100, fErrUpd100 := sup.GenerateContractReceive(vctx100, types.AcceleratorContract, bUpdate.Hash, m100.Identifier(), h.mp.GetMomentumStoreAt)
+	if fErrUpd100 != nil || rbUpd100 != nil || crUpdateAt100 == nil || binary.BigEndian.Uint64(crUpdateAt100.Block.Data) != 1 {
+		t.Fatalf("GenerateContractReceive(Update) at M_100: rb=%v err=%v", rbUpd100, fErrUpd100)
+	}
+	h.ap.RestoreUncommitted(emptyPoolSnap)
+
+	// Advance M_101 (empty), then M_102 where PillarOne is REVOKED and 3 new active pillars
+	// are registered in PillarContract, then empty momentums M_103, M_104, M_105!
+	_ = h.commitCustomMomentum(1_700_005_010, 2, 1000, 1000, nil) // M_101
+	m102 := h.commitCustomMomentum(1_700_005_020, 2, 1000, 1000, func(ms *chain.MomentumStore) {
+		writePillarInfo(t, ms, pillar.PillarInfo{
+			Name:                  "PillarOne",
+			BlockProducingAddress: prodKP1.addr,
+			RewardWithdrawAddress: stakeKP1.addr,
+			StakeAddress:          stakeKP1.addr,
+			Amount:                common.FromUint64(1_500_000_000_000),
+			RegistrationTime:      1_700_000_000,
+			RevokeTime:            1_700_005_020, // REVOKED at M_102!
+			PillarType:            pillar.PillarTypeNormal,
+		})
+		for _, pName := range []string{"PillarTwo", "PillarThree", "PillarFour"} {
+			writePillarInfo(t, ms, pillar.PillarInfo{
+				Name:                  pName,
+				BlockProducingAddress: prodKP2.addr,
+				RewardWithdrawAddress: stakeKP2.addr,
+				StakeAddress:          stakeKP2.addr,
+				Amount:                common.FromUint64(1_500_000_000_000),
+				RegistrationTime:      1_700_005_020,
+				RevokeTime:            0,
+				PillarType:            pillar.PillarTypeNormal,
+			})
+		}
+	})
+	if m102.Height != 102 {
+		t.Fatalf("expected M_102 height 102, got %d", m102.Height)
+	}
+	_ = h.commitCustomMomentum(1_700_005_030, 2, 1000, 1000, nil) // M_103
+	_ = h.commitCustomMomentum(1_700_005_040, 2, 1000, 1000, nil) // M_104
+	m105 := h.commitCustomMomentum(1_700_005_050, 2, 1000, 1000, nil)
+	if m105.Height != 105 {
+		t.Fatalf("expected M_105 height 105, got %d", m105.Height)
+	}
+
+	// At frontier M_105 (after PillarOne was revoked at M_102!), re-generating AND verifying
+	// VoteByName (targetMA = M_100) MUST produce the IDENTICAL ChangesHash and Hash!
+	vctx105 := verifier.NewPoolContext(h.mp, h.ap, h.params).WithMomentumStoreLoader(h.mp.GetMomentumStoreAt)
+	crVoteAt105, rbV105, fErrV105 := sup.GenerateContractReceive(vctx105, types.AcceleratorContract, bVoteName.Hash, m100.Identifier(), h.mp.GetMomentumStoreAt)
+	if fErrV105 != nil || rbV105 != nil || crVoteAt105 == nil {
+		t.Fatalf("GenerateContractReceive(VoteByName) at M_105: rb=%v err=%v", rbV105, fErrV105)
+	}
+	if crVoteAt105.Block.ChangesHash != crVoteAt100.Block.ChangesHash || crVoteAt105.Block.Hash != crVoteAt100.Block.Hash {
+		t.Fatalf("VoteByName drift across M_100->M_105: ch=(%s vs %s) hash=(%s vs %s)",
+			crVoteAt100.Block.ChangesHash, crVoteAt105.Block.ChangesHash, crVoteAt100.Block.Hash, crVoteAt105.Block.Hash)
+	}
+	opts105 := DefaultApplyOptions()
+	opts105.StoreLoader = h.mp.GetMomentumStoreAt
+	if _, err := sup.VerifyAndApplyContractReceive(vctx105, crVoteAt100.Block, opts105); err != nil {
+		t.Fatalf("VerifyAndApplyContractReceive(VoteByName, targetMA=M_100) at M_105 failed: %v", err)
+	}
+
+	// Chain uncommitted VoteByName -> VoteByProdAddress -> Update (all with targetMA = M_100)
+	// at M_105! At M_100 PillarOne was active (1/1 = 100% > 33% quorum -> StatusActive!),
+	// whereas at M_105 PillarOne is revoked and 3 other pillars are active (0/3 = 0% post-DP!).
+	if err := h.ap.AddAccountBlockTransaction(crVoteAt105, true, 1000, 1000); err != nil {
+		t.Fatalf("AddAccountBlockTransaction(crVoteAt105): %v", err)
+	}
+	crVoteProdAt105, rbVP, fErrVP := sup.GenerateContractReceive(vctx105, types.AcceleratorContract, bVoteProd.Hash, m100.Identifier(), h.mp.GetMomentumStoreAt)
+	if fErrVP != nil || rbVP != nil || crVoteProdAt105 == nil || binary.BigEndian.Uint64(crVoteProdAt105.Block.Data) != 1 {
+		t.Fatalf("VoteByProdAddress(targetMA=M_100) at M_105 failed: rb=%v err=%v", rbVP, fErrVP)
+	}
+	if crVoteProdAt105.Block.ChangesHash != crVoteProdAt100.Block.ChangesHash || crVoteProdAt105.Block.Hash != crVoteProdAt100.Block.Hash {
+		t.Fatalf("VoteByProdAddress drift across M_100->M_105")
+	}
+	if _, err := sup.VerifyAndApplyContractReceive(vctx105, crVoteProdAt100.Block, opts105); err != nil {
+		t.Fatalf("VerifyAndApplyContractReceive(VoteByProdAddress, targetMA=M_100) at M_105 failed: %v", err)
+	}
+	if err := h.ap.AddAccountBlockTransaction(crVoteProdAt105, true, 1000, 1000); err != nil {
+		t.Fatalf("AddAccountBlockTransaction(crVoteProdAt105): %v", err)
+	}
+
+	crUpdateAt105, rbUpd, fErrUpd := sup.GenerateContractReceive(vctx105, types.AcceleratorContract, bUpdate.Hash, m100.Identifier(), h.mp.GetMomentumStoreAt)
+	if fErrUpd != nil || rbUpd != nil || crUpdateAt105 == nil || binary.BigEndian.Uint64(crUpdateAt105.Block.Data) != 1 {
+		t.Fatalf("Update(targetMA=M_100) at M_105 failed: rb=%v err=%v", rbUpd, fErrUpd)
+	}
+	if crUpdateAt105.Block.ChangesHash != crUpdateAt100.Block.ChangesHash || crUpdateAt105.Block.Hash != crUpdateAt100.Block.Hash {
+		t.Fatalf("Update drift across M_100->M_105: ch=(%s vs %s) hash=(%s vs %s)",
+			crUpdateAt100.Block.ChangesHash, crUpdateAt105.Block.ChangesHash, crUpdateAt100.Block.Hash, crUpdateAt105.Block.Hash)
+	}
+	if _, err := sup.VerifyAndApplyContractReceive(vctx105, crUpdateAt100.Block, opts105); err != nil {
+		t.Fatalf("VerifyAndApplyContractReceive(Update, targetMA=M_100) at M_105 failed: %v", err)
+	}
+	// Verify Update() at targetMA=M_100 transitioned project to StatusActive (deleting [0x86] votableHash)!
+	sawVotableDelete := false
+	votableKey := abi_common.VotableHashKey(bCreateProj.Hash)
+	for _, e := range crUpdateAt105.Changes.Entries() {
+		if e.Deleted && len(e.Key) == 1+len(votableKey) && e.Key[0] == chain.PrefixAccountContractStorage && string(e.Key[1:]) == string(votableKey[:]) {
+			sawVotableDelete = true
+		}
+	}
+	if !sawVotableDelete {
+		t.Fatalf("expected Accelerator.Update(targetMA=M_100) to pass quorum using M_100 PillarContract snapshot and delete votableHash")
+	}
+}
+
+func TestContractReceiveInternalErrorGuardIssue239(t *testing.T) {
+	t.Parallel()
+	h := newSupHarness(t, nil)
+	alice := newKP(0xb1)
+
+	selMomMissing := [4]byte{0xe1, 0x01, 0x02, 0x03}
+	selInternalWrap := [4]byte{0xe2, 0x01, 0x02, 0x03}
+	selStoreClosed := [4]byte{0xe3, 0x01, 0x02, 0x03}
+	selNormalContractErr := [4]byte{0xe4, 0x01, 0x02, 0x03}
+
+	rb := NewDefaultRegistryBuilder(h.params)
+	rb.RegisterMethod(types.SentinelContract, 0, &mockMethod{
+		name: "MomMissing", selector: selMomMissing,
+		receive: func(ctx abi_common.VmContext, _ *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+			_ = ctx.SetStorage([]byte{0x55}, []byte("transient"))
+			return nil, chain.ErrMomentumNotFound
+		},
+	})
+	rb.RegisterMethod(types.SentinelContract, 0, &mockMethod{
+		name: "InternalWrap", selector: selInternalWrap,
+		receive: func(ctx abi_common.VmContext, _ *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+			_ = ctx.SetStorage([]byte{0x56}, []byte("transient"))
+			return nil, vmerr.InternalError(errors.New("pebble i/o error"))
+		},
+	})
+	rb.RegisterMethod(types.SentinelContract, 0, &mockMethod{
+		name: "StoreClosed", selector: selStoreClosed,
+		receive: func(_ abi_common.VmContext, _ *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+			return nil, storage.ErrClosed
+		},
+	})
+	rb.RegisterMethod(types.SentinelContract, 0, &mockMethod{
+		name: "NormalErr", selector: selNormalContractErr,
+		receive: func(_ abi_common.VmContext, _ *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+			return nil, vmerr.ErrPermissionDenied
+		},
+	})
+
+	sup := NewSupervisor(SupervisorConfig{
+		Registry:   rb.Build(),
+		Params:     h.params,
+		ChainCache: h.chainCache,
+	})
+
+	m1 := h.commitGenesis(func(ms *chain.MomentumStore) {
+		seedBalance(t, ms, alice.addr, types.ZnnTokenStandard, common.FromUint64(10_000_000))
+	})
+
+	mkSend := func(height uint64, prev types.Hash, sel [4]byte) *nom.AccountBlock {
+		b := &nom.AccountBlock{
+			Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+			Height: height, PreviousHash: prev, MomentumAcknowledged: m1.Identifier(),
+			Address: alice.addr, ToAddress: types.SentinelContract,
+			Amount: common.FromUint64(100), TokenStandard: types.ZnnTokenStandard, Data: sel[:],
+		}
+		signAB(b, alice)
+		return b
+	}
+
+	s1 := mkSend(1, types.ZeroHash, selMomMissing)
+	s2 := mkSend(2, s1.Hash, selInternalWrap)
+	s3 := mkSend(3, s2.Hash, selStoreClosed)
+	s4 := mkSend(4, s3.Hash, selNormalContractErr)
+
+	// Put s1 first at height 2.
+	m2 := h.commitCustomMomentum(1_700_000_010, 1, 0, 0, func(ms *chain.MomentumStore) {
+		if err := ms.GetAccountStore(alice.addr).SetFrontier(s1); err != nil {
+			t.Fatalf("SetFrontier: %v", err)
+		}
+		if err := ms.ApplyAccountBlockCommit(s1, nil, 2); err != nil {
+			t.Fatalf("ApplyAccountBlockCommit: %v", err)
+		}
+	})
+
+	vctx := verifier.NewPoolContext(h.mp, h.ap, h.params)
+
+	// 1. ErrMomentumNotFound during ReceiveBlock MUST NOT produce a rolled-back block:
+	// GenerateContractReceive returns tx == nil, IsInternalError(fatalErr) == true;
+	// VerifyAndApplyContractReceive returns AutoReceiveFailedGenerationMismatchError (IsValidationError == false)!
+	txGen1, rb1, fErr1 := sup.GenerateContractReceive(vctx, types.SentinelContract, s1.Hash, m2.Identifier(), nil)
+	if txGen1 != nil || !errors.Is(rb1, chain.ErrMomentumNotFound) || !vmerr.IsInternalError(fErr1) {
+		t.Fatalf("ErrMomentumNotFound GenerateContractReceive: tx=%v rb=%v fatal=%v", txGen1, rb1, fErr1)
+	}
+
+	extPeerBlock := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeContractReceive,
+		Height: 1, MomentumAcknowledged: m2.Identifier(),
+		Address: types.SentinelContract, FromBlockHash: s1.Hash,
+		Data: []byte{0, 0, 0, 0, 0, 0, 0, 1},
+	}
+	extPeerBlock.Hash = extPeerBlock.ComputeHash()
+
+	_, verifyErr1 := sup.VerifyAndApplyContractReceive(vctx, extPeerBlock, DefaultApplyOptions())
+	var failedGen *vmerr.AutoReceiveFailedGenerationMismatchError
+	var validationMismatch *vmerr.AutoReceiveMismatchError
+	if !errors.As(verifyErr1, &failedGen) || errors.As(verifyErr1, &validationMismatch) || vmerr.IsValidationError(verifyErr1) {
+		t.Fatalf("ErrMomentumNotFound VerifyAndApplyContractReceive: got %v, want non-validation AutoReceiveFailedGenerationMismatchError", verifyErr1)
+	}
+	if !errors.Is(verifyErr1, chain.ErrMomentumNotFound) {
+		t.Fatalf("expected AutoReceiveFailedGenerationMismatchError to unwrap to ErrMomentumNotFound, got %v", verifyErr1)
+	}
+
+	// 2. Test InternalError and storage.ErrClosed on pinned stores for s2, s3, and verify s4 normal contract error STILL rolls back cleanly!
+	for _, tc := range []struct {
+		name       string
+		blk        *nom.AccountBlock
+		wantFatal  bool
+		wantErrSub error
+	}{
+		{"InternalError", s2, true, vmerr.ErrVerifierInternal},
+		{"StorageClosed", s3, true, storage.ErrClosed},
+		{"NormalContractErr", s4, false, vmerr.ErrPermissionDenied},
+	} {
+		view := h.nomStore.AcquireView()
+		ov := storage.NewFlatOverlay(view, nil, nil)
+		msOv := chain.NewMomentumStoreOverlay(ov, nil, nil)
+		if err := msOv.GetAccountStore(alice.addr).SetFrontier(tc.blk); err != nil {
+			view.Release()
+			t.Fatalf("SetFrontier: %v", err)
+		}
+		if err := msOv.ApplyAccountBlockCommit(tc.blk, nil, 2); err != nil {
+			view.Release()
+			t.Fatalf("ApplyAccountBlockCommit(%s): %v", tc.name, err)
+		}
+		// Advance cursor past slot 0 (which was s1) to slot 1 (tc.blk)!
+		if _, err := msOv.GetAccountStore(types.SentinelContract).SequencerPopFront(msOv.GetAccountMailbox(types.SentinelContract)); err != nil {
+			view.Release()
+			t.Fatalf("SequencerPopFront: %v", err)
+		}
+		tcVctx := verifier.NewStoreContext(msOv, nil, nil, h.params)
+		genTx, rbErr, fErr := sup.GenerateContractReceive(tcVctx, types.SentinelContract, tc.blk.Hash, m2.Identifier(), nil)
+		if tc.wantFatal {
+			if genTx != nil || !vmerr.IsInternalError(fErr) || !errors.Is(fErr, tc.wantErrSub) {
+				view.Release()
+				t.Fatalf("%s: expected fatal InternalError(%v), got tx=%v fErr=%v", tc.name, tc.wantErrSub, genTx, fErr)
+			}
+			ext := extPeerBlock.Copy()
+			ext.FromBlockHash = tc.blk.Hash
+			ext.Hash = ext.ComputeHash()
+			_, vErr := sup.VerifyAndApplyContractReceive(tcVctx, ext, DefaultApplyOptions())
+			if !errors.As(vErr, &failedGen) || vmerr.IsValidationError(vErr) {
+				view.Release()
+				t.Fatalf("%s: expected non-validation AutoReceiveFailedGenerationMismatchError, got %v", tc.name, vErr)
+			}
+		} else {
+			if fErr != nil || genTx == nil || binary.BigEndian.Uint64(genTx.Block.Data) != 2 || !errors.Is(rbErr, tc.wantErrSub) {
+				view.Release()
+				t.Fatalf("%s: expected clean rollback Data=be_u64(2), got tx=%v rbErr=%v fErr=%v", tc.name, genTx, rbErr, fErr)
+			}
+		}
+		view.Release()
+	}
+}
+
+func TestVerifyAndApplyContractReceivePreChecksCanonicalBlockAndChainedPool(t *testing.T) {
+	t.Parallel()
+	h := newSupHarness(t, nil)
+	alice := newKP(0xc1)
+
+	var vmExecCount atomic.Int64
+	selCounted := [4]byte{0xf1, 0x02, 0x03, 0x04}
+
+	rb := NewDefaultRegistryBuilder(h.params)
+	rb.RegisterMethod(types.PillarContract, 0, &mockMethod{
+		name: "CountedUpdate", selector: selCounted,
+		receive: func(ctx abi_common.VmContext, sb *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+			vmExecCount.Add(1)
+			raw, err := ctx.GetStorage([]byte{0x77})
+			if err != nil && !errors.Is(err, storage.ErrNotFound) {
+				return nil, err
+			}
+			var cur uint64
+			if len(raw) == 8 {
+				cur = binary.BigEndian.Uint64(raw)
+			}
+			var buf [8]byte
+			binary.BigEndian.PutUint64(buf[:], cur+1)
+			if err := ctx.SetStorage([]byte{0x77}, buf[:]); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		},
+	})
+	sup := NewSupervisor(SupervisorConfig{
+		Registry:   rb.Build(),
+		Params:     h.params,
+		ChainCache: h.chainCache,
+	})
+
+	m1 := h.commitGenesis(nil)
+	s1 := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Height: 1, MomentumAcknowledged: m1.Identifier(),
+		Address: alice.addr, ToAddress: types.PillarContract, Data: selCounted[:],
+	}
+	signAB(s1, alice)
+	s2 := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Height: 2, PreviousHash: s1.Hash, MomentumAcknowledged: m1.Identifier(),
+		Address: alice.addr, ToAddress: types.PillarContract, Data: selCounted[:],
+	}
+	signAB(s2, alice)
+
+	m2 := h.commitCustomMomentum(1_700_000_010, 1, 0, 0, func(ms *chain.MomentumStore) {
+		for _, b := range []*nom.AccountBlock{s1, s2} {
+			if err := ms.GetAccountStore(alice.addr).SetFrontier(b); err != nil {
+				t.Fatalf("SetFrontier: %v", err)
+			}
+			if err := ms.ApplyAccountBlockCommit(b, nil, 2); err != nil {
+				t.Fatalf("ApplyAccountBlockCommit: %v", err)
+			}
+		}
+	})
+
+	vctx := verifier.NewPoolContext(h.mp, h.ap, h.params)
+	gen1, rb1, fErr1 := sup.GenerateContractReceive(vctx, types.PillarContract, s1.Hash, m2.Identifier(), nil)
+	if fErr1 != nil || rb1 != nil || gen1 == nil {
+		t.Fatalf("GenerateContractReceive #1: rb=%v err=%v", rb1, fErr1)
+	}
+
+	// Reset counter to 0 and verify ALL 5 O(1) static pre-checks reject forged ContractReceives
+	// BEFORE GenerateEmbeddedReceive is ever invoked (vmExecCount MUST remain 0)!
+	vmExecCount.Store(0)
+
+	zeroHashBlk := gen1.Block.Copy()
+	zeroHashBlk.Hash = types.ZeroHash
+	if _, err := sup.VerifyAndApplyContractReceive(vctx, zeroHashBlk, DefaultApplyOptions()); !errors.Is(err, vmerr.ErrABHashMissing) {
+		t.Fatalf("ZeroHash pre-check: got %v, want ErrABHashMissing", err)
+	}
+
+	badHashBlk := gen1.Block.Copy()
+	badHashBlk.Hash[31] ^= 0x01
+	if _, err := sup.VerifyAndApplyContractReceive(vctx, badHashBlk, DefaultApplyOptions()); !errors.Is(err, vmerr.ErrABHashInvalid) {
+		t.Fatalf("InvalidHash pre-check: got %v, want ErrABHashInvalid", err)
+	}
+
+	pubBlk := gen1.Block.Copy()
+	pubBlk.PublicKey = []byte{0x01}
+	if _, err := sup.VerifyAndApplyContractReceive(vctx, pubBlk, DefaultApplyOptions()); !errors.Is(err, vmerr.ErrABPublicKeyMustBeZero) {
+		t.Fatalf("NonZeroPublicKey pre-check: got %v, want ErrABPublicKeyMustBeZero", err)
+	}
+
+	sigBlk := gen1.Block.Copy()
+	sigBlk.Signature = []byte{0x02}
+	if _, err := sup.VerifyAndApplyContractReceive(vctx, sigBlk, DefaultApplyOptions()); !errors.Is(err, vmerr.ErrABSignatureMustBeZero) {
+		t.Fatalf("NonZeroSignature pre-check: got %v, want ErrABSignatureMustBeZero", err)
+	}
+
+	basePlasmaBlk := gen1.Block.Copy()
+	basePlasmaBlk.BasePlasma = 21_000
+	if _, err := sup.VerifyAndApplyContractReceive(vctx, basePlasmaBlk, DefaultApplyOptions()); !errors.Is(err, vmerr.ErrABPlasmaMustBeZero) {
+		t.Fatalf("BasePlasma!=0 pre-check: got %v, want ErrABPlasmaMustBeZero", err)
+	}
+
+	totalPlasmaBlk := gen1.Block.Copy()
+	totalPlasmaBlk.TotalPlasma = 21_000
+	if _, err := sup.VerifyAndApplyContractReceive(vctx, totalPlasmaBlk, DefaultApplyOptions()); !errors.Is(err, vmerr.ErrABPlasmaMustBeZero) {
+		t.Fatalf("TotalPlasma!=0 pre-check: got %v, want ErrABPlasmaMustBeZero", err)
+	}
+
+	if gotExecs := vmExecCount.Load(); gotExecs != 0 {
+		t.Fatalf("forged ContractReceive pre-checks MUST NOT execute VM: got %d VM executions, want 0", gotExecs)
+	}
+
+	// Pre-14,567,887 (ContractReceiveRules == false): non-zero plasma is permitted and preserved in tx.Block.
+	preGateOpts := DefaultApplyOptions()
+	preGateOpts.ContractReceiveRules = false
+	preTx, err := sup.VerifyAndApplyContractReceive(vctx, basePlasmaBlk, preGateOpts)
+	if err != nil || preTx.Block.BasePlasma != 21_000 {
+		t.Fatalf("ContractReceiveRules=false should accept & preserve BasePlasma=21000, got tx=%+v err=%v", preTx, err)
+	}
+
+	// Post-14,567,887 (ContractReceiveRules == true): tx.Block is canonical generated.Block.Copy() with zeroed plasma!
+	postTx, err := sup.VerifyAndApplyContractReceive(vctx, gen1.Block, DefaultApplyOptions())
+	if err != nil {
+		t.Fatalf("valid VerifyAndApplyContractReceive: %v", err)
+	}
+	if postTx.Block.BasePlasma != 0 || postTx.Block.TotalPlasma != 0 || !postTx.Block.EqualBytes(gen1.Block) {
+		t.Fatalf("ContractReceiveRules=true must return canonical generated.Block.Copy()")
+	}
+
+	// Chained uncommitted GenerateContractReceive via vctx.AccountPool():
+	// Insert postTx into AccountPool WITHOUT committing a momentum, then generate s2!
+	if err := h.ap.AddAccountBlockTransaction(postTx, false, 1, 1); err != nil {
+		t.Fatalf("AddAccountBlockTransaction #1: %v", err)
+	}
+	gen2, rb2, fErr2 := sup.GenerateContractReceive(vctx, types.PillarContract, s2.Hash, m2.Identifier(), nil)
+	if fErr2 != nil || rb2 != nil || gen2 == nil {
+		t.Fatalf("chained uncommitted GenerateContractReceive #2: rb=%v err=%v", rb2, fErr2)
+	}
+	if gen2.Block.Height != postTx.Block.Height+1 || gen2.Block.PreviousHash != postTx.Block.Hash {
+		t.Fatalf("chained GenerateContractReceive #2 height/prev = (%d, %s), want (%d, %s)",
+			gen2.Block.Height, gen2.Block.PreviousHash, postTx.Block.Height+1, postTx.Block.Hash)
+	}
+	if _, err := sup.VerifyAndApplyContractReceive(vctx, gen2.Block, DefaultApplyOptions()); err != nil {
+		t.Fatalf("VerifyAndApplyContractReceive on chained uncommitted #2 failed: %v", err)
 	}
 }

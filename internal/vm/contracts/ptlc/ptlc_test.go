@@ -416,3 +416,102 @@ func TestPtlcSecp256k1ScalarRulesAndNoReclaimLock(t *testing.T) {
 		t.Fatalf("plain Reclaim without [0x02]: emitted=%+v err=%v", emitted2, err)
 	}
 }
+
+func TestPtlcResolveChainIDPrefersFrontierMomentum(t *testing.T) {
+	t.Parallel()
+	// Construct Contract with default AlphanetParams (ChainIdentifier == 1),
+	// ctx.Params() == AlphanetParams (ChainIdentifier == 1), and sendBlock.ChainIdentifier == 1,
+	// while ctx.FrontierMomentum().ChainIdentifier == 321!
+	c := ptlc.NewContract(nil)
+	createM, _ := c.GetMethod(ptlc.SelectorCreate)
+	createRLM, _ := c.GetMethod(ptlc.SelectorCreateWithReclaimLock)
+	unlockM, _ := c.GetMethod(ptlc.SelectorUnlock)
+	proxyUnlockM, _ := c.GetMethod(ptlc.SelectorProxyUnlock)
+	reclaimSigM, _ := c.GetMethod(ptlc.SelectorReclaimWithSignature)
+
+	alice := testAddr(0x51)
+	bob := testAddr(0x52)
+	relayer := testAddr(0x53)
+	pub, priv := edKP(0x61)
+	recPub, recPriv := edKP(0x62)
+
+	ctx := newPtlcTestCtx(10, 1000, common.AlphanetParams())
+	ctx.frontier.ChainIdentifier = 321
+
+	// 1. Unlock honors FrontierMomentum.ChainIdentifier (321) over Params (1).
+	id1 := types.Hash{0x71}
+	cData1, _ := ptlc.ABI().PackMethod("Create", int64(2000), ptlc.PointTypeEd25519, []byte(pub), bob)
+	if _, err := createM.ReceiveBlock(ctx, &nom.AccountBlock{
+		Hash: id1, ChainIdentifier: 1, Address: alice, Amount: common.FromUint64(100), TokenStandard: types.ZnnTokenStandard, Data: cData1,
+	}); err != nil {
+		t.Fatalf("Create #1: %v", err)
+	}
+	sigChain1 := ed25519.Sign(priv, Slice32(ptlc.UnlockMessageHash(1, ptlc.PointTypeEd25519, id1, bob)))
+	badUnlock, _ := ptlc.ABI().PackMethod("Unlock", id1, sigChain1)
+	if _, err := unlockM.ReceiveBlock(ctx, &nom.AccountBlock{ChainIdentifier: 1, Address: bob, Data: badUnlock}); !errors.Is(err, vmerr.ErrInvalidPointSignature) {
+		t.Fatalf("Unlock with chainID=1 sig when frontier.ChainIdentifier=321: got %v, want ErrInvalidPointSignature", err)
+	}
+	sigChain321 := ed25519.Sign(priv, Slice32(ptlc.UnlockMessageHash(321, ptlc.PointTypeEd25519, id1, bob)))
+	goodUnlock, _ := ptlc.ABI().PackMethod("Unlock", id1, sigChain321)
+	if _, err := unlockM.ReceiveBlock(ctx, &nom.AccountBlock{ChainIdentifier: 1, Address: bob, Data: goodUnlock}); err != nil {
+		t.Fatalf("Unlock with frontier.ChainIdentifier=321 sig failed: %v", err)
+	}
+
+	// 2. ProxyUnlock honors FrontierMomentum.ChainIdentifier (321).
+	id2 := types.Hash{0x72}
+	cData2, _ := ptlc.ABI().PackMethod("Create", int64(2000), ptlc.PointTypeEd25519, []byte(pub), types.ZeroAddress)
+	if _, err := createM.ReceiveBlock(ctx, &nom.AccountBlock{
+		Hash: id2, ChainIdentifier: 1, Address: alice, Amount: common.FromUint64(200), TokenStandard: types.ZnnTokenStandard, Data: cData2,
+	}); err != nil {
+		t.Fatalf("Create #2: %v", err)
+	}
+	proxySig321 := ed25519.Sign(priv, Slice32(ptlc.UnlockMessageHash(321, ptlc.PointTypeEd25519, id2, bob)))
+	goodProxy, _ := ptlc.ABI().PackMethod("ProxyUnlock", id2, bob, proxySig321)
+	if _, err := proxyUnlockM.ReceiveBlock(ctx, &nom.AccountBlock{ChainIdentifier: 1, Address: relayer, Data: goodProxy}); err != nil {
+		t.Fatalf("ProxyUnlock with frontier.ChainIdentifier=321 sig failed: %v", err)
+	}
+
+	// 3. ReclaimWithSignature honors FrontierMomentum.ChainIdentifier (321), and falls back to ctx.Params() when FrontierMomentum.ChainIdentifier == 0.
+	id3 := types.Hash{0x73}
+	cData3, _ := ptlc.ABI().PackMethod("CreateWithReclaimLock", int64(2000), ptlc.PointTypeEd25519, []byte(pub), bob, ptlc.PointTypeEd25519, []byte(recPub))
+	if _, err := createRLM.ReceiveBlock(ctx, &nom.AccountBlock{
+		Hash: id3, ChainIdentifier: 1, Address: alice, Amount: common.FromUint64(300), TokenStandard: types.ZnnTokenStandard, Data: cData3,
+	}); err != nil {
+		t.Fatalf("CreateWithReclaimLock #3: %v", err)
+	}
+	ctx.frontier.TimestampUnix = 2000
+	entry3, err := ptlc.GetPtlcInfo(ctx, id3)
+	if err != nil {
+		t.Fatalf("GetPtlcInfo #3: %v", err)
+	}
+	recSigChain1 := ed25519.Sign(recPriv, Slice32(ptlc.ReclaimMessageHash(1, ptlc.PointTypeEd25519, entry3)))
+	badRec, _ := ptlc.ABI().PackMethod("ReclaimWithSignature", id3, recSigChain1)
+	if _, err := reclaimSigM.ReceiveBlock(ctx, &nom.AccountBlock{ChainIdentifier: 1, Address: alice, Data: badRec}); !errors.Is(err, vmerr.ErrInvalidPointSignature) {
+		t.Fatalf("ReclaimWithSignature chainID=1 sig when frontier=321: got %v, want ErrInvalidPointSignature", err)
+	}
+	recSigChain321 := ed25519.Sign(recPriv, Slice32(ptlc.ReclaimMessageHash(321, ptlc.PointTypeEd25519, entry3)))
+	goodRec, _ := ptlc.ABI().PackMethod("ReclaimWithSignature", id3, recSigChain321)
+	if _, err := reclaimSigM.ReceiveBlock(ctx, &nom.AccountBlock{ChainIdentifier: 1, Address: alice, Data: goodRec}); err != nil {
+		t.Fatalf("ReclaimWithSignature with frontier.ChainIdentifier=321 sig failed: %v", err)
+	}
+
+	// Fallback check: when frontier.ChainIdentifier == 0, ctx.Params() (custom chainID 777) wins.
+	custom777, _ := common.AlphanetParams().With(func(cfg *common.ProtocolParamsConfig) {
+		cfg.ChainIdentifier = 777
+	})
+	ctxFallback := newPtlcTestCtx(10, 1000, custom777)
+	ctxFallback.frontier.ChainIdentifier = 0
+	id4 := types.Hash{0x74}
+	if _, err := createM.ReceiveBlock(ctxFallback, &nom.AccountBlock{
+		Hash: id4, ChainIdentifier: 1, Address: alice, Amount: common.FromUint64(400), TokenStandard: types.ZnnTokenStandard, Data: cData1,
+	}); err != nil {
+		t.Fatalf("Create #4: %v", err)
+	}
+	sig777 := ed25519.Sign(priv, Slice32(ptlc.UnlockMessageHash(777, ptlc.PointTypeEd25519, id4, bob)))
+	u777, _ := ptlc.ABI().PackMethod("Unlock", id4, sig777)
+	if _, err := unlockM.ReceiveBlock(ctxFallback, &nom.AccountBlock{ChainIdentifier: 1, Address: bob, Data: u777}); err != nil {
+		t.Fatalf("Unlock fallback to ctx.Params().ChainIdentifier(777) failed: %v", err)
+	}
+}
+
+func Slice32(b [32]byte) []byte { return b[:] }

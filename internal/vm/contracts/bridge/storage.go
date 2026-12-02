@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -16,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/0x3639/go-zenon-v1/internal/codec/abi"
+	"github.com/0x3639/go-zenon-v1/internal/codec/jsonx"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
@@ -787,9 +787,9 @@ func decodeEVMAddress20(s string) ([20]byte, error) {
 	return out, nil
 }
 
-// IsJSON reports whether s is valid JSON content (spec/07 §5.2).
+// IsJSON reports whether s is valid JSON content (spec/03 §3.3, spec/07 §5.2).
 func IsJSON(s string) bool {
-	return json.Valid([]byte(s))
+	return jsonx.IsValidJSON(s)
 }
 
 // CheckOrchestratorInfoInitialized verifies all 4 orchestrator parameters in [0x04] are non-zero.

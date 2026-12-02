@@ -15,21 +15,28 @@ import (
 )
 
 const (
-	legacyDposEngineName    = "legacy-dpos-v1"
-	legacyDposEngineVersion = uint64(1)
-	ed25519PubKeyLen        = 32
+	legacyDposEngineName          = "legacy-dpos-v1"
+	legacyDposEngineVersion       = uint64(1)
+	ed25519PubKeyLen              = 32
+	defaultEpochDelegationsLRUCap = 64
 )
+
+type epochDelegationsCacheKey struct {
+	epoch        uint64
+	endBlockHash types.Hash
+}
 
 // LegacyDposV1 implements Alphanet's 30-slot DPoS v1 consensus engine over
 // ElectionStore, PointStore, Ticker, and optional DelegationIndex/MomentumPool
 // resolvers (spec/04 §2.1-§2.4).
 type LegacyDposV1 struct {
-	elections   *election.ElectionStore
-	points      *points.PointStore
-	ticker      election.Ticker
-	delegations points.DelegationResolver
-	backers     BackerResolver
-	histStores  points.HistoricalStoreResolver
+	elections             *election.ElectionStore
+	points                *points.PointStore
+	ticker                election.Ticker
+	delegations           points.DelegationResolver
+	backers               BackerResolver
+	histStores            points.HistoricalStoreResolver
+	epochDelegationsCache *election.LruCache[epochDelegationsCacheKey, map[string]*PillarDelegationDetail]
 
 	mu      sync.Mutex
 	running bool
@@ -53,13 +60,23 @@ func NewLegacyDposV1(
 		return nil, ErrConsensusEngineUnavailable
 	}
 	return &LegacyDposV1{
-		elections:   elections,
-		points:      pointStore,
-		ticker:      ticker,
-		delegations: delegations,
-		backers:     backers,
-		histStores:  histStores,
+		elections:             elections,
+		points:                pointStore,
+		ticker:                ticker,
+		delegations:           delegations,
+		backers:               backers,
+		histStores:            histStores,
+		epochDelegationsCache: election.NewLruCache[epochDelegationsCacheKey, map[string]*PillarDelegationDetail](defaultEpochDelegationsLRUCap),
 	}, nil
+}
+
+// EpochDelegationsCacheLen returns the number of finished epoch delegation
+// summaries currently cached in RAM.
+func (e *LegacyDposV1) EpochDelegationsCacheLen() int {
+	if e.epochDelegationsCache == nil {
+		return 0
+	}
+	return e.epochDelegationsCache.Len()
 }
 
 // Name returns "legacy-dpos-v1".
@@ -197,9 +214,39 @@ func (e *LegacyDposV1) EpochStats(ms *chain.MomentumStore, epoch uint64) (*Epoch
 	}, nil
 }
 
+func clonePillarDelegationDetails(src map[string]*PillarDelegationDetail) map[string]*PillarDelegationDetail {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]*PillarDelegationDetail, len(src))
+	for name, det := range src {
+		if det == nil {
+			out[name] = nil
+			continue
+		}
+		backers := make(map[types.Address]common.Uint256, len(det.Backers))
+		for addr, w := range det.Backers {
+			backers[addr] = w
+		}
+		out[name] = &PillarDelegationDetail{
+			Name:    det.Name,
+			Weight:  det.Weight,
+			Backers: backers,
+		}
+	}
+	return out
+}
+
 // GetPillarDelegationsByEpoch averages each pillar's total weight and every
 // delegating backer's ZNN balance across all present period ticks in epoch
 // using truncated division (TruncDiv) by numPresent (NEVER hardcoded 288).
+//
+// Performance & caching:
+//   - Finished epochs (frontier.TimestampUnix >= TickEnd(endTick-1)) are cached
+//     in an unboxed LRU keyed by (epoch, lastEndBlockHash) with deep-cloned maps.
+//   - Within DelegationIndex's undoWindow, backer maps are reconstructed in RAM
+//     with zero Pebble reads; for older epochs, a single HistoricalStepper steps
+//     one FlatOverlay monotonically down endTick-1 .. startTick in O(Delta H).
 func (e *LegacyDposV1) GetPillarDelegationsByEpoch(
 	ms *chain.MomentumStore,
 	epoch uint64,
@@ -219,10 +266,51 @@ func (e *LegacyDposV1) GetPillarDelegationsByEpoch(
 	if frontier.TimestampUnix < e.ticker.TickStart(startTick) {
 		return nil, nil
 	}
+	msHH := frontier.Identifier()
+
+	lastTickEndTs := e.ticker.TickEnd(endTick - 1)
+	finished := frontier.TimestampUnix >= lastTickEndTs
+	var cacheKey epochDelegationsCacheKey
+	var canCache bool
+	if finished && e.epochDelegationsCache != nil {
+		lastEndBlock, err := ms.GetMomentumBeforeTime(lastTickEndTs)
+		if err != nil {
+			return nil, err
+		}
+		if lastEndBlock == nil {
+			return nil, nil
+		}
+		cacheKey = epochDelegationsCacheKey{
+			epoch:        epoch,
+			endBlockHash: lastEndBlock.Hash,
+		}
+		if cached, ok := e.epochDelegationsCache.Get(cacheKey); ok {
+			return clonePillarDelegationDetails(cached), nil
+		}
+		canCache = true
+	}
+
+	var fastBackerIdx *chain.DelegationIndex
+	if e.backers == nil {
+		if ms.ReadOnly() {
+			fastBackerIdx = ms.DelegationIndex()
+		}
+	} else if idx, ok := e.backers.(*chain.DelegationIndex); ok {
+		fastBackerIdx = idx
+	}
+
+	var stepper *chain.HistoricalStepper
+	defer func() {
+		if stepper != nil {
+			stepper.Close()
+		}
+	}()
 
 	sumPillarWeight := make(map[string]common.Uint256)
 	sumBackerWeight := make(map[string]map[types.Address]common.Uint256)
 	var numPresent uint64
+	var lastProofHH types.HashHeight
+	var lastProofBackers map[string]map[types.Address]common.Uint256
 
 	for offset := endTick - startTick; offset > 0; offset-- {
 		tick := startTick + offset - 1
@@ -254,8 +342,48 @@ func (e *LegacyDposV1) GetPillarDelegationsByEpoch(
 		}
 
 		numPresent++
-		if err := e.accumulateTickDelegations(ms, proofBlock, ed, sumPillarWeight, sumBackerWeight); err != nil {
+		proofHH := proofBlock.Identifier()
+		if proofHH != msHH && e.histStores == nil && !ms.HasStoreLoader() {
+			return nil, fmt.Errorf("%w: proof height %d != frontier height %d",
+				points.ErrHistoricalStoreUnavailable, proofHH.Height, msHH.Height)
+		}
+
+		tickBackers, err := e.resolveTickBackers(
+			ms,
+			msHH,
+			proofHH,
+			ed,
+			fastBackerIdx,
+			&stepper,
+			lastProofHH,
+			lastProofBackers,
+		)
+		if err != nil {
 			return nil, err
+		}
+		lastProofHH = proofHH
+		lastProofBackers = tickBackers
+
+		for _, d := range ed.Delegations {
+			nextW, ov := sumPillarWeight[d.Name].Add(d.Weight)
+			if ov {
+				return nil, fmt.Errorf("%w: pillar %q", ErrWeightOverflow, d.Name)
+			}
+			sumPillarWeight[d.Name] = nextW
+
+			backers := tickBackers[d.Name]
+			dst := sumBackerWeight[d.Name]
+			if dst == nil {
+				dst = make(map[types.Address]common.Uint256, len(backers))
+				sumBackerWeight[d.Name] = dst
+			}
+			for addr, bal := range backers {
+				nextB, ov := dst[addr].Add(bal)
+				if ov {
+					return nil, fmt.Errorf("%w: pillar %q backer %s", ErrWeightOverflow, d.Name, addr)
+				}
+				dst[addr] = nextB
+			}
 		}
 	}
 
@@ -285,70 +413,117 @@ func (e *LegacyDposV1) GetPillarDelegationsByEpoch(
 			Backers: avgBackers,
 		}
 	}
+
+	if canCache {
+		e.epochDelegationsCache.Put(cacheKey, clonePillarDelegationDetails(out))
+	}
 	return out, nil
 }
 
-func (e *LegacyDposV1) accumulateTickDelegations(
+func (e *LegacyDposV1) resolveTickBackers(
 	ms *chain.MomentumStore,
-	proofBlock *nom.Momentum,
+	msHH types.HashHeight,
+	proofHH types.HashHeight,
 	ed *election.ElectionData,
-	sumPillarWeight map[string]common.Uint256,
-	sumBackerWeight map[string]map[types.Address]common.Uint256,
-) error {
-	proofHH := proofBlock.Identifier()
-	msHH, err := ms.Identifier()
-	if err != nil {
-		return err
+	fastBackerIdx *chain.DelegationIndex,
+	stepper **chain.HistoricalStepper,
+	lastProofHH types.HashHeight,
+	lastProofBackers map[string]map[types.Address]common.Uint256,
+) (map[string]map[types.Address]common.Uint256, error) {
+	if lastProofBackers != nil && proofHH == lastProofHH {
+		// Check that every pillar in ed.Delegations was already resolved for lastProofHH.
+		allCached := true
+		for _, d := range ed.Delegations {
+			if _, ok := lastProofBackers[d.Name]; !ok {
+				allCached = false
+				break
+			}
+		}
+		if allCached {
+			return lastProofBackers, nil
+		}
 	}
-	target := ms
+
+	res := make(map[string]map[types.Address]common.Uint256, len(ed.Delegations))
+	var target *chain.MomentumStore
 	var release func()
-	if proofHH != msHH {
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+
+	ensureTarget := func() (*chain.MomentumStore, error) {
+		if target != nil {
+			return target, nil
+		}
+		if proofHH == msHH {
+			target = ms
+			return target, nil
+		}
+		if histMS, rel, ok, err := ms.LoadStoreAt(proofHH); ok {
+			if err != nil {
+				if rel != nil {
+					rel()
+				}
+				return nil, err
+			}
+			target = histMS
+			release = rel
+			return target, nil
+		}
 		if e.histStores == nil {
-			return fmt.Errorf("%w: proof height %d != frontier height %d",
+			return nil, fmt.Errorf("%w: proof height %d != frontier height %d",
 				points.ErrHistoricalStoreUnavailable, proofHH.Height, msHH.Height)
+		}
+		if prov, ok := e.histStores.(points.HistoricalStepperProvider); ok {
+			if *stepper == nil {
+				st, err := prov.OpenHistoricalStepper(ms)
+				if err != nil {
+					return nil, err
+				}
+				*stepper = st
+			}
+			histMS, err := (*stepper).StepTo(proofHH)
+			if err != nil {
+				return nil, err
+			}
+			target = histMS
+			return target, nil
 		}
 		histMS, rel, err := e.histStores.GetMomentumStoreAt(proofHH)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		target = histMS
 		release = rel
-	}
-	if release != nil {
-		defer release()
+		return target, nil
 	}
 
 	for _, d := range ed.Delegations {
-		nextW, ov := sumPillarWeight[d.Name].Add(d.Weight)
-		if ov {
-			return fmt.Errorf("%w: pillar %q", ErrWeightOverflow, d.Name)
+		if fastBackerIdx != nil {
+			if backers, matched := fastBackerIdx.GetPillarBackersForFrontier(proofHH, d.Name); matched {
+				res[d.Name] = backers
+				continue
+			}
 		}
-		sumPillarWeight[d.Name] = nextW
-
+		ts, err := ensureTarget()
+		if err != nil {
+			return nil, err
+		}
 		var (
 			backers map[types.Address]common.Uint256
 			bErr    error
 		)
 		if e.backers != nil {
-			backers, bErr = e.backers.ComputePillarBackers(target, d.Name)
+			backers, bErr = e.backers.ComputePillarBackers(ts, d.Name)
 		} else {
-			backers, bErr = target.ComputePillarBackers(d.Name)
+			backers, bErr = ts.ComputePillarBackers(d.Name)
 		}
 		if bErr != nil {
-			return bErr
+			return nil, bErr
 		}
-		dst := sumBackerWeight[d.Name]
-		if dst == nil {
-			dst = make(map[types.Address]common.Uint256, len(backers))
-			sumBackerWeight[d.Name] = dst
-		}
-		for addr, bal := range backers {
-			nextB, ov := dst[addr].Add(bal)
-			if ov {
-				return fmt.Errorf("%w: pillar %q backer %s", ErrWeightOverflow, d.Name, addr)
-			}
-			dst[addr] = nextB
-		}
+		res[d.Name] = backers
 	}
-	return nil
+	return res, nil
 }

@@ -1,6 +1,7 @@
 package stake_test
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -305,5 +306,103 @@ func TestStakeUpdateWeightsZeroRewardWritesPruningAndCap50(t *testing.T) {
 	depCustom, _ := abi_common.GetRewardDeposit(ctxCustom, u1)
 	if depCustom.Qsr != common.FromUint64(4_000_000_000) {
 		t.Fatalf("custom params Stake reward = %s, want 4000000000", depCustom.Qsr)
+	}
+}
+
+type stakeIterSpyCtx struct {
+	*stakeTestCtx
+	lastPrefix  []byte
+	visitedKeys [][]byte
+}
+
+type stakeSpyIter struct {
+	storage.KVIterator
+	spy *stakeIterSpyCtx
+}
+
+func (it *stakeSpyIter) First() bool {
+	ok := it.KVIterator.First()
+	if ok {
+		it.spy.visitedKeys = append(it.spy.visitedKeys, append([]byte(nil), it.Key()...))
+	}
+	return ok
+}
+
+func (it *stakeSpyIter) Next() bool {
+	ok := it.KVIterator.Next()
+	if ok {
+		it.spy.visitedKeys = append(it.spy.visitedKeys, append([]byte(nil), it.Key()...))
+	}
+	return ok
+}
+
+func (c *stakeIterSpyCtx) NewStorageIter(prefix []byte) (storage.KVIterator, error) {
+	c.lastPrefix = append([]byte(nil), prefix...)
+	c.visitedKeys = nil
+	it, err := c.stakeTestCtx.NewStorageIter(prefix)
+	if err != nil {
+		return nil, err
+	}
+	return &stakeSpyIter{KVIterator: it, spy: c}, nil
+}
+
+func TestListStakeEntriesByAddressBoundedPrefix(t *testing.T) {
+	t.Parallel()
+	ctx := newStakeTestCtx(10, 1_700_000_000, common.AlphanetParams())
+
+	var addrBefore, targetAddr, addrAfter, unseenAddr types.Address
+	addrBefore[19] = 0x19
+	targetAddr[19] = 0x1a
+	addrAfter[19] = 0x1b
+	unseenAddr[19] = 0x99
+
+	// Seed 2 valid entries on targetAddr (out of order by ID to verify ascending key order).
+	idB := types.Hash{0x02}
+	idA := types.Hash{0x01}
+	if err := stake.SaveStakeInfo(ctx, &stake.StakeInfo{
+		StakeAddress: targetAddr, Id: idB, Amount: common.FromUint64(200), WeightedAmount: common.FromUint64(220), StartTime: 100, ExpirationTime: 200,
+	}); err != nil {
+		t.Fatalf("SaveStakeInfo B: %v", err)
+	}
+	if err := stake.SaveStakeInfo(ctx, &stake.StakeInfo{
+		StakeAddress: targetAddr, Id: idA, Amount: common.FromUint64(100), WeightedAmount: common.FromUint64(100), StartTime: 100, ExpirationTime: 200,
+	}); err != nil {
+		t.Fatalf("SaveStakeInfo A: %v", err)
+	}
+
+	// Seed corrupt non-ABI values on immediately adjacent addresses addrBefore (0x19) and addrAfter (0x1b):
+	// full [0x01] scan MUST fail decoding them, while ListStakeEntriesByAddress(targetAddr) MUST NOT touch them!
+	kBefore := stake.StakeInfoKey(addrBefore, types.Hash{0xff})
+	kAfter := stake.StakeInfoKey(addrAfter, types.Hash{0x00})
+	if err := ctx.SetStorage(kBefore[:], []byte("corrupt-before")); err != nil {
+		t.Fatalf("SetStorage before: %v", err)
+	}
+	if err := ctx.SetStorage(kAfter[:], []byte("corrupt-after")); err != nil {
+		t.Fatalf("SetStorage after: %v", err)
+	}
+	if _, err := stake.ListStakeEntries(ctx); err == nil {
+		t.Fatalf("expected global ListStakeEntries to fail on corrupt neighbor entries")
+	}
+
+	spy := &stakeIterSpyCtx{stakeTestCtx: ctx}
+	got, err := stake.ListStakeEntriesByAddress(spy, targetAddr)
+	if err != nil {
+		t.Fatalf("ListStakeEntriesByAddress(targetAddr) unexpectedly touched neighbor entry: %v", err)
+	}
+	wantPrefix := append([]byte{stake.PrefixStakeInfo}, targetAddr[:]...)
+	if !bytes.Equal(spy.lastPrefix, wantPrefix) {
+		t.Fatalf("iterator prefix = %x, want %x", spy.lastPrefix, wantPrefix)
+	}
+	if len(spy.visitedKeys) != 2 || len(got) != 2 {
+		t.Fatalf("visited=%d got=%d, want 2 exact matches", len(spy.visitedKeys), len(got))
+	}
+	if got[0].StakeAddress != targetAddr || got[0].Id != idA || got[0].Amount != common.FromUint64(100) ||
+		got[1].StakeAddress != targetAddr || got[1].Id != idB || got[1].Amount != common.FromUint64(200) {
+		t.Fatalf("unexpected entries: %+v, %+v", got[0], got[1])
+	}
+
+	empty, err := stake.ListStakeEntriesByAddress(spy, unseenAddr)
+	if err != nil || len(empty) != 0 || len(spy.visitedKeys) != 0 {
+		t.Fatalf("unseenAddr: empty=%d visited=%d err=%v, want 0/0/nil", len(empty), len(spy.visitedKeys), err)
 	}
 }

@@ -255,6 +255,15 @@ func TestWrappersAndIsValidationErrorTruthTable(t *testing.T) {
 	if IsValidationError(io.EOF) || IsValidationError(dbErr) || IsValidationError(ErrInsufficientBalance) {
 		t.Fatalf("arbitrary IO/DB/VM errors must NOT be validation errors")
 	}
+	if IsInternalError(nil) || IsInternalError(io.EOF) || IsInternalError(ErrInsufficientBalance) || IsInternalError(ErrABHashInvalid) {
+		t.Fatalf("non-internal errors must return IsInternalError == false")
+	}
+	if !IsInternalError(ErrVerifierInternal) || !IsInternalError(ie) || !IsInternalError(fmt.Errorf("wrap: %w", ie)) {
+		t.Fatalf("ErrVerifierInternal and InternalError must return IsInternalError == true")
+	}
+	if InternalError(ie) != ie {
+		t.Fatalf("InternalError on an existing InternalError must be idempotent")
+	}
 
 	// DescendantVerifyError dual-unwrapping & classification.
 	de := DescendantVerifyError(ErrABPlasmaMustBeZero)
