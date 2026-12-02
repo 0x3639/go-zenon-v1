@@ -1,7 +1,6 @@
 package chain
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -587,10 +586,6 @@ func (ms *MomentumStore) ApplyAccountBlockCommit(block *nom.AccountBlock, accoun
 	}
 
 	acctPref := AccountStorePrefix(block.Address)
-	var znnBalKey [1 + types.ZTSSize]byte
-	znnBalKey[0] = PrefixAccountBalance
-	copy(znnBalKey[1:], types.ZnnTokenStandard[:])
-
 	if accountPatch != nil && accountPatch.Len() > 0 {
 		var keyBuf [128]byte
 		for _, entry := range accountPatch.Entries() {
@@ -600,19 +595,19 @@ func (ms *MomentumStore) ApplyAccountBlockCommit(block *nom.AccountBlock, accoun
 				continue
 			}
 			ms.overlay.Put(fullKey, entry.Value)
-
-			// Mirror account ZNN balance updates into MomentumStore [0x08] || addr[20]
-			// preserving exact 32-byte BE left-padding (32 zeros when 0).
-			if bytes.Equal(entry.Key, znnBalKey[:]) {
-				if len(entry.Value) != 32 {
-					return fmt.Errorf("%w: account znn balance patch len=%d, want 32", ErrCorruptEncoding, len(entry.Value))
-				}
-				var znnKey [1 + types.AddressSize]byte
-				znnKey[0] = PrefixMomentumZnnBalance
-				copy(znnKey[1:], block.Address[:])
-				ms.overlay.Put(znnKey[:], entry.Value)
-			}
 		}
+	}
+
+	// Unconditionally mirror the account's post-block ZNN balance into
+	// MomentumStore [0x08] || addr[20] preserving exact 32-byte BE left-padding
+	// (32 zero bytes when absent/0), matching canonical Momentum.ChangesHash
+	// (go-zenon chain/momentum/ledger_store.go).
+	znnBal, err := ms.GetAccountStore(block.Address).GetBalance(types.ZnnTokenStandard)
+	if err != nil {
+		return err
+	}
+	if err := ms.SetZnnBalance(block.Address, znnBal); err != nil {
+		return err
 	}
 
 	// Confirm descendants in slice order, followed by the parent block itself.

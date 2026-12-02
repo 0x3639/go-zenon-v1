@@ -496,14 +496,14 @@ func BuildGenesis(cfg *GenesisConfig) (*GenesisResult, error) {
 		// Write account header by hash [0x09] || blockHash -> AccountHeaderProto.
 		putHashKey(momPatch, momAccountHeaderByHashPrefix, acc.block.Hash, nom.SerializeAccountHeaderProto(hdr))
 
-		// Mirror 32-byte padded ZNN balance [0x08] || addr for every account with ZNN balance written.
-		if acc.hasZnnBal {
-			var kZnn [1 + types.AddressSize]byte
-			kZnn[0] = momZnnBalancePrefix
-			copy(kZnn[1:], acc.block.Address[:])
-			v32 := acc.znnBalance.ToBytes32()
-			momPatch.Put(kZnn[:], v32[:])
-		}
+		// Unconditionally mirror 32-byte padded ZNN balance [0x08] || addr for every
+		// confirmed genesis account block (32 zero bytes when ZNN balance is 0),
+		// matching canonical Momentum.ChangesHash (go-zenon ledger_store.go).
+		var kZnn [1 + types.AddressSize]byte
+		kZnn[0] = momZnnBalancePrefix
+		copy(kZnn[1:], acc.block.Address[:])
+		v32 := acc.znnBalance.ToBytes32()
+		momPatch.Put(kZnn[:], v32[:])
 	}
 
 	var extraData []byte

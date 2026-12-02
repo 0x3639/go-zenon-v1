@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -152,7 +153,7 @@ func NewServer(cfg ServerConfig) (*LegacyServer, error) {
 		cfg.Name = p2p.DefaultNodeName
 	}
 	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = fmt.Sprintf("%s:%d", p2p.DefaultListenHost, p2p.DefaultListenPort)
+		cfg.ListenAddr = net.JoinHostPort(p2p.DefaultListenHost, strconv.Itoa(p2p.DefaultListenPort))
 	}
 	if cfg.MinPeers <= 0 {
 		cfg.MinPeers = p2p.DefaultMinPeers
@@ -243,11 +244,15 @@ func (s *LegacyServer) Start(ctx context.Context) error {
 			s.mu.Unlock()
 			return err
 		}
-		tcpPort := uint16(ln.Addr().(*net.TCPAddr).Port)
-		discAddr := s.cfg.ListenAddr
-		if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
-			discAddr = fmt.Sprintf("%s:%d", tcpAddr.IP.String(), tcpAddr.Port)
+		tcpAddr, _ := ln.Addr().(*net.TCPAddr)
+		tcpPort := uint16(tcpAddr.Port)
+		discHost := ""
+		if cfgHost, _, splitErr := net.SplitHostPort(s.cfg.ListenAddr); splitErr == nil {
+			discHost = cfgHost
+		} else if tcpAddr != nil && tcpAddr.IP != nil {
+			discHost = tcpAddr.IP.String()
 		}
+		discAddr := net.JoinHostPort(discHost, strconv.Itoa(int(tcpPort)))
 		disc, err = NewDiscoveryV4(DiscoveryV4Config{
 			Key:        s.cfg.Key,
 			ListenAddr: discAddr,
@@ -259,17 +264,15 @@ func (s *LegacyServer) Start(ctx context.Context) error {
 		})
 		if err != nil {
 			if _, cfgPort, splitErr := net.SplitHostPort(s.cfg.ListenAddr); splitErr == nil && cfgPort == "0" {
-				if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
-					disc, err = NewDiscoveryV4(DiscoveryV4Config{
-						Key:        s.cfg.Key,
-						ListenAddr: fmt.Sprintf("%s:0", tcpAddr.IP.String()),
-						TCPPort:    tcpPort,
-						NodeDB:     nodeDB,
-						Seeds:      parsedSeeds,
-						Clock:      s.clock,
-						Logger:     s.logger,
-					})
-				}
+				disc, err = NewDiscoveryV4(DiscoveryV4Config{
+					Key:        s.cfg.Key,
+					ListenAddr: net.JoinHostPort(discHost, "0"),
+					TCPPort:    tcpPort,
+					NodeDB:     nodeDB,
+					Seeds:      parsedSeeds,
+					Clock:      s.clock,
+					Logger:     s.logger,
+				})
 			}
 		}
 		if err != nil {

@@ -110,11 +110,18 @@ func (mvm *MomentumVM) ApplyMomentum(
 	perAccountOverlays := make(map[types.Address]*storage.FlatOverlay)
 
 	contractReceiveRules := vmerr.ContractReceiveRulesActiveWithParams(params, m.Height)
+	if err := verifyDetailedAccountBlockCommitments(detailed.AccountBlocks, contractReceiveRules); err != nil {
+		return nil, err
+	}
 	executedBlocks := make([]*nom.AccountBlock, len(detailed.AccountBlocks))
 
 	for i, blk := range detailed.AccountBlocks {
 		if blk == nil {
 			return nil, vmerr.InternalError(nom.ErrNilAccountBlock)
+		}
+		if blk.BlockType == nom.BlockTypeContractSend {
+			executedBlocks[i] = blk.Copy()
+			continue
 		}
 
 		// Build per-block verifier context: immutable parentStore for global state,
@@ -221,6 +228,63 @@ func (mvm *MomentumVM) ApplyMomentum(
 	}
 
 	return outTx, nil
+}
+
+// verifyDetailedAccountBlockCommitments validates account-block body
+// commitments before executing any block in the momentum (matching canonical
+// go-zenon protocol/chain_bridge.go:850-888) and ensures every standalone
+// BlockTypeContractSend is an embedded block committed as a descendant of a
+// hash-verified ContractReceive in the same momentum.
+func verifyDetailedAccountBlockCommitments(blocks []*nom.AccountBlock, contractReceiveRules bool) error {
+	var parentDescendants map[types.AccountHeader]struct{}
+	for _, blk := range blocks {
+		if blk == nil {
+			return vmerr.InternalError(nom.ErrNilAccountBlock)
+		}
+		if blk.BlockType == nom.BlockTypeContractSend {
+			continue
+		}
+		if blk.Hash == types.ZeroHash {
+			return vmerr.ErrABHashMissing
+		}
+		if blk.ComputeHash() != blk.Hash {
+			return vmerr.ErrABHashInvalid
+		}
+		if blk.BlockType == nom.BlockTypeContractReceive && len(blk.DescendantBlocks) > 0 {
+			for _, d := range blk.DescendantBlocks {
+				if d != nil && d.BlockType == nom.BlockTypeContractSend && d.Address == blk.Address {
+					if parentDescendants == nil {
+						parentDescendants = make(map[types.AccountHeader]struct{})
+					}
+					parentDescendants[d.Header()] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, blk := range blocks {
+		if blk.BlockType != nom.BlockTypeContractSend {
+			continue
+		}
+		if blk.Hash == types.ZeroHash {
+			return vmerr.ErrABHashMissing
+		}
+		if !types.IsEmbeddedAddress(blk.Address) {
+			if blk.ComputeHash() != blk.Hash {
+				return vmerr.ErrABHashInvalid
+			}
+			return vmerr.ErrABTypeInvalidExternal
+		}
+		if _, ok := parentDescendants[blk.Header()]; !ok {
+			if blk.ComputeHash() != blk.Hash {
+				return vmerr.ErrABHashInvalid
+			}
+			return vmerr.ErrABTypeInvalidExternal
+		}
+		if contractReceiveRules && blk.ComputeHash() != blk.Hash {
+			return vmerr.ErrABHashInvalid
+		}
+	}
+	return nil
 }
 
 // buildStoredAccountPatch clones changes and appends the 3 SetFrontier Put

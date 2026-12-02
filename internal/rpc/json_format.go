@@ -144,6 +144,8 @@ type RPCMomentum struct {
 	PublicKey       NullableB64Bytes   `json:"publicKey"`
 	Signature       NullableB64Bytes   `json:"signature"`
 	Producer        string             `json:"producer"`
+	NextFusionPrice uint64             `json:"nextFusionPrice"`
+	NextWorkPrice   uint64             `json:"nextWorkPrice"`
 }
 
 // ToRPCMomentum converts a domain *nom.Momentum into its exact JSON-RPC schema.
@@ -159,12 +161,6 @@ func ToRPCMomentum(m *nom.Momentum) *RPCMomentum {
 			Height:  hdr.Height,
 		}
 	}
-	var prod string
-	if len(m.PublicKey) > 0 {
-		prod = types.PubKeyToAddress(m.PublicKey).String()
-	} else {
-		prod = types.ZeroAddress.String()
-	}
 	return &RPCMomentum{
 		Version:         m.Version,
 		ChainIdentifier: m.ChainIdentifier,
@@ -177,7 +173,9 @@ func ToRPCMomentum(m *nom.Momentum) *RPCMomentum {
 		ChangesHash:     m.ChangesHash.String(),
 		PublicKey:       NullableB64Bytes(m.PublicKey),
 		Signature:       NullableB64Bytes(m.Signature),
-		Producer:        prod,
+		Producer:        types.PubKeyToAddress(m.PublicKey).String(),
+		NextFusionPrice: m.NextFusionPrice,
+		NextWorkPrice:   m.NextWorkPrice,
 	}
 }
 

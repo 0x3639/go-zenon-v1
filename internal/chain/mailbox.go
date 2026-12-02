@@ -214,14 +214,17 @@ func (m *AccountMailbox) ConfirmSend(sendBlock *nom.AccountBlock) error {
 		if err != nil {
 			return err
 		}
+		// Canonical Zenon embedded sequencer slots are 1-indexed: increment total
+		// first, then store [0x08] || be_u64(next) and [0x07] -> be_u64(next).
+		next := k + 1
 		var seqKey [9]byte
 		seqKey[0] = PrefixMailboxSequencerHeader
-		binary.BigEndian.PutUint64(seqKey[1:9], k)
+		binary.BigEndian.PutUint64(seqKey[1:9], next)
 		if err := m.put(seqKey[:], nom.SerializeAccountHeaderProto(sendBlock.Header())); err != nil {
 			return err
 		}
 		var nextBuf [8]byte
-		binary.BigEndian.PutUint64(nextBuf[:], k+1)
+		binary.BigEndian.PutUint64(nextBuf[:], next)
 		if err := m.put([]byte{KeyMailboxSequencerNumInserted}, nextBuf[:]); err != nil {
 			return err
 		}
@@ -360,8 +363,8 @@ func (m *AccountMailbox) SequencerHeaderAt(idx uint64) (*types.AccountHeader, er
 	return &hdr, nil
 }
 
-// SequencerFront returns the next FIFO send header at cursor ([0x08] || be_u64(cursor)),
-// or (nil, nil) if the queue has no entry at cursor.
+// SequencerFront returns the next FIFO send header at 1-indexed slot cursor+1
+// ([0x08] || be_u64(cursor+1)), or (nil, nil) if the queue has no entry there.
 func (m *AccountMailbox) SequencerFront(cursor uint64) (*types.AccountHeader, error) {
-	return m.SequencerHeaderAt(cursor)
+	return m.SequencerHeaderAt(cursor + 1)
 }

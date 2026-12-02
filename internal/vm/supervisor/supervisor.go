@@ -189,7 +189,9 @@ func (s *Supervisor) ApplyBlock(
 	}
 
 	changes := vmCtx.Changes()
-	work.ChangesHash = changes.PatchHash()
+	if !opts.External {
+		work.ChangesHash = changes.PatchHash()
+	}
 	tx := &chain.AccountBlockTransaction{
 		Block:   work,
 		Changes: changes,

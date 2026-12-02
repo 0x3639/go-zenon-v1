@@ -701,6 +701,16 @@ func TestMailboxAndEmbeddedFIFOSequencer(t *testing.T) {
 	if n, err := cMbox.SequencerNumInserted(); err != nil || n != 3 {
 		t.Fatalf("SequencerNumInserted = %d (%v), want 3", n, err)
 	}
+	// Canonical embedded sequencer slots are strictly 1-indexed ([0x08] || be_u64(1..3)).
+	if h0, err := cMbox.SequencerHeaderAt(0); err != nil || h0 != nil {
+		t.Fatalf("SequencerHeaderAt(0) = (%+v, %v), want (nil, nil) for 1-indexed sequencer", h0, err)
+	}
+	for idx, want := range []types.AccountHeader{cs1.Header(), cs2.Header(), cs3.Header()} {
+		got, err := cMbox.SequencerHeaderAt(uint64(idx + 1))
+		if err != nil || got == nil || *got != want {
+			t.Fatalf("SequencerHeaderAt(%d) = (%+v, %v), want %+v", idx+1, got, err, want)
+		}
+	}
 
 	// Pop #0 BEFORE Save(), write state, Reset() -> cursor MUST stay at 1!
 	pop0, err := cStore.SequencerPopFront(cMbox)

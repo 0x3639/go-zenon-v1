@@ -1145,3 +1145,37 @@ func TestDiscoveryV4IPBoundBondCooldownBucketGuardAndOrphanExpiry(t *testing.T) 
 		}
 	}
 }
+
+func TestLegacyServerWildcardBindWithDiscovery(t *testing.T) {
+	t.Parallel()
+	for _, addr := range []string{"0.0.0.0:0", "[::]:0"} {
+		addr := addr
+		t.Run(addr, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			srv, err := NewServer(ServerConfig{
+				Key:         mustKey(t),
+				ListenAddr:  addr,
+				NoDiscovery: false,
+			})
+			if err != nil {
+				t.Fatalf("NewServer(%q): %v", addr, err)
+			}
+			if err := srv.Start(ctx); err != nil {
+				t.Fatalf("Start(%q): %v", addr, err)
+			}
+			defer func() {
+				if err := srv.Stop(); err != nil {
+					t.Errorf("Stop(%q): %v", addr, err)
+				}
+			}()
+			if srv.Discovery() == nil {
+				t.Fatalf("Start(%q): expected non-nil DiscoveryV4", addr)
+			}
+			if got := srv.Discovery().LocalAddr(); got == nil || got.Port == 0 {
+				t.Fatalf("Start(%q): invalid DiscoveryV4 LocalAddr %v", addr, got)
+			}
+		})
+	}
+}

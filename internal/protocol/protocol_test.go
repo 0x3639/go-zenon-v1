@@ -418,13 +418,22 @@ func TestWireQueryHelpers(t *testing.T) {
 		t.Fatalf("CollectBlockHashesBackward order mismatch")
 	}
 
-	// Ascending forward walk from height 3 (returns heights 3, 4, 5, 6).
+	// Ascending forward helper from height 3 (returns heights 3, 4, 5, 6).
 	asc, err := protocol.CollectBlockHashesAscending(ms, 3, 4)
 	if err != nil || len(asc) != 4 {
 		t.Fatalf("CollectBlockHashesAscending = (%d, %v), want 4", len(asc), err)
 	}
 	if asc[0] != chainHashes[2] || asc[3] != chainHashes[5] {
 		t.Fatalf("CollectBlockHashesAscending order mismatch")
+	}
+
+	// Canonical 0x18 GetBlockHashesFromNumberMsg order: descending newest-first (heights 6, 5, 4, 3).
+	desc, err := protocol.CollectBlockHashesFromNumber(ms, 3, 4)
+	if err != nil || len(desc) != 4 {
+		t.Fatalf("CollectBlockHashesFromNumber = (%d, %v), want 4", len(desc), err)
+	}
+	if desc[0] != chainHashes[5] || desc[1] != chainHashes[4] || desc[2] != chainHashes[3] || desc[3] != chainHashes[2] {
+		t.Fatalf("CollectBlockHashesFromNumber order mismatch: got %v", desc)
 	}
 
 	// BuildBlocksResponse deduplication, miss counting, and Genesis height-1 strip.
@@ -921,6 +930,10 @@ func (p *mockSyncPeer) RequestHashesFromNumber(from uint64, count uint64) error 
 			break
 		}
 		out = append(out, h)
+	}
+	// Canonical 0x18 replies arrive newest-first (descending height order).
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
 	}
 	p.dl.DeliverHashes(p.id, out)
 	return nil
@@ -2183,6 +2196,9 @@ func TestDownloaderUnverifiedFakeHashFanoutProtectionAndVerifiedParallelism(t *t
 			for i := uint64(0); i < count; i++ {
 				out = append(out, makeHash(5000+from+i))
 			}
+			for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+				out[i], out[j] = out[j], out[i]
+			}
 			dl.DeliverHashes(fakeOrigin.id, out)
 			return nil
 		}
@@ -2291,6 +2307,9 @@ func TestDownloaderUnverifiedFakeHashFanoutProtectionAndVerifiedParallelism(t *t
 				if h, ok := hashesByNum[from+i]; ok {
 					out = append(out, h)
 				}
+			}
+			for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+				out[i], out[j] = out[j], out[i]
 			}
 			dl.DeliverHashes(origin.id, out)
 			return nil
@@ -2716,5 +2735,88 @@ func TestProtocolOnFatalErrorPropagation(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for ProtocolManager OnFatalError")
+	}
+}
+
+func TestDownloaderOversizedNewestFirstTailTruncation(t *testing.T) {
+	t.Parallel()
+	env := newProtoTestEnv(t, nil)
+	defer env.close()
+
+	// Build 6 valid momentums (heights 2..7), advertise target height 5 (window count=4),
+	// and reply with an oversized newest-first slice [h7, h6, h5, h4, h3, h2].
+	// Canonical go-zenon/downloader.go:829-836 takes the tail [h5, h4, h3, h2]
+	// and reverses it to strictly ascending [h2, h3, h4, h5].
+	chain6 := buildForkChain(t, env.producer, env.params.ChainIdentifier(), env.genesis, 6, 10)
+	blocksByHash := make(map[types.Hash]*nom.DetailedMomentum, len(chain6))
+	for _, dm := range chain6 {
+		blocksByHash[dm.Momentum.Hash] = dm
+	}
+
+	rm, err := protocol.NewReorgManager(protocol.ReorgConfig{
+		MomentumPool: env.mp,
+		NomStore:     env.nomStore,
+		MomentumVM:   env.mvm,
+		Params:       env.params,
+		Clock:        env.clock,
+	})
+	if err != nil {
+		t.Fatalf("NewReorgManager: %v", err)
+	}
+
+	var dl *protocol.Downloader
+	dl = protocol.NewDownloader(protocol.DownloaderConfig{
+		CurrentHead: func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
+		HasMomentum: func(h types.Hash) bool {
+			ms, rel := env.mp.GetFrontierMomentumStore()
+			if ms == nil {
+				return false
+			}
+			defer rel()
+			m, err := ms.ByHash(h)
+			return err == nil && m != nil
+		},
+		ImportBatch: rm.ApplyBatch,
+		Quarantine:  rm.Quarantine(),
+		Clock:       env.clock,
+	})
+
+	origin := &trackingSyncPeer{
+		id:         makeNodeID(996),
+		headHash:   chain6[3].Momentum.Hash, // height 5
+		headHeight: 5,
+	}
+	origin.onReqHashes = func(from, count uint64) error {
+		if from != 2 || count != 4 {
+			t.Errorf("unexpected RequestHashesFromNumber(%d, %d), want (2, 4)", from, count)
+		}
+		oversizedDesc := []types.Hash{
+			chain6[5].Momentum.Hash, // h=7 (extra newest)
+			chain6[4].Momentum.Hash, // h=6 (extra newest)
+			chain6[3].Momentum.Hash, // h=5
+			chain6[2].Momentum.Hash, // h=4
+			chain6[1].Momentum.Hash, // h=3
+			chain6[0].Momentum.Hash, // h=2
+		}
+		dl.DeliverHashes(origin.id, oversizedDesc)
+		return nil
+	}
+	origin.onReqBlocks = func(hs []types.Hash) error {
+		out := make([]*nom.DetailedMomentum, 0, len(hs))
+		for _, h := range hs {
+			if dm, ok := blocksByHash[h]; ok {
+				out = append(out, dm)
+			}
+		}
+		dl.DeliverBlocks(origin.id, out)
+		return nil
+	}
+	dl.RegisterPeer(origin)
+
+	if err := dl.SynchroniseWith(context.Background(), origin); err != nil {
+		t.Fatalf("SynchroniseWith oversized newest-first reply failed: %v", err)
+	}
+	if env.mp.Height() != 5 || env.mp.Hash() != chain6[3].Momentum.Hash {
+		t.Fatalf("synced frontier = (h=%d, %s), want (h=5, %s)", env.mp.Height(), env.mp.Hash(), chain6[3].Momentum.Hash)
 	}
 }

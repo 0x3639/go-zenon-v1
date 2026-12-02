@@ -80,6 +80,8 @@ type DownloaderConfig struct {
 	OnFatalError func(error)
 	// Clock supplies deterministic or wall-clock time.
 	Clock common.Clock
+	// Logger optionally logs sync rejections and session failures.
+	Logger common.Logger
 }
 
 type peerRecord struct {
@@ -366,13 +368,17 @@ func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
 		return 0
 	}
 	delete(d.headerSlots, matchedFrom)
+	// Canonical Zenon GetBlockHashesFromNumberMsg (0x18) replies are newest-first
+	// (descending heights [matchedFrom+n-1 .. matchedFrom]). When oversized, the
+	// requested heights are the tail of the reply (go-zenon downloader.go:829-836).
 	if uint64(len(hashes)) > matchedCount {
-		hashes = hashes[:matchedCount]
+		hashes = hashes[len(hashes)-int(matchedCount):]
 	}
 
 	added := 0
 	skippedKnown := 0
-	for i, h := range hashes {
+	for ascIdx := 0; ascIdx < len(hashes); ascIdx++ {
+		h := hashes[len(hashes)-1-ascIdx]
 		if h == types.ZeroHash {
 			continue
 		}
@@ -387,7 +393,7 @@ func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
 			continue
 		}
 		d.hashQueueSet[h] = struct{}{}
-		d.hashHeight[h] = matchedFrom + uint64(i)
+		d.hashHeight[h] = matchedFrom + uint64(ascIdx)
 		d.hashQueue = append(d.hashQueue, h)
 		d.blockOrder = append(d.blockOrder, h)
 		added++
@@ -406,6 +412,14 @@ func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
 			if rec, ok := d.peers[d.sessionOrigin]; ok {
 				dropOrigin = rec.peer
 			}
+		}
+		if d.cfg.Logger != nil {
+			d.cfg.Logger.Warn("sync origin returned no new hashes",
+				"peer", peerID.ShortHex(),
+				"from", matchedFrom,
+				"received", len(hashes),
+				"localHeight", localHeight,
+			)
 		}
 	} else if skippedKnown > 0 && !d.ancestorOverlapRefreshed {
 		// Allow initial ancestor-overlap header lookback (matchedFrom <= localHeight)
@@ -940,10 +954,19 @@ func (d *Downloader) syncLoop(ctx context.Context) {
 		case <-ticker.C:
 		}
 
-		peer, _, ok := d.SelectSyncPeer()
+		peer, targetH, ok := d.SelectSyncPeer()
 		if !ok {
 			continue
 		}
-		_ = d.SynchroniseWith(ctx, peer)
+		if err := d.SynchroniseWith(ctx, peer); err != nil &&
+			!errors.Is(err, ErrSyncCancelled) &&
+			!errors.Is(err, context.Canceled) &&
+			d.cfg.Logger != nil {
+			d.cfg.Logger.Warn("sync session ended with error",
+				"peer", peer.ID().ShortHex(),
+				"targetHeight", targetH,
+				"err", err.Error(),
+			)
+		}
 	}
 }

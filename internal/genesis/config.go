@@ -171,6 +171,33 @@ func (a *jsonAmount) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+// UnmarshalJSON parses PillarGenesisConfig accepting both canonical Alphanet
+// "LegacyEntries" and the "LegacyPillars" alias (case-insensitively).
+func (pc *PillarGenesisConfig) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var out PillarGenesisConfig
+	err := jsonx.IterObject(trimmed, maxGenesisJSONDepth, func(k string, rawVal []byte) error {
+		switch {
+		case jsonx.EqualFoldASCII(k, "Pillars"):
+			return json.Unmarshal(rawVal, &out.Pillars)
+		case jsonx.EqualFoldASCII(k, "Delegations"):
+			return json.Unmarshal(rawVal, &out.Delegations)
+		case jsonx.EqualFoldASCII(k, "LegacyEntries"), jsonx.EqualFoldASCII(k, "LegacyPillars"):
+			return json.Unmarshal(rawVal, &out.LegacyPillars)
+		default:
+			return nil
+		}
+	})
+	if err != nil {
+		return err
+	}
+	*pc = out
+	return nil
+}
+
 // UnmarshalJSON parses LegacyPillarGenesisInfo accepting both "PillarCount" and
 // Alphanet's "NumPillars" alias (case-insensitively, last-occurrence-wins).
 func (lp *LegacyPillarGenesisInfo) UnmarshalJSON(data []byte) error {

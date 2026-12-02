@@ -2325,3 +2325,170 @@ func TestVerifyAndApplyContractReceivePreChecksCanonicalBlockAndChainedPool(t *t
 		t.Fatalf("VerifyAndApplyContractReceive on chained uncommitted #2 failed: %v", err)
 	}
 }
+
+func TestExternalUserBlockChangesHashAndStandaloneContractSend(t *testing.T) {
+	t.Parallel()
+	h := newSupHarness(t, nil)
+	alice := newKP(0xc1)
+	bob := newKP(0xc2)
+
+	m1 := h.commitGenesis(func(ms *chain.MomentumStore) {
+		seedBalance(t, ms, alice.addr, types.ZnnTokenStandard, common.FromUint64(500_000_000))
+		seedBalance(t, ms, alice.addr, types.QsrTokenStandard, common.FromUint64(5_000_000_000))
+		aliceFusedKey := plasma.FusedAmountKey(alice.addr)
+		aliceFused := common.FromUint64(10_000_000_000).ToBytes32()
+		if err := ms.GetAccountStore(types.PlasmaContract).SetStorage(aliceFusedKey[:], aliceFused[:]); err != nil {
+			t.Fatalf("seed alice fused: %v", err)
+		}
+	})
+
+	sup := NewSupervisor(SupervisorConfig{
+		Registry:   NewDefaultRegistry(h.params),
+		Params:     h.params,
+		ChainCache: h.chainCache,
+	})
+	mvm := NewMomentumVM(sup)
+
+	// 1. External user block MUST preserve authored ChangesHash (ZeroHash),
+	//    while local authoring (!External) populates ChangesHash = PatchHash(Changes).
+	userSend := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Height: 1, MomentumAcknowledged: m1.Identifier(),
+		Address: alice.addr, ToAddress: bob.addr,
+		Amount: common.FromUint64(1_000), TokenStandard: types.ZnnTokenStandard,
+		FusedPlasma: 21_000,
+	}
+	signAB(userSend, alice)
+
+	ms1, rel1 := h.mp.GetFrontierMomentumStore()
+	vctx1 := verifier.NewStoreContext(ms1, h.mp, h.ap, h.params)
+
+	extOpts := DefaultApplyOptions()
+	extOpts.External = true
+	extTx, err := sup.ApplyBlock(vctx1, userSend, extOpts)
+	if err != nil {
+		rel1()
+		t.Fatalf("ApplyBlock(External=true): %v", err)
+	}
+	if extTx.Block.ChangesHash != types.ZeroHash {
+		rel1()
+		t.Fatalf("External=true mutated authored ChangesHash: got %s, want ZeroHash", extTx.Block.ChangesHash)
+	}
+	if extTx.Changes == nil || extTx.Changes.Len() == 0 {
+		rel1()
+		t.Fatalf("External=true must still return non-empty VM Changes patch")
+	}
+
+	locOpts := DefaultApplyOptions()
+	locOpts.External = false
+	locTx, err := sup.ApplyBlock(vctx1, userSend, locOpts)
+	if err != nil {
+		rel1()
+		t.Fatalf("ApplyBlock(External=false): %v", err)
+	}
+	if locTx.Block.ChangesHash != locTx.Changes.PatchHash() || locTx.Block.ChangesHash == types.ZeroHash {
+		rel1()
+		t.Fatalf("External=false should compute ChangesHash = PatchHash(Changes), got %s", locTx.Block.ChangesHash)
+	}
+
+	// 2. Standalone BlockTypeContractSend alongside its parent ContractReceive
+	//    (canonical Alphanet DetailedMomentum format, e.g. height 19,397):
+	//    Alice sends Token.IssueToken -> ContractReceive emits a ContractSend descendant!
+	issueData, err := token.ABI().PackMethod(
+		"IssueToken",
+		"StandaloneTest", "STST", "standalone.zenon.network",
+		common.FromUint64(1_000_000), common.FromUint64(10_000_000),
+		uint8(8), true, true, true,
+	)
+	if err != nil {
+		rel1()
+		t.Fatalf("PackMethod IssueToken: %v", err)
+	}
+	bIssue := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Height: 1, MomentumAcknowledged: m1.Identifier(),
+		Address: alice.addr, ToAddress: types.TokenContract,
+		Amount: common.FromUint64(100_000_000), TokenStandard: types.ZnnTokenStandard,
+		Data: issueData, FusedPlasma: 73_500,
+	}
+	signAB(bIssue, alice)
+
+	m2Blocks := []*nom.AccountBlock{bIssue}
+	m2Cand := &nom.Momentum{
+		Version: 1, ChainIdentifier: 1, PreviousHash: m1.Hash, Height: 2, TimestampUnix: 1_700_000_010,
+		Content: nom.NewMomentumContent(m2Blocks),
+	}
+	m2Tx, err := mvm.ApplyMomentum(ms1, &nom.DetailedMomentum{Momentum: m2Cand, AccountBlocks: m2Blocks}, ApplyMomentumOptions{
+		NowUnix: 1_700_000_015, BuildChangesHash: true,
+	})
+	rel1()
+	if err != nil {
+		t.Fatalf("ApplyMomentum m2: %v", err)
+	}
+	signMom(m2Tx.Detailed.Momentum, h.producer)
+	if err := h.mp.AddMomentumTransaction(m2Tx); err != nil {
+		t.Fatalf("AddMomentumTransaction m2: %v", err)
+	}
+
+	// Generate TokenContract ContractReceive with its ContractSend descendant.
+	ms2, rel2 := h.mp.GetFrontierMomentumStore()
+	defer rel2()
+	vctx2 := verifier.NewStoreContext(ms2, h.mp, h.ap, h.params)
+	crTx, rbErr, fErr := sup.GenerateContractReceive(vctx2, types.TokenContract, bIssue.Hash, m2Tx.Detailed.Momentum.Identifier(), nil)
+	if fErr != nil || rbErr != nil || crTx == nil || len(crTx.Block.DescendantBlocks) != 1 {
+		t.Fatalf("GenerateContractReceive(IssueToken): tx=%v rb=%v err=%v", crTx, rbErr, fErr)
+	}
+	descSend := crTx.Block.DescendantBlocks[0].Copy()
+	if descSend.BlockType != nom.BlockTypeContractSend {
+		t.Fatalf("expected BlockTypeContractSend descendant, got %d", descSend.BlockType)
+	}
+
+	// Build DetailedMomentum containing BOTH standalone ContractSend AND parent ContractReceive.
+	m3Blocks := []*nom.AccountBlock{descSend, crTx.Block}
+	m3Cand := &nom.Momentum{
+		Version: 1, ChainIdentifier: 1, PreviousHash: m2Tx.Detailed.Momentum.Hash, Height: 3, TimestampUnix: 1_700_000_020,
+		Content: nom.NewMomentumContent(m3Blocks),
+	}
+	m3Tx, err := mvm.ApplyMomentum(ms2, &nom.DetailedMomentum{Momentum: m3Cand, AccountBlocks: m3Blocks}, ApplyMomentumOptions{
+		NowUnix: 1_700_000_025, BuildChangesHash: true,
+	})
+	if err != nil {
+		t.Fatalf("ApplyMomentum m3 with standalone ContractSend + parent ContractReceive failed: %v", err)
+	}
+	signMom(m3Tx.Detailed.Momentum, h.producer)
+	// Full verification pass (BuildChangesHash=false) MUST succeed cleanly!
+	if _, err := mvm.ApplyMomentum(ms2, m3Tx.Detailed, ApplyMomentumOptions{
+		NowUnix: 1_700_000_025, SealVerifier: testSealVerifier{err: nil},
+	}); err != nil {
+		t.Fatalf("ApplyMomentum m3 verify with standalone ContractSend failed: %v", err)
+	}
+
+	// 3. Orphan standalone BlockTypeContractSend (without its parent ContractReceive) MUST be rejected!
+	orphanBlocks := []*nom.AccountBlock{descSend}
+	orphanCand := &nom.Momentum{
+		Version: 1, ChainIdentifier: 1, PreviousHash: m2Tx.Detailed.Momentum.Hash, Height: 3, TimestampUnix: 1_700_000_020,
+		Content: nom.NewMomentumContent(orphanBlocks),
+	}
+	if _, err := mvm.ApplyMomentum(ms2, &nom.DetailedMomentum{Momentum: orphanCand, AccountBlocks: orphanBlocks}, ApplyMomentumOptions{
+		NowUnix: 1_700_000_025, BuildChangesHash: true,
+	}); !errors.Is(err, vmerr.ErrABTypeInvalidExternal) {
+		t.Fatalf("orphan standalone ContractSend must fail with ErrABTypeInvalidExternal, got %v", err)
+	}
+
+	// 4. User block mislabeled as BlockTypeContractSend (retaining original Hash) MUST fail with ErrABHashInvalid!
+	mislabeled := userSend.Copy()
+	mislabeled.Height = 2
+	mislabeled.PreviousHash = bIssue.Hash
+	signAB(mislabeled, alice)
+	mislabeled.BlockType = nom.BlockTypeContractSend // keeps original hash -> body commitment mismatch!
+	misBlocks := []*nom.AccountBlock{mislabeled}
+	misCand := &nom.Momentum{
+		Version: 1, ChainIdentifier: 1, PreviousHash: m2Tx.Detailed.Momentum.Hash, Height: 3, TimestampUnix: 1_700_000_020,
+		Content: nom.NewMomentumContent(misBlocks),
+	}
+	if _, err := mvm.ApplyMomentum(ms2, &nom.DetailedMomentum{Momentum: misCand, AccountBlocks: misBlocks}, ApplyMomentumOptions{
+		NowUnix: 1_700_000_025, BuildChangesHash: true,
+	}); !errors.Is(err, vmerr.ErrABHashInvalid) {
+		t.Fatalf("mislabeled ContractSend must fail with ErrABHashInvalid, got %v", err)
+	}
+}

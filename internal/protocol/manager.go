@@ -199,6 +199,7 @@ type ManagerConfig struct {
 	MinPeers           int
 	StatusTimeout      time.Duration
 	Clock              common.Clock
+	Logger             common.Logger
 	OnMomentumImported func(m *nom.Momentum)
 	OnFatalError       func(error)
 }
@@ -222,6 +223,7 @@ type ProtocolManager struct {
 	genesisHash   types.Hash
 	statusTimeout time.Duration
 	clock         common.Clock
+	logger        common.Logger
 
 	pipe       *pipeline.Pipeline
 	reorg      *ReorgManager
@@ -310,6 +312,7 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		},
 		Params: params,
 		Clock:  clk,
+		Logger: cfg.Logger,
 	})
 	if err != nil {
 		return nil, err
@@ -324,6 +327,7 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		genesisHash:   genHash,
 		statusTimeout: statusTO,
 		clock:         clk,
+		logger:        cfg.Logger,
 		pipe:          pipe,
 		reorg:         reorg,
 		peers:         make(map[p2p.NodeID]*ProtocolPeer, 16),
@@ -340,6 +344,7 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		OnDropPeer:   pm.dropPeer,
 		OnFatalError: cfg.OnFatalError,
 		Clock:        clk,
+		Logger:       cfg.Logger,
 	})
 
 	pm.fetcher = NewFetcher(FetcherConfig{
@@ -542,6 +547,13 @@ func (pm *ProtocolManager) quarantinePeer(id p2p.NodeID, remoteAddr string, reas
 	if remoteAddr == "" {
 		remoteAddr = pm.peerRemoteAddr(id)
 	}
+	if pm.logger != nil {
+		pm.logger.Warn("peer quarantined",
+			"peer", id.ShortHex(),
+			"addr", remoteAddr,
+			"reason", reason,
+		)
+	}
 	pm.reorg.Quarantine().QuarantinePeer(id, remoteAddr, reason)
 }
 
@@ -620,10 +632,25 @@ func (pm *ProtocolManager) HandlePeer(peer p2p.Peer, rw p2p.MsgReadWriter) error
 			return err
 		}
 		if int(msg.Size) > MaxMessageSize || len(msg.Payload) > MaxMessageSize {
+			if pm.logger != nil {
+				pm.logger.Warn("dropping peer for oversized message",
+					"peer", peer.ID().ShortHex(),
+					"code", msg.Code,
+					"size", msg.Size,
+				)
+			}
 			peer.Disconnect(p2p.DiscProtocolError)
 			return p2p.DiscProtocolError
 		}
 		if err := pm.handleMessage(peerTG.Context(), pp, msg); err != nil {
+			if pm.logger != nil {
+				pm.logger.Warn("dropping peer on protocol message error",
+					"peer", peer.ID().ShortHex(),
+					"addr", peer.RemoteAddr(),
+					"code", msg.Code,
+					"err", err.Error(),
+				)
+			}
 			var disc p2p.DiscReason
 			if errors.As(err, &disc) {
 				peer.Disconnect(disc)
@@ -888,7 +915,7 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if ms == nil {
 			return p2p.DiscQuitting
 		}
-		hashes, err := CollectBlockHashesAscending(ms, q.Number, amount)
+		hashes, err := CollectBlockHashesFromNumber(ms, q.Number, amount)
 		release()
 		if err != nil {
 			return err

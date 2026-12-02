@@ -9,6 +9,7 @@ import (
 	"math/bits"
 	"net"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -423,7 +424,7 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 	}
 	listenAddr := cfg.ListenAddr
 	if listenAddr == "" {
-		listenAddr = fmt.Sprintf("%s:%d", p2p.DefaultListenHost, p2p.DefaultListenPort)
+		listenAddr = net.JoinHostPort(p2p.DefaultListenHost, strconv.Itoa(p2p.DefaultListenPort))
 	}
 	udpAddr, err := net.ResolveUDPAddr("udp", listenAddr)
 	if err != nil {

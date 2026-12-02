@@ -460,6 +460,7 @@ func (n *Node) startLocked(ctx context.Context) error {
 		GenesisHash:  genesisHash,
 		MinPeers:     n.cfg.Net.MinPeers,
 		Clock:        n.clock,
+		Logger:       n.logger,
 		OnFatalError: n.recordFatalError,
 	})
 	if err != nil {

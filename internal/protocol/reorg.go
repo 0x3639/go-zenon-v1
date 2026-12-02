@@ -78,6 +78,7 @@ type ReorgConfig struct {
 	PeerAddr             func(p2p.NodeID) string // optional: resolves remoteAddr for subnet-bounded PeerQuarantine
 	Params               *common.ProtocolParams
 	Clock                common.Clock
+	Logger               common.Logger
 }
 
 // ReorgOutcome reports the result of an ApplyBatch call.
@@ -106,6 +107,7 @@ type ReorgManager struct {
 	peerAddr   func(p2p.NodeID) string
 	params     *common.ProtocolParams
 	clock      common.Clock
+	logger     common.Logger
 }
 
 // NewReorgManager constructs a ReorgManager with spec/08 §2.2 defaults.
@@ -153,6 +155,7 @@ func NewReorgManager(cfg ReorgConfig) (*ReorgManager, error) {
 		peerAddr:   cfg.PeerAddr,
 		params:     params,
 		clock:      clk,
+		logger:     cfg.Logger,
 	}, nil
 }
 
@@ -205,6 +208,15 @@ func (rm *ReorgManager) rejectOrigin(origin p2p.NodeID, hash types.Hash, height 
 		remoteAddr = rm.peerAddr(origin)
 	}
 	rm.quarantine.QuarantinePeer(origin, remoteAddr, cause.Error())
+	if rm.logger != nil {
+		rm.logger.Warn("momentum batch rejected",
+			"peer", origin.ShortHex(),
+			"addr", remoteAddr,
+			"height", height,
+			"hash", hash.String(),
+			"err", cause.Error(),
+		)
+	}
 	return &SideChainRejected{
 		OriginPeer:   origin,
 		MomentumHash: hash,

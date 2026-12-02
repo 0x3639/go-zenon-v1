@@ -410,12 +410,19 @@ func verifyMomentumContent(
 	return verifyPerAddressContiguity(momentumStore, detailed.AccountBlocks)
 }
 
+func isBatchedContractSend(blk *nom.AccountBlock) bool {
+	return blk != nil && blk.BlockType == nom.BlockTypeContractSend && types.IsEmbeddedAddress(blk.Address)
+}
+
 func verifyPerAddressContiguity(ms *chain.MomentumStore, blocks []*nom.AccountBlock) error {
 	if len(blocks) == 0 {
 		return nil
 	}
 	frontiers := make(map[types.Address]types.HashHeight, len(blocks))
 	for _, blk := range blocks {
+		if isBatchedContractSend(blk) {
+			continue
+		}
 		expectedPrev, ok := frontiers[blk.Address]
 		if !ok {
 			var err error

@@ -519,13 +519,14 @@ func TestBuildGenesisSporkNilVsNonNilAndExactStorageLayout(t *testing.T) {
 		t.Fatalf("[0x08]||SwapContract = (%x, %v, %v), want 32 zero bytes", rawSwapZnn, ok, err)
 	}
 
-	// Bob had ONLY QSR in BalanceList -> [0x08]||bob must NOT be written.
+	// Bob had ONLY QSR in BalanceList -> [0x08]||bob must still be unconditionally
+	// written as 32 zero bytes (matching go-zenon ledger_store.go setZnnBalance).
 	bob := testUserAddr(0xB2)
 	var kBobZnn [1 + types.AddressSize]byte
 	kBobZnn[0] = momZnnBalancePrefix
 	copy(kBobZnn[1:], bob[:])
-	if _, ok, err := view.GetBytes(kBobZnn[:]); err != nil || ok {
-		t.Fatalf("[0x08]||bob unexpectedly present: ok=%v err=%v", ok, err)
+	if rawBobZnn, ok, err := view.GetBytes(kBobZnn[:]); err != nil || !ok || !bytes.Equal(rawBobZnn, make([]byte, 32)) {
+		t.Fatalf("[0x08]||bob = (%x, %v, %v), want 32 zero bytes", rawBobZnn, ok, err)
 	}
 
 	// PlasmaContract [0x04, 0x02]||alice must equal sum of f1 + f2 = 30 QSR!

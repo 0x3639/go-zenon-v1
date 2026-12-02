@@ -518,9 +518,8 @@ func CollectBlockHashesBackward(ms *chain.MomentumStore, origin types.Hash, amou
 	return out, nil
 }
 
-// CollectBlockHashesAscending resolves GetBlockHashesFromNumberMsg (0x18):
-// returning canonical hashes in strictly ascending height order
-// [number, number+1, ...] up to min(amount, MaxHashFetch) (spec/08 §2.1).
+// CollectBlockHashesAscending returns canonical hashes in strictly ascending
+// height order [number, number+1, ...] up to min(amount, MaxHashFetch).
 func CollectBlockHashesAscending(ms *chain.MomentumStore, number, amount uint64) ([]types.Hash, error) {
 	if ms == nil || amount == 0 {
 		return nil, nil
@@ -551,6 +550,21 @@ func CollectBlockHashesAscending(ms *chain.MomentumStore, number, amount uint64)
 		out = append(out, m.Hash)
 	}
 	return out, nil
+}
+
+// CollectBlockHashesFromNumber resolves GetBlockHashesFromNumberMsg (0x18) in
+// canonical Zenon wire order: descending (newest-first)
+// [number+avail-1, ..., number] up to min(amount, MaxHashFetch), matching
+// go-zenon/protocol/handler.go and zenon-rs/crates/zenon-protocol/src/handler.rs.
+func CollectBlockHashesFromNumber(ms *chain.MomentumStore, number, amount uint64) ([]types.Hash, error) {
+	hashes, err := CollectBlockHashesAscending(ms, number, amount)
+	if err != nil || len(hashes) <= 1 {
+		return hashes, err
+	}
+	for i, j := 0, len(hashes)-1; i < j; i, j = i+1, j-1 {
+		hashes[i], hashes[j] = hashes[j], hashes[i]
+	}
+	return hashes, nil
 }
 
 // BuildBlocksResponse serves GetBlocksMsg (0x15) per spec/08 §2.1:
