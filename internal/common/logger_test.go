@@ -282,6 +282,75 @@ func TestRingLoggerBackpressureDropsWithoutBlocking(t *testing.T) {
 	}
 }
 
+func TestRingLoggerErrorAndCritNeverDroppedWhenRingFull(t *testing.T) {
+	t.Parallel()
+
+	bw := &blockingWriter{
+		gate:    make(chan struct{}),
+		entered: make(chan struct{}),
+	}
+	l, err := NewRingLoggerWithConfig(RingLoggerConfig{
+		Writer:        bw,
+		Level:         LevelInfo,
+		Slots:         16,
+		BufferSize:    64,
+		FlushInterval: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewRingLoggerWithConfig: %v", err)
+	}
+
+	// Block the background flusher in bw.Write so all 16 ring slots stay full.
+	l.Info(strings.Repeat("x", 80))
+	<-bw.entered
+
+	for i := 0; i < 64; i++ {
+		l.Info("saturate", "i", i)
+	}
+	droppedBefore := l.Dropped()
+	if droppedBefore == 0 {
+		close(bw.gate)
+		_ = l.Close()
+		t.Fatalf("expected saturated ring (Dropped() > 0)")
+	}
+
+	// Issue Error and Crit while the 16-slot ring is completely full.
+	critDone := make(chan struct{})
+	go func() {
+		defer close(critDone)
+		l.Error("emergency error on full ring", "code", 500)
+		l.Crit("fatal crit on full ring", "code", 999)
+	}()
+
+	// Give the goroutine a moment to hit the full-ring fallback path before unblocking bw.
+	time.Sleep(10 * time.Millisecond)
+	close(bw.gate)
+
+	select {
+	case <-critDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Crit/Error hung after unblocking writer")
+	}
+
+	// Verify both Error and Crit were synchronously flushed BEFORE Close()!
+	bw.mu.Lock()
+	got := bw.buf.String()
+	bw.mu.Unlock()
+	if !strings.Contains(got, "emergency error on full ring") {
+		t.Fatalf("Error record lost or not flushed on full ring:\n%s", got)
+	}
+	if !strings.Contains(got, "fatal crit on full ring") {
+		t.Fatalf("Crit record lost or not flushed on full ring:\n%s", got)
+	}
+	if l.Dropped() != droppedBefore {
+		t.Fatalf("Dropped() incremented for Error/Crit fallback: got %d, want %d", l.Dropped(), droppedBefore)
+	}
+
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 func TestRingLoggerConcurrentMPSCAndZeroLeaks(t *testing.T) {
 	runtime.GC()
 	time.Sleep(10 * time.Millisecond)

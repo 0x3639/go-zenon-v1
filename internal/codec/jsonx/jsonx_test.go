@@ -49,13 +49,46 @@ func TestAmountMaxDigits77Vs78(t *testing.T) {
 	if err != nil || bi.String() != "-"+d77 {
 		t.Fatalf("ParseAmountBigInt(-77 nines) = (%v, %v)", bi, err)
 	}
+	biPlus, err := ParseAmountBigInt("+" + d77)
+	if err != nil || biPlus.String() != d77 {
+		t.Fatalf("ParseAmountBigInt(+77 nines) = (%v, %v)", biPlus, err)
+	}
+	uPlus, err := ParseAmountUint256("+" + d77)
+	if err != nil || uPlus != u {
+		t.Fatalf("ParseAmountUint256(+77 nines) = (%s, %v)", uPlus, err)
+	}
 
-	// All 78-digit strings must be rejected BEFORE integer parsing.
+	// Optional '+' and "-0" / "-00" accepted cleanly.
+	for _, tc := range []struct {
+		s    string
+		want uint64
+	}{
+		{"+100", 100},
+		{"+0", 0},
+		{"-0", 0},
+		{"-00", 0},
+	} {
+		if err := CheckAmountDigits(tc.s); err != nil {
+			t.Fatalf("CheckAmountDigits(%q) = %v, want nil", tc.s, err)
+		}
+		gotU, err := ParseAmountUint256(tc.s)
+		if err != nil || gotU != common.FromUint64(tc.want) {
+			t.Fatalf("ParseAmountUint256(%q) = (%v, %v), want %d", tc.s, gotU, err, tc.want)
+		}
+		gotB, err := ParseAmountBigInt(tc.s)
+		if err != nil || gotB.Uint64() != tc.want {
+			t.Fatalf("ParseAmountBigInt(%q) = (%v, %v), want %d", tc.s, gotB, err, tc.want)
+		}
+	}
+
+	// All 78-digit strings (including after '+' or '-') must be rejected BEFORE integer parsing.
 	tooLong := []string{
 		strings.Repeat("0", 78),
 		"1" + strings.Repeat("0", 77),
 		strings.Repeat("9", 78),
 		common.MaxUint256().String(), // 78 digits
+		"+" + strings.Repeat("0", 78),
+		"+" + strings.Repeat("9", 78),
 		"-" + strings.Repeat("0", 78),
 		"-" + strings.Repeat("9", 78),
 	}
@@ -71,13 +104,13 @@ func TestAmountMaxDigits77Vs78(t *testing.T) {
 		}
 	}
 
-	// Negative valid-length string rejected by Uint256 parser, accepted by BigInt parser.
+	// Negative non-zero valid-length string rejected by Uint256 parser, accepted by BigInt parser.
 	if _, err := ParseAmountUint256("-1"); !errors.Is(err, common.ErrNegativeUint256) {
 		t.Fatalf("ParseAmountUint256(-1) = %v, want ErrNegativeUint256", err)
 	}
 
 	// Malformed strings.
-	for _, bad := range []string{"", "-", "+", "+1", "12a", " 1", "1 "} {
+	for _, bad := range []string{"", "-", "+", "++1", "+-1", "-+1", "12a", " 1", "1 "} {
 		if err := CheckAmountDigits(bad); !errors.Is(err, ErrInvalidAmount) {
 			t.Fatalf("CheckAmountDigits(%q) = %v, want ErrInvalidAmount", bad, err)
 		}

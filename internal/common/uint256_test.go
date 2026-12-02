@@ -165,18 +165,40 @@ func TestUint256ParseDecimal(t *testing.T) {
 		t.Fatalf("9*77 roundtrip mismatch: got %q", u77.String())
 	}
 
-	// Reject >77 digits when maxDigits == 77 (including leading zeros and 10^77).
+	// Reject >77 digits when maxDigits == 77 (including leading zeros, 10^77, and after '+' or '-').
 	casesTooMany := []string{
 		strings.Repeat("0", 78),
 		"1" + strings.Repeat("0", 77),
 		strings.Repeat("9", 78),
 		MaxUint256().String(), // 78 digits
+		"+" + strings.Repeat("0", 78),
+		"+" + strings.Repeat("9", 78),
 		"-" + strings.Repeat("0", 78),
 		"-" + strings.Repeat("9", 78),
 	}
 	for _, tc := range casesTooMany {
 		if _, err := ParseDecimal(tc, MaxAmountDigits); !errors.Is(err, ErrDecimalTooManyDigits) {
 			t.Fatalf("ParseDecimal(%q, 77) err = %v, want ErrDecimalTooManyDigits", tc, err)
+		}
+	}
+
+	// Optional leading '+' and "-0" / "-00" within digit cap parse cleanly!
+	validSigned := []struct {
+		s    string
+		want Uint256
+	}{
+		{"+0", ZeroUint256()},
+		{"+00", ZeroUint256()},
+		{"+100", FromUint64(100)},
+		{"+" + seventySevenNines, u77},
+		{"-0", ZeroUint256()},
+		{"-00", ZeroUint256()},
+		{"-" + strings.Repeat("0", 77), ZeroUint256()},
+	}
+	for _, tc := range validSigned {
+		got, err := ParseDecimal(tc.s, MaxAmountDigits)
+		if err != nil || got != tc.want {
+			t.Fatalf("ParseDecimal(%q, 77) = (%v, %v), want (%v, nil)", tc.s, got, err, tc.want)
 		}
 	}
 
@@ -202,15 +224,18 @@ func TestUint256ParseDecimal(t *testing.T) {
 		{"", 77, ErrInvalidDecimal},
 		{"-", 77, ErrInvalidDecimal},
 		{"+", 77, ErrInvalidDecimal},
-		{"+1", 77, ErrInvalidDecimal},
+		{"++1", 77, ErrInvalidDecimal},
+		{"+-0", 77, ErrInvalidDecimal},
+		{"-+0", 77, ErrInvalidDecimal},
 		{" 1", 77, ErrInvalidDecimal},
 		{"1 ", 77, ErrInvalidDecimal},
 		{"12a3", 77, ErrInvalidDecimal},
 		{"-12a", 77, ErrInvalidDecimal},
+		{"+12a", 77, ErrInvalidDecimal},
 		{"0x10", 77, ErrInvalidDecimal},
 		{"1", -1, ErrInvalidDecimal},
-		{"-0", 77, ErrNegativeUint256},
 		{"-1", 77, ErrNegativeUint256},
+		{"-001", 77, ErrNegativeUint256},
 		{"-1234567890", 0, ErrNegativeUint256},
 	}
 	for _, tc := range invalidCases {

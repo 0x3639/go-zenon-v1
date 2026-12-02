@@ -241,30 +241,30 @@ func validatePackageGraph(modulePath string, pkgs []goListPkg, stdlib map[string
 		for _, dep := range pkg.Imports {
 			checkEdge(pkg.ImportPath, srcSub, srcLayer, dep, "import")
 			if _, ok := parseInternalSubsystem(modulePath, dep); ok {
-				adj[pkg.ImportPath] = append(adj[pkg.ImportPath], dep)
+				if !slices.Contains(adj[pkg.ImportPath], dep) {
+					adj[pkg.ImportPath] = append(adj[pkg.ImportPath], dep)
+				}
 			}
 		}
 
-		// Enforce layer DAG on TestImports and XTestImports for L0..L7 (spec/02 §2)
-		// and stdlib-only boundary on tests of all stdlib-only subsystems.
+		// Enforce layer DAG and stdlib-only boundary on TestImports and XTestImports
+		// across ALL layers L0..L9 (ensuring L8 tests cannot import L9/cmd/* and L9
+		// tests cannot import cmd/*), and verify TestImports introduce no cycles.
 		for _, dep := range pkg.TestImports {
-			if srcLayer <= 7 {
-				checkEdge(pkg.ImportPath, srcSub, srcLayer, dep, "test-import")
-			} else if stdlibOnlySubsystems[srcSub] && !strings.HasPrefix(dep, modPrefix) && dep != modulePath && !stdlib[dep] {
-				violations = append(violations, fmt.Sprintf(
-					"%s (test-import, L%d): forbidden non-stdlib import %q in stdlib-only subsystem %q",
-					pkg.ImportPath, srcLayer, dep, srcSub,
-				))
+			checkEdge(pkg.ImportPath, srcSub, srcLayer, dep, "test-import")
+			if _, ok := parseInternalSubsystem(modulePath, dep); ok {
+				if !slices.Contains(adj[pkg.ImportPath], dep) {
+					adj[pkg.ImportPath] = append(adj[pkg.ImportPath], dep)
+				}
 			}
 		}
 		for _, dep := range pkg.XTestImports {
-			if srcLayer <= 7 {
-				checkEdge(pkg.ImportPath, srcSub, srcLayer, dep, "xtest-import")
-			} else if stdlibOnlySubsystems[srcSub] && !strings.HasPrefix(dep, modPrefix) && dep != modulePath && !stdlib[dep] {
-				violations = append(violations, fmt.Sprintf(
-					"%s (xtest-import, L%d): forbidden non-stdlib import %q in stdlib-only subsystem %q",
-					pkg.ImportPath, srcLayer, dep, srcSub,
-				))
+			checkEdge(pkg.ImportPath, srcSub, srcLayer, dep, "xtest-import")
+			if _, ok := parseInternalSubsystem(modulePath, dep); ok {
+				xNode := pkg.ImportPath + "_test"
+				if !slices.Contains(adj[xNode], dep) {
+					adj[xNode] = append(adj[xNode], dep)
+				}
 			}
 		}
 	}
@@ -356,8 +356,9 @@ func TestDAGValidatorCatchesViolations(t *testing.T) {
 		{ImportPath: mod + "/internal/codec/rlp", Imports: []string{mod + "/internal/common"}},
 		{ImportPath: mod + "/internal/nom", Imports: []string{mod + "/internal/types", mod + "/internal/codec/rlp"}},
 		{ImportPath: mod + "/internal/p2p/libp2p", Imports: []string{mod + "/internal/codec/rlp", "github.com/libp2p/go-libp2p"}},
-		{ImportPath: mod + "/internal/pillar", Imports: []string{mod + "/internal/nom"}},
-		{ImportPath: mod + "/internal/rpc", Imports: []string{mod + "/internal/pillar"}},
+		{ImportPath: mod + "/internal/pillar", Imports: []string{mod + "/internal/nom"}, TestImports: []string{mod + "/internal/nom", "testing"}},
+		{ImportPath: mod + "/internal/rpc", Imports: []string{mod + "/internal/pillar"}, XTestImports: []string{mod + "/internal/rpc", mod + "/internal/pillar", "testing"}},
+		{ImportPath: mod + "/internal/node", Imports: []string{mod + "/internal/rpc"}, TestImports: []string{mod + "/internal/pillar", "testing"}},
 	}
 	if v := validatePackageGraph(mod, validGraph, stdlib); len(v) != 0 {
 		t.Fatalf("valid graph reported unexpected violations: %v", v)
@@ -442,6 +443,39 @@ func TestDAGValidatorCatchesViolations(t *testing.T) {
 			name: "intra_subsystem_cycle",
 			pkgs: []goListPkg{
 				{ImportPath: mod + "/internal/codec/a", Imports: []string{mod + "/internal/codec/b"}},
+				{ImportPath: mod + "/internal/codec/b", Imports: []string{mod + "/internal/codec/a"}},
+			},
+			want: "cycle detected",
+		},
+		{
+			name: "upward_test_import_L8_to_L9",
+			pkgs: []goListPkg{{ImportPath: mod + "/internal/pillar", TestImports: []string{mod + "/internal/node"}}},
+			want: "upward layer import",
+		},
+		{
+			name: "upward_xtest_import_L8_to_L9",
+			pkgs: []goListPkg{{ImportPath: mod + "/internal/rpc", XTestImports: []string{mod + "/internal/node"}}},
+			want: "upward layer import",
+		},
+		{
+			name: "L8_test_importing_cmd",
+			pkgs: []goListPkg{{ImportPath: mod + "/internal/rpc", TestImports: []string{mod + "/cmd/znnd"}}},
+			want: "non-internal module package",
+		},
+		{
+			name: "L9_test_importing_cmd",
+			pkgs: []goListPkg{{ImportPath: mod + "/internal/node", TestImports: []string{mod + "/cmd/znnd"}}},
+			want: "non-internal module package",
+		},
+		{
+			name: "L9_xtest_importing_cmd",
+			pkgs: []goListPkg{{ImportPath: mod + "/internal/node", XTestImports: []string{mod + "/cmd/znnd"}}},
+			want: "non-internal module package",
+		},
+		{
+			name: "test_import_cycle",
+			pkgs: []goListPkg{
+				{ImportPath: mod + "/internal/codec/a", TestImports: []string{mod + "/internal/codec/b"}},
 				{ImportPath: mod + "/internal/codec/b", Imports: []string{mod + "/internal/codec/a"}},
 			},
 			want: "cycle detected",

@@ -1064,3 +1064,69 @@ func BenchmarkNegativeBloomLookup(b *testing.B) {
 		b.Fatalf("expected non-zero Bloom filter hits during BenchmarkNegativeBloomLookup, got %+v", fm)
 	}
 }
+
+func TestNoopLoggerAndFuncLoggerFailClosed(t *testing.T) {
+	t.Parallel()
+
+	// 1. noopLogger.Fatalf must panic fail-closed instead of returning normally.
+	noopLogger{}.Infof("ignored %d", 1)
+	noopLogger{}.Errorf("ignored %d", 2)
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatal("noopLogger.Fatalf returned normally instead of panicking")
+			}
+			if got, want := fmt.Sprint(r), "pebble fatal: wal corrupt seq=42"; got != want {
+				t.Fatalf("noopLogger.Fatalf panic = %q, want %q", got, want)
+			}
+		}()
+		noopLogger{}.Fatalf("wal corrupt seq=%d", 42)
+	}()
+
+	// 2. FuncLogger routes Infof/Errorf and panics fail-closed on Fatalf even when
+	// Fatal is nil (after invoking Error hook) or when Fatal returns normally.
+	var infoLog, errLog, fatalLog string
+	fl := FuncLogger{
+		Info:  func(format string, args ...interface{}) { infoLog = fmt.Sprintf(format, args...) },
+		Error: func(format string, args ...interface{}) { errLog = fmt.Sprintf(format, args...) },
+	}
+	fl.Infof("compacted %s", "L0")
+	fl.Errorf("checksum %d", 7)
+	if infoLog != "compacted L0" || errLog != "checksum 7" {
+		t.Fatalf("FuncLogger Infof/Errorf = (%q, %q)", infoLog, errLog)
+	}
+
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatal("FuncLogger.Fatalf with nil Fatal returned normally")
+			}
+			if got, want := fmt.Sprint(r), "pebble fatal: manifest err=9"; got != want {
+				t.Fatalf("FuncLogger.Fatalf panic = %q, want %q", got, want)
+			}
+		}()
+		fl.Fatalf("manifest err=%d", 9)
+	}()
+	if errLog != "manifest err=9" {
+		t.Fatalf("expected Error hook called when Fatal is nil, got %q", errLog)
+	}
+
+	fl.Fatal = func(format string, args ...interface{}) { fatalLog = fmt.Sprintf(format, args...) }
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatal("FuncLogger.Fatalf with non-panicking Fatal hook returned normally")
+			}
+			if got, want := fmt.Sprint(r), "pebble fatal: disk io=5"; got != want {
+				t.Fatalf("FuncLogger.Fatalf panic = %q, want %q", got, want)
+			}
+		}()
+		fl.Fatalf("disk io=%d", 5)
+	}()
+	if fatalLog != "disk io=5" {
+		t.Fatalf("expected Fatal hook called before panic, got %q", fatalLog)
+	}
+}

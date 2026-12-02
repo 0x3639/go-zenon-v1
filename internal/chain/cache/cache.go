@@ -27,7 +27,7 @@ type MomentumSource interface {
 // and PreserveEmptyValues=true (spec/03 §4.2, spec/04 §3.2).
 //
 // Concurrency model (OWNERSHIP.tsv):
-//   - Mutations (Init, Add, Pop, PopTo, PruneAccountCache, Close) serialize on mu.
+//   - Mutations (Init, Add, AddCoalescedBatch, Pop, PopTo, PruneAccountCache, Close) serialize on mu.
 //   - Readers (GetBeneficiaryFusedQsr, GetChainPlasma, GetSporkRaw, GetAllSporksRaw,
 //     Height, Hash, HashAt) acquire lock-free MVCC FrontierViews without taking mu.
 type ChainCache struct {
@@ -73,6 +73,14 @@ func (c *ChainCache) HashAt(height uint64) (types.Hash, error) {
 	return c.store.HashAtHeight(height)
 }
 
+// CoalescedCacheStep holds a sequential momentum height, hash, and forward
+// nom MomentumStore patch to extract and stage inside AddCoalescedBatch.
+type CoalescedCacheStep struct {
+	Height uint64
+	Hash   types.Hash
+	Patch  *storage.Patch
+}
+
 // Add extracts cache mutations from nomPatch at height == Height()+1 and commits
 // them atomically to the underlying VersionedStore.
 func (c *ChainCache) Add(height uint64, hash types.Hash, nomPatch *storage.Patch) error {
@@ -86,6 +94,39 @@ func (c *ChainCache) Add(height uint64, hash types.Hash, nomPatch *storage.Patch
 		return err
 	}
 	return c.store.Add(height, hash, cachePatch)
+}
+
+// AddCoalescedBatch extracts cache mutations for each sequential step in order
+// and commits all steps to VersionedStore in a single coalesced KVBatch.
+func (c *ChainCache) AddCoalescedBatch(steps []CoalescedCacheStep) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return storage.ErrClosed
+	}
+	if len(steps) == 0 {
+		return nil
+	}
+
+	bc, err := c.store.NewBatchCommitter()
+	if err != nil {
+		return err
+	}
+	defer bc.Abort()
+
+	for _, step := range steps {
+		if step.Height != bc.CurrentHeight()+1 {
+			return storage.ErrHeightMismatch
+		}
+		cachePatch, err := ExtractPatch(step.Height, step.Patch)
+		if err != nil {
+			return err
+		}
+		if err := bc.Stage(step.Height, step.Hash, cachePatch); err != nil {
+			return err
+		}
+	}
+	return bc.Commit()
 }
 
 // Pop reverts the cache frontier by one momentum height.
@@ -307,11 +348,21 @@ func (c *ChainCache) pruneAccountCache(prefix []byte, ackHeight uint64) error {
 // PruneAccountCache prunes redundant historical entries <= ackHeight for addr
 // across both BeneficiaryFusedQsr ([0x03, 0x00]) and ChainPlasma ([0x03, 0x01])
 // while strictly preserving each prefix's newest baseline entry <= ackHeight.
+//
+// ackHeight is clamped to the rollback-safe horizon (curHeight - RollbackCacheSize,
+// and becomes a no-op while curHeight <= RollbackCacheSize) so unversioned
+// PruneFrontierKeys never deletes keys within the 100-block RollbackCacheSize
+// reorg window.
 func (c *ChainCache) PruneAccountCache(addr types.Address, ackHeight uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return storage.ErrClosed
+	}
+	if curH := c.Height(); curH <= RollbackCacheSize {
+		return nil
+	} else if safeMax := curH - RollbackCacheSize; ackHeight > safeMax {
+		ackHeight = safeMax
 	}
 
 	qsrPref := BeneficiaryQsrPrefix(addr)

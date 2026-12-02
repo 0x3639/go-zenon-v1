@@ -49,6 +49,7 @@ type overlayCheckpoint struct {
 type FlatOverlay struct {
 	base        KVReader
 	hot         *HotStateCache
+	epochValid  func() bool
 	keyPrefix   []byte
 	entries     map[string]OverlayEntry
 	arena       []byte
@@ -70,6 +71,7 @@ func NewFlatOverlay(base KVReader, hot *HotStateCache, keyPrefix []byte) *FlatOv
 func (o *FlatOverlay) init(base KVReader, hot *HotStateCache, keyPrefix []byte) {
 	o.base = base
 	o.hot = hot
+	o.epochValid = nil
 	if len(keyPrefix) > 0 {
 		o.keyPrefix = append(o.keyPrefix[:0], keyPrefix...)
 	} else {
@@ -77,9 +79,18 @@ func (o *FlatOverlay) init(base KVReader, hot *HotStateCache, keyPrefix []byte) 
 	}
 }
 
-// Get retrieves key by checking the overlay once, then HotStateCache, then
-// base. Returns (val, true, nil) if present, (nil, false, nil) if absent or
-// deleted, or (nil, false, err) on backing store error.
+// SetHotEpochCheck configures an optional seqlock/epoch predicate consulted on
+// HotStateCache lookups in Get. When fn is non-nil and returns false, Get skips
+// HotStateCache and falls back to base so MVCC snapshot readers never observe
+// torn post-acquisition HotStateCache mutations.
+func (o *FlatOverlay) SetHotEpochCheck(fn func() bool) {
+	o.epochValid = fn
+}
+
+// Get retrieves key by checking the overlay once, then HotStateCache (when
+// epochValid is nil or returns true), then base. Returns (val, true, nil) if
+// present, (nil, false, nil) if absent or deleted, or (nil, false, err) on
+// backing store error.
 func (o *FlatOverlay) Get(key []byte) ([]byte, bool, error) {
 	if entry, ok := o.entries[string(key)]; ok {
 		if entry.Deleted {
@@ -91,9 +102,11 @@ func (o *FlatOverlay) Get(key []byte) ([]byte, bool, error) {
 	var stackBuf [128]byte
 	fullKey := AppendPrefixedKey(stackBuf[:0], o.keyPrefix, key)
 
-	if o.hot != nil {
+	if o.hot != nil && (o.epochValid == nil || o.epochValid()) {
 		if val, ok := o.hot.Get(fullKey); ok {
-			return val, true, nil
+			if o.epochValid == nil || o.epochValid() {
+				return val, true, nil
+			}
 		}
 	}
 
@@ -308,7 +321,7 @@ func (o *FlatOverlay) ChangesExcludingPrefixes(prefixes ...[]byte) *Patch {
 }
 
 // Clear resets the overlay map, zeroes and truncates the byte arena and undo
-// log, clears checkpoints, and detaches base/hot references before reuse.
+// log, clears checkpoints, and detaches base/hot/epochValid references before reuse.
 func (o *FlatOverlay) Clear() {
 	clear(o.entries)
 	clear(o.arena)
@@ -318,6 +331,7 @@ func (o *FlatOverlay) Clear() {
 	o.checkpoints = o.checkpoints[:0]
 	o.base = nil
 	o.hot = nil
+	o.epochValid = nil
 	o.keyPrefix = o.keyPrefix[:0]
 }
 

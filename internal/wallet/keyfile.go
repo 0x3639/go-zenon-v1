@@ -132,7 +132,10 @@ func (ks *KeyStore) EncryptAt(password string, timestamp int64) (*KeyFile, error
 		return nil, err
 	}
 
-	key := crypto.Argon2idKey([]byte(password), salt, Argon2Time, Argon2Memory, Argon2Threads, Argon2KeyLen)
+	pwBytes := []byte(password)
+	defer clear(pwBytes)
+	key := crypto.Argon2idKey(pwBytes, salt, Argon2Time, Argon2Memory, Argon2Threads, Argon2KeyLen)
+	clear(pwBytes)
 	defer clear(key)
 
 	block, err := aes.NewCipher(key)
@@ -194,14 +197,17 @@ func (kf *KeyFile) Decrypt(password string) (*KeyStore, error) {
 		return nil, err
 	}
 
+	pwBytes := []byte(password)
+	defer clear(pwBytes)
 	key := crypto.Argon2idKey(
-		[]byte(password),
+		pwBytes,
 		kf.Crypto.Argon2Params.Salt,
 		Argon2Time,
 		Argon2Memory,
 		Argon2Threads,
 		Argon2KeyLen,
 	)
+	clear(pwBytes)
 	defer clear(key)
 
 	block, err := aes.NewCipher(key)

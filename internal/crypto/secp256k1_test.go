@@ -458,3 +458,93 @@ func TestSecp256k1SignAndRecoverHighSAndV23(t *testing.T) {
 		}
 	}
 }
+
+func TestSecp256k1ConstantTimeScalarMultEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	gAff := affPoint{x: secpGx, y: secpGy}
+	gJac := jacFromAffine(secpGx, secpGy)
+
+	// Verify fe256CMov and jacPointCMov branchless selection for choice in {0, 1, 2, 3}.
+	a := [4]uint64{1, 2, 3, 4}
+	b := [4]uint64{9, 8, 7, 6}
+	dst := a
+	fe256CMov(&dst, &b, 0)
+	if dst != a {
+		t.Fatalf("fe256CMov(choice=0) mutated dst: %v", dst)
+	}
+	fe256CMov(&dst, &b, 2) // even -> bit 0 is 0
+	if dst != a {
+		t.Fatalf("fe256CMov(choice=2) mutated dst: %v", dst)
+	}
+	fe256CMov(&dst, &b, 1)
+	if dst != b {
+		t.Fatalf("fe256CMov(choice=1) failed: %v", dst)
+	}
+
+	var pInf jacPoint
+	pDst := pInf
+	jacPointCMov(&pDst, &gJac, 0)
+	if !pDst.isInfinity() {
+		t.Fatal("jacPointCMov(0) did not preserve infinity")
+	}
+	jacPointCMov(&pDst, &gJac, 1)
+	if pDst != gJac {
+		t.Fatal("jacPointCMov(1) did not copy gJac")
+	}
+
+	// Verify jacAddMixed handles O + G, G + G, (-G) + G, and (2G) + G identically to jacAdd.
+	if gotX, gotY, ok := jacAddMixed(pInf, gAff).toAffine(); !ok || gotX != secpGx || gotY != secpGy {
+		t.Fatal("jacAddMixed(O, G) != G")
+	}
+	want2GX, want2GY, ok := jacDouble(gJac).toAffine()
+	if !ok {
+		t.Fatal("jacDouble(G) failed")
+	}
+	if gotX, gotY, ok := jacAddMixed(gJac, gAff).toAffine(); !ok || gotX != want2GX || gotY != want2GY {
+		t.Fatal("jacAddMixed(G, G) != 2G")
+	}
+	negG := jacFromAffine(secpGx, feSecpNeg(secpGy))
+	negPlusG := jacAddMixed(negG, gAff)
+	if !negPlusG.isInfinity() {
+		t.Fatal("jacAddMixed(-G, G) must be infinity")
+	}
+	// Even when infinity has non-zero X/Y coordinates (from (-G)+G), doubling and adding stay exact!
+	if !jacDouble(negPlusG).isInfinity() {
+		t.Fatal("jacDouble(non-zero-XY infinity) must stay infinity")
+	}
+	if gotX, gotY, ok := jacAddMixed(negPlusG, gAff).toAffine(); !ok || gotX != secpGx || gotY != secpGy {
+		t.Fatal("jacAddMixed(non-zero-XY infinity, G) != G")
+	}
+
+	// Boundary scalars k = 0, 1, 2, 3, n-2, n-1, n, n+1, n+2.
+	if !jacScalarMultAffine(scSecp{}, secpGx, secpGy).isInfinity() {
+		t.Fatal("[0]G must be infinity")
+	}
+	if x, y, ok := jacScalarMultAffine(scSecp{1, 0, 0, 0}, secpGx, secpGy).toAffine(); !ok || x != secpGx || y != secpGy {
+		t.Fatal("[1]G != G")
+	}
+	if x, y, ok := jacScalarMultAffine(scSecp{2, 0, 0, 0}, secpGx, secpGy).toAffine(); !ok || x != want2GX || y != want2GY {
+		t.Fatal("[2]G != 2G")
+	}
+	nMinus2, _ := sub256(secpN, [4]uint64{2, 0, 0, 0})
+	if x, y, ok := jacScalarMultAffine(scSecp(nMinus2), secpGx, secpGy).toAffine(); !ok || x != want2GX || y != feSecpNeg(want2GY) {
+		t.Fatal("[n-2]G != -2G")
+	}
+	nMinus1, _ := sub256(secpN, [4]uint64{1, 0, 0, 0})
+	if x, y, ok := jacScalarMultAffine(scSecp(nMinus1), secpGx, secpGy).toAffine(); !ok || x != secpGx || y != feSecpNeg(secpGy) {
+		t.Fatal("[n-1]G != -G")
+	}
+	// Even unreduced 256-bit scalars n, n+1, n+2 (which hit res == -G and res == +G inside the loop!) work cleanly!
+	if !jacScalarMultAffine(scSecp(secpN), secpGx, secpGy).isInfinity() {
+		t.Fatal("[n]G must be infinity")
+	}
+	nPlus1, _ := add256(secpN, [4]uint64{1, 0, 0, 0})
+	if x, y, ok := jacScalarMultAffine(scSecp(nPlus1), secpGx, secpGy).toAffine(); !ok || x != secpGx || y != secpGy {
+		t.Fatal("[n+1]G != G")
+	}
+	nPlus2, _ := add256(secpN, [4]uint64{2, 0, 0, 0})
+	if x, y, ok := jacScalarMultAffine(scSecp(nPlus2), secpGx, secpGy).toAffine(); !ok || x != want2GX || y != want2GY {
+		t.Fatal("[n+2]G != 2G")
+	}
+}

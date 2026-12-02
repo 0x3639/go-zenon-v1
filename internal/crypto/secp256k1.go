@@ -173,6 +173,21 @@ func bit256(a [4]uint64, idx int) uint64 {
 	return (a[idx>>6] >> uint(idx&63)) & 1
 }
 
+// fe256CMov sets *dst = *src iff choice&1 == 1 in constant time without branching.
+func fe256CMov(dst, src *[4]uint64, choice uint64) {
+	mask := -(choice & 1)
+	dst[0] ^= mask & (dst[0] ^ src[0])
+	dst[1] ^= mask & (dst[1] ^ src[1])
+	dst[2] ^= mask & (dst[2] ^ src[2])
+	dst[3] ^= mask & (dst[3] ^ src[3])
+}
+
+// ctIsZero256 returns 1 if a == 0 and 0 otherwise without branching.
+func ctIsZero256(a [4]uint64) uint64 {
+	v := a[0] | a[1] | a[2] | a[3]
+	return ((v | -v) >> 63) ^ 1
+}
+
 // --- Field F_p arithmetic ---
 
 func feSecpFromBE32(b []byte) (feSecp, bool) {
@@ -185,26 +200,20 @@ func feSecpFromBE32(b []byte) (feSecp, bool) {
 
 func feSecpAdd(a, b feSecp) feSecp {
 	s, c := add256(a, b)
-	if c != 0 || cmp256(s, secpP) >= 0 {
-		s, _ = add256(s, [4]uint64{secpPC, 0, 0, 0})
-	}
+	s2, bw := sub256(s, secpP)
+	fe256CMov(&s, &s2, c|(bw^1))
 	return feSecp(s)
 }
 
 func feSecpSub(a, b feSecp) feSecp {
 	d, bw := sub256(a, b)
-	if bw != 0 {
-		d, _ = sub256(d, [4]uint64{secpPC, 0, 0, 0})
-	}
+	d2, _ := add256(d, secpP)
+	fe256CMov(&d, &d2, bw)
 	return feSecp(d)
 }
 
 func feSecpNeg(a feSecp) feSecp {
-	if isZero256(a) {
-		return feSecpZero
-	}
-	r, _ := sub256(secpP, a)
-	return feSecp(r)
+	return feSecpSub(feSecpZero, a)
 }
 
 func feSecpMul(a, b feSecp) feSecp {
@@ -222,15 +231,13 @@ func feSecpMul(a, b feSecp) feSecp {
 	}
 	u[4] = carry
 
-	// Reduce u[4] * secpPC into u[0..3]
+	// Reduce u[4] * secpPC into u[0..3] without secret-dependent branches.
 	hi, lo := bits.Mul64(u[4], secpPC)
 	r, c := add256([4]uint64{u[0], u[1], u[2], u[3]}, [4]uint64{lo, hi, 0, 0})
-	if c != 0 {
-		r, _ = add256(r, [4]uint64{secpPC, 0, 0, 0})
-	}
-	if cmp256(r, secpP) >= 0 {
-		r, _ = add256(r, [4]uint64{secpPC, 0, 0, 0})
-	}
+	r1, _ := add256(r, [4]uint64{secpPC, 0, 0, 0})
+	fe256CMov(&r, &r1, c)
+	r2, bw := sub256(r, secpP)
+	fe256CMov(&r, &r2, bw^1)
 	return feSecp(r)
 }
 
@@ -273,9 +280,8 @@ func (a feSecp) isOdd() bool {
 // --- Scalar F_n arithmetic ---
 
 func scSecpReduce256(v [4]uint64) scSecp {
-	if cmp256(v, secpN) >= 0 {
-		v, _ = sub256(v, secpN)
-	}
+	v2, bw := sub256(v, secpN)
+	fe256CMov(&v, &v2, bw^1)
 	return scSecp(v)
 }
 
@@ -289,17 +295,15 @@ func scSecpFromBE32Strict(b []byte) (scSecp, bool) {
 
 func scSecpAdd(a, b scSecp) scSecp {
 	s, c := add256(a, b)
-	if c != 0 || cmp256(s, secpN) >= 0 {
-		s, _ = sub256(s, secpN)
-	}
+	s2, bw := sub256(s, secpN)
+	fe256CMov(&s, &s2, c|(bw^1))
 	return scSecp(s)
 }
 
 func scSecpNeg(a scSecp) scSecp {
-	if isZero256(a) {
-		return scSecp{}
-	}
 	r, _ := sub256(secpN, a)
+	var zero [4]uint64
+	fe256CMov(&r, &zero, ctIsZero256(a))
 	return scSecp(r)
 }
 
@@ -318,7 +322,7 @@ func scSecpMul(a, b scSecp) scSecp {
 			u[i+j] = lo
 			carry = hi + c1 + c2
 		}
-		for k := i + 3; carry != 0 && k < 7; k++ {
+		for k := i + 3; k < 7; k++ {
 			u[k], carry = bits.Add64(u[k], carry, 0)
 		}
 	}
@@ -335,12 +339,12 @@ func scSecpMul(a, b scSecp) scSecp {
 			v[i+j] = lo
 			carry = hi + c1 + c2
 		}
-		for k := i + 3; carry != 0 && k < 5; k++ {
+		for k := i + 3; k < 5; k++ {
 			v[k], carry = bits.Add64(v[k], carry, 0)
 		}
 	}
 
-	// Step 3: w[0..3] + c = v[0..3] + v[4] * secpNC
+	// Step 3: w[0..3] + c = v[0..3] + v[4] * secpNC (always < 2*secpN; branchless final reduction)
 	var p3 [4]uint64
 	var carry uint64
 	for j := 0; j < 3; j++ {
@@ -352,12 +356,8 @@ func scSecpMul(a, b scSecp) scSecp {
 	p3[3] = carry
 
 	w, c := add256([4]uint64{v[0], v[1], v[2], v[3]}, p3)
-	if c != 0 {
-		w, _ = add256(w, [4]uint64{secpNC[0], secpNC[1], secpNC[2], 0})
-	}
-	for cmp256(w, secpN) >= 0 {
-		w, _ = sub256(w, secpN)
-	}
+	w2, bw := sub256(w, secpN)
+	fe256CMov(&w, &w2, c|(bw^1))
 	return scSecp(w)
 }
 
@@ -379,8 +379,19 @@ func scSecpInv(a scSecp) scSecp {
 
 // --- Jacobian curve operations on y^2 = x^3 + 7 ---
 
+type affPoint struct {
+	x, y feSecp
+}
+
 type jacPoint struct {
 	x, y, z feSecp
+}
+
+// jacPointCMov sets *dst = *src iff choice&1 == 1 in constant time without branching.
+func jacPointCMov(dst, src *jacPoint, choice uint64) {
+	fe256CMov((*[4]uint64)(&dst.x), (*[4]uint64)(&src.x), choice)
+	fe256CMov((*[4]uint64)(&dst.y), (*[4]uint64)(&src.y), choice)
+	fe256CMov((*[4]uint64)(&dst.z), (*[4]uint64)(&src.z), choice)
 }
 
 func jacFromAffine(x, y feSecp) jacPoint {
@@ -401,10 +412,9 @@ func (p jacPoint) toAffine() (feSecp, feSecp, bool) {
 	return feSecpMul(p.x, zInv2), feSecpMul(p.y, zInv3), true
 }
 
+// jacDouble doubles p in Jacobian coordinates without secret-dependent branches.
+// When p is infinity (z == 0) or y == 0, z3 = 2*y*z = 0 preserves infinity naturally.
 func jacDouble(p jacPoint) jacPoint {
-	if p.isInfinity() || p.y.isZero() {
-		return jacPoint{}
-	}
 	a := feSecpSqr(p.x)
 	b := feSecpSqr(p.y)
 	c := feSecpSqr(b)
@@ -427,6 +437,40 @@ func jacDouble(p jacPoint) jacPoint {
 	z3 := feSecpAdd(yz, yz)
 
 	return jacPoint{x: x3, y: y3, z: z3}
+}
+
+// jacAddMixed computes p1 + p2 for a valid affine curve point p2 in constant time
+// (handling p1 == O, p1 == p2, and p1 == -p2 branchlessly via jacPointCMov).
+func jacAddMixed(p1 jacPoint, p2 affPoint) jacPoint {
+	z1z1 := feSecpSqr(p1.z)
+	u2 := feSecpMul(p2.x, z1z1)
+	s2 := feSecpMul(p2.y, feSecpMul(p1.z, z1z1))
+
+	h := feSecpSub(u2, p1.x)
+	r := feSecpSub(s2, p1.y)
+
+	hh := feSecpSqr(h)
+	hhh := feSecpMul(h, hh)
+	u1hh := feSecpMul(p1.x, hh)
+
+	x3 := feSecpSub(feSecpSub(feSecpSqr(r), hhh), feSecpAdd(u1hh, u1hh))
+	y3 := feSecpSub(feSecpMul(r, feSecpSub(u1hh, x3)), feSecpMul(p1.y, hhh))
+	z3 := feSecpMul(h, p1.z)
+
+	out := jacPoint{x: x3, y: y3, z: z3}
+
+	// If p1 == p2 (Z1 != 0, H == 0, R == 0), select 2*p2; if p1 == -p2 (H == 0, R != 0),
+	// z3 = h * p1.z is already 0 (infinity).
+	z1Zero := ctIsZero256(p1.z)
+	hZero := ctIsZero256(h)
+	rZero := ctIsZero256(r)
+	dbl := jacDouble(jacFromAffine(p2.x, p2.y))
+	jacPointCMov(&out, &dbl, (z1Zero^1)&hZero&rZero)
+
+	// If p1 is infinity (Z1 == 0), p1 + p2 = p2.
+	aff := jacFromAffine(p2.x, p2.y)
+	jacPointCMov(&out, &aff, z1Zero)
+	return out
 }
 
 func jacAdd(p1, p2 jacPoint) jacPoint {
@@ -492,15 +536,17 @@ func jacAddAffine(p1 jacPoint, x2, y2 feSecp) jacPoint {
 	return jacPoint{x: x3, y: y3, z: z3}
 }
 
+// jacScalarMultAffine computes [k](px, py) in constant time across all 256 scalar bits
+// without secret-bit or leading-zero branches.
 func jacScalarMultAffine(k scSecp, px, py feSecp) jacPoint {
-	var r jacPoint
+	p := affPoint{x: px, y: py}
+	var res jacPoint
 	for i := 255; i >= 0; i-- {
-		r = jacDouble(r)
-		if bit256(k, i) == 1 {
-			r = jacAddAffine(r, px, py)
-		}
+		res = jacDouble(res)
+		cand := jacAddMixed(res, p)
+		jacPointCMov(&res, &cand, bit256(k, i))
 	}
-	return r
+	return res
 }
 
 func jacScalarBaseMult(k scSecp) jacPoint {

@@ -109,8 +109,23 @@ var (
 		0x31, 0xf4, 0x73, 0x5e, 0x87, 0x97, 0xb2, 0xa4, 0x71, 0x53,
 	}
 
+	embeddedContractsArray = [...]Address{
+		PlasmaContract,
+		PillarContract,
+		TokenContract,
+		SentinelContract,
+		SwapContract,
+		StakeContract,
+		SporkContract,
+		LiquidityContract,
+		AcceleratorContract,
+		HtlcContract,
+		PtlcContract,
+		BridgeContract,
+	}
+
 	// EmbeddedContracts lists all 12 embedded contract addresses in canonical spec/03 §2.3 order.
-	// Callers must treat this slice as read-only.
+	// Callers must treat this slice as read-only; prefer EmbeddedContractsList() for a fresh copy.
 	EmbeddedContracts = []Address{
 		PlasmaContract,
 		PillarContract,
@@ -136,6 +151,13 @@ var (
 		AcceleratorContract,
 	}
 )
+
+// EmbeddedContractsList returns a fresh defensive copy of all 12 canonical embedded contract addresses.
+func EmbeddedContractsList() []Address {
+	out := make([]Address, len(embeddedContractsArray))
+	copy(out, embeddedContractsArray[:])
+	return out
+}
 
 // BytesToAddress converts a 20-byte slice into an Address.
 func BytesToAddress(b []byte) (Address, error) {

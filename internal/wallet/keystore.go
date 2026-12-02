@@ -64,6 +64,7 @@ type KeyStore struct {
 	Entropy     []byte
 	Seed        []byte
 	Mnemonic    string
+	mnemonicBuf []byte
 	BaseAddress types.Address
 }
 
@@ -90,12 +91,14 @@ func NewKeyStoreFromEntropy(entropy []byte) (*KeyStore, error) {
 		clear(entCopy)
 		return nil, err
 	}
+	mnemonicBuf := []byte(mnemonic)
 	seed := crypto.MnemonicToSeed(mnemonic, "")
 
 	ks := &KeyStore{
-		Entropy:  entCopy,
-		Seed:     seed,
-		Mnemonic: mnemonic,
+		Entropy:     entCopy,
+		Seed:        seed,
+		Mnemonic:    mnemonic,
+		mnemonicBuf: mnemonicBuf,
 	}
 
 	kp0, err := ks.DeriveForIndexPath(0)
@@ -125,12 +128,19 @@ func (ks *KeyStore) DeriveForIndexPath(index uint32) (*KeyPair, error) {
 		return nil, ErrKeyStoreLocked
 	}
 	ks.mu.RLock()
-	if len(ks.Seed) == 0 {
+	if len(ks.Entropy) == 0 || len(ks.Seed) == 0 {
 		ks.mu.RUnlock()
 		return nil, ErrKeyStoreLocked
 	}
-	derived, err := crypto.DeriveZenonKey(ks.Seed, index)
+	entCopy := make([]byte, len(ks.Entropy))
+	copy(entCopy, ks.Entropy)
+	seedCopy := make([]byte, len(ks.Seed))
+	copy(seedCopy, ks.Seed)
 	ks.mu.RUnlock()
+	defer clear(entCopy)
+	defer clear(seedCopy)
+
+	derived, err := crypto.DeriveZenonKey(seedCopy, index)
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +152,16 @@ func (ks *KeyStore) DeriveForIndexPath(index uint32) (*KeyPair, error) {
 		Private: priv,
 		Address: types.PubKeyToAddress(pub),
 	}, nil
+}
+
+// DeriveForIndex derives the SLIP-0010 Ed25519 KeyPair at m/44'/73404'/<index>'.
+func (ks *KeyStore) DeriveForIndex(index uint32) (*KeyPair, error) {
+	return ks.DeriveForIndexPath(index)
+}
+
+// GetKeyPair derives the SLIP-0010 Ed25519 KeyPair at m/44'/73404'/<index>'.
+func (ks *KeyStore) GetKeyPair(index uint32) (*KeyPair, error) {
+	return ks.DeriveForIndexPath(index)
 }
 
 // FindAddress searches derived indices [0, maxSearchIndex) for addr.
@@ -168,7 +188,7 @@ func (ks *KeyStore) FindAddress(addr types.Address, maxSearchIndex uint32) (*Key
 	return nil, 0, ErrAddressNotFound
 }
 
-// Zeroize overwrites raw entropy and BIP-39 seed bytes in place and clears metadata.
+// Zeroize overwrites raw entropy, BIP-39 seed, and mnemonic buffer bytes in place and clears metadata.
 func (ks *KeyStore) Zeroize() {
 	if ks == nil {
 		return
@@ -177,8 +197,10 @@ func (ks *KeyStore) Zeroize() {
 	defer ks.mu.Unlock()
 	clear(ks.Entropy)
 	clear(ks.Seed)
+	clear(ks.mnemonicBuf)
 	ks.Entropy = nil
 	ks.Seed = nil
+	ks.mnemonicBuf = nil
 	ks.Mnemonic = ""
 	ks.BaseAddress = types.ZeroAddress
 }

@@ -1532,6 +1532,351 @@ func TestVersionedStoreConcurrentReadersRacingAddPop(t *testing.T) {
 	}
 }
 
+type batchCountingEngine struct {
+	KVEngine
+	commits atomic.Int64
+}
+
+type countingBatch struct {
+	KVBatch
+	parent *batchCountingEngine
+}
+
+func (e *batchCountingEngine) NewBatch() KVBatch {
+	return &countingBatch{KVBatch: e.KVEngine.NewBatch(), parent: e}
+}
+
+func (b *countingBatch) Commit(sync bool) error {
+	b.parent.commits.Add(1)
+	return b.KVBatch.Commit(sync)
+}
+
+func TestVersionedStorePopToCoalescedAtomicAndByteEquivalence(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewSource(20261202))
+	keys := [][]byte{
+		[]byte("k0"), []byte("k1"), []byte("k2"), []byte("k3"),
+		[]byte("k4"), []byte("k5"), []byte("k6"), []byte("k7"),
+	}
+
+	const (
+		totalHeights = 25
+		targetHeight = 5 // 20-height PopTo (25 -> 5)
+	)
+
+	patches := make([]*Patch, totalHeights)
+	for i := 0; i < totalHeights; i++ {
+		h := uint64(i + 1)
+		p := NewPatch()
+		var hBuf [8]byte
+		binary.BigEndian.PutUint64(hBuf[:], h)
+		p.Put([]byte("heightTag"), hBuf[:])
+		ops := 2 + rng.Intn(6)
+		for j := 0; j < ops; j++ {
+			k := keys[rng.Intn(len(keys))]
+			switch rng.Intn(3) {
+			case 0:
+				p.Delete(k)
+			case 1:
+				p.Put(k, []byte{})
+			default:
+				p.Put(k, []byte(fmt.Sprintf("h%02d-op%d", h, j)))
+			}
+		}
+		patches[i] = p
+	}
+
+	for _, mode := range []struct {
+		name          string
+		fullDelete    bool
+		preserveEmpty bool
+	}{
+		{"native", true, false},
+		{"preserveEmpty", true, true},
+		{"legacyTombstone", false, false},
+	} {
+		rawPopTo := NewMemEngine()
+		cntPopTo := &batchCountingEngine{KVEngine: rawPopTo}
+		rawSeq := NewMemEngine()
+		hotPopTo := NewHotStateCache(256 << 10)
+		hotSeq := NewHotStateCache(256 << 10)
+
+		optsPopTo := VersionedOptions{
+			FullDelete:          mode.fullDelete,
+			PreserveEmptyValues: mode.preserveEmpty,
+			StoreForwardPatches: true,
+			HotCache:            hotPopTo,
+		}
+		optsSeq := VersionedOptions{
+			FullDelete:          mode.fullDelete,
+			PreserveEmptyValues: mode.preserveEmpty,
+			StoreForwardPatches: true,
+			HotCache:            hotSeq,
+		}
+
+		sPopTo, err := NewVersionedStore(cntPopTo, optsPopTo)
+		if err != nil {
+			t.Fatalf("%s sPopTo: %v", mode.name, err)
+		}
+		sSeq, err := NewVersionedStore(rawSeq, optsSeq)
+		if err != nil {
+			t.Fatalf("%s sSeq: %v", mode.name, err)
+		}
+
+		for i, p := range patches {
+			h := uint64(i + 1)
+			if err := sPopTo.Add(h, testHash(h), p); err != nil {
+				t.Fatalf("%s sPopTo.Add(%d): %v", mode.name, h, err)
+			}
+			if err := sSeq.Add(h, testHash(h), p); err != nil {
+				t.Fatalf("%s sSeq.Add(%d): %v", mode.name, h, err)
+			}
+		}
+
+		// Launch 16 concurrent AcquireView() readers during the 20-height PopTo(5).
+		// Readers MUST observe ONLY pre-pop height 25 or final targetHeight 5, NEVER 6..24!
+		stop := make(chan struct{})
+		ready := make(chan struct{}, 16)
+		errCh := make(chan error, 16)
+		var wg sync.WaitGroup
+		for r := 0; r < 16; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ready <- struct{}{}
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						v := sPopTo.AcquireView()
+						if v == nil {
+							return
+						}
+						h := v.Height
+						tag, ok, gErr := v.GetBytes([]byte("heightTag"))
+						v.Release()
+						if gErr != nil {
+							errCh <- gErr
+							return
+						}
+						if h != totalHeights && h != targetHeight {
+							errCh <- fmt.Errorf("%s reader observed torn intermediate height %d during PopTo(%d)", mode.name, h, targetHeight)
+							return
+						}
+						if !ok || len(tag) != 8 || binary.BigEndian.Uint64(tag) != h {
+							errCh <- fmt.Errorf("%s heightTag mismatch at h=%d: (%x, %v)", mode.name, h, tag, ok)
+							return
+						}
+					}
+				}
+			}()
+		}
+		for r := 0; r < 16; r++ {
+			<-ready
+		}
+
+		commitsBefore := cntPopTo.commits.Load()
+		if err := sPopTo.PopTo(targetHeight); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("%s PopTo(%d): %v", mode.name, targetHeight, err)
+		}
+		commitsDelta := cntPopTo.commits.Load() - commitsBefore
+		close(stop)
+		wg.Wait()
+		close(errCh)
+		for rErr := range errCh {
+			t.Fatal(rErr)
+		}
+
+		if commitsDelta != 1 {
+			t.Fatalf("%s PopTo(%d) performed %d batch commits, want strictly 1", mode.name, targetHeight, commitsDelta)
+		}
+
+		// Perform 20 sequential Pop() calls on sSeq (25 -> 5) and compare byte-for-byte!
+		for step := 0; step < totalHeights-targetHeight; step++ {
+			if err := sSeq.Pop(); err != nil {
+				t.Fatalf("%s sequential Pop(%d): %v", mode.name, step, err)
+			}
+		}
+
+		if sPopTo.Frontier() != sSeq.Frontier() {
+			t.Fatalf("%s frontier mismatch: PopTo=%+v vs Seq=%+v", mode.name, sPopTo.Frontier(), sSeq.Frontier())
+		}
+
+		it1, _ := rawPopTo.NewIter(nil, nil)
+		it2, _ := rawSeq.NewIter(nil, nil)
+		dump1 := collectIter(t, it1)
+		dump2 := collectIter(t, it2)
+		_ = it1.Close()
+		_ = it2.Close()
+		if fmt.Sprint(dump1) != fmt.Sprint(dump2) {
+			t.Fatalf("%s raw KVEngine mismatch after 20-height PopTo:\nPopTo=%v\nSeq=%v", mode.name, dump1, dump2)
+		}
+
+		for _, k := range append(keys, []byte("heightTag")) {
+			v1, ok1 := hotPopTo.Get(k)
+			v2, ok2 := hotSeq.Get(k)
+			if ok1 != ok2 || !bytes.Equal(v1, v2) {
+				t.Fatalf("%s HotCache[%s] mismatch: PopTo=(%x,%v) vs Seq=(%x,%v)", mode.name, k, v1, ok1, v2, ok2)
+			}
+		}
+
+		_ = sPopTo.Close()
+		_ = sSeq.Close()
+		_ = rawPopTo.Close()
+		_ = rawSeq.Close()
+	}
+
+	// Verify corrupt rollback patch at an intermediate height fails atomically
+	// BEFORE committing any batch or mutating state.
+	engCorrupt := &batchCountingEngine{KVEngine: NewMemEngine()}
+	defer engCorrupt.Close()
+	sCorrupt, err := NewVersionedStore(engCorrupt, DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("sCorrupt: %v", err)
+	}
+	defer sCorrupt.Close()
+	for h := uint64(1); h <= 5; h++ {
+		p := NewPatch()
+		p.Put([]byte("x"), []byte{byte(h)})
+		if err := sCorrupt.Add(h, testHash(h), p); err != nil {
+			t.Fatalf("Add(%d): %v", h, err)
+		}
+	}
+	// Inject corrupt rollback payload at height 3 (existing key, invalid tag 0xff).
+	badRK := makeHeightKey(PrefixRollback, 3)
+	bBad := engCorrupt.KVEngine.NewBatch()
+	_ = bBad.Set(badRK[:], []byte{0xff, 0x01, 'x'})
+	_ = bBad.Commit(false)
+	_ = bBad.Close()
+
+	beforeBad := engCorrupt.commits.Load()
+	if err := sCorrupt.PopTo(1); !errors.Is(err, ErrCorruptPatch) {
+		t.Fatalf("PopTo(1) with corrupt rk(3) = %v, want ErrCorruptPatch", err)
+	}
+	if engCorrupt.commits.Load() != beforeBad || sCorrupt.Height() != 5 {
+		t.Fatalf("corrupt PopTo mutated state: commits=%d (was %d), height=%d", engCorrupt.commits.Load(), beforeBad, sCorrupt.Height())
+	}
+}
+
+func TestHotStateCacheTrueLRUPromotion(t *testing.T) {
+	t.Parallel()
+
+	// 256 shards * 1024 B/shard -> each shard holds maxBytes = 1024.
+	cache := NewHotStateCache(256 * 1024)
+
+	// Locate 3 distinct keys mapping to shard 0.
+	var sameShardKeys [3][]byte
+	found := 0
+	for i := 0; found < 3; i++ {
+		cand := []byte(fmt.Sprintf("lru-cand-%06d", i))
+		if hotCacheShardIndex(cand) == 0 {
+			sameShardKeys[found] = cand
+			found++
+		}
+	}
+
+	// Each entry uses len(key)=15 + len(val)=350 + 64 = 429 bytes:
+	// 2 entries fit (858 <= 1024), 3rd entry (1287 > 1024) evicts exactly 1 victim.
+	val1 := bytes.Repeat([]byte{'A'}, 350)
+	val2 := bytes.Repeat([]byte{'B'}, 350)
+	val3 := bytes.Repeat([]byte{'C'}, 350)
+
+	cache.Put(sameShardKeys[0], val1)
+	cache.Put(sameShardKeys[1], val2)
+
+	// Touch sameShardKeys[0] via Get -> promotes [0] to MRU tail, making [1] the LRU head!
+	if got, ok := cache.Get(sameShardKeys[0]); !ok || !bytes.Equal(got, val1) {
+		t.Fatalf("Get(k0) failed before eviction")
+	}
+
+	// Inserting sameShardKeys[2] MUST evict LRU [1], keeping MRU [0]!
+	cache.Put(sameShardKeys[2], val3)
+
+	if got, ok := cache.Get(sameShardKeys[0]); !ok || !bytes.Equal(got, val1) {
+		t.Fatalf("LRU failed: recently accessed k0 was evicted instead of k1")
+	}
+	if _, ok := cache.Get(sameShardKeys[1]); ok {
+		t.Fatalf("LRU failed: least-recently-used k1 survived eviction")
+	}
+	if got, ok := cache.Get(sameShardKeys[2]); !ok || !bytes.Equal(got, val3) {
+		t.Fatalf("newly inserted k2 missing")
+	}
+}
+
+func TestFlatOverlaySetHotEpochCheckAndPoolClear(t *testing.T) {
+	t.Parallel()
+
+	eng := NewMemEngine()
+	defer eng.Close()
+	hot := NewHotStateCache(64 << 10)
+	opts := DefaultVersionedOptions()
+	opts.HotCache = hot
+	store, err := NewVersionedStore(eng, opts)
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer store.Close()
+
+	p1 := NewPatch()
+	p1.Put([]byte("acct:bal"), []byte("100"))
+	if err := store.Add(1, testHash(1), p1); err != nil {
+		t.Fatalf("Add(1): %v", err)
+	}
+
+	// Reader acquires MVCC view at height 1 and attaches store.HotEpochCheck(view1).
+	view1 := store.AcquireView()
+	defer view1.Release()
+
+	tracker := &trackingCloserReader{inner: view1}
+	pool := NewOverlayPool()
+	ov := pool.Get(tracker, hot, []byte("acct:"))
+	ov.SetHotEpochCheck(store.HotEpochCheck(view1))
+
+	// Epoch matches view1 -> hits HotStateCache (0 base snapshot reads).
+	val, ok, err := ov.Get([]byte("bal"))
+	if err != nil || !ok || string(val) != "100" {
+		t.Fatalf("ov.Get(bal) epoch valid = (%q, %v, %v), want 100", val, ok, err)
+	}
+	if tracker.opened.Load() != 0 {
+		t.Fatalf("expected HotStateCache hit when epochValid=true, got %d base reads", tracker.opened.Load())
+	}
+
+	// Save + Reset checkpoint rewind must preserve SetHotEpochCheck.
+	ov.Save()
+	ov.Put([]byte("temp"), []byte("x"))
+	ov.Reset()
+
+	// Writer commits height 2, mutating HotStateCache("acct:bal") -> "999"!
+	p2 := NewPatch()
+	p2.Put([]byte("acct:bal"), []byte("999"))
+	if err := store.Add(2, testHash(2), p2); err != nil {
+		t.Fatalf("Add(2): %v", err)
+	}
+
+	// Epoch check now returns false -> FlatOverlay.Get MUST bypass HotStateCache
+	// and fall back to base (view1), returning MVCC-consistent "100" instead of "999"!
+	valAfter, okAfter, errAfter := ov.Get([]byte("bal"))
+	if errAfter != nil || !okAfter || string(valAfter) != "100" {
+		t.Fatalf("ov.Get(bal) after HotCache mutation = (%q, %v, %v), want 100 from base", valAfter, okAfter, errAfter)
+	}
+	if tracker.opened.Load() != 1 || tracker.closed.Load() != 1 {
+		t.Fatalf("expected fallback to base with clean closer release, opened=%d closed=%d", tracker.opened.Load(), tracker.closed.Load())
+	}
+
+	// Returning overlay to OverlayPool clears epochValid so reuse starts clean.
+	pool.Put(ov)
+	ovReused := pool.Get(tracker, hot, []byte("acct:"))
+	valReused, okReused, errReused := ovReused.Get([]byte("bal"))
+	if errReused != nil || !okReused || string(valReused) != "999" {
+		t.Fatalf("reused overlay after pool.Put did not clear epochValid: got (%q, %v, %v), want 999", valReused, okReused, errReused)
+	}
+	pool.Put(ovReused)
+}
+
 // -----------------------------------------------------------------------------
 // Benchmarks
 // -----------------------------------------------------------------------------

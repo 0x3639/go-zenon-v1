@@ -1,6 +1,7 @@
 package pebble
 
 import (
+	"fmt"
 	"runtime"
 
 	cpebble "github.com/cockroachdb/pebble/v2"
@@ -74,7 +75,46 @@ type noopLogger struct{}
 
 func (noopLogger) Infof(string, ...interface{})  {}
 func (noopLogger) Errorf(string, ...interface{}) {}
-func (noopLogger) Fatalf(string, ...interface{}) {}
+func (noopLogger) Fatalf(format string, args ...interface{}) {
+	panic(fmt.Sprintf("pebble fatal: "+format, args...))
+}
+
+// FuncLogger adapts function callbacks to cpebble.Logger so callers (such as
+// internal/node) can route Pebble info/error/fatal logs into RingLogger and
+// daemon fail-stop hooks. Fatalf always panics fail-closed after invoking
+// Fatal (or Error when Fatal is nil) if the hook returns normally.
+type FuncLogger struct {
+	Info  func(format string, args ...interface{})
+	Error func(format string, args ...interface{})
+	Fatal func(format string, args ...interface{})
+}
+
+var _ cpebble.Logger = FuncLogger{}
+
+// Infof forwards informational messages to l.Info when non-nil.
+func (l FuncLogger) Infof(format string, args ...interface{}) {
+	if l.Info != nil {
+		l.Info(format, args...)
+	}
+}
+
+// Errorf forwards error messages to l.Error when non-nil.
+func (l FuncLogger) Errorf(format string, args ...interface{}) {
+	if l.Error != nil {
+		l.Error(format, args...)
+	}
+}
+
+// Fatalf invokes l.Fatal (or l.Error if l.Fatal is nil) and then panics
+// fail-closed so Pebble never resumes execution on corrupt state.
+func (l FuncLogger) Fatalf(format string, args ...interface{}) {
+	if l.Fatal != nil {
+		l.Fatal(format, args...)
+	} else if l.Error != nil {
+		l.Error(format, args...)
+	}
+	panic(fmt.Sprintf("pebble fatal: "+format, args...))
+}
 
 func buildPebbleOptions(cfg Config, memFS bool) (*cpebble.Options, func(), error) {
 	if cfg.MaxConcurrentCompactions <= 0 {

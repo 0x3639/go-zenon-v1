@@ -32,14 +32,29 @@ func u256Bytes32(v uint64) []byte {
 	return b[:]
 }
 
-// compactTrackingEngine wraps storage.MemEngine to count exact Compact() calls.
+// compactTrackingEngine wraps storage.MemEngine to count exact Compact() and batch Commit() calls.
 type compactTrackingEngine struct {
 	*storage.MemEngine
 	compactions atomic.Int64
+	commits     atomic.Int64
+}
+
+type trackingCacheBatch struct {
+	storage.KVBatch
+	parent *compactTrackingEngine
 }
 
 func newCompactTrackingEngine() *compactTrackingEngine {
 	return &compactTrackingEngine{MemEngine: storage.NewMemEngine()}
+}
+
+func (e *compactTrackingEngine) NewBatch() storage.KVBatch {
+	return &trackingCacheBatch{KVBatch: e.MemEngine.NewBatch(), parent: e}
+}
+
+func (b *trackingCacheBatch) Commit(sync bool) error {
+	b.parent.commits.Add(1)
+	return b.KVBatch.Commit(sync)
 }
 
 func (e *compactTrackingEngine) Compact(start, end []byte) error {
@@ -305,7 +320,28 @@ func TestChainCachePruneAccountCachePreservesBaseline(t *testing.T) {
 		}
 	}
 
-	// Prune Alice at ackHeight=6:
+	// While curH == 8 <= RollbackCacheSize (100), PruneAccountCache MUST be a safe no-op!
+	if err := cc.PruneAccountCache(alice, 6); err != nil {
+		t.Fatalf("PruneAccountCache(alice, 6) at curH=8: %v", err)
+	}
+	if q, err := cc.GetBeneficiaryFusedQsr(alice, 3); err != nil || q != common.FromUint64(20) {
+		t.Fatalf("PruneAccountCache pruned inside RollbackCacheSize window at curH=8: got (%s, %v), want 20", q.String(), err)
+	}
+
+	// Advance frontier to height 108 (safeMax = 108 - 100 = 8) via AddCoalescedBatch.
+	steps := make([]CoalescedCacheStep, 0, 100)
+	for h := uint64(9); h <= 108; h++ {
+		steps = append(steps, CoalescedCacheStep{
+			Height: h,
+			Hash:   makeHash(h),
+			Patch:  storage.NewPatch(),
+		})
+	}
+	if err := cc.AddCoalescedBatch(steps); err != nil {
+		t.Fatalf("AddCoalescedBatch(9..108): %v", err)
+	}
+
+	// Prune Alice at ackHeight=6 (<= safeMax=8):
 	//   keys <= 6 are {1, 3, 5} -> {1, 3} deleted, baseline {5} MUST BE PRESERVED, {8} untouched!
 	//   Bob's keys {1, 2, 4} MUST BE COMPLETELY UNTOUCHED!
 	if err := cc.PruneAccountCache(alice, 6); err != nil {
@@ -601,5 +637,183 @@ func TestChainCacheConcurrentReadersRacingMutations(t *testing.T) {
 	raw, ok, err := cc.GetSporkRaw(sporkID, curH)
 	if err != nil || !ok || !bytes.Equal(raw, []byte{byte(curH)}) {
 		t.Fatalf("final GetSporkRaw = (%x, %v, %v), want [%x]", raw, ok, err, byte(curH))
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 5. AddCoalescedBatch (256-chunk single commit) & Rollback-Safe Prune + Pop()
+// -----------------------------------------------------------------------------
+
+func TestChainCacheAddCoalescedBatchAndRollbackSafePrune(t *testing.T) {
+	t.Parallel()
+
+	alice := makeAddr(31)
+	bob := makeAddr(32)
+	sporkID := makeHash(9900)
+	qAlice := NomBeneficiaryQsrKey(alice)
+	pAlice := NomChainPlasmaKey(alice)
+	qBob := NomBeneficiaryQsrKey(bob)
+	sKey := NomSporkKey(sporkID)
+
+	// 1. Verify 256-momentum AddCoalescedBatch commits in strictly 1 KVBatch.Commit
+	// and produces state identical to 256 sequential Add calls.
+	engBatch := newCompactTrackingEngine()
+	defer engBatch.Close()
+	engSeq := newCompactTrackingEngine()
+	defer engSeq.Close()
+
+	ccBatch, err := NewChainCache(engBatch)
+	if err != nil {
+		t.Fatalf("NewChainCache(batch): %v", err)
+	}
+	defer ccBatch.Close()
+
+	ccSeq, err := NewChainCache(engSeq)
+	if err != nil {
+		t.Fatalf("NewChainCache(seq): %v", err)
+	}
+	defer ccSeq.Close()
+
+	// Empty batch must be a zero-commit no-op.
+	if err := ccBatch.AddCoalescedBatch(nil); err != nil {
+		t.Fatalf("AddCoalescedBatch(nil): %v", err)
+	}
+	if engBatch.commits.Load() != 0 {
+		t.Fatalf("empty AddCoalescedBatch committed %d batches, want 0", engBatch.commits.Load())
+	}
+
+	// Height mismatch and malformed amount value must fail cleanly without committing.
+	if err := ccBatch.AddCoalescedBatch([]CoalescedCacheStep{{Height: 2, Hash: makeHash(2)}}); !errors.Is(err, storage.ErrHeightMismatch) {
+		t.Fatalf("AddCoalescedBatch height mismatch = %v, want ErrHeightMismatch", err)
+	}
+	badPatch := storage.NewPatch()
+	badPatch.Put(qAlice[:], []byte{0x01})
+	if err := ccBatch.AddCoalescedBatch([]CoalescedCacheStep{{Height: 1, Hash: makeHash(1), Patch: badPatch}}); !errors.Is(err, ErrInvalidNomValue) {
+		t.Fatalf("AddCoalescedBatch invalid value = %v, want ErrInvalidNomValue", err)
+	}
+	if engBatch.commits.Load() != 0 || ccBatch.Height() != 0 {
+		t.Fatalf("failed AddCoalescedBatch mutated state: commits=%d height=%d", engBatch.commits.Load(), ccBatch.Height())
+	}
+
+	const chunkHeights = 256
+	steps := make([]CoalescedCacheStep, chunkHeights)
+	for i := 0; i < chunkHeights; i++ {
+		h := uint64(i + 1)
+		p := storage.NewPatch()
+		switch {
+		case h%17 == 0:
+			p.Delete(qAlice[:])
+		case h%5 == 0:
+			p.Put(qAlice[:], u256Bytes32(h*100))
+			p.Put(pAlice[:], u256Bytes32(h*10))
+		}
+		if h%11 == 0 {
+			p.Put(qBob[:], u256Bytes32(h*7))
+		}
+		if h%25 == 0 {
+			p.Put(sKey[:], []byte{byte(h)})
+		}
+		hash := makeHash(h)
+		steps[i] = CoalescedCacheStep{Height: h, Hash: hash, Patch: p}
+		if err := ccSeq.Add(h, hash, p); err != nil {
+			t.Fatalf("ccSeq.Add(%d): %v", h, err)
+		}
+	}
+
+	commitsBefore := engBatch.commits.Load()
+	if err := ccBatch.AddCoalescedBatch(steps); err != nil {
+		t.Fatalf("ccBatch.AddCoalescedBatch(256): %v", err)
+	}
+	if got := engBatch.commits.Load() - commitsBefore; got != 1 {
+		t.Fatalf("AddCoalescedBatch(256) executed %d commits, want strictly 1", got)
+	}
+	if ccBatch.Height() != chunkHeights || ccBatch.Hash() != ccSeq.Hash() {
+		t.Fatalf("frontier mismatch: batch=(%d,%s) seq=(%d,%s)", ccBatch.Height(), ccBatch.Hash(), ccSeq.Height(), ccSeq.Hash())
+	}
+
+	for _, h := range []uint64{1, 5, 17, 50, 156, 200, 255, 256} {
+		qb, err := ccBatch.GetBeneficiaryFusedQsr(alice, h)
+		if err != nil {
+			t.Fatalf("batch QSR(%d): %v", h, err)
+		}
+		qs, _ := ccSeq.GetBeneficiaryFusedQsr(alice, h)
+		if qb != qs {
+			t.Fatalf("QSR mismatch at h=%d: batch=%s seq=%s", h, qb.String(), qs.String())
+		}
+		pb, err := ccBatch.GetChainPlasma(alice, h)
+		if err != nil {
+			t.Fatalf("batch Plasma(%d): %v", h, err)
+		}
+		ps, _ := ccSeq.GetChainPlasma(alice, h)
+		if pb != ps {
+			t.Fatalf("Plasma mismatch at h=%d: batch=%s seq=%s", h, pb.String(), ps.String())
+		}
+	}
+
+	// 2. Rollback-safe PruneAccountCache followed by Pop() & PopTo():
+	// Build heights 1..110 where Alice mutates at {5, 10, 60, 109, 110}.
+	// At curH=110, safeMax = 110 - 100 = 10. Calling PruneAccountCache(alice, 109)
+	// MUST clamp ackHeight to 10 (pruning {5}, preserving baseline {10}, and
+	// NEVER pruning {60, 109, 110} inside the 100-block reorg window!).
+	engPrune := newCompactTrackingEngine()
+	defer engPrune.Close()
+	ccPrune, err := NewChainCache(engPrune)
+	if err != nil {
+		t.Fatalf("NewChainCache(prune): %v", err)
+	}
+	defer ccPrune.Close()
+
+	pSteps := make([]CoalescedCacheStep, 0, 110)
+	for h := uint64(1); h <= 110; h++ {
+		p := storage.NewPatch()
+		switch h {
+		case 5, 10, 60, 109, 110:
+			p.Put(qAlice[:], u256Bytes32(h*10))
+			p.Put(pAlice[:], u256Bytes32(h*100))
+		}
+		pSteps = append(pSteps, CoalescedCacheStep{Height: h, Hash: makeHash(h), Patch: p})
+	}
+	if err := ccPrune.AddCoalescedBatch(pSteps); err != nil {
+		t.Fatalf("ccPrune.AddCoalescedBatch: %v", err)
+	}
+
+	if err := ccPrune.PruneAccountCache(alice, 109); err != nil {
+		t.Fatalf("PruneAccountCache(alice, 109) at curH=110: %v", err)
+	}
+
+	// Height 5 (< safeMax=10) was pruned; baseline height 10 (== safeMax) was preserved.
+	if q, err := ccPrune.GetBeneficiaryFusedQsr(alice, 5); err != nil || !q.IsZero() {
+		t.Fatalf("expected h=5 pruned below safeMax=10, got (%s, %v)", q.String(), err)
+	}
+	if q, err := ccPrune.GetBeneficiaryFusedQsr(alice, 10); err != nil || q != common.FromUint64(100) {
+		t.Fatalf("expected baseline h=10 preserved, got (%s, %v)", q.String(), err)
+	}
+
+	// Pop 110 -> 109 -> 108: entry at h=60 inside RollbackCacheSize window MUST still exist!
+	if err := ccPrune.Pop(); err != nil {
+		t.Fatalf("Pop(110->109): %v", err)
+	}
+	if q, err := ccPrune.GetBeneficiaryFusedQsr(alice, 109); err != nil || q != common.FromUint64(1090) {
+		t.Fatalf("QSR after Pop(110->109) = (%s, %v), want 1090", q.String(), err)
+	}
+	if err := ccPrune.Pop(); err != nil {
+		t.Fatalf("Pop(109->108): %v", err)
+	}
+	if q, err := ccPrune.GetBeneficiaryFusedQsr(alice, 108); err != nil || q != common.FromUint64(600) {
+		t.Fatalf("QSR after Pop(109->108) = (%s, %v), want 600 (from h=60)", q.String(), err)
+	}
+	if cp, err := ccPrune.GetChainPlasma(alice, 108); err != nil || cp != common.FromUint64(6000) {
+		t.Fatalf("ChainPlasma after Pop(109->108) = (%s, %v), want 6000 (from h=60)", cp.String(), err)
+	}
+
+	// Pop all the way to the 100-block boundary (108 -> 10): preserved baseline at h=10 serves exact values!
+	if err := ccPrune.PopTo(10); err != nil {
+		t.Fatalf("PopTo(10): %v", err)
+	}
+	if q, err := ccPrune.GetBeneficiaryFusedQsr(alice, 10); err != nil || q != common.FromUint64(100) {
+		t.Fatalf("QSR after PopTo(10) = (%s, %v), want 100", q.String(), err)
+	}
+	if cp, err := ccPrune.GetChainPlasma(alice, 10); err != nil || cp != common.FromUint64(1000) {
+		t.Fatalf("ChainPlasma after PopTo(10) = (%s, %v), want 1000", cp.String(), err)
 	}
 }

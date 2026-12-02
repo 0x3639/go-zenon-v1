@@ -125,6 +125,7 @@ type ringCore struct {
 	stopCh        chan struct{}
 	doneCh        chan struct{}
 	closeOnce     sync.Once
+	writeMu       sync.Mutex
 	bw            *bufio.Writer
 	flushInterval time.Duration
 	bufPool       sync.Pool
@@ -399,20 +400,31 @@ func (c *ringCore) submit(level LogLevel, prefix []byte, msg string, keyvals []a
 
 	if level <= LevelError {
 		flushed = make(chan struct{})
+		if !c.enqueue(logRecord{
+			buf:     bp,
+			level:   level,
+			flushed: flushed,
+		}, false) {
+			// Never silently drop ERROR or CRIT when the MPSC ring is saturated:
+			// synchronously drain queued entries, write this record, and flush under writeMu.
+			c.fallbackWriteAndFlush(*bp)
+			return nil, false
+		}
+		bp = nil
+		return flushed, true
 	}
 
 	if !c.enqueue(logRecord{
-		buf:     bp,
-		level:   level,
-		flushed: flushed,
-	}) {
+		buf:   bp,
+		level: level,
+	}, true) {
 		return nil, false
 	}
 	bp = nil
-	return flushed, true
+	return nil, true
 }
 
-func (c *ringCore) enqueue(rec logRecord) bool {
+func (c *ringCore) enqueue(rec logRecord, countDrop bool) bool {
 	for {
 		pos := c.head.Load()
 		slot := &c.slots[pos&c.mask]
@@ -425,13 +437,15 @@ func (c *ringCore) enqueue(rec logRecord) bool {
 				return true
 			}
 		} else if diff < 0 {
-			c.dropped.Add(1)
+			if countDrop {
+				c.dropped.Add(1)
+			}
 			return false
 		}
 	}
 }
 
-func (c *ringCore) dequeue() (logRecord, bool) {
+func (c *ringCore) dequeueLocked() (logRecord, bool) {
 	pos := c.tail
 	slot := &c.slots[pos&c.mask]
 	seq := slot.seq.Load()
@@ -466,7 +480,7 @@ func (c *ringCore) recordErr(err error) {
 	c.errMu.Unlock()
 }
 
-func (c *ringCore) writeRecord(rec logRecord) {
+func (c *ringCore) writeRecordLocked(rec logRecord) {
 	if rec.buf != nil {
 		if _, err := c.bw.Write(*rec.buf); err != nil {
 			c.recordErr(err)
@@ -483,13 +497,25 @@ func (c *ringCore) writeRecord(rec logRecord) {
 	}
 }
 
-func (c *ringCore) drainAvailable() {
+func (c *ringCore) drainAvailableLocked() {
 	for {
-		rec, ok := c.dequeue()
+		rec, ok := c.dequeueLocked()
 		if !ok {
 			return
 		}
-		c.writeRecord(rec)
+		c.writeRecordLocked(rec)
+	}
+}
+
+func (c *ringCore) fallbackWriteAndFlush(data []byte) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.drainAvailableLocked()
+	if _, err := c.bw.Write(data); err != nil {
+		c.recordErr(err)
+	}
+	if err := c.bw.Flush(); err != nil {
+		c.recordErr(err)
 	}
 }
 
@@ -501,27 +527,33 @@ func (c *ringCore) flushLoop() {
 	for {
 		select {
 		case <-c.notify:
-			c.drainAvailable()
+			c.writeMu.Lock()
+			c.drainAvailableLocked()
+			c.writeMu.Unlock()
 		case <-ticker.C:
-			c.drainAvailable()
+			c.writeMu.Lock()
+			c.drainAvailableLocked()
 			if err := c.bw.Flush(); err != nil {
 				c.recordErr(err)
 			}
+			c.writeMu.Unlock()
 		case <-c.stopCh:
 			// All producers have finished leaving before stopCh closed,
 			// so every slot in [tail, head) is published.
+			c.writeMu.Lock()
 			target := c.head.Load()
 			for c.tail < target {
-				rec, ok := c.dequeue()
+				rec, ok := c.dequeueLocked()
 				if !ok {
 					runtime.Gosched()
 					continue
 				}
-				c.writeRecord(rec)
+				c.writeRecordLocked(rec)
 			}
 			if err := c.bw.Flush(); err != nil {
 				c.recordErr(err)
 			}
+			c.writeMu.Unlock()
 			return
 		}
 	}

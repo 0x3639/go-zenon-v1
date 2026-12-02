@@ -402,6 +402,32 @@ func (s *VersionedStore) HotCache() *HotStateCache {
 	return s.opts.HotCache
 }
 
+// HotEpochValid reports whether HotStateCache currently matches view's commit
+// epoch and no store mutation is in progress.
+func (s *VersionedStore) HotEpochValid(view *FrontierView) bool {
+	if s == nil || view == nil || s.closedFlag.Load() {
+		return false
+	}
+	seq := s.mutationSeq.Load()
+	return seq == view.epoch && seq&1 == 0
+}
+
+// HotEpochCheck returns a closure reporting whether HotStateCache remains
+// coherent with view's commit epoch (suitable for FlatOverlay.SetHotEpochCheck).
+func (s *VersionedStore) HotEpochCheck(view *FrontierView) func() bool {
+	return func() bool {
+		return s.HotEpochValid(view)
+	}
+}
+
+func (s *VersionedStore) beginHotMutation() uint64 {
+	return s.mutationSeq.Add(1) + 1
+}
+
+func (s *VersionedStore) endHotMutation(nextEpoch uint64) {
+	s.mutationSeq.Store(nextEpoch)
+}
+
 // AcquireView returns the current committed FrontierView with its reference
 // count incremented. Readers NEVER block on commitMu. Callers MUST call
 // view.Release() once finished. Returns nil if the store has been closed.
@@ -638,11 +664,10 @@ func (s *VersionedStore) Add(height uint64, hash types.Hash, patch *Patch) error
 
 	// Seqlock: odd during HotCache update + FrontierView swap, even once both
 	// are coherent so concurrent BatchCommitter.Get never reads mid-mutation.
-	oddSeq := s.mutationSeq.Add(1)
-	nextEpoch := oddSeq + 1
+	nextEpoch := s.beginHotMutation()
 	s.applyHotCachePatch(patch)
 	s.publishViewLocked(height, hash, nextEpoch)
-	s.mutationSeq.Store(nextEpoch)
+	s.endHotMutation(nextEpoch)
 	return nil
 }
 
@@ -659,8 +684,9 @@ func (s *VersionedStore) Pop() error {
 	return s.popLocked()
 }
 
-// PopTo reverts the store down to targetHeight, atomically checking both
-// FinalityWatermark and rollback patch availability before mutating any state.
+// PopTo reverts the store down to targetHeight in a single coalesced KVBatch
+// and single FrontierView publication, atomically verifying FinalityWatermark
+// and decoding every required rollback patch before mutating any state.
 func (s *VersionedStore) PopTo(targetHeight uint64) error {
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
@@ -674,102 +700,107 @@ func (s *VersionedStore) PopTo(targetHeight uint64) error {
 	if targetHeight == s.height {
 		return nil
 	}
-	if targetHeight < s.finalizedHeight.Load() {
-		return ErrBelowFinalizedHeight
-	}
-	// Pre-verify every required rollback patch exists before popping anything.
-	for h := targetHeight + 1; h <= s.height; h++ {
-		rk := makeHeightKey(PrefixRollback, h)
-		_, closer, err := s.engine.Get(rk[:])
-		if closer != nil {
-			_ = closer.Close()
-		}
-		if err != nil {
-			return err
-		}
-	}
-	for s.height > targetHeight {
-		if err := s.popLocked(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.popToLocked(targetHeight)
 }
 
 func (s *VersionedStore) popLocked() error {
 	if s.height == 0 {
 		return ErrEmptyStore
 	}
-	prevHeight := s.height - 1
-	if prevHeight < s.finalizedHeight.Load() {
+	return s.popToLocked(s.height - 1)
+}
+
+func (s *VersionedStore) readHeightHashMetaLocked(height uint64) (types.Hash, error) {
+	if height == 0 {
+		return types.ZeroHash, nil
+	}
+	phk := makeHeightHashMetaKey(height)
+	rawHash, hCloser, hErr := s.engine.Get(phk[:])
+	if hErr != nil {
+		if hCloser != nil {
+			_ = hCloser.Close()
+		}
+		if errors.Is(hErr, ErrNotFound) {
+			return types.ZeroHash, nil
+		}
+		return types.ZeroHash, hErr
+	}
+	hCopy := cloneBytes(rawHash)
+	if closeErr := hCloser.Close(); closeErr != nil {
+		return types.ZeroHash, closeErr
+	}
+	return types.BytesToHash(hCopy)
+}
+
+func (s *VersionedStore) popToLocked(targetHeight uint64) error {
+	if targetHeight < s.finalizedHeight.Load() {
 		return ErrBelowFinalizedHeight
 	}
 
-	rk := makeHeightKey(PrefixRollback, s.height)
-	rawRollback, closer, err := s.engine.Get(rk[:])
-	if err != nil {
-		if closer != nil {
-			_ = closer.Close()
+	var coalescedRollback *Patch
+	var targetHash types.Hash
+	for h := s.height; h > targetHeight; h-- {
+		rk := makeHeightKey(PrefixRollback, h)
+		rawRollback, closer, err := s.engine.Get(rk[:])
+		if err != nil {
+			if closer != nil {
+				_ = closer.Close()
+			}
+			return err
 		}
-		return err
-	}
-	rollbackBytes := cloneBytes(rawRollback)
-	if closeErr := closer.Close(); closeErr != nil {
-		return closeErr
-	}
-	rollbackPatch, err := DecodePatch(rollbackBytes)
-	if err != nil {
-		return err
-	}
-
-	var prevHash types.Hash
-	if prevHeight > 0 {
-		phk := makeHeightHashMetaKey(prevHeight)
-		rawHash, hCloser, hErr := s.engine.Get(phk[:])
-		if hErr != nil {
-			if hCloser != nil {
-				_ = hCloser.Close()
-			}
-			if !errors.Is(hErr, ErrNotFound) {
-				return hErr
-			}
+		rollbackBytes := cloneBytes(rawRollback)
+		if closeErr := closer.Close(); closeErr != nil {
+			return closeErr
+		}
+		rollbackPatch, err := DecodePatch(rollbackBytes)
+		if err != nil {
+			return err
+		}
+		if coalescedRollback == nil {
+			coalescedRollback = rollbackPatch
 		} else {
-			hCopy := cloneBytes(rawHash)
-			if closeErr := hCloser.Close(); closeErr != nil {
-				return closeErr
+			coalescedRollback.Merge(rollbackPatch)
+		}
+
+		prevH := h - 1
+		if prevH > 0 {
+			parsedHash, hashErr := s.readHeightHashMetaLocked(prevH)
+			if hashErr != nil {
+				return hashErr
 			}
-			parsed, parseErr := types.BytesToHash(hCopy)
-			if parseErr != nil {
-				return parseErr
+			if prevH == targetHeight {
+				targetHash = parsedHash
 			}
-			prevHash = parsed
 		}
 	}
 
 	batch := s.engine.NewBatch()
 	defer batch.Close()
 
-	if err := s.applyFrontierPatch(batch, rollbackPatch); err != nil {
+	if err := s.applyFrontierPatch(batch, coalescedRollback); err != nil {
 		return err
 	}
-	pk := makeHeightKey(PrefixPatch, s.height)
-	if err := batch.Delete(pk[:]); err != nil {
-		return err
-	}
-	if err := batch.Delete(rk[:]); err != nil {
-		return err
-	}
-	hk := makeHeightHashMetaKey(s.height)
-	if err := batch.Delete(hk[:]); err != nil {
-		return err
+	for h := targetHeight + 1; h <= s.height; h++ {
+		pk := makeHeightKey(PrefixPatch, h)
+		if err := batch.Delete(pk[:]); err != nil {
+			return err
+		}
+		rk := makeHeightKey(PrefixRollback, h)
+		if err := batch.Delete(rk[:]); err != nil {
+			return err
+		}
+		hk := makeHeightHashMetaKey(h)
+		if err := batch.Delete(hk[:]); err != nil {
+			return err
+		}
 	}
 
-	if prevHeight == 0 {
+	if targetHeight == 0 {
 		if err := batch.Delete(metaFrontierKey); err != nil {
 			return err
 		}
 	} else {
-		hhBytes := (types.HashHeight{Hash: prevHash, Height: prevHeight}).Bytes()
+		hhBytes := (types.HashHeight{Hash: targetHash, Height: targetHeight}).Bytes()
 		if err := batch.Set(metaFrontierKey, hhBytes[:]); err != nil {
 			return err
 		}
@@ -779,13 +810,13 @@ func (s *VersionedStore) popLocked() error {
 		return err
 	}
 
-	// Rewind HotStateCache BEFORE publishing rolled-back FrontierView under the
-	// seqlock so no caller observes stale post-Pop cache entries.
-	oddSeq := s.mutationSeq.Add(1)
-	nextEpoch := oddSeq + 1
-	s.applyHotCachePatch(rollbackPatch)
-	s.publishViewLocked(prevHeight, prevHash, nextEpoch)
-	s.mutationSeq.Store(nextEpoch)
+	// Rewind HotStateCache BEFORE publishing rolled-back FrontierView under a
+	// single seqlock epoch pair so no caller observes intermediate heights or
+	// stale post-Pop cache entries.
+	nextEpoch := s.beginHotMutation()
+	s.applyHotCachePatch(coalescedRollback)
+	s.publishViewLocked(targetHeight, targetHash, nextEpoch)
+	s.endHotMutation(nextEpoch)
 	return nil
 }
 
@@ -918,15 +949,25 @@ func (s *VersionedStore) ResetAll() error {
 	return nil
 }
 
-func (s *VersionedStore) getPatchByPrefix(prefix byte, height uint64) (*Patch, error) {
-	view := s.AcquireView()
-	if view == nil {
+// GetForwardPatch retrieves and decodes [PrefixPatch] || be_u64(height) directly
+// from this pinned MVCC FrontierView snapshot (lock-free, immune to concurrent reorgs).
+func (v *FrontierView) GetForwardPatch(height uint64) (*Patch, error) {
+	return v.getPatchByPrefix(PrefixPatch, height)
+}
+
+// GetRollbackPatch retrieves and decodes [PrefixRollback] || be_u64(height)
+// directly from this pinned MVCC FrontierView snapshot (lock-free, immune to
+// concurrent reorgs).
+func (v *FrontierView) GetRollbackPatch(height uint64) (*Patch, error) {
+	return v.getPatchByPrefix(PrefixRollback, height)
+}
+
+func (v *FrontierView) getPatchByPrefix(prefix byte, height uint64) (*Patch, error) {
+	if v == nil || v.snap == nil || v.refs.Load() <= 0 {
 		return nil, ErrClosed
 	}
-	defer view.Release()
-
 	k := makeHeightKey(prefix, height)
-	raw, closer, err := view.snap.Get(k[:])
+	raw, closer, err := v.snap.Get(k[:])
 	if err != nil {
 		if closer != nil {
 			_ = closer.Close()
@@ -938,6 +979,15 @@ func (s *VersionedStore) getPatchByPrefix(prefix byte, height uint64) (*Patch, e
 		return nil, closeErr
 	}
 	return DecodePatch(buf)
+}
+
+func (s *VersionedStore) getPatchByPrefix(prefix byte, height uint64) (*Patch, error) {
+	view := s.AcquireView()
+	if view == nil {
+		return nil, ErrClosed
+	}
+	defer view.Release()
+	return view.getPatchByPrefix(prefix, height)
 }
 
 // GetMetadata reads an unversioned metadata entry at [PrefixMetadata] || key.

@@ -128,10 +128,9 @@ func SignBIP340(priv32, msg32, auxRand32 []byte) ([64]byte, error) {
 	if !ok {
 		return sig, ErrInvalidSecp256k1Scalar
 	}
+	dNeg := scSecpNeg(dPrime)
 	d := dPrime
-	if py.isOdd() {
-		d = scSecpNeg(d)
-	}
+	fe256CMov((*[4]uint64)(&d), (*[4]uint64)(&dNeg), py[0]&1)
 
 	dBytes := toBE32(d)
 	pxBytes := toBE32(px)
@@ -152,10 +151,9 @@ func SignBIP340(priv32, msg32, auxRand32 []byte) ([64]byte, error) {
 	if !ok {
 		return sig, ErrBIP340SignFailure
 	}
+	kNeg := scSecpNeg(kPrime)
 	k := kPrime
-	if ry.isOdd() {
-		k = scSecpNeg(k)
-	}
+	fe256CMov((*[4]uint64)(&k), (*[4]uint64)(&kNeg), ry[0]&1)
 
 	rxBytes := toBE32(rx)
 	chalHash := bip340TaggedHash(bip340TagChallenge, rxBytes[:], pxBytes[:], msg32)

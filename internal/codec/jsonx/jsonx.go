@@ -72,13 +72,13 @@ func MatchField(key string, fields []string) int {
 }
 
 // CheckAmountDigits enforces the pre-parse MaxAmountDigits (77) cap on a decimal
-// amount string (after an optional leading '-' sign) before integer parsing.
+// amount string (after an optional leading '+' or '-' sign) before integer parsing.
 func CheckAmountDigits(s string) error {
 	if len(s) == 0 {
 		return ErrInvalidAmount
 	}
 	digits := s
-	if digits[0] == '-' {
+	if digits[0] == '-' || digits[0] == '+' {
 		digits = digits[1:]
 		if len(digits) == 0 {
 			return ErrInvalidAmount

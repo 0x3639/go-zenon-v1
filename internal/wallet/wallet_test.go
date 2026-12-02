@@ -88,9 +88,34 @@ func TestKeyStoreDevnetMnemonicDerivationAndZeroize(t *testing.T) {
 		t.Fatalf("20-byte entropy err = %v, want %v", err, ErrInvalidEntropyLength)
 	}
 
-	// Verify Zeroize scrubs backing arrays in place!
+	// Verify Zeroize scrubs backing arrays in place (Entropy, Seed, mnemonicBuf, and derived KeyPair.Private)!
+	kpDerived, err := ks.GetKeyPair(0)
+	if err != nil {
+		t.Fatalf("GetKeyPair(0): %v", err)
+	}
+	kpDerived2, err := ks.DeriveForIndex(0)
+	if err != nil || kpDerived2.Address != kpDerived.Address {
+		t.Fatalf("DeriveForIndex(0) = (%v, %v)", kpDerived2, err)
+	}
+	kpDerived2.Zeroize()
+
+	privBacking := kpDerived.Private
+	kpDerived.Zeroize()
+	for i, b := range privBacking {
+		if b != 0 {
+			t.Fatalf("KeyPair.Private backing byte %d not zeroized: %#x", i, b)
+		}
+	}
+	if kpDerived.Private != nil {
+		t.Fatal("KeyPair.Zeroize did not nil Private slice")
+	}
+
 	entBacking := ks.Entropy
 	seedBacking := ks.Seed
+	mnemBacking := ks.mnemonicBuf
+	if len(mnemBacking) == 0 || string(mnemBacking) != devnetMnemonic {
+		t.Fatalf("mnemonicBuf not populated properly")
+	}
 	ks.Zeroize()
 	for i, b := range entBacking {
 		if b != 0 {
@@ -102,11 +127,26 @@ func TestKeyStoreDevnetMnemonicDerivationAndZeroize(t *testing.T) {
 			t.Fatalf("Seed backing byte %d not zeroized: %#x", i, b)
 		}
 	}
-	if ks.BaseAddress != types.ZeroAddress || ks.Mnemonic != "" {
-		t.Fatal("Zeroize did not clear BaseAddress/Mnemonic")
+	for i, b := range mnemBacking {
+		if b != 0 {
+			t.Fatalf("mnemonicBuf backing byte %d not zeroized: %#x", i, b)
+		}
+	}
+	if ks.BaseAddress != types.ZeroAddress || ks.Mnemonic != "" || ks.mnemonicBuf != nil {
+		t.Fatal("Zeroize did not clear BaseAddress/Mnemonic/mnemonicBuf")
 	}
 	if _, err := ks.DeriveForIndexPath(0); !errors.Is(err, ErrKeyStoreLocked) {
 		t.Fatalf("DeriveForIndexPath after Zeroize err = %v, want %v", err, ErrKeyStoreLocked)
+	}
+	if _, err := ks.DeriveForIndex(0); !errors.Is(err, ErrKeyStoreLocked) {
+		t.Fatalf("DeriveForIndex after Zeroize err = %v, want %v", err, ErrKeyStoreLocked)
+	}
+	if _, err := ks.GetKeyPair(0); !errors.Is(err, ErrKeyStoreLocked) {
+		t.Fatalf("GetKeyPair after Zeroize err = %v, want %v", err, ErrKeyStoreLocked)
+	}
+	var emptyKS KeyStore
+	if _, err := emptyKS.GetKeyPair(0); !errors.Is(err, ErrKeyStoreLocked) {
+		t.Fatalf("empty KeyStore GetKeyPair err = %v, want %v", err, ErrKeyStoreLocked)
 	}
 }
 

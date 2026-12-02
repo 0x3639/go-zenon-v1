@@ -44,7 +44,9 @@ type hotCacheShard struct {
 // memory usage.
 //
 // Concurrency model (OWNERSHIP.tsv):
-//   - Get acquires only the shard RLock (zero exclusive contention among readers).
+//   - Get uses a shard RLock fast path for misses and MRU-tail hits, upgrading
+//     to shard Lock only when promoting a non-tail hit to MRU so eviction at
+//     s.head is true LRU.
 //   - Put / Delete / ApplyPatch are driven by the single writer under L1/L5 and
 //     rewind deterministically on VersionedStore.Pop() before publishing the
 //     rolled-back FrontierView so stale values are never served after Pop().
@@ -96,7 +98,8 @@ func hotCacheEntrySize(keyLen, valLen int) int64 {
 	return int64(keyLen) + int64(valLen) + 64
 }
 
-// Get retrieves a copy of key's cached value if present.
+// Get retrieves a copy of key's cached value if present, promoting hits to the
+// shard's MRU tail so eviction at s.head follows true LRU ordering.
 func (c *HotStateCache) Get(key []byte) ([]byte, bool) {
 	if c == nil {
 		return nil, false
@@ -109,8 +112,27 @@ func (c *HotStateCache) Get(key []byte) ([]byte, bool) {
 		c.misses.Add(1)
 		return nil, false
 	}
-	out := cloneBytes(node.val)
+	if node == s.tail {
+		out := cloneBytes(node.val)
+		s.mu.RUnlock()
+		c.hits.Add(1)
+		return out, true
+	}
 	s.mu.RUnlock()
+
+	s.mu.Lock()
+	node, ok = s.entries[string(key)]
+	if !ok {
+		s.mu.Unlock()
+		c.misses.Add(1)
+		return nil, false
+	}
+	if node != s.tail {
+		s.removeNodeLocked(node)
+		s.appendTailLocked(node)
+	}
+	out := cloneBytes(node.val)
+	s.mu.Unlock()
 	c.hits.Add(1)
 	return out, true
 }

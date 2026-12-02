@@ -413,11 +413,13 @@ func (u Uint256) mulAddUint64(mul, add uint64) (out Uint256, overflow bool) {
 	return out, carry != 0
 }
 
-// ParseDecimal parses an unsigned ASCII base-10 string into a Uint256 with zero
-// heap allocations. When maxDigits > 0, inputs with more than maxDigits digits
-// (checked before parsing, including leading zeros) are rejected with
-// ErrDecimalTooManyDigits. When maxDigits == 0, no digit-length cap is imposed
-// beyond 256-bit overflow.
+// ParseDecimal parses an ASCII base-10 string (with optional leading '+' or '-')
+// into a Uint256 with zero heap allocations. Leading '+' is accepted ("+100" -> 100,
+// "+0" -> 0, rejecting "+" alone), and "-0" / "-00" parse as 0 while negative
+// non-zero values return ErrNegativeUint256. When maxDigits > 0, inputs with more
+// than maxDigits digits after any optional sign (checked before parsing, including
+// leading zeros) are rejected with ErrDecimalTooManyDigits. When maxDigits == 0,
+// no digit-length cap is imposed beyond 256-bit overflow.
 func ParseDecimal(s string, maxDigits int) (Uint256, error) {
 	if maxDigits < 0 || len(s) == 0 {
 		return Uint256{}, ErrInvalidDecimal
@@ -430,12 +432,25 @@ func ParseDecimal(s string, maxDigits int) (Uint256, error) {
 		if maxDigits > 0 && len(rest) > maxDigits {
 			return Uint256{}, ErrDecimalTooManyDigits
 		}
+		nonZero := false
 		for i := 0; i < len(rest); i++ {
 			if rest[i] < '0' || rest[i] > '9' {
 				return Uint256{}, ErrInvalidDecimal
 			}
+			if rest[i] != '0' {
+				nonZero = true
+			}
+		}
+		if !nonZero {
+			return Uint256{}, nil
 		}
 		return Uint256{}, ErrNegativeUint256
+	}
+	if s[0] == '+' {
+		s = s[1:]
+		if len(s) == 0 {
+			return Uint256{}, ErrInvalidDecimal
+		}
 	}
 	if maxDigits > 0 && len(s) > maxDigits {
 		return Uint256{}, ErrDecimalTooManyDigits

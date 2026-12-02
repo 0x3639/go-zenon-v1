@@ -199,6 +199,19 @@ func TestAddressConstantsAndSpecVectors(t *testing.T) {
 			t.Fatalf("EmbeddedContracts[%d] = %s, want %s", i, EmbeddedContracts[i], want)
 		}
 	}
+	ecCopy := EmbeddedContractsList()
+	if len(ecCopy) != len(wantEmbedded) {
+		t.Fatalf("len(EmbeddedContractsList()) = %d, want %d", len(ecCopy), len(wantEmbedded))
+	}
+	for i, want := range wantEmbedded {
+		if ecCopy[i] != want {
+			t.Fatalf("EmbeddedContractsList()[%d] = %s, want %s", i, ecCopy[i], want)
+		}
+	}
+	ecCopy[0] = ZeroAddress
+	if EmbeddedContracts[0] != PlasmaContract || EmbeddedContractsList()[0] != PlasmaContract {
+		t.Fatal("mutating EmbeddedContractsList() slice corrupted canonical list")
+	}
 
 	wantWUpdate := []Address{
 		PillarContract, StakeContract, SentinelContract, LiquidityContract, AcceleratorContract,
@@ -504,6 +517,30 @@ func TestSporkRegistryMatchesSpecAndCommonParams(t *testing.T) {
 	}
 	if IsImplementedSpork(Hash{31: 0x03}) || IsImplementedSpork(Hash{31: 0x08}) {
 		t.Fatal("unknown spork IDs must not be accepted")
+	}
+
+	sporksCopy := ImplementedSporksList()
+	if len(sporksCopy) != len(wantHex) {
+		t.Fatalf("len(ImplementedSporksList()) = %d, want %d", len(sporksCopy), len(wantHex))
+	}
+	for i, tc := range wantHex {
+		if sporksCopy[i] != tc.id {
+			t.Fatalf("ImplementedSporksList()[%d] mismatch", i)
+		}
+		if !IsImplementedSporkIn(tc.id, sporksCopy) {
+			t.Fatalf("IsImplementedSporkIn(%s, sporksCopy) = false", tc.name)
+		}
+	}
+	sporksCopy[0] = ZeroHash
+	if ImplementedSporks[0] != AcceleratorSpork || ImplementedSporksList()[0] != AcceleratorSpork {
+		t.Fatal("mutating ImplementedSporksList() slice corrupted canonical list")
+	}
+	customSpork := SporkId{31: 0x99}
+	if IsImplementedSporkIn(customSpork, nil) || IsImplementedSporkIn(customSpork, ImplementedSporksList()) {
+		t.Fatal("IsImplementedSporkIn accepted absent spork")
+	}
+	if !IsImplementedSporkIn(customSpork, []SporkId{Libp2pSpork, customSpork}) {
+		t.Fatal("IsImplementedSporkIn rejected present custom spork")
 	}
 }
 
