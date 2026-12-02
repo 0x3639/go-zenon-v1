@@ -274,7 +274,7 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 		sumWByZTS[e.TokenStandard].Add(sumWByZTS[e.TokenStandard], w)
 	}
 
-	isDP := ctx.IsSporkActive(types.DynamicPlasmaSpork)
+	isDP := ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params))
 	distributedZnn := new(big.Int)
 	distributedQsr := new(big.Int)
 

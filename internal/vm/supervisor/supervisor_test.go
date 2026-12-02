@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -36,6 +37,15 @@ type testKP struct {
 	priv ed25519.PrivateKey
 	pub  ed25519.PublicKey
 	addr types.Address
+}
+
+func sortAccountBlocks(blocks []*nom.AccountBlock) []*nom.AccountBlock {
+	out := make([]*nom.AccountBlock, len(blocks))
+	copy(out, blocks)
+	slices.SortFunc(out, func(a, b *nom.AccountBlock) int {
+		return a.Header().Cmp(b.Header())
+	})
+	return out
 }
 
 func newKP(seedByte byte) testKP {
@@ -1245,7 +1255,7 @@ func TestMomentumVMEndToEndWithPlasmaTokenSpork(t *testing.T) {
 	}
 	signAB(bCreateSpork, h.sporkKP)
 
-	m2Blocks := []*nom.AccountBlock{bFuse, bIssue, bCreateSpork}
+	m2Blocks := sortAccountBlocks([]*nom.AccountBlock{bFuse, bIssue, bCreateSpork})
 	m2Cand := &nom.Momentum{
 		Version: 1, ChainIdentifier: 1, PreviousHash: m1.Hash, Height: 2, TimestampUnix: 1_700_000_010,
 		Content: nom.NewMomentumContent(m2Blocks),
@@ -1313,7 +1323,7 @@ func TestMomentumVMEndToEndWithPlasmaTokenSpork(t *testing.T) {
 	}
 	mintDesc := crToken.Block.DescendantBlocks[0]
 
-	m3Blocks := []*nom.AccountBlock{crPlasma.Block, crToken.Block, crSpork.Block}
+	m3Blocks := sortAccountBlocks([]*nom.AccountBlock{crPlasma.Block, crToken.Block, crSpork.Block})
 	m3Cand := &nom.Momentum{
 		Version: 1, ChainIdentifier: 1, PreviousHash: m2Tx.Detailed.Momentum.Hash, Height: 3, TimestampUnix: 1_700_000_020,
 		Content: nom.NewMomentumContent(m3Blocks),
@@ -1354,7 +1364,7 @@ func TestMomentumVMEndToEndWithPlasmaTokenSpork(t *testing.T) {
 	}
 	signAB(bBobSend, bob)
 
-	m4Blocks := []*nom.AccountBlock{bRecvZts, bBobSend}
+	m4Blocks := sortAccountBlocks([]*nom.AccountBlock{bRecvZts, bBobSend})
 	ms3, rel3 := h.mp.GetFrontierMomentumStore()
 	m4Cand := &nom.Momentum{
 		Version: 1, ChainIdentifier: 1, PreviousHash: m3Tx.Detailed.Momentum.Hash, Height: 4, TimestampUnix: 1_700_000_030,
@@ -1413,7 +1423,7 @@ func TestMomentumVMEndToEndWithPlasmaTokenSpork(t *testing.T) {
 		FusedPlasma: 21_001, // exceeds remaining 42,000 - 21,000 = 21,000!
 	}
 	signAB(bBob3Over, bob)
-	m5Blocks := []*nom.AccountBlock{bBob2, bBob3Over}
+	m5Blocks := sortAccountBlocks([]*nom.AccountBlock{bBob2, bBob3Over})
 	m5Cand := &nom.Momentum{
 		Version: 1, ChainIdentifier: 1, PreviousHash: m4Tx.Detailed.Momentum.Hash, Height: 5, TimestampUnix: 1_700_000_040,
 		Content: nom.NewMomentumContent(m5Blocks),
@@ -2014,16 +2024,31 @@ func TestAcceleratorTargetMACrossAccountAnchor(t *testing.T) {
 	if _, err := sup.VerifyAndApplyContractReceive(vctx105, crUpdateAt100.Block, opts105); err != nil {
 		t.Fatalf("VerifyAndApplyContractReceive(Update, targetMA=M_100) at M_105 failed: %v", err)
 	}
-	// Verify Update() at targetMA=M_100 transitioned project to StatusActive (deleting [0x86] votableHash)!
+	// Verify Update() at targetMA=M_100 transitioned project [0x0c] to StatusActive
+	// AND did NOT delete [0x86] votableHash (P5-02)!
+	sawProjectActive := false
 	sawVotableDelete := false
+	projKey := accelerator.ProjectKey(bCreateProj.Hash)
 	votableKey := abi_common.VotableHashKey(bCreateProj.Hash)
 	for _, e := range crUpdateAt105.Changes.Entries() {
+		if !e.Deleted && len(e.Key) == 1+len(projKey) && e.Key[0] == chain.PrefixAccountContractStorage && string(e.Key[1:]) == string(projKey[:]) {
+			var decoded accelerator.Project
+			if err := accelerator.ABI().UnpackVariable(&decoded, "project", e.Value); err != nil {
+				t.Fatalf("unpack updated project: %v", err)
+			}
+			if decoded.Status == accelerator.StatusActive {
+				sawProjectActive = true
+			}
+		}
 		if e.Deleted && len(e.Key) == 1+len(votableKey) && e.Key[0] == chain.PrefixAccountContractStorage && string(e.Key[1:]) == string(votableKey[:]) {
 			sawVotableDelete = true
 		}
 	}
-	if !sawVotableDelete {
-		t.Fatalf("expected Accelerator.Update(targetMA=M_100) to pass quorum using M_100 PillarContract snapshot and delete votableHash")
+	if !sawProjectActive {
+		t.Fatalf("expected Accelerator.Update(targetMA=M_100) to pass quorum using M_100 PillarContract snapshot and transition project to StatusActive")
+	}
+	if sawVotableDelete {
+		t.Fatalf("Accelerator.Update MUST NOT delete [0x86] votableHash (P5-02)")
 	}
 }
 
@@ -2444,7 +2469,7 @@ func TestExternalUserBlockChangesHashAndStandaloneContractSend(t *testing.T) {
 	}
 
 	// Build DetailedMomentum containing BOTH standalone ContractSend AND parent ContractReceive.
-	m3Blocks := []*nom.AccountBlock{descSend, crTx.Block}
+	m3Blocks := sortAccountBlocks([]*nom.AccountBlock{descSend, crTx.Block})
 	m3Cand := &nom.Momentum{
 		Version: 1, ChainIdentifier: 1, PreviousHash: m2Tx.Detailed.Momentum.Hash, Height: 3, TimestampUnix: 1_700_000_020,
 		Content: nom.NewMomentumContent(m3Blocks),

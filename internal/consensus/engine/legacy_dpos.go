@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -26,6 +27,17 @@ type epochDelegationsCacheKey struct {
 	endBlockHash types.Hash
 }
 
+type cachedFrontierWeights struct {
+	frontier types.HashHeight
+	weights  map[string]common.Uint256
+}
+
+type cachedFrontierEpochStats struct {
+	frontier types.HashHeight
+	epoch    uint64
+	stats    *EpochStats
+}
+
 // LegacyDposV1 implements Alphanet's 30-slot DPoS v1 consensus engine over
 // ElectionStore, PointStore, Ticker, and optional DelegationIndex/MomentumPool
 // resolvers (spec/04 §2.1-§2.4).
@@ -37,6 +49,14 @@ type LegacyDposV1 struct {
 	backers               BackerResolver
 	histStores            points.HistoricalStoreResolver
 	epochDelegationsCache *election.LruCache[epochDelegationsCacheKey, map[string]*PillarDelegationDetail]
+
+	// Per-frontier lock-free caches with singleflight deduplication so 256+
+	// concurrent RPC callers (e.g. embedded.pillar.getAll at Alphanet height 1)
+	// share a single computation (P7-05/P7-06).
+	weightsCache    atomic.Pointer[cachedFrontierWeights]
+	weightsFlightMu sync.Mutex
+	statsCache      atomic.Pointer[cachedFrontierEpochStats]
+	statsFlightMu   sync.Mutex
 
 	mu                     sync.Mutex
 	running                bool
@@ -176,9 +196,12 @@ func (e *LegacyDposV1) InsertMomentum(m *nom.Momentum) {
 }
 
 // DeleteMomentum implements chain.ChainEventListener. Finished point/epoch
-// caches are content-addressed by canonical endBlock hash, so rollback requires
-// no destructive flush.
-func (e *LegacyDposV1) DeleteMomentum(_ *nom.Momentum) {}
+// caches are content-addressed by canonical endBlock hash; frontier hot caches
+// are invalidated defensively on rollback.
+func (e *LegacyDposV1) DeleteMomentum(_ *nom.Momentum) {
+	e.weightsCache.Store(nil)
+	e.statsCache.Store(nil)
+}
 
 // Name returns "legacy-dpos-v1".
 func (e *LegacyDposV1) Name() string { return legacyDposEngineName }
@@ -220,6 +243,8 @@ func (e *LegacyDposV1) Stop() error {
 	wasReg := e.listenerRegistered
 	e.listenerRegistered = false
 	e.mu.Unlock()
+	e.weightsCache.Store(nil)
+	e.statsCache.Store(nil)
 
 	if wasReg && mp != nil {
 		mp.UnregisterListener(e)
@@ -280,12 +305,74 @@ func (e *LegacyDposV1) VerifyMomentumProducer(parent *chain.MomentumStore, m *no
 	return nil
 }
 
+func cloneWeightMap(src map[string]common.Uint256) map[string]common.Uint256 {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]common.Uint256, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneEpochStats(src *EpochStats) *EpochStats {
+	if src == nil {
+		return nil
+	}
+	pillars := make(map[string]*PillarEpochStat, len(src.Pillars))
+	for name, st := range src.Pillars {
+		if st == nil {
+			pillars[name] = nil
+			continue
+		}
+		cp := *st
+		pillars[name] = &cp
+	}
+	return &EpochStats{
+		Epoch:       src.Epoch,
+		PrevHash:    src.PrevHash,
+		EndHash:     src.EndHash,
+		TotalWeight: src.TotalWeight,
+		Pillars:     pillars,
+	}
+}
+
 // GetPillarWeights returns the canonical period-point pillar delegation weight
 // map for the last completed election tick max(tick(frontier) - 1, 0) (P3-02).
+//
+// For read-only stores, results are cached per canonical frontier (Height, Hash)
+// with lock-free atomic reads and singleflight deduplication on misses so
+// concurrent RPC bursts compute once (P7-05/P7-06).
 func (e *LegacyDposV1) GetPillarWeights(ms *chain.MomentumStore) (map[string]common.Uint256, error) {
 	if ms == nil {
 		return nil, ErrNilMomentumStore
 	}
+	if ms.ReadOnly() {
+		if hh, err := ms.Identifier(); err == nil && hh.Height > 0 && hh.Hash != types.ZeroHash {
+			if c := e.weightsCache.Load(); c != nil && c.frontier == hh {
+				return cloneWeightMap(c.weights), nil
+			}
+			e.weightsFlightMu.Lock()
+			if c := e.weightsCache.Load(); c != nil && c.frontier == hh {
+				e.weightsFlightMu.Unlock()
+				return cloneWeightMap(c.weights), nil
+			}
+			weights, compErr := e.computePillarWeightsUncached(ms)
+			if compErr == nil {
+				e.weightsCache.Store(&cachedFrontierWeights{
+					frontier: hh,
+					weights:  cloneWeightMap(weights),
+				})
+			}
+			e.weightsFlightMu.Unlock()
+			return weights, compErr
+		}
+	}
+	return e.computePillarWeightsUncached(ms)
+}
+
+func (e *LegacyDposV1) computePillarWeightsUncached(ms *chain.MomentumStore) (map[string]common.Uint256, error) {
 	frontier, err := ms.Frontier()
 	if err != nil || frontier == nil {
 		return nil, err
@@ -317,10 +404,40 @@ func (e *LegacyDposV1) GetPillarWeights(ms *chain.MomentumStore) (map[string]com
 
 // EpochStats returns epoch-wide pillar production counts and epoch-averaged
 // weights derived from the compound epoch ConsensusPoint (spec/04 §2.4).
+//
+// For read-only stores, results are cached per (frontier (Height, Hash), epoch)
+// with lock-free atomic reads and singleflight deduplication on misses so
+// concurrent RPC bursts compute once (P7-05/P7-06).
 func (e *LegacyDposV1) EpochStats(ms *chain.MomentumStore, epoch uint64) (*EpochStats, error) {
 	if ms == nil {
 		return nil, ErrNilMomentumStore
 	}
+	if ms.ReadOnly() {
+		if hh, err := ms.Identifier(); err == nil && hh.Height > 0 && hh.Hash != types.ZeroHash {
+			if c := e.statsCache.Load(); c != nil && c.frontier == hh && c.epoch == epoch {
+				return cloneEpochStats(c.stats), nil
+			}
+			e.statsFlightMu.Lock()
+			if c := e.statsCache.Load(); c != nil && c.frontier == hh && c.epoch == epoch {
+				e.statsFlightMu.Unlock()
+				return cloneEpochStats(c.stats), nil
+			}
+			stats, compErr := e.computeEpochStatsUncached(ms, epoch)
+			if compErr == nil {
+				e.statsCache.Store(&cachedFrontierEpochStats{
+					frontier: hh,
+					epoch:    epoch,
+					stats:    cloneEpochStats(stats),
+				})
+			}
+			e.statsFlightMu.Unlock()
+			return stats, compErr
+		}
+	}
+	return e.computeEpochStatsUncached(ms, epoch)
+}
+
+func (e *LegacyDposV1) computeEpochStatsUncached(ms *chain.MomentumStore, epoch uint64) (*EpochStats, error) {
 	cp, err := e.points.GetCompoundPoint(ms, epoch)
 	if err != nil || cp == nil {
 		return nil, err
@@ -483,38 +600,105 @@ func (e *LegacyDposV1) GetPillarDelegationsByEpoch(
 	)
 
 	usedFast := false
-	if !customBackers && !ms.HasStoreLoader() {
-		var stepper *chain.HistoricalStepper
-		if len(runs) > 1 || runs[0].hh != msHH {
-			if prov, ok := e.histStores.(points.HistoricalStepperProvider); ok {
-				st, stErr := prov.OpenHistoricalStepper(ms)
-				if stErr != nil {
-					return nil, stErr
+	if !customBackers {
+		if !ms.HasStoreLoader() {
+			var stepper *chain.HistoricalStepper
+			if len(runs) > 1 || runs[0].hh != msHH {
+				if prov, ok := e.histStores.(points.HistoricalStepperProvider); ok {
+					st, stErr := prov.OpenHistoricalStepper(ms)
+					if stErr != nil {
+						return nil, stErr
+					}
+					stepper = st
 				}
-				stepper = st
 			}
-		}
-		if stepper != nil {
-			defer stepper.Close()
-		}
-		canStep := len(runs) == 1 || (stepper != nil && !stepper.UseLoader())
-		if canStep && stepper != nil && !stepper.UseLoader() {
-			canon, cErr := stepper.IsCanonical(runs[0].hh)
-			if cErr != nil {
-				return nil, cErr
+			if stepper != nil {
+				defer stepper.Close()
 			}
-			if !canon {
-				canStep = false
+			canStep := len(runs) == 1 || (stepper != nil && !stepper.UseLoader())
+			if canStep && stepper != nil && !stepper.UseLoader() {
+				canon, cErr := stepper.IsCanonical(runs[0].hh)
+				if cErr != nil {
+					return nil, cErr
+				}
+				if !canon {
+					canStep = false
+				}
 			}
-		}
-		if canStep {
-			sumPillarWeight, sumBackerWeight, err = e.computeEpochBackersIncremental(
-				ms, msHH, runs, fastBackerIdx, stepper,
-			)
-			if err != nil {
-				return nil, err
+			if canStep {
+				sumPillarWeight, sumBackerWeight, err = e.computeEpochBackersIncremental(
+					ms, msHH, runs, fastBackerIdx, stepper,
+				)
+				if err != nil {
+					return nil, err
+				}
+				usedFast = true
 			}
-			usedFast = true
+		} else if prov, ok := e.histStores.(points.HistoricalStepperProvider); ok {
+			// P3-09: Even on a storeLoader-carrying staged MomentumStore (e.g.
+			// Stage-4 coalesced sync), evaluate all committed canonical proof
+			// runs <= committedH via the O(backers + mutations) incremental
+			// rollback stepper, invoking storeLoader ONLY for uncommitted
+			// staged proof runs > committedH.
+			committedStepper, stErr := prov.OpenHistoricalStepper(nil)
+			if stErr != nil {
+				return nil, stErr
+			}
+			defer committedStepper.Close()
+
+			if !committedStepper.UseLoader() {
+				committedH := committedStepper.ViewIdentifier().Height
+				splitIdx := len(runs)
+				for i, run := range runs {
+					if run.hh.Height <= committedH {
+						splitIdx = i
+						break
+					}
+				}
+				if splitIdx < len(runs) {
+					allCanon := true
+					for j := splitIdx; j < len(runs); j++ {
+						canon, cErr := committedStepper.IsCanonical(runs[j].hh)
+						if cErr != nil {
+							return nil, cErr
+						}
+						if !canon {
+							allCanon = false
+							break
+						}
+					}
+					if allCanon {
+						if splitIdx == 0 {
+							sumPillarWeight, sumBackerWeight, err = e.computeEpochBackersIncremental(
+								ms, msHH, runs, fastBackerIdx, committedStepper,
+							)
+							if err != nil {
+								return nil, err
+							}
+						} else {
+							stagedPillar, stagedBacker, sErr := e.computeEpochBackersFallback(
+								ms, msHH, runs[:splitIdx], fastBackerIdx, false,
+							)
+							if sErr != nil {
+								return nil, sErr
+							}
+							commPillar, commBacker, cErr := e.computeEpochBackersIncremental(
+								ms, msHH, runs[splitIdx:], fastBackerIdx, committedStepper,
+							)
+							if cErr != nil {
+								return nil, cErr
+							}
+							sumPillarWeight, sumBackerWeight, err = mergeEpochBackerSums(
+								commPillar, commBacker, stagedPillar, stagedBacker,
+							)
+							if err != nil {
+								return nil, err
+							}
+						}
+						usedFast = true
+					}
+				}
+			}
 		}
 	}
 
@@ -554,6 +738,52 @@ func (e *LegacyDposV1) GetPillarDelegationsByEpoch(
 		e.epochDelegationsCache.Put(cacheKey, clonePillarDelegationDetails(out))
 	}
 	return out, nil
+}
+
+func mergeEpochBackerSums(
+	dstPillar map[string]common.Uint256,
+	dstBacker map[string]map[types.Address]common.Uint256,
+	srcPillar map[string]common.Uint256,
+	srcBacker map[string]map[types.Address]common.Uint256,
+) (map[string]common.Uint256, map[string]map[types.Address]common.Uint256, error) {
+	if dstPillar == nil {
+		dstPillar = make(map[string]common.Uint256, len(srcPillar))
+	}
+	if dstBacker == nil {
+		dstBacker = make(map[string]map[types.Address]common.Uint256, len(srcBacker))
+	}
+	for pName, w := range srcPillar {
+		cur, exists := dstPillar[pName]
+		if !exists {
+			dstPillar[pName] = w
+			continue
+		}
+		sum, ov := cur.Add(w)
+		if ov {
+			return nil, nil, fmt.Errorf("%w: pillar %q", ErrWeightOverflow, pName)
+		}
+		dstPillar[pName] = sum
+	}
+	for pName, bMap := range srcBacker {
+		dst := dstBacker[pName]
+		if dst == nil {
+			dst = make(map[types.Address]common.Uint256, len(bMap))
+			dstBacker[pName] = dst
+		}
+		for addr, bw := range bMap {
+			cur, exists := dst[addr]
+			if !exists {
+				dst[addr] = bw
+				continue
+			}
+			sum, ov := cur.Add(bw)
+			if ov {
+				return nil, nil, fmt.Errorf("%w: pillar %q backer %s", ErrWeightOverflow, pName, addr)
+			}
+			dst[addr] = sum
+		}
+	}
+	return dstPillar, dstBacker, nil
 }
 
 // computeEpochBackersIncremental computes exact per-pillar and per-backer tick

@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/node"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
@@ -172,5 +174,144 @@ func TestGenerateForceAndVerifyGenesis(t *testing.T) {
 	}
 	if rpcCfg.RPC.HTTPHost != "0.0.0.0" || rpcCfg.RPC.WSHost != "0.0.0.0" {
 		t.Fatalf("-bind-all-rpc host = (%q, %q), want 0.0.0.0", rpcCfg.RPC.HTTPHost, rpcCfg.RPC.WSHost)
+	}
+}
+
+func TestDevnetChainID_ProducerStakeRoles_AndCanonicalGenesisJSON(t *testing.T) {
+	if DevnetChainIdentifier != 69 {
+		t.Fatalf("DevnetChainIdentifier = %d, want 69", DevnetChainIdentifier)
+	}
+
+	outDir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	if rc := run([]string{"-out", outDir}, &stdout, &stderr); rc != 0 {
+		t.Fatalf("generate failed rc=%d stderr=%s", rc, stderr.String())
+	}
+
+	ks, accounts, err := DeriveDevnetAccounts()
+	if err != nil {
+		t.Fatalf("DeriveDevnetAccounts: %v", err)
+	}
+	defer func() {
+		ks.Zeroize()
+		for _, kp := range accounts {
+			kp.Zeroize()
+		}
+	}()
+
+	// 1. Parse generated genesis.json and verify ChainIdentifier == 69 and canonical roles:
+	//    producing = 0/4/6, stake/owner/withdraw/delegation = 1/5/7, spork = 2.
+	genesisPath := filepath.Join(outDir, "genesis.json")
+	genCfg, err := genesis.LoadGenesisFile(genesisPath)
+	if err != nil {
+		t.Fatalf("LoadGenesisFile: %v", err)
+	}
+	if genCfg.ChainIdentifier != 69 {
+		t.Fatalf("genesis ChainIdentifier = %d, want 69", genCfg.ChainIdentifier)
+	}
+	if genCfg.SporkAddress == nil || *genCfg.SporkAddress != accounts[2].Address {
+		t.Fatalf("genesis SporkAddress = %v, want account[2] %s", genCfg.SporkAddress, accounts[2].Address)
+	}
+
+	wantPillars := []struct {
+		name     string
+		prodIdx  int
+		stakeIdx int
+	}{
+		{"pillar", 0, 1},
+		{"pillar2", 4, 5},
+		{"pillar3", 6, 7},
+	}
+	if genCfg.PillarConfig == nil || len(genCfg.PillarConfig.Pillars) != len(wantPillars) {
+		t.Fatalf("unexpected PillarConfig: %+v", genCfg.PillarConfig)
+	}
+	for i, want := range wantPillars {
+		got := genCfg.PillarConfig.Pillars[i]
+		if got.Name != want.name {
+			t.Fatalf("pillar[%d].Name = %q, want %q", i, got.Name, want.name)
+		}
+		if got.BlockProducingAddress != accounts[want.prodIdx].Address {
+			t.Fatalf("pillar %s BlockProducingAddress = %s, want account[%d] %s",
+				want.name, got.BlockProducingAddress, want.prodIdx, accounts[want.prodIdx].Address)
+		}
+		if got.StakeAddress != accounts[want.stakeIdx].Address {
+			t.Fatalf("pillar %s StakeAddress = %s, want account[%d] %s",
+				want.name, got.StakeAddress, want.stakeIdx, accounts[want.stakeIdx].Address)
+		}
+		if got.RewardWithdrawAddress != accounts[want.stakeIdx].Address {
+			t.Fatalf("pillar %s RewardWithdrawAddress = %s, want account[%d] %s",
+				want.name, got.RewardWithdrawAddress, want.stakeIdx, accounts[want.stakeIdx].Address)
+		}
+		if genCfg.PillarConfig.Delegations[i].Name != want.name ||
+			genCfg.PillarConfig.Delegations[i].Backer != accounts[want.stakeIdx].Address {
+			t.Fatalf("delegation[%d] = %+v, want (%s, account[%d])",
+				i, genCfg.PillarConfig.Delegations[i], want.name, want.stakeIdx)
+		}
+
+		// Verify corresponding per-node config.json uses the producing account (0/4/6).
+		nodeCfgPath := filepath.Join(outDir, "nodes", want.name, node.DefaultConfigFilename)
+		nodeCfg, err := node.LoadConfig(nodeCfgPath, "")
+		if err != nil {
+			t.Fatalf("LoadConfig(%s): %v", want.name, err)
+		}
+		if nodeCfg.Producer == nil {
+			t.Fatalf("node %s missing Producer config", want.name)
+		}
+		if nodeCfg.Producer.Index != uint32(want.prodIdx) || nodeCfg.Producer.Address != accounts[want.prodIdx].Address.String() {
+			t.Fatalf("node %s Producer = (idx=%d addr=%s), want (idx=%d addr=%s)",
+				want.name, nodeCfg.Producer.Index, nodeCfg.Producer.Address, want.prodIdx, accounts[want.prodIdx].Address.String())
+		}
+	}
+
+	// 2. Verify raw genesis.json emitted by genesis.MarshalGenesisJSON uses canonical
+	//    JSON numbers (not quoted strings) for amounts and object-form GenesisBlocks.
+	rawBytes, err := os.ReadFile(genesisPath)
+	if err != nil {
+		t.Fatalf("ReadFile genesis.json: %v", err)
+	}
+	var rawDoc struct {
+		ChainIdentifier uint64 `json:"ChainIdentifier"`
+		PillarConfig    struct {
+			Pillars []struct {
+				Amount json.RawMessage `json:"Amount"`
+			} `json:"Pillars"`
+		} `json:"PillarConfig"`
+		TokenConfig struct {
+			Tokens []struct {
+				TotalSupply json.RawMessage `json:"TotalSupply"`
+				MaxSupply   json.RawMessage `json:"MaxSupply"`
+			} `json:"Tokens"`
+		} `json:"TokenConfig"`
+		PlasmaConfig struct {
+			Fusions []struct {
+				Amount             json.RawMessage `json:"Amount"`
+				WithdrawHeight     uint64          `json:"withdrawHeight"`
+				BeneficiaryAddress string          `json:"beneficiaryAddress"`
+			} `json:"Fusions"`
+		} `json:"PlasmaConfig"`
+		GenesisBlocks json.RawMessage `json:"GenesisBlocks"`
+	}
+	if err := json.Unmarshal(rawBytes, &rawDoc); err != nil {
+		t.Fatalf("Unmarshal raw genesis.json: %v", err)
+	}
+	if rawDoc.ChainIdentifier != 69 {
+		t.Fatalf("raw ChainIdentifier = %d, want 69", rawDoc.ChainIdentifier)
+	}
+	assertNumericJSON := func(label string, raw json.RawMessage) {
+		t.Helper()
+		s := strings.TrimSpace(string(raw))
+		if len(s) == 0 || s[0] == '"' {
+			t.Fatalf("%s must be a numeric JSON literal, got %s", label, s)
+		}
+	}
+	assertNumericJSON("PillarConfig.Pillars[0].Amount", rawDoc.PillarConfig.Pillars[0].Amount)
+	assertNumericJSON("TokenConfig.Tokens[0].TotalSupply", rawDoc.TokenConfig.Tokens[0].TotalSupply)
+	assertNumericJSON("TokenConfig.Tokens[0].MaxSupply", rawDoc.TokenConfig.Tokens[0].MaxSupply)
+	assertNumericJSON("PlasmaConfig.Fusions[0].Amount", rawDoc.PlasmaConfig.Fusions[0].Amount)
+	if rawDoc.PlasmaConfig.Fusions[0].WithdrawHeight == 0 || rawDoc.PlasmaConfig.Fusions[0].BeneficiaryAddress == "" {
+		t.Fatalf("expected canonical withdrawHeight/beneficiaryAddress in fusion JSON: %+v", rawDoc.PlasmaConfig.Fusions[0])
+	}
+	if !strings.HasPrefix(strings.TrimSpace(string(rawDoc.GenesisBlocks)), "{") {
+		t.Fatalf("GenesisBlocks must be canonical object form, got %s", string(rawDoc.GenesisBlocks))
 	}
 }

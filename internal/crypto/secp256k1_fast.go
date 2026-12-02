@@ -40,15 +40,15 @@ var (
 	scG2     = sc{0x1571b4ae8ac47f71, 0x221208ac9df506c6, 0x6f547fa90abfe4c4, 0xe4437ed6010e8828}
 )
 
-func feFromArr(a feSecp) fe     { return fe{a[0], a[1], a[2], a[3]} }
-func (a fe) toArr() feSecp      { return feSecp{a.d0, a.d1, a.d2, a.d3} }
-func (a fe) isZero() bool       { return (a.d0 | a.d1 | a.d2 | a.d3) == 0 }
-func (a fe) isOdd() bool        { return a.d0&1 == 1 }
-func scFromArr(a scSecp) sc     { return sc{a[0], a[1], a[2], a[3]} }
-func (a sc) toArr() scSecp      { return scSecp{a.d0, a.d1, a.d2, a.d3} }
-func (a sc) isZero() bool       { return (a.d0 | a.d1 | a.d2 | a.d3) == 0 }
-func (p *jacPt) isInf() bool    { return (p.z.d0 | p.z.d1 | p.z.d2 | p.z.d3) == 0 }
-func ctIsZeroFE(a fe) uint64    { return ctIsZeroU64(a.d0 | a.d1 | a.d2 | a.d3) }
+func feFromArr(a feSecp) fe  { return fe{a[0], a[1], a[2], a[3]} }
+func (a fe) toArr() feSecp   { return feSecp{a.d0, a.d1, a.d2, a.d3} }
+func (a fe) isZero() bool    { return (a.d0 | a.d1 | a.d2 | a.d3) == 0 }
+func (a fe) isOdd() bool     { return a.d0&1 == 1 }
+func scFromArr(a scSecp) sc  { return sc{a[0], a[1], a[2], a[3]} }
+func (a sc) toArr() scSecp   { return scSecp{a.d0, a.d1, a.d2, a.d3} }
+func (a sc) isZero() bool    { return (a.d0 | a.d1 | a.d2 | a.d3) == 0 }
+func (p *jacPt) isInf() bool { return (p.z.d0 | p.z.d1 | p.z.d2 | p.z.d3) == 0 }
+func ctIsZeroFE(a fe) uint64 { return ctIsZeroU64(a.d0 | a.d1 | a.d2 | a.d3) }
 
 func feCMov(dst *fe, src fe, choice uint64) {
 	m := -(choice & 1)
@@ -535,7 +535,7 @@ func scNeg(a sc) sc {
 	r1, bw := bits.Sub64(scN.d1, a.d1, bw)
 	r2, bw := bits.Sub64(scN.d2, a.d2, bw)
 	r3, _ := bits.Sub64(scN.d3, a.d3, bw)
-	m := -(ctIsZeroU64(a.d0 | a.d1 | a.d2 | a.d3) ^ 1)
+	m := -(ctIsZeroU64(a.d0|a.d1|a.d2|a.d3) ^ 1)
 	return sc{r0 & m, r1 & m, r2 & m, r3 & m}
 }
 

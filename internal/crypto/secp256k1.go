@@ -530,10 +530,10 @@ func scSecpInv(a scSecp) scSecp {
 	}
 
 	// Top 128 bits of n - 2 = 0xfffffffffffffffffffffffffffffffe = (2^127 - 1) << 1
-	x3 := p[7]                                // a^(2^3 - 1) = a^7
-	x6 := scSecpMul(scSecpSqrN(x3, 3), x3)    // 2^6 - 1
-	x7 := scSecpMul(scSecpSqr(x6), a)         // 2^7 - 1
-	x14 := scSecpMul(scSecpSqrN(x7, 7), x7)   // 2^14 - 1
+	x3 := p[7]                              // a^(2^3 - 1) = a^7
+	x6 := scSecpMul(scSecpSqrN(x3, 3), x3)  // 2^6 - 1
+	x7 := scSecpMul(scSecpSqr(x6), a)       // 2^7 - 1
+	x14 := scSecpMul(scSecpSqrN(x7, 7), x7) // 2^14 - 1
 	x28 := scSecpMul(scSecpSqrN(x14, 14), x14)
 	x56 := scSecpMul(scSecpSqrN(x28, 28), x28)
 	x63 := scSecpMul(scSecpSqrN(x56, 7), x7)
@@ -810,7 +810,7 @@ func wnaf128(k [2]uint64, w uint, out *[129]int16) int {
 }
 
 // jacMulAdd computes [u1]G + [u2]P for PUBLIC scalars u1, u2 (RecoverPubkey, VerifyBIP340)
-// using GLV endomorphism decomposition + 4-way wNAF Shamir's trick (wG=8, wP=5, max 129 doublings).
+// using GLV endomorphism decomposition + 4-way wNAF Shamir's trick (wG=10, wP=5, max 129 doublings).
 func jacMulAdd(u1, u2 scSecp, px, py feSecp) jacPoint {
 	return jacPtToPoint(fastMulAddPublic(u1, u2, feFromArr(px), feFromArr(py)))
 }

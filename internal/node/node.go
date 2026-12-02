@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,9 +66,14 @@ type Options struct {
 	Clock common.Clock
 	// LogWriter is the destination for RingLogger (defaults to os.Stderr).
 	LogWriter io.Writer
-	// SharedCacheBytes configures Pebble SharedCache capacity (defaults to 512 MiB).
+	// SharedCacheBytes configures Pebble SharedCache capacity (defaults to 160 MiB;
+	// overrides Config.SharedCacheBytes when > 0).
 	SharedCacheBytes int64
-	// PebbleMemTableBytes configures per-DB Pebble memtable size (defaults to 64 MiB).
+	// HotCacheBytes configures HotStateCache capacity (defaults to 32 MiB;
+	// overrides Config.HotCacheBytes when > 0 and is capped by effective SharedCacheBytes).
+	HotCacheBytes int64
+	// PebbleMemTableBytes configures the primary nom DB Pebble memtable size
+	// (defaults to 32 MiB) and clamps auxiliary DB memtables (default 4 MiB) when smaller.
 	PebbleMemTableBytes uint64
 	// DisableDiscovery disables UDP Discovery v4 and libp2p Kademlia DHT (ideal for local tests).
 	DisableDiscovery bool
@@ -234,18 +240,9 @@ func (n *Node) startLocked(ctx context.Context) error {
 	_, _ = pebble.RaiseNoFileLimit(pebble.DefaultMaxOpenFiles)
 	n.logger.Info("starting zenon node", "name", n.cfg.Name, "dataPath", n.cfg.DataPath)
 
-	// 3. Open Pebble v2 SharedCache + nom/cache/consensus(/network) DBs.
-	cacheBytes := n.opts.SharedCacheBytes
-	if cacheBytes <= 0 {
-		cacheBytes = pebble.DefaultSharedCacheBytes
-	}
-	n.sharedCache = pebble.NewSharedCache(cacheBytes)
-	pCfg := pebble.DefaultConfig(n.sharedCache)
-	if n.opts.PebbleMemTableBytes > 0 {
-		pCfg.MemTableSize = n.opts.PebbleMemTableBytes
-	}
+	// 3. Open Pebble v2 SharedCache + separately sized nom and auxiliary DBs (P7-16).
 	ringLog := n.logger
-	pCfg.Logger = &pebble.FuncLogger{
+	pebbleLogger := &pebble.FuncLogger{
 		Error: func(format string, args ...interface{}) {
 			if ringLog != nil {
 				ringLog.Error("pebble error", "msg", fmt.Sprintf(format, args...))
@@ -260,36 +257,37 @@ func (n *Node) startLocked(ctx context.Context) error {
 		},
 	}
 
-	n.nomDB, err = pebble.Open(filepath.Join(n.cfg.DataPath, "nom"), pCfg)
+	sizing := resolvePebbleSizing(n.cfg, n.opts, nil, pebbleLogger)
+	n.sharedCache = pebble.NewSharedCache(sizing.sharedCacheBytes)
+	sizing.nomCfg.SharedCache = n.sharedCache
+	sizing.auxCfg.SharedCache = n.sharedCache
+
+	n.nomDB, err = pebble.Open(filepath.Join(n.cfg.DataPath, "nom"), sizing.nomCfg)
 	if err != nil {
 		return fmt.Errorf("node: open nom pebble DB: %w", err)
 	}
-	n.cacheDB, err = pebble.Open(filepath.Join(n.cfg.DataPath, "cache"), pCfg)
+	n.cacheDB, err = pebble.Open(filepath.Join(n.cfg.DataPath, "cache"), sizing.auxCfg)
 	if err != nil {
 		return fmt.Errorf("node: open cache pebble DB: %w", err)
 	}
-	n.consensusDB, err = pebble.Open(filepath.Join(n.cfg.DataPath, "consensus"), pCfg)
+	n.consensusDB, err = pebble.Open(filepath.Join(n.cfg.DataPath, "consensus"), sizing.auxCfg)
 	if err != nil {
 		return fmt.Errorf("node: open consensus pebble DB: %w", err)
 	}
 	if peerDir := n.cfg.EffectivePeerstoreDir(); peerDir != "" {
-		n.networkDB, err = pebble.Open(peerDir, pCfg)
+		n.networkDB, err = pebble.Open(peerDir, sizing.auxCfg)
 		if err != nil {
 			return fmt.Errorf("node: open network pebble DB: %w", err)
 		}
 	}
 	if lp2pDir := n.cfg.EffectiveLibp2pPeerstoreDir(); lp2pDir != "" {
-		n.peerstoreDB, err = pebble.Open(lp2pDir, pCfg)
+		n.peerstoreDB, err = pebble.Open(lp2pDir, sizing.auxCfg)
 		if err != nil {
 			return fmt.Errorf("node: open libp2p-peerstore pebble DB: %w", err)
 		}
 	}
 
-	hotBytes := storage.DefaultHotCacheBytes
-	if n.opts.SharedCacheBytes > 0 && n.opts.SharedCacheBytes < hotBytes {
-		hotBytes = n.opts.SharedCacheBytes
-	}
-	n.hotCache = storage.NewHotStateCache(hotBytes)
+	n.hotCache = storage.NewHotStateCache(sizing.hotCacheBytes)
 
 	nomOpts := storage.DefaultVersionedOptions()
 	nomOpts.FullDelete = true
@@ -324,7 +322,7 @@ func (n *Node) startLocked(ctx context.Context) error {
 	n.params = params
 	n.stateMu.Unlock()
 
-	if err := n.initGenesisIfNeeded(genCfg); err != nil {
+	if err := n.initGenesisIfNeeded(genCfg, params); err != nil {
 		return err
 	}
 
@@ -674,6 +672,67 @@ func (n *Node) startSlotSchedulerLocked(ctx context.Context, ticker election.Tic
 	})
 }
 
+type pebbleSizing struct {
+	sharedCacheBytes int64
+	hotCacheBytes    int64
+	nomCfg           pebble.Config
+	auxCfg           pebble.Config
+}
+
+func resolvePebbleSizing(cfg *Config, opts Options, shared *pebble.SharedCache, logger *pebble.FuncLogger) pebbleSizing {
+	// SharedCacheBytes: Options.SharedCacheBytes > Config.SharedCacheBytes > 160 MiB default.
+	cacheBytes := DefaultNodeSharedCacheBytes
+	if cfg != nil && cfg.SharedCacheBytes > 0 {
+		cacheBytes = cfg.SharedCacheBytes
+	}
+	if opts.SharedCacheBytes > 0 {
+		cacheBytes = opts.SharedCacheBytes
+	}
+
+	// HotCacheBytes: Options.HotCacheBytes > Config.HotCacheBytes > 32 MiB default,
+	// capped at effective SharedCacheBytes whenever SharedCacheBytes is smaller.
+	hotBytes := DefaultNodeHotCacheBytes
+	if cfg != nil && cfg.HotCacheBytes > 0 {
+		hotBytes = cfg.HotCacheBytes
+	}
+	if opts.HotCacheBytes > 0 {
+		hotBytes = opts.HotCacheBytes
+	}
+	if cacheBytes > 0 && cacheBytes < hotBytes {
+		hotBytes = cacheBytes
+	}
+
+	// Primary nom DB: 32 MiB memtable (overridable via Options.PebbleMemTableBytes),
+	// stop-writes threshold 3, MaxOpenFiles 1024.
+	nomCfg := pebble.DefaultConfig(shared)
+	nomCfg.MemTableSize = DefaultNomMemTableBytes
+	if opts.PebbleMemTableBytes > 0 {
+		nomCfg.MemTableSize = opts.PebbleMemTableBytes
+	}
+	nomCfg.MemTableStopWritesThreshold = DefaultNomMemTableStopWritesThreshold
+	nomCfg.MaxOpenFiles = DefaultNomMaxOpenFiles
+	nomCfg.Logger = logger
+
+	// Auxiliary DBs (cache, consensus, network, libp2p-peerstore): 4 MiB memtable
+	// (clamped when Options.PebbleMemTableBytes is smaller), stop-writes threshold 2,
+	// MaxOpenFiles 128 each (total 1024 + 4*128 = 1536 < 2048 RLIMIT_NOFILE).
+	auxCfg := pebble.DefaultConfig(shared)
+	auxCfg.MemTableSize = DefaultAuxMemTableBytes
+	if opts.PebbleMemTableBytes > 0 && opts.PebbleMemTableBytes < auxCfg.MemTableSize {
+		auxCfg.MemTableSize = opts.PebbleMemTableBytes
+	}
+	auxCfg.MemTableStopWritesThreshold = DefaultAuxMemTableStopWritesThreshold
+	auxCfg.MaxOpenFiles = DefaultAuxMaxOpenFiles
+	auxCfg.Logger = logger
+
+	return pebbleSizing{
+		sharedCacheBytes: cacheBytes,
+		hotCacheBytes:    hotBytes,
+		nomCfg:           nomCfg,
+		auxCfg:           auxCfg,
+	}
+}
+
 func (n *Node) loadGenesisConfig() (*genesis.GenesisConfig, error) {
 	if n.opts.GenesisConfig != nil {
 		return n.opts.GenesisConfig, nil
@@ -685,12 +744,14 @@ func (n *Node) loadGenesisConfig() (*genesis.GenesisConfig, error) {
 	if n.nomStore != nil && n.nomStore.Height() >= 1 {
 		return nil, nil
 	}
-	// On a fresh DataPath, check <DataPath>/genesis.json if present.
-	defaultGenPath := filepath.Join(n.cfg.DataPath, "genesis.json")
-	if _, err := os.Stat(defaultGenPath); err == nil {
-		return genesis.LoadGenesisFile(defaultGenPath)
+	// Fresh DataPath with neither GenesisConfig nor GenesisFile configured:
+	// fall back to the embedded canonical Alphanet genesis (do NOT silently
+	// auto-load <DataPath>/genesis.json unless explicitly configured; P7-14).
+	genCfg, err := genesis.LoadEmbeddedAlphanetGenesis()
+	if err != nil {
+		return nil, fmt.Errorf("node: load embedded alphanet genesis: %w", err)
 	}
-	return nil, ErrMissingGenesis
+	return genCfg, nil
 }
 
 func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolParams, error) {
@@ -729,7 +790,53 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 	return common.NewProtocolParams(pCfg)
 }
 
-func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig) error {
+func checkGenesisConfigUnimplementedSporks(genCfg *genesis.GenesisConfig, params *common.ProtocolParams) error {
+	if genCfg == nil || genCfg.SporkConfig == nil || len(genCfg.SporkConfig.Sporks) == 0 {
+		return nil
+	}
+	implemented := chain.ImplementedSporksMapFromParams(params)
+	var unknown []string
+	for _, sp := range genCfg.SporkConfig.Sporks {
+		if sp == nil {
+			continue
+		}
+		if sp.Activated && sp.EnforcementHeight <= 1 && !implemented[sp.Id] {
+			unknown = append(unknown, fmt.Sprintf("%s(height=%d)", sp.Id, sp.EnforcementHeight))
+		}
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("node: detected unimplemented spork(s) pre-activated in genesis: %s", strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+func checkPersistedGenesisUnimplementedSporks(store *storage.VersionedStore, params *common.ProtocolParams) error {
+	if store == nil {
+		return nil
+	}
+	view := store.AcquireView()
+	if view == nil {
+		return ErrNodeStopped
+	}
+	defer view.Release()
+
+	idx := chain.NewSporkIndex(params)
+	if err := idx.RebuildFromStore(view); err != nil {
+		return fmt.Errorf("node: scan persisted sporks: %w", err)
+	}
+	var unknown []string
+	for _, rec := range idx.AllSporks() {
+		if rec.Activated && rec.EnforcementHeight <= 1 && !idx.IsImplemented(rec.ID) {
+			unknown = append(unknown, fmt.Sprintf("%s(height=%d)", rec.ID, rec.EnforcementHeight))
+		}
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("node: detected unimplemented spork(s) pre-activated in genesis: %s", strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig, params *common.ProtocolParams) error {
 	if n.nomStore.Height() >= 1 {
 		// Existing chain: fail closed if an explicit GenesisConfig/GenesisFile
 		// disagrees with persisted height-1 genesis hash, ChainIdentifier,
@@ -763,6 +870,11 @@ func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig) error {
 				return fmt.Errorf("%w: supplied=%s persisted=%s", ErrGenesisMismatch, res.GenesisHash, persistedHash)
 			}
 		}
+		// Fail closed on existing-DB reopen (even at height == 1) if genesis
+		// pre-activated an unimplemented spork at height 0 or 1 (P7-17).
+		if err := checkPersistedGenesisUnimplementedSporks(n.nomStore, params); err != nil {
+			return err
+		}
 		return nil
 	}
 
@@ -771,6 +883,11 @@ func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig) error {
 	}
 	if err := genesis.CheckGenesis(genCfg); err != nil {
 		return fmt.Errorf("node: check genesis: %w", err)
+	}
+	// Fail closed on fresh genesis init if genesis pre-activates an unimplemented
+	// spork at height 0 or 1 (P7-17).
+	if err := checkGenesisConfigUnimplementedSporks(genCfg, params); err != nil {
+		return err
 	}
 	res, err := genesis.BuildGenesis(genCfg)
 	if err != nil {

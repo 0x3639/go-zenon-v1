@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/codec/abi"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
@@ -1047,7 +1048,18 @@ func TestAcknowledgementRequirementIssue227AllRules(t *testing.T) {
 	}
 
 	// At frontier height 15: both DP (enf=8) and EmbeddedRefund (enf=12) are enforced => MinAcknowledgedHeight = 12!
-	// Verify BOTH with SporkIndex AND without SporkIndex (standalone store fallback).
+	// Verify BOTH SporkIndex AND ChainCache (without SporkIndex), plus fail-closed on a bare store.
+	ccEng := storage.NewMemEngine()
+	defer ccEng.Close()
+	cc, err := cache.NewChainCache(ccEng)
+	if err != nil {
+		t.Fatalf("NewChainCache: %v", err)
+	}
+	defer cc.Close()
+	if _, err := cc.Init(&nomMomentumSource{store: vs}); err != nil {
+		t.Fatalf("ChainCache.Init: %v", err)
+	}
+
 	view15 := vs.AcquireView()
 	defer view15.Release()
 
@@ -1057,6 +1069,9 @@ func TestAcknowledgementRequirementIssue227AllRules(t *testing.T) {
 			si = sporkIdx
 		}
 		ms15 := NewMomentumStoreReader(view15, nil, si, timeIdx)
+		if !withIndex {
+			ms15.SetChainCache(cc)
+		}
 		req, err := NewAcknowledgementRequirement(ms15)
 		if err != nil {
 			t.Fatalf("NewAcknowledgementRequirement(withIndex=%v): %v", withIndex, err)
@@ -1124,6 +1139,18 @@ func TestAcknowledgementRequirementIssue227AllRules(t *testing.T) {
 		if len(evicted) != 3 || evicted[0] != u6 || evicted[1] != u7 || evicted[2] != u8 {
 			t.Fatalf("evicted = %v, want [u6, u7, u8]", evicted)
 		}
+	}
+
+	// P2-01/P2-16 fail-closed: bare read-only MomentumStore with NO SporkIndex,
+	// NO ChainCache, and NO storeLoader MUST fail closed on M < P instead of
+	// silently passing or doing an O(P-M) rollback scan.
+	bareReq, err := NewAcknowledgementRequirement(NewMomentumStoreReader(view15, nil, nil, timeIdx))
+	if err != nil {
+		t.Fatalf("NewAcknowledgementRequirement(bare): %v", err)
+	}
+	blkExactBare := makeSendBlock(alice, bob, 1, types.ZeroHash, moms[11].Identifier(), types.ZnnTokenStandard, 1)
+	if err := bareReq.Check(blkExactBare); !errors.Is(err, ErrHistoricalSporkStateUnavailable) {
+		t.Fatalf("bare reader M=12 err = %v, want ErrHistoricalSporkStateUnavailable", err)
 	}
 }
 

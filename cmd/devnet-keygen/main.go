@@ -27,7 +27,7 @@ import (
 const (
 	DevnetMnemonic        = "abstract affair idle position alien fluid board ordinary exist afraid chapter wood wood guide sun walnut crew perfect place firm poverty model side million"
 	DevnetPassword        = "devnet"
-	DevnetChainIdentifier = uint64(321)
+	DevnetChainIdentifier = uint64(69)
 	DevnetAccountCount    = 10 // m/44'/73404'/0' .. 9'
 	DevnetGenesisTs       = int64(1_700_000_000)
 	DevnetKeyfileName     = "devnet-wallet.json"
@@ -43,17 +43,17 @@ type DevnetNodeSpec struct {
 }
 
 // DevnetTopology lists all 6 canonical devnet nodes from spec/08 §4.2:
-//   - 0/1 pillar (172.30.0.10)
-//   - 4/5 pillar2 (172.30.0.12)
-//   - 6/7 pillar3 (172.30.0.13)
+//   - 0/1 pillar (172.30.0.10): producing=0, stake/owner=1
+//   - 4/5 pillar2 (172.30.0.12): producing=4, stake/owner=5
+//   - 6/7 pillar3 (172.30.0.13): producing=6, stake/owner=7
 //   - relays: rpc (172.30.0.11), observer (172.30.0.14), cold-join syncnode
 var DevnetTopology = []DevnetNodeSpec{
-	{Name: "pillar", IP: "172.30.0.10", StakeIndex: 0, ProducerIndex: 1, EnableRPC: true},
-	{Name: "rpc", IP: "172.30.0.11", StakeIndex: -1, ProducerIndex: -1, EnableRPC: true},
-	{Name: "pillar2", IP: "172.30.0.12", StakeIndex: 4, ProducerIndex: 5, EnableRPC: true},
-	{Name: "pillar3", IP: "172.30.0.13", StakeIndex: 6, ProducerIndex: 7, EnableRPC: true},
-	{Name: "observer", IP: "172.30.0.14", StakeIndex: -1, ProducerIndex: -1, EnableRPC: true},
-	{Name: "syncnode", IP: "172.30.0.15", StakeIndex: -1, ProducerIndex: -1, EnableRPC: true},
+	{Name: "pillar", IP: "172.30.0.10", ProducerIndex: 0, StakeIndex: 1, EnableRPC: true},
+	{Name: "rpc", IP: "172.30.0.11", ProducerIndex: -1, StakeIndex: -1, EnableRPC: true},
+	{Name: "pillar2", IP: "172.30.0.12", ProducerIndex: 4, StakeIndex: 5, EnableRPC: true},
+	{Name: "pillar3", IP: "172.30.0.13", ProducerIndex: 6, StakeIndex: 7, EnableRPC: true},
+	{Name: "observer", IP: "172.30.0.14", ProducerIndex: -1, StakeIndex: -1, EnableRPC: true},
+	{Name: "syncnode", IP: "172.30.0.15", ProducerIndex: -1, StakeIndex: -1, EnableRPC: true},
 }
 
 // DeriveDevnetAccounts derives all 10 deterministic accounts (m/44'/73404'/0'..9')
@@ -115,8 +115,8 @@ func BuildDevnetGenesis(accounts []*wallet.KeyPair, genesisTs int64) (*genesis.G
 
 	pillarSpecs := []struct {
 		name     string
-		stakeIdx int
 		prodIdx  int
+		stakeIdx int
 	}{
 		{"pillar", 0, 1},
 		{"pillar2", 4, 5},

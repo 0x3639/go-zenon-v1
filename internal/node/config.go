@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/0x3639/go-zenon-v1/internal/codec/jsonx"
@@ -29,6 +30,23 @@ const (
 	// RedactedSecret is emitted in place of Producer.Password whenever a Config
 	// or ProducerConfig is formatted or logged (spec/08 §4.1).
 	RedactedSecret = "[redacted]"
+
+	// DefaultNodeSharedCacheBytes is the default Pebble SharedCache capacity for a
+	// full node (160 MiB, keeping steady-state RSS comfortably under 400 MB; P7-16).
+	DefaultNodeSharedCacheBytes int64 = 160 << 20
+	// DefaultNodeHotCacheBytes is the default HotStateCache capacity for a full node (32 MiB; P7-16).
+	DefaultNodeHotCacheBytes int64 = 32 << 20
+
+	// Primary nom DB Pebble defaults (P7-16).
+	DefaultNomMemTableBytes               uint64 = 32 << 20
+	DefaultNomMemTableStopWritesThreshold        = 3
+	DefaultNomMaxOpenFiles                       = 1024
+
+	// Auxiliary DB Pebble defaults for cache, consensus, network, and libp2p-peerstore (P7-16).
+	// Total MaxOpenFiles across nom + 4 aux DBs = 1024 + 4*128 = 1536 < 2048 RLIMIT_NOFILE.
+	DefaultAuxMemTableBytes               uint64 = 4 << 20
+	DefaultAuxMemTableStopWritesThreshold        = 2
+	DefaultAuxMaxOpenFiles                       = 128
 
 	maxConfigJSONDepth = 32
 )
@@ -97,16 +115,16 @@ func (r RPCConfig) ToServerConfig() rpc.Config {
 	}
 	cfg.WSPort = r.WSPort
 	if r.Endpoints != nil {
-		cfg.Endpoints = append([]string(nil), r.Endpoints...)
+		cfg.Endpoints = slices.Clone(r.Endpoints)
 	}
 	if r.HTTPVirtualHosts != nil {
-		cfg.HTTPVirtualHosts = append([]string(nil), r.HTTPVirtualHosts...)
+		cfg.HTTPVirtualHosts = slices.Clone(r.HTTPVirtualHosts)
 	}
 	if r.HTTPCors != nil {
-		cfg.HTTPCors = append([]string(nil), r.HTTPCors...)
+		cfg.HTTPCors = slices.Clone(r.HTTPCors)
 	}
 	if r.WSOrigins != nil {
-		cfg.WSOrigins = append([]string(nil), r.WSOrigins...)
+		cfg.WSOrigins = slices.Clone(r.WSOrigins)
 	}
 	if r.MaxSubscriptionsPerConn > 0 {
 		cfg.MaxSubscriptionsPerConn = r.MaxSubscriptionsPerConn
@@ -146,14 +164,16 @@ type NetConfig struct {
 
 // Config is the complete Zenon full-node configuration schema (spec/08 §4.1).
 type Config struct {
-	DataPath    string          `json:"DataPath"`
-	WalletPath  string          `json:"WalletPath"`
-	GenesisFile string          `json:"GenesisFile"`
-	Name        string          `json:"Name"`
-	LogLevel    string          `json:"LogLevel"`
-	Producer    *ProducerConfig `json:"Producer"`
-	RPC         RPCConfig       `json:"RPC"`
-	Net         NetConfig       `json:"Net"`
+	DataPath         string          `json:"DataPath"`
+	WalletPath       string          `json:"WalletPath"`
+	GenesisFile      string          `json:"GenesisFile"`
+	Name             string          `json:"Name"`
+	LogLevel         string          `json:"LogLevel"`
+	SharedCacheBytes int64           `json:"SharedCacheBytes,omitempty"`
+	HotCacheBytes    int64           `json:"HotCacheBytes,omitempty"`
+	Producer         *ProducerConfig `json:"Producer"`
+	RPC              RPCConfig       `json:"RPC"`
+	Net              NetConfig       `json:"Net"`
 }
 
 // DefaultDataPath returns the platform-native default Zenon data directory
@@ -264,16 +284,16 @@ func (c *Config) Clone() *Config {
 		cp.Producer = &p
 	}
 	if c.RPC.Endpoints != nil {
-		cp.RPC.Endpoints = append([]string(nil), c.RPC.Endpoints...)
+		cp.RPC.Endpoints = slices.Clone(c.RPC.Endpoints)
 	}
 	if c.RPC.HTTPVirtualHosts != nil {
-		cp.RPC.HTTPVirtualHosts = append([]string(nil), c.RPC.HTTPVirtualHosts...)
+		cp.RPC.HTTPVirtualHosts = slices.Clone(c.RPC.HTTPVirtualHosts)
 	}
 	if c.RPC.HTTPCors != nil {
-		cp.RPC.HTTPCors = append([]string(nil), c.RPC.HTTPCors...)
+		cp.RPC.HTTPCors = slices.Clone(c.RPC.HTTPCors)
 	}
 	if c.RPC.WSOrigins != nil {
-		cp.RPC.WSOrigins = append([]string(nil), c.RPC.WSOrigins...)
+		cp.RPC.WSOrigins = slices.Clone(c.RPC.WSOrigins)
 	}
 	if c.Net.Seeders != nil {
 		cp.Net.Seeders = append([]string(nil), c.Net.Seeders...)
@@ -449,6 +469,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Net.MaxPeers < 0 || c.Net.MaxPendingPeers < 0 || c.Net.MinPeers < 0 || c.Net.MinConnectedPeers < 0 {
 		return fmt.Errorf("%w: negative peer limit", ErrInvalidConfig)
+	}
+	if c.SharedCacheBytes < 0 || c.HotCacheBytes < 0 {
+		return fmt.Errorf("%w: negative cache size", ErrInvalidConfig)
 	}
 	return nil
 }

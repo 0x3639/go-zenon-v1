@@ -606,7 +606,7 @@ func deletePillarVotes(ctx abi_common.VmContext, id types.Hash) error {
 // expired projects (spec/07 §1.2): if id is a Project with
 // CreationTimestamp + 1_209_600 < frontierTs -> vmerr.ErrDataNonExistent.
 func checkPostDPProjectExpiry(ctx abi_common.VmContext, id types.Hash, params *common.ProtocolParams) error {
-	if !ctx.IsSporkActive(types.DynamicPlasmaSpork) {
+	if !ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, params)) {
 		return nil
 	}
 	frontier := ctx.FrontierMomentum()
@@ -1251,7 +1251,7 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	frontier := ctx.FrontierMomentum()
 	frontierTs := int64(frontier.TimestampUnix)
 	cfg := abi_common.ResolveParams(params).Config()
-	isDP := ctx.IsSporkActive(types.DynamicPlasmaSpork)
+	isDP := ctx.IsSporkActive(types.Hash(cfg.DynamicPlasmaSporkID))
 
 	projects, err := ListProjects(ctx)
 	if err != nil {
@@ -1324,9 +1324,6 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 					if err := SaveProject(ctx, proj); err != nil {
 						return nil, err
 					}
-					if err := abi_common.DeleteVotableHash(ctx, proj.Id); err != nil {
-						return nil, err
-					}
 				}
 			} else {
 				// Project voting period expired (< frontierTs).
@@ -1347,9 +1344,6 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 					proj.Status = StatusClosed
 				}
 				if err := SaveProject(ctx, proj); err != nil {
-					return nil, err
-				}
-				if err := abi_common.DeleteVotableHash(ctx, proj.Id); err != nil {
 					return nil, err
 				}
 			}
@@ -1391,9 +1385,6 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 			curPhase.Status = StatusPaid
 			curPhase.AcceptedTimestamp = frontierTs
 			if err := SavePhase(ctx, curPhase); err != nil {
-				return nil, err
-			}
-			if err := abi_common.DeleteVotableHash(ctx, curPhase.Id); err != nil {
 				return nil, err
 			}
 

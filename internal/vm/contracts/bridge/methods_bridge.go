@@ -145,15 +145,15 @@ func (m *WrapTokenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.
 		if underflow {
 			return nil, vmerr.ErrInvalidTokenOrAmount
 		}
-		if !netAmt.IsZero() {
-			burnBlk := ctx.EmitContractSend(
-				types.TokenContract,
-				sendBlock.TokenStandard,
-				netAmt,
-				abi_common.PackTokenBurn(),
-			)
-			return []*nom.AccountBlock{burnBlk}, nil
-		}
+		// Always emit burn descendant even when netAmt == 0 (100% fee -> zero-amount
+		// Token.Burn fails in VM Step 5 and rolls back with refund; P5-07).
+		burnBlk := ctx.EmitContractSend(
+			types.TokenContract,
+			sendBlock.TokenStandard,
+			netAmt,
+			abi_common.PackTokenBurn(),
+		)
+		return []*nom.AccountBlock{burnBlk}, nil
 	}
 	return nil, nil
 }
@@ -212,7 +212,7 @@ func (m *UpdateWrapRequestMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlo
 	if err != nil {
 		return nil, err
 	}
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) && len(p.Signature) > maxECDSASigBase64Len {
+	if ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params)) && len(p.Signature) > maxECDSASigBase64Len {
 		return nil, vmerr.ErrInvalidECDSASignature
 	}
 	bi, err := CanPerformAction(ctx)
@@ -244,7 +244,7 @@ func (m *UpdateWrapRequestMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlo
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyTSSSignatureB64Key(bi.CompressedTssECDSAPubKey, p.Signature, msgHash); err != nil {
+	if err := verifyTSSSignatureDecompressedB64(bi.DecompressedTssECDSAPubKey, p.Signature, msgHash); err != nil {
 		return nil, err
 	}
 
@@ -327,7 +327,7 @@ func (m *UnwrapTokenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *no
 	if err != nil {
 		return nil, err
 	}
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) && len(p.Signature) > maxECDSASigBase64Len {
+	if ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params)) && len(p.Signature) > maxECDSASigBase64Len {
 		return nil, vmerr.ErrInvalidECDSASignature
 	}
 	bi, err := CanPerformAction(ctx)
@@ -377,7 +377,7 @@ func (m *UnwrapTokenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *no
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyTSSSignatureB64Key(bi.CompressedTssECDSAPubKey, p.Signature, msgHash); err != nil {
+	if err := verifyTSSSignatureDecompressedB64(bi.DecompressedTssECDSAPubKey, p.Signature, msgHash); err != nil {
 		return nil, err
 	}
 
@@ -465,9 +465,6 @@ func (m *RevokeUnwrapRequestMethod) ReceiveBlock(ctx abi_common.VmContext, sendB
 	}
 	if bi.Administrator != sendBlock.Address {
 		return nil, vmerr.ErrPermissionDenied
-	}
-	if req.Redeemed != 0 || req.Revoked != 0 {
-		return nil, vmerr.ErrInvalidRedeemRequest
 	}
 	req.Revoked = 1
 	if err := SaveUnwrapTokenRequest(ctx, req); err != nil {
@@ -584,7 +581,7 @@ func (m *RedeemMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 		}
 		mintBlk := ctx.EmitContractSend(
 			types.TokenContract,
-			types.ZnnTokenStandard,
+			req.TokenStandard,
 			common.ZeroUint256(),
 			mintData,
 		)

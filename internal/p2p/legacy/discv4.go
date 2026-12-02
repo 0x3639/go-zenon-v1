@@ -29,12 +29,13 @@ const (
 	DiscV4MaxNeighbors               = 12
 	DiscV4BucketSize                 = 16
 	DiscV4Alpha                      = 3
-	DiscV4MaxInboundBonds     = 64
-	DiscV4MaxBondingPingPongs = 16
-	DiscV4BondExpiration      = 24 * time.Hour
-	DiscV4FindNodeCooldown    = 1 * time.Second
-	DiscV4MaxPreBondPings     = 1024
-	DiscV4MaxFindNodeTrack    = 1024
+	DiscV4MaxInboundBonds            = 64
+	DiscV4MaxBondingPingPongs        = 16
+	DiscV4BondExpiration             = 24 * time.Hour
+	DiscV4FindNodeCooldown           = 125 * time.Millisecond // 8/s steady refill rate (P6-12)
+	DiscV4FindNodeBurst              = 8                      // 8 bonded FINDNODE burst capacity (P6-12)
+	DiscV4MaxPreBondPings            = 1024
+	DiscV4MaxFindNodeTrack           = 1024
 
 	PacketPing      byte = 0x01
 	PacketPong      byte = 0x02
@@ -381,16 +382,23 @@ type DiscoveryV4 struct {
 	inboundSem       chan struct{}
 	bondSem          chan struct{}
 	findNodeCooldown time.Duration
+	findNodeBurst    int
 
 	mu           sync.Mutex
 	buckets      [257][]*p2p.Enode
 	pending      []*pendingReply
 	preBondPings map[p2p.NodeID]time.Time
-	lastFindNode map[p2p.NodeID]time.Time
+	lastFindNode map[p2p.NodeID]findNodeBucket
 	started      bool
 	stopped      bool
 
 	tg *common.TaskGroup
+}
+
+type findNodeBucket struct {
+	tokens int
+	rem    time.Duration
+	last   time.Time
 }
 
 // DiscoveryV4Config configures a DiscoveryV4 UDP table.
@@ -401,6 +409,7 @@ type DiscoveryV4Config struct {
 	NodeDB           *NodeDB
 	Seeds            []*p2p.Enode
 	FindNodeCooldown time.Duration
+	FindNodeBurst    int
 	Clock            common.Clock
 	Logger           common.Logger
 }
@@ -447,8 +456,15 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 	}
 
 	fnCooldown := cfg.FindNodeCooldown
+	fnBurst := cfg.FindNodeBurst
 	if fnCooldown <= 0 {
 		fnCooldown = DiscV4FindNodeCooldown
+		if fnBurst <= 0 {
+			fnBurst = DiscV4FindNodeBurst
+		}
+	} else if fnBurst <= 0 {
+		// Explicit FindNodeCooldown without FindNodeBurst preserves strict 1-per-cooldown pacing.
+		fnBurst = 1
 	}
 
 	d := &DiscoveryV4{
@@ -465,8 +481,9 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		inboundSem:       make(chan struct{}, DiscV4MaxInboundBonds),
 		bondSem:          make(chan struct{}, DiscV4MaxBondingPingPongs),
 		findNodeCooldown: fnCooldown,
+		findNodeBurst:    fnBurst,
 		preBondPings:     make(map[p2p.NodeID]time.Time),
-		lastFindNode:     make(map[p2p.NodeID]time.Time),
+		lastFindNode:     make(map[p2p.NodeID]findNodeBucket),
 	}
 	if d.selfTCP == 0 {
 		if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok {
@@ -787,25 +804,22 @@ func (d *DiscoveryV4) clearPreBondPing(id p2p.NodeID) {
 func (d *DiscoveryV4) allowFindNodeReply(id p2p.NodeID, now time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if prev, ok := d.lastFindNode[id]; ok {
-		if age := now.Sub(prev); age >= 0 && age < d.findNodeCooldown {
-			return false
-		}
-	}
-	if len(d.lastFindNode) >= DiscV4MaxFindNodeTrack {
-		if _, exists := d.lastFindNode[id]; !exists {
+	b, ok := d.lastFindNode[id]
+	if !ok {
+		if len(d.lastFindNode) >= DiscV4MaxFindNodeTrack {
 			var oldestID p2p.NodeID
 			var oldestTime time.Time
 			first := true
-			for k, ts := range d.lastFindNode {
-				if now.Sub(ts) >= d.findNodeCooldown {
+			fullRefill := d.findNodeCooldown * time.Duration(d.findNodeBurst)
+			for k, ent := range d.lastFindNode {
+				if now.Sub(ent.last) >= fullRefill {
 					oldestID = k
 					first = false
 					break
 				}
-				if first || ts.Before(oldestTime) {
+				if first || ent.last.Before(oldestTime) {
 					oldestID = k
-					oldestTime = ts
+					oldestTime = ent.last
 					first = false
 				}
 			}
@@ -813,8 +827,30 @@ func (d *DiscoveryV4) allowFindNodeReply(id p2p.NodeID, now time.Time) bool {
 				delete(d.lastFindNode, oldestID)
 			}
 		}
+		b = findNodeBucket{tokens: d.findNodeBurst, last: now}
+	} else {
+		if elapsed := now.Sub(b.last); elapsed > 0 {
+			if b.tokens < d.findNodeBurst {
+				acc := b.rem + elapsed
+				added := int(acc / d.findNodeCooldown)
+				b.rem = acc % d.findNodeCooldown
+				b.tokens += added
+				if b.tokens >= d.findNodeBurst {
+					b.tokens = d.findNodeBurst
+					b.rem = 0
+				}
+			} else {
+				b.rem = 0
+			}
+			b.last = now
+		}
 	}
-	d.lastFindNode[id] = now
+	if b.tokens <= 0 {
+		d.lastFindNode[id] = b
+		return false
+	}
+	b.tokens--
+	d.lastFindNode[id] = b
 	return true
 }
 

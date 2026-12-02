@@ -36,13 +36,13 @@ This document specifies Layer 6 (`internal/vm/verifier`, `internal/vm/supervisor
   - **`+8` (`DynamicPlasmaSpork`)**: Adds `Plasma.SetVariables`.
   - **`+16` (`PtlcSpork`)**: Deploys `Ptlc` (all 6 methods).
 
-### 1.3 Hardcoded Mainnet Height Gates (`ChainIdentifier == 1`)
+### 1.3 Historical Height Gates
 
 | Height Gate | Exact Value | Consensus Rule |
 |---|---|---|
 | `ReceiverMismatchEnforcementHeight` | `10,109,240` | `block.Address != sendBlock.ToAddress` on receives is tolerated **only** when `ChainIdentifier == 1 && frontierHeight < 10,109,240`; rejected with `ErrABFromBlockReceiverMismatch` otherwise. |
-| `CommunitySporkAddress` Window 1 | `[10,109,240, 13,243,712)` | Half-open `[Start, End)` where `z1qqvwzz2xq7q5gwk6uhcddgrpxlfcyzc8rsu82s` is authorized in `SporkContract` & `Plasma.SetVariables`. |
-| `ContractReceiveRules` Gate & `CommunitySporkAddress` Window 2 | `[14,567,887, 19,791,986)` | 1) Window 2 for `CommunitySporkAddress`.<br>2) At `momentumHeight >= 14,567,887`, `AccountBlockTransactionInMomentum` enables `contractReceiveRules = true` (zero `BasePlasma`/`TotalPlasma` on `ContractReceive`, full descendant hash/sig/producer/zero-changes/zero-plasma checks). |
+| `CommunitySporkAddress` Window 1 | `[10,109,240, 13,243,712)` | Half-open `[Start, End)` where `z1qqvwzz2xq7q5gwk6uhcddgrpxlfcyzc8rsu82s` is authorized in `SporkContract` & `Plasma.SetVariables` (applies regardless of `ChainIdentifier`). |
+| `ContractReceiveRules` Gate & `CommunitySporkAddress` Window 2 | `[14,567,887, 19,791,986)` | 1) Window 2 for `CommunitySporkAddress` (applies regardless of `ChainIdentifier`).<br>2) At `momentumHeight >= 14,567,887`, `AccountBlockTransactionInMomentum` enables `contractReceiveRules = true` (zero `BasePlasma`/`TotalPlasma` on `ContractReceive`, full descendant hash/sig/producer/zero-changes/zero-plasma checks). |
 
 ---
 
@@ -234,7 +234,7 @@ This document specifies Layer 6 (`internal/vm/verifier`, `internal/vm/supervisor
   6. `previous` (`ErrMPreviousMissing`).
   7. `data`: `len(Data) != 0` (`ErrMDataMustBeZero`).
   8. `nextFusionPrice` & `nextWorkPrice`: if `Version == 1`, `!= 0` $\implies$ `ErrMDataMustBeZero`; if `Version >= 2`, `< 1000` $\implies$ `ErrMMinimumValueInvalid`.
-  9. `content`: check `len(Content) <= maxContent` (`ErrMContentTooBig`); if `isDP`, check cumulative Protobuf `len(block.Serialize()) <= 8_388_608` (`ErrMContentTooBig`), match headers 1:1 with `AccountBlocks`, verify `contractBlockCount <= MaxBasePlasmaInMomentum / 52_500` (`ErrMContractBlocksTooMany`), verify `ValidPrice` (`ErrMBlockPriceTooSmall`) using **recomputed `CanonicalBasePlasma`** (never trusting wire `BasePlasma`!), verify total attributed user base plasma `<= MaxBasePlasmaInMomentum` (`ErrMContentTooBig`), verify `NextFusionPrice` (`ErrMFusionPriceMismatch`) & `NextWorkPrice` (`ErrMWorkPriceMismatch`), and verify per-address gap-free `Previous()` contiguity.
+  9. `content`: check `len(Content) <= maxContent` (`ErrMContentTooBig`, where `maxContent = 100` pre-DP and `MaxBasePlasmaInMomentum / 21_000 + MaxBasePlasmaInMomentum / 52_500` post-DP, `280` at defaults); verify exact positional equality `AccountBlocks[i].Header() == Content[i]` before any other body work (returning a plain non-verdict error on size/order/header mismatch so peers cannot poison a canonical momentum hash); if `isDP`, check cumulative Protobuf `len(block.Serialize()) <= 8_388_608` (`ErrMContentTooBig`), verify `contractBlockCount <= MaxBasePlasmaInMomentum / 52_500` (`ErrMContractBlocksTooMany`), verify `ValidPrice` (`ErrMBlockPriceTooSmall`) using **recomputed `CanonicalBasePlasma`** (never trusting wire `BasePlasma`!), verify total attributed user base plasma `<= MaxBasePlasmaInMomentum` (`ErrMContentTooBig`), verify `NextFusionPrice` (`have %d, want %d: %w` wrapping `ErrMFusionPriceMismatch`) & `NextWorkPrice` (`have %d, want %d: %w` wrapping `ErrMWorkPriceMismatch`), and verify per-address gap-free `Previous()` contiguity strictly in `Content` order.
   10. `acknowledgementRecency`: check all `AccountBlocks` against `AcknowledgementRequirement` built at `momentumStore` (`ErrMStaleAcknowledgement`).
 - **`MomentumTransaction(tx)`**:
   1. `PatchHash(tx.Changes) == tx.Momentum.ChangesHash` (`ErrMChangesHashInvalid`).
@@ -255,18 +255,18 @@ This document specifies Layer 6 (`internal/vm/verifier`, `internal/vm/supervisor
      - `Bridge.UpdateWrapRequest` / `Bridge.UnwrapToken`: `len(sigStr) > 88` $\implies$ `ErrInvalidECDSASignature`.
      - `Bridge.NominateGuardians` / `Liquidity.NominateGuardians`: `len < 5 || len > 30 || duplicate` $\implies$ `ErrInvalidGuardians`.
      - `Bridge.ChangeTssECDSAPubKey` (PR #347): 33B `PubKey` not on `secp256k1` $\implies$ `ErrInvalidCompressedECDSAPubKey`.
-   - `applyTransfer(block)`: if `TokenStandard != Zero`, check `balance >= Amount` (`ErrInsufficientBalance`) and `SubBalance(TokenStandard, Amount)` (writing 32 zero bytes even when `Amount == 0`!).
-   - *External Block Hash Re-Check*: After VM execution, if `block.ComputeHash() != preHash`, `Supervisor` re-runs `verify(tx)` and rejects with `ErrABHashInvalid`!
-3. **`applyReceive(block)` (`UserReceive`)**: `MarkAsReceived(FromBlockHash)` (`[0x06] || hash -> be_u64(1)`) + `AddBalance(sendBlock.TokenStandard, sendBlock.Amount)`.
+   - `applyTransfer(block)`: if `TokenStandard != Zero`, check `balance >= Amount` (`ErrInsufficientBalance`); ALWAYS write `SubBalance(TokenStandard, Amount)` (writing exact 32-byte BE balance entry—32 zero bytes even when `TokenStandard == Zero` or `Amount == 0`!).
+   - *External Block Verification & Hash Re-Check*: `Supervisor` runs transaction-level verification (hash, signature, producer) BEFORE building the VM context and executing send validation. After VM execution, only if `block.ComputeHash() != preHash` (e.g. canonical ABI repacking mutated `block.Data`), `Supervisor` re-runs `verify(tx)` and rejects with `ErrABHashInvalid`!
+3. **`applyReceive(block)` (`UserReceive`)**: `MarkAsReceived(FromBlockHash)` (`[0x06] || hash -> be_u64(1)`) + unconditional `AddBalance(sendBlock.TokenStandard, sendBlock.Amount)` (writing 32 zero bytes even when `TokenStandard == Zero`).
 4. **`generateEmbeddedReceive(fromBlockHash)` (`ContractReceive`)**:
    - **Step 1**: `SequencerPopFront()` (**before `Save()`**, so `[0x07]` advances even on rollback!).
-   - **Step 2**: Post-`EmbeddedRefundSpork` contract-to-contract empty-data refund deposit: `AddBalance` and `finalizeEmbedded(nil, nil)`.
+   - **Step 2**: Post-`EmbeddedRefundSpork` contract-to-contract empty-data refund deposit: unconditional `AddBalance(sendBlock.TokenStandard, sendBlock.Amount)` and `finalizeEmbedded(nil, nil)`.
    - **Step 3**: `GetEmbeddedMethod` (`ErrContractMethodNotFound` $\implies$ `rollbackEmbedded` before `Save()`).
-   - **Step 4**: `Save()`, `AddBalance(sendBlock.TokenStandard, sendBlock.Amount)`, run `(descendants, err) = method.ReceiveBlock(ctx, sendBlock)`. On error, call `rollbackEmbedded`.
+   - **Step 4**: `Save()`, unconditional `AddBalance(sendBlock.TokenStandard, sendBlock.Amount)` (even for `ZeroTokenStandard`), run `(descendants, err) = method.ReceiveBlock(ctx, sendBlock)`. On error, call `rollbackEmbedded`.
    - **Step 5**: Apply `vm.applySend(dblock)` on each descendant in order; if **any** descendant fails, call `rollbackEmbedded` (rolling back `ReceiveBlock` AND all prior descendants!).
    - **Step 6**: `Done()` and `finalizeEmbedded(descendants, nil)`.
 5. **`rollbackEmbedded(fromBlockHash, methodErr)`**:
-   - `Reset()` (rewinds to `Save()`, keeping `SequencerPopFront()`), `AddBalance(sendBlock.TokenStandard, sendBlock.Amount)`.
+   - `Reset()` (rewinds to `Save()`, keeping `SequencerPopFront()`), unconditional `AddBalance(sendBlock.TokenStandard, sendBlock.Amount)` (even for `ZeroTokenStandard`).
    - If `sendBlock.Amount > 0`: build refund `ContractSend` (`ToAddress = sendBlock.Address`, `Amount = sendBlock.Amount`, `TokenStandard = sendBlock.TokenStandard`, `Data = []`).
      - Pre-`EmbeddedRefundSpork` (or user `ToAddress`): run `vm.applySend(dBlock)` *(if `ToAddress` is a contract pre-spork, `applySend` fails with `ErrContractMethodNotFound`, stalling the contract's mailbox until `EmbeddedRefundSpork`!)*.
      - Post-`EmbeddedRefundSpork` when `IsEmbeddedAddress(ToAddress)`: run `vm.applyTransfer(dBlock)` directly.

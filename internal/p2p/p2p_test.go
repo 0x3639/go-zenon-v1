@@ -70,6 +70,33 @@ func TestParseEnodePR353EdgeCases(t *testing.T) {
 		t.Fatalf("expected off-curve NodeID to be rejected")
 	}
 
+	// Relaxed canonical enode compatibility cases (P6-14): 0x-prefixed ID, empty/duplicate discport,
+	// unknown query keys, path, and fragment all parse while preserving PR #353 curve/IP/port checks.
+	compatCases := []struct {
+		name    string
+		raw     string
+		wantUDP uint16
+	}{
+		{"0x-prefixed id", "enode://0x" + validID + "@192.0.2.10:35995", 35995},
+		{"0X-prefixed id", "enode://0X" + validID + "@192.0.2.10:35995", 35995},
+		{"empty discport defaults to tcp", "enode://" + validID + "@127.0.0.1:35995?discport=", 35995},
+		{"duplicate discport uses first", "enode://" + validID + "@127.0.0.1:35995?discport=30301&discport=30302", 30301},
+		{"unknown query key ignored", "enode://" + validID + "@127.0.0.1:35995?foo=1", 35995},
+		{"path ignored", "enode://" + validID + "@127.0.0.1:35995/extra", 35995},
+		{"fragment ignored", "enode://" + validID + "@127.0.0.1:35995#frag", 35995},
+	}
+	for _, tc := range compatCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseEnode(tc.raw)
+			if err != nil {
+				t.Fatalf("ParseEnode(%q) unexpected error: %v", tc.raw, err)
+			}
+			if got.ID != validKey.NodeID() || got.TCP != 35995 || got.UDP != tc.wantUDP {
+				t.Fatalf("ParseEnode(%q) = %+v, want UDP=%d", tc.raw, got, tc.wantUDP)
+			}
+		})
+	}
+
 	badCases := []struct {
 		name string
 		raw  string
@@ -87,10 +114,6 @@ func TestParseEnodePR353EdgeCases(t *testing.T) {
 		{"missing port", "enode://" + validID + "@127.0.0.1"},
 		{"port overflow uint16", "enode://" + validID + "@127.0.0.1:70000"},
 		{"discport overflow", "enode://" + validID + "@127.0.0.1:35995?discport=70000"},
-		{"empty discport", "enode://" + validID + "@127.0.0.1:35995?discport="},
-		{"unknown query key", "enode://" + validID + "@127.0.0.1:35995?foo=1"},
-		{"unexpected path", "enode://" + validID + "@127.0.0.1:35995/extra"},
-		{"unexpected fragment", "enode://" + validID + "@127.0.0.1:35995#frag"},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {

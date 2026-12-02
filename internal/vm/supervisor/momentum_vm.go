@@ -97,22 +97,52 @@ func (mvm *MomentumVM) ApplyMomentum(
 		if err := verifier.VerifyMomentum(parentVctx, detailed, nowUnix); err != nil {
 			return nil, err
 		}
+	} else {
+		// Enforce positional equality AccountBlocks[i].Header() == Content[i]
+		// even when header verification was skipped so execution strictly runs
+		// in Content order and body/content mismatches return plain non-verdict
+		// errors (P4-04).
+		if err := verifier.VerifyDetailedContentMatch(detailed); err != nil {
+			return nil, err
+		}
 	}
 
-	// Momentum-level staging overlay over immutable parentStore.
+	// Momentum-level staging overlay over immutable parentStore (pooled; P4-08).
 	parentReader := &momentumStoreKVReader{ms: parentStore}
-	momOverlay := storage.NewFlatOverlay(parentReader, nil, nil)
+	momOverlay := storage.AcquireOverlay(parentReader, nil, nil)
+	defer storage.ReleaseOverlay(momOverlay)
 	momStore := chain.NewMomentumStoreOverlay(momOverlay, nil, nil)
 
 	// Per-account staging overlays allow multiple contiguous blocks for the same
 	// address within the same momentum while keeping global momentum state
 	// (mailboxes, confirmations, other accounts, sporks) strictly pinned at parentStore.
-	perAccountOverlays := make(map[types.Address]*storage.FlatOverlay)
+	// Lazily acquired from OverlayPool ONLY for addresses appearing > 1 time in this
+	// momentum (zero allocations on empty or single-block-per-address momentums; P4-08).
+	var perAccountOverlays map[types.Address]*storage.FlatOverlay
+	defer func() {
+		for _, ov := range perAccountOverlays {
+			storage.ReleaseOverlay(ov)
+		}
+	}()
 
 	contractReceiveRules := vmerr.ContractReceiveRulesActiveWithParams(params, m.Height)
 	if err := verifyDetailedAccountBlockCommitments(detailed.AccountBlocks, contractReceiveRules); err != nil {
 		return nil, err
 	}
+
+	var addrRemaining map[types.Address]int
+	if len(detailed.AccountBlocks) > 1 {
+		for _, blk := range detailed.AccountBlocks {
+			if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
+				continue
+			}
+			if addrRemaining == nil {
+				addrRemaining = make(map[types.Address]int, len(detailed.AccountBlocks))
+			}
+			addrRemaining[blk.Address]++
+		}
+	}
+
 	executedBlocks := make([]*nom.AccountBlock, len(detailed.AccountBlocks))
 
 	for i, blk := range detailed.AccountBlocks {
@@ -134,7 +164,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 				addrPrefix:  chain.AccountStorePrefix(blk.Address),
 				acctOverlay: acctOv,
 			}
-			evalStore = chain.NewMomentumStoreReader(ovReader, nil, nil, nil)
+			evalStore = parentStore.WithReader(ovReader)
 		}
 
 		blockVctx := verifier.NewStoreContext(evalStore, nil, nil, params)
@@ -164,14 +194,23 @@ func (mvm *MomentumVM) ApplyMomentum(
 			return nil, vmerr.InternalError(err)
 		}
 
-		// Advance perAccountOverlays[blk.Address] for any subsequent block of this
-		// address in the same momentum.
-		acctOv, exists := perAccountOverlays[blk.Address]
-		if !exists {
-			acctOv = storage.NewFlatOverlay(&accountStoreKVReader{as: parentStore.GetAccountStore(blk.Address)}, nil, nil)
-			perAccountOverlays[blk.Address] = acctOv
+		// Advance perAccountOverlays[blk.Address] ONLY when another block for
+		// blk.Address remains in this momentum.
+		if addrRemaining != nil {
+			rem := addrRemaining[blk.Address] - 1
+			addrRemaining[blk.Address] = rem
+			if rem > 0 {
+				if perAccountOverlays == nil {
+					perAccountOverlays = make(map[types.Address]*storage.FlatOverlay)
+				}
+				acctOv, exists := perAccountOverlays[blk.Address]
+				if !exists {
+					acctOv = storage.AcquireOverlay(&accountStoreKVReader{as: parentStore.GetAccountStore(blk.Address)}, nil, nil)
+					perAccountOverlays[blk.Address] = acctOv
+				}
+				applyPatchToOverlay(acctOv, storedAccountPatch)
+			}
 		}
-		applyPatchToOverlay(acctOv, storedAccountPatch)
 
 		// Replay storedAccountPatch (including account SetFrontier [0x00/0x01/0x02])
 		// into momStore under [0x03]||addr||..., mirror [0x08] 32B ZNN balance,
@@ -280,6 +319,7 @@ func verifyDetailedAccountBlockCommitments(blocks []*nom.AccountBlock, contractR
 			}
 			return vmerr.ErrABTypeInvalidExternal
 		}
+		delete(parentDescendants, blk.Header())
 		if contractReceiveRules && blk.ComputeHash() != blk.Hash {
 			return vmerr.ErrABHashInvalid
 		}

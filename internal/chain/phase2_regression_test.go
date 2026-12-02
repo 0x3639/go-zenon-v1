@@ -23,9 +23,9 @@ import (
 //   - DynamicPlasmaSpork active at h=5 (EnforcementHeight=5).
 //   - EmbeddedRefundSpork recorded at h=20 with EnforcementHeight=15.
 //   - At frontier P in {20, 25, 30}:
-//       M in [15..19] MUST fail with ErrABMAStale (spork not active at M yet!)
-//       M in [20..P]  MUST pass (nil)
-//       M == 1 with EnforcementHeight==0 spork MUST fail with ErrABMAStale.
+//     M in [15..19] MUST fail with ErrABMAStale (spork not active at M yet!)
+//     M in [20..P]  MUST pass (nil)
+//     M == 1 with EnforcementHeight==0 spork MUST fail with ErrABMAStale.
 //   - Verified across all 3 resolution tiers: SporkIndex, ChainCache, and
 //     raw FrontierView rollback patches.
 func TestPhase2_P201_PerHeightSporkRecencyEnforcement(t *testing.T) {
@@ -122,9 +122,11 @@ func TestPhase2_P201_PerHeightSporkRecencyEnforcement(t *testing.T) {
 					},
 				},
 				{
-					name: "FrontierViewRollback",
+					name: "StoreLoader",
 					build: func(v *storage.FrontierView) *MomentumStore {
-						return NewMomentumStoreReader(v, nil, nil, mp.TimestampIndex())
+						ms := NewMomentumStoreReader(v, nil, nil, mp.TimestampIndex())
+						ms.SetStoreLoader(mp.GetMomentumStoreAt)
+						return ms
 					},
 				},
 			}
@@ -168,14 +170,113 @@ func TestPhase2_P201_PerHeightSporkRecencyEnforcement(t *testing.T) {
 				}
 				v.Release()
 			}
+
+			// P2-01/P2-16 fail-closed: bare read-only MomentumStore with NO
+			// SporkIndex, NO ChainCache, and NO storeLoader MUST fail closed
+			// with ErrHistoricalSporkStateUnavailable on M < P.
+			vBare := vs.AcquireView()
+			bareReq, bareErr := NewAcknowledgementRequirement(NewMomentumStoreReader(vBare, nil, nil, mp.TimestampIndex()))
+			if bareErr != nil {
+				vBare.Release()
+				t.Fatalf("P=%d [BareFailClosed] NewAcknowledgementRequirement: %v", h, bareErr)
+			}
+			blkBare := makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[14].Identifier(), 21_000, 0, 21_000, 21_000, 99)
+			if err := bareReq.Check(blkBare); !errors.Is(err, ErrHistoricalSporkStateUnavailable) {
+				vBare.Release()
+				t.Fatalf("P=%d [BareFailClosed] M=15 err = %v, want ErrHistoricalSporkStateUnavailable", h, err)
+			}
+			vBare.Release()
 		}
+	}
+
+	// P2-01/P2-16: Verify non-frontier historical stores (GetMomentumStoreAt and
+	// HistoricalStepper.StepTo at P=25 while canonical tip is 30) resolve M in
+	// O(1) via anchorTip without falling back to a bare fail-closed error!
+	histP := moms[24].Identifier() // P=25
+	histMS, histRel, err := mp.GetMomentumStoreAt(histP)
+	if err != nil {
+		t.Fatalf("GetMomentumStoreAt(25): %v", err)
+	}
+	defer histRel()
+	histReq, err := NewAcknowledgementRequirement(histMS)
+	if err != nil {
+		t.Fatalf("NewAcknowledgementRequirement(hist 25): %v", err)
+	}
+	if err := histReq.Check(makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[18].Identifier(), 21_000, 0, 21_000, 21_000, 201)); !errors.Is(err, ErrABMAStale) {
+		t.Fatalf("hist(25) M=19 err = %v, want ErrABMAStale", err)
+	}
+	if err := histReq.Check(makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[19].Identifier(), 21_000, 0, 21_000, 21_000, 202)); err != nil {
+		t.Fatalf("hist(25) M=20 err = %v, want nil", err)
+	}
+
+	stepper, err := mp.OpenHistoricalStepper(nil)
+	if err != nil {
+		t.Fatalf("OpenHistoricalStepper: %v", err)
+	}
+	defer stepper.Close()
+	stepMS, err := stepper.StepTo(histP)
+	if err != nil {
+		t.Fatalf("stepper.StepTo(25): %v", err)
+	}
+	stepReq, err := NewAcknowledgementRequirement(stepMS)
+	if err != nil {
+		t.Fatalf("NewAcknowledgementRequirement(stepper 25): %v", err)
+	}
+	if err := stepReq.Check(makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[18].Identifier(), 21_000, 0, 21_000, 21_000, 203)); !errors.Is(err, ErrABMAStale) {
+		t.Fatalf("stepper(25) M=19 err = %v, want ErrABMAStale", err)
+	}
+	if err := stepReq.Check(makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[19].Identifier(), 21_000, 0, 21_000, 21_000, 204)); err != nil {
+		t.Fatalf("stepper(25) M=20 err = %v, want nil", err)
 	}
 }
 
-// TestPhase2_P202_ZeroEnforcementHeightSporkPredicate verifies P2-02:
-// Activated=true && EnforcementHeight==0 is inactive at height <= 1 and active
-// at height >= 2 across SporkIndex, MomentumStore, and GotAllActiveSporksImplemented.
+// TestPhase2_P202_ZeroEnforcementHeightSporkPredicate verifies P2-02 and P2-17:
+//   - IsSporkEnforcedAt / IsSporkActive / SporkMask treat Activated && EH==0 as
+//     inactive at height <= 1 and active at height >= 2.
+//   - GotAllActiveSporksImplemented (P2-17) fails closed starting at height 1 on
+//     any pre-activated unknown spork with EH == 0 or EH == 1, while allowing an
+//     unknown spork with EH == 2 at height 1 and rejecting it at height 2.
 func TestPhase2_P202_ZeroEnforcementHeightSporkPredicate(t *testing.T) {
+	// Direct truth-table verification of exported chain.IsSporkEnforcedAt.
+	if IsSporkEnforcedAt(true, 0, 0) || IsSporkEnforcedAt(true, 0, 1) {
+		t.Fatal("IsSporkEnforcedAt must be false for height <= 1")
+	}
+	if !IsSporkEnforcedAt(true, 0, 2) || !IsSporkEnforcedAt(true, 2, 2) {
+		t.Fatal("IsSporkEnforcedAt must be true for height >= 2 when activated && EH <= height")
+	}
+	if IsSporkEnforcedAt(false, 0, 2) || IsSporkEnforcedAt(true, 3, 2) {
+		t.Fatal("IsSporkEnforcedAt must be false when inactive or EH > height")
+	}
+
+	unknownID := testHash(0xFE)
+	kUnk := NomSporkKey(unknownID)
+	kDP := NomSporkKey(types.DynamicPlasmaSpork)
+	rawDP, _ := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 0}.EncodeABI()
+
+	// P2-17: Height 1 MUST refuse pre-activated unknown sporks with EH == 0 or EH == 1!
+	for _, eh := range []uint64{0, 1} {
+		eng := storage.NewMemEngine()
+		vs, _ := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+		mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs})
+		if err != nil {
+			t.Fatalf("NewMomentumPool(eh=%d): %v", eh, err)
+		}
+		p1 := storage.NewPatch()
+		rawUnk, _ := SporkRecord{ID: unknownID, Name: "unk", Activated: true, EnforcementHeight: eh}.EncodeABI()
+		p1.Put(kUnk[:], rawUnk)
+		m1 := makeMomentum(1, 1000, types.ZeroHash, p1.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m1},
+			Changes:  p1,
+		}); !errors.Is(err, ErrUnknownActiveSpork) {
+			t.Fatalf("P2-17 height 1 with EH=%d unknown spork err = %v, want ErrUnknownActiveSpork", eh, err)
+		}
+		_ = mp.Close()
+		_ = vs.Close()
+		_ = eng.Close()
+	}
+
+	// Unknown spork with EH=2 is allowed at height 1 and refused at height 2.
 	eng := storage.NewMemEngine()
 	defer eng.Close()
 	vs, _ := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
@@ -187,22 +288,17 @@ func TestPhase2_P202_ZeroEnforcementHeightSporkPredicate(t *testing.T) {
 	}
 	defer mp.Close()
 
-	// Height 1: write both a known spork (DynamicPlasma, EH=0) and an unknown spork (EH=0).
-	unknownID := testHash(0xFE)
 	p1 := storage.NewPatch()
-	rawDP, _ := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 0}.EncodeABI()
-	kDP := NomSporkKey(types.DynamicPlasmaSpork)
 	p1.Put(kDP[:], rawDP)
-	rawUnk, _ := SporkRecord{ID: unknownID, Name: "unk", Activated: true, EnforcementHeight: 0}.EncodeABI()
-	kUnk := NomSporkKey(unknownID)
-	p1.Put(kUnk[:], rawUnk)
+	rawUnk2, _ := SporkRecord{ID: unknownID, Name: "unk", Activated: true, EnforcementHeight: 2}.EncodeABI()
+	p1.Put(kUnk[:], rawUnk2)
 
 	m1 := makeMomentum(1, 1000, types.ZeroHash, p1.PatchHash())
 	if err := mp.AddMomentumTransaction(&MomentumTransaction{
 		Detailed: &nom.DetailedMomentum{Momentum: m1},
 		Changes:  p1,
 	}); err != nil {
-		t.Fatalf("height 1 with EH=0 unknown spork must succeed (inactive at h=1): %v", err)
+		t.Fatalf("height 1 with EH=2 unknown spork must succeed: %v", err)
 	}
 
 	ms1, rel1 := mp.GetFrontierMomentumStore()
@@ -212,17 +308,17 @@ func TestPhase2_P202_ZeroEnforcementHeightSporkPredicate(t *testing.T) {
 	}
 	if ok, _ := mp.SporkIndex().GotAllActiveSporksImplemented(1); !ok {
 		rel1()
-		t.Fatal("GotAllActiveSporksImplemented(1) = false, want true")
+		t.Fatal("GotAllActiveSporksImplemented(1) with EH=2 unknown spork = false, want true")
 	}
 	rel1()
 
-	// Height 2: unknown spork with EH=0 MUST now enforce and fail closed!
+	// Height 2: unknown spork with EH=2 MUST now enforce and fail closed!
 	m2 := makeMomentum(2, 1010, m1.Hash, types.ZeroHash)
 	if err := mp.AddMomentumTransaction(&MomentumTransaction{
 		Detailed: &nom.DetailedMomentum{Momentum: m2},
 		Changes:  storage.NewPatch(),
 	}); !errors.Is(err, ErrUnknownActiveSpork) {
-		t.Fatalf("height 2 with EH=0 unknown spork err = %v, want ErrUnknownActiveSpork", err)
+		t.Fatalf("height 2 with EH=2 unknown spork err = %v, want ErrUnknownActiveSpork", err)
 	}
 
 	// Verify known spork with EH=0 activates at height 2 cleanly.
@@ -1010,4 +1106,317 @@ func BenchmarkPhase2_P214_FrontierSporkAndAccountPoolMiss(b *testing.B) {
 	})
 
 	_ = fmt.Sprintf
+}
+
+// TestPhase2_P201_P216_LargeGapO1RestartAndNonFrontier verifies P2-01 + P2-16:
+//   - SporkIndex per-spork landing height resolves M far outside the 512-block
+//     undo window (P=650, M=19 vs M=20) in O(1) without rollback scans.
+//   - Non-frontier historical stores (GetMomentumStoreAt, HistoricalStepper.StepTo)
+//     and WithReader wrappers inherit anchorTip/SporkIndex cleanly.
+//   - Restarting MomentumPool rebuilds SporkIndex and populates exact landing
+//     heights via PopulateActivatedHeightsFromCache so M=19 vs M=20 remains O(1).
+func TestPhase2_P201_P216_LargeGapO1RestartAndNonFrontier(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	ccEng := storage.NewMemEngine()
+	defer ccEng.Close()
+	cc, err := cache.NewChainCache(ccEng)
+	if err != nil {
+		t.Fatalf("NewChainCache: %v", err)
+	}
+	defer cc.Close()
+
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:   vs,
+		ChainCache: cc,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	const totalH uint64 = 650 // > maxSporkRecentHashes (512)
+	moms := make([]*nom.Momentum, 0, totalH)
+	prevHash := types.ZeroHash
+	for h := uint64(1); h <= totalH; h++ {
+		p := storage.NewPatch()
+		switch h {
+		case 5:
+			rawDP, _ := SporkRecord{
+				ID:                types.DynamicPlasmaSpork,
+				Name:              "dp",
+				Activated:         true,
+				EnforcementHeight: 5,
+			}.EncodeABI()
+			kDP := NomSporkKey(types.DynamicPlasmaSpork)
+			p.Put(kDP[:], rawDP)
+		case 20:
+			rawRef, _ := SporkRecord{
+				ID:                types.EmbeddedRefundSpork,
+				Name:              "refund",
+				Activated:         true,
+				EnforcementHeight: 15,
+			}.EncodeABI()
+			kRef := NomSporkKey(types.EmbeddedRefundSpork)
+			p.Put(kRef[:], rawRef)
+		}
+		m := makeMomentum(h, 1000+h*10, prevHash, p.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			t.Fatalf("AddMomentumTransaction(%d): %v", h, err)
+		}
+		moms = append(moms, m)
+		prevHash = m.Hash
+	}
+
+	if mp.SporkIndex().BaseHeight() <= 100 {
+		t.Fatalf("expected SporkIndex.BaseHeight() > 100 after %d blocks, got %d", totalH, mp.SporkIndex().BaseHeight())
+	}
+
+	alice := testUserAddr(0x71)
+	bob := testUserAddr(0x72)
+	blkM19 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[18].Identifier(), 21_000, 0, 21_000, 21_000, 19)
+	blkM20 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[19].Identifier(), 21_000, 0, 21_000, 21_000, 20)
+
+	checkStore := func(label string, ms *MomentumStore) {
+		t.Helper()
+		req, err := NewAcknowledgementRequirement(ms)
+		if err != nil {
+			t.Fatalf("[%s] NewAcknowledgementRequirement: %v", label, err)
+		}
+		if err := req.Check(blkM19); !errors.Is(err, ErrABMAStale) {
+			t.Fatalf("[%s] M=19 err = %v, want ErrABMAStale", label, err)
+		}
+		if err := req.Check(blkM20); err != nil {
+			t.Fatalf("[%s] M=20 err = %v, want nil", label, err)
+		}
+	}
+
+	// 1. Live frontier P=650 using SporkIndex ONLY (chainCache stripped) to prove O(1) landing height works without ChainCache!
+	vLive := vs.AcquireView()
+	checkStore("live-SporkIndexOnly-P650", NewMomentumStoreReader(vLive, nil, mp.SporkIndex(), mp.TimestampIndex()))
+	// Also test WithReader wrapper (used by MomentumVM per-account overrides).
+	wrapped := NewMomentumStoreReader(vLive, nil, mp.SporkIndex(), mp.TimestampIndex()).WithReader(vLive)
+	checkStore("WithReader-P650", wrapped)
+	vLive.Release()
+
+	// 2. Non-frontier historical store P=620 via GetMomentumStoreAt and HistoricalStepper.
+	histMS, histRel, err := mp.GetMomentumStoreAt(moms[619].Identifier())
+	if err != nil {
+		t.Fatalf("GetMomentumStoreAt(620): %v", err)
+	}
+	checkStore("GetMomentumStoreAt-P620", histMS)
+	histRel()
+
+	stepper, err := mp.OpenHistoricalStepper(nil)
+	if err != nil {
+		t.Fatalf("OpenHistoricalStepper: %v", err)
+	}
+	stepMS, err := stepper.StepTo(moms[619].Identifier())
+	if err != nil {
+		stepper.Close()
+		t.Fatalf("StepTo(620): %v", err)
+	}
+	checkStore("HistoricalStepper-P620", stepMS)
+	stepper.Close()
+
+	// 3. Simulated restart: fresh SporkIndex populated via PopulateActivatedHeightsFromCache in NewMomentumPool!
+	mpRestart, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:   vs,
+		ChainCache: cc,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool(restart): %v", err)
+	}
+	if !mpRestart.SporkIndex().HasFullHistory() {
+		t.Fatal("restarted SporkIndex.HasFullHistory() = false, want true")
+	}
+	vRestart := vs.AcquireView()
+	// Strip ChainCache on reader to prove restarted SporkIndex alone answers M=19/M=20 in O(1)!
+	checkStore("restarted-SporkIndexOnly-P650", NewMomentumStoreReader(vRestart, nil, mpRestart.SporkIndex(), mpRestart.TimestampIndex()))
+	vRestart.Release()
+}
+
+// TestPhase2_P207_EnforcedSporksChangedGateAndPrune verifies P2-07:
+//   - EnforcedSporksChangedBetween returns false on steady-state commits and
+//     true when a spork patch lands or crosses its EnforcementHeight (including
+//     height 1->2 for EH=0).
+//   - Commit-time recency pruning still evicts stale uncommitted blocks on
+//     spork enforcement crossings and after ForceAdd/RollbackTo.
+func TestPhase2_P207_EnforcedSporksChangedGateAndPrune(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, _ := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	defer vs.Close()
+
+	ap := NewAccountPool(vs)
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:    vs,
+		AccountPool: ap,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	// Commit h=1..4 with DP pre-scheduled to enforce at h=5, and EmbeddedRefund scheduled to enforce at h=8.
+	moms := make([]*nom.Momentum, 0, 12)
+	prevHash := types.ZeroHash
+	commitH := func(h uint64, p *storage.Patch) *nom.Momentum {
+		t.Helper()
+		if p == nil {
+			p = storage.NewPatch()
+		}
+		m := makeMomentum(h, 1000+h*10, prevHash, p.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			t.Fatalf("commit(%d): %v", h, err)
+		}
+		moms = append(moms, m)
+		prevHash = m.Hash
+		return m
+	}
+
+	p1 := storage.NewPatch()
+	rawDP, _ := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 5}.EncodeABI()
+	kDP := NomSporkKey(types.DynamicPlasmaSpork)
+	p1.Put(kDP[:], rawDP)
+	rawRef, _ := SporkRecord{ID: types.EmbeddedRefundSpork, Name: "refund", Activated: true, EnforcementHeight: 8}.EncodeABI()
+	kRef := NomSporkKey(types.EmbeddedRefundSpork)
+	p1.Put(kRef[:], rawRef)
+	commitH(1, p1)
+	commitH(2, nil)
+	commitH(3, nil)
+	commitH(4, nil)
+
+	if mp.SporkIndex().EnforcedSporksChangedBetween(3, 4, false) {
+		t.Fatal("EnforcedSporksChangedBetween(3, 4, false) = true, want false")
+	}
+	if !mp.SporkIndex().EnforcedSporksChangedBetween(4, 5, false) {
+		t.Fatal("EnforcedSporksChangedBetween(4, 5, false) = false, want true (DP enforces at 5)")
+	}
+
+	// Pre-DP (h=4): admit an uncommitted user block acknowledging h=3.
+	alice := testUserAddr(0x81)
+	bob := testUserAddr(0x82)
+	a1 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[2].Identifier(), 21_000, 0, 21_000, 21_000, 1)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: a1}, false, 1000, 1000); err != nil {
+		t.Fatalf("pre-DP add a1: %v", err)
+	}
+	// Commit h=5 (DP crosses enforcement height -> EnforcedSporksChangedBetween=true -> prunes a1!).
+	commitH(5, nil)
+	if ap.UncommittedBlockCount() != 0 {
+		t.Fatalf("after DP enforcement at h=5, UncommittedBlockCount = %d, want 0 (a1 predates DP)", ap.UncommittedBlockCount())
+	}
+
+	// At h=5: admit b1 acknowledging h=5 (valid at h=5..7, becomes stale at h=8 when EmbeddedRefund enforces!).
+	b1 := makePricedSendBlock(bob, alice, 1, types.ZeroHash, moms[4].Identifier(), 21_000, 0, 21_000, 21_000, 2)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: b1}, true, 1000, 1000); err != nil {
+		t.Fatalf("add b1 at h=5: %v", err)
+	}
+	// Commit h=6 and h=7 (no spork change -> b1 remains).
+	commitH(6, nil)
+	commitH(7, nil)
+	if ap.UncommittedBlockCount() != 1 {
+		t.Fatalf("at h=7 UncommittedBlockCount = %d, want 1", ap.UncommittedBlockCount())
+	}
+	// Commit h=8 (EmbeddedRefund crosses EH=8 -> EnforcedSporksChangedBetween=true -> b1 evicted!).
+	commitH(8, nil)
+	if ap.UncommittedBlockCount() != 0 {
+		t.Fatalf("at h=8 UncommittedBlockCount = %d, want 0 (b1 predates EmbeddedRefund)", ap.UncommittedBlockCount())
+	}
+
+	// Verify ForceAdd dirty flag triggers prune on next normal commit even with no spork change.
+	stale := makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[4].Identifier(), 21_000, 0, 21_000, 21_000, 3)
+	if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: stale}); err != nil {
+		t.Fatalf("ForceAdd stale: %v", err)
+	}
+	commitH(9, nil)
+	if ap.UncommittedBlockCount() != 0 {
+		t.Fatalf("after ForceAdd + commit(9), UncommittedBlockCount = %d, want 0", ap.UncommittedBlockCount())
+	}
+}
+
+// BenchmarkPhase2_P201_P216_LargeGapRecencyCheck benchmarks AcknowledgementRequirement.Check
+// at P=2,000 against M=19 and M=20 (far beyond the 512-block undo window),
+// proving O(1) lock-free lookup with zero rollback scans (P2-01/P2-16).
+func BenchmarkPhase2_P201_P216_LargeGapRecencyCheck(b *testing.B) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, _ := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	defer vs.Close()
+
+	mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs})
+	if err != nil {
+		b.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	const P uint64 = 2000
+	var m19, m20 types.HashHeight
+	prevHash := types.ZeroHash
+	for h := uint64(1); h <= P; h++ {
+		p := storage.NewPatch()
+		if h == 5 {
+			rawDP, _ := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 5}.EncodeABI()
+			kDP := NomSporkKey(types.DynamicPlasmaSpork)
+			p.Put(kDP[:], rawDP)
+		} else if h == 20 {
+			rawRef, _ := SporkRecord{ID: types.EmbeddedRefundSpork, Name: "refund", Activated: true, EnforcementHeight: 15}.EncodeABI()
+			kRef := NomSporkKey(types.EmbeddedRefundSpork)
+			p.Put(kRef[:], rawRef)
+		}
+		m := makeMomentum(h, 1000+h*10, prevHash, p.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			b.Fatalf("AddMomentumTransaction(%d): %v", h, err)
+		}
+		if h == 19 {
+			m19 = m.Identifier()
+		} else if h == 20 {
+			m20 = m.Identifier()
+		}
+		prevHash = m.Hash
+	}
+
+	ms, rel := mp.GetFrontierMomentumStore()
+	defer rel()
+	req, err := NewAcknowledgementRequirement(ms)
+	if err != nil {
+		b.Fatalf("NewAcknowledgementRequirement: %v", err)
+	}
+	alice := testUserAddr(0x91)
+	bob := testUserAddr(0x92)
+	blkStale := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m19, 21_000, 0, 21_000, 21_000, 1)
+	blkValid := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m20, 21_000, 0, 21_000, 21_000, 2)
+
+	b.Run("P2000_M19_Stale", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if err := req.Check(blkStale); !errors.Is(err, ErrABMAStale) {
+				b.Fatalf("got %v, want ErrABMAStale", err)
+			}
+		}
+	})
+
+	b.Run("P2000_M20_Valid", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if err := req.Check(blkValid); err != nil {
+				b.Fatalf("got %v, want nil", err)
+			}
+		}
+	})
 }

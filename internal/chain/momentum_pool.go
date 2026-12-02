@@ -88,6 +88,11 @@ type MomentumPool struct {
 	opMu     sync.Mutex // internal mutation serializer (safe with or without AcquireInsert)
 	closed   atomic.Bool
 
+	// accountPoolNeedsPrune tracks whether a rollback/reorg or pre-populated
+	// AccountPool requires one recency-prune pass on the next commit even when
+	// no spork enforcement changed (P2-07).
+	accountPoolNeedsPrune atomic.Bool
+
 	listenersMu          sync.RWMutex
 	listeners            []ChainEventListener
 	hasListeners         atomic.Bool
@@ -172,6 +177,11 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 				return nil, err
 			}
 		}
+		if !sporkIdx.HasFullHistory() && cfg.NomStore.Height() > 0 {
+			if err := sporkIdx.PopulateActivatedHeightsFromCache(cfg.ChainCache); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	if cfg.AccountPool != nil {
@@ -186,6 +196,9 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		delegIdx:    delegIdx,
 		accountPool: cfg.AccountPool,
 		params:      params,
+	}
+	if cfg.AccountPool != nil && cfg.AccountPool.UncommittedBlockCount() > 0 {
+		mp.accountPoolNeedsPrune.Store(true)
 	}
 	if cfg.FinalityHook != nil {
 		mp.SetFinalityHook(cfg.FinalityHook)
@@ -456,6 +469,7 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 
 	histMS := NewMomentumStoreReaderWithIndexes(&overlayKVReader{ov: ov}, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 	histMS.SetChainCache(mp.chainCache)
+	histMS.SetAnchorTip(types.HashHeight{Hash: view.Hash, Height: view.Height})
 	histID, err := histMS.Identifier()
 	if err != nil {
 		view.Release()
@@ -639,6 +653,7 @@ func (s *HistoricalStepper) StepTo(hh types.HashHeight) (*MomentumStore, error) 
 
 	histMS := NewMomentumStoreReaderWithIndexes(&overlayKVReader{ov: s.ov}, nil, s.mp.sporkIdx, s.mp.timeIdx, s.mp.delegIdx)
 	histMS.SetChainCache(s.mp.chainCache)
+	histMS.SetAnchorTip(types.HashHeight{Hash: s.view.Hash, Height: s.view.Height})
 	histID, err := histMS.Identifier()
 	if err != nil {
 		return nil, err
@@ -779,7 +794,8 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 	// Pre-commit fail-closed unknown spork guard (P2-05, spec/02 §7, spec/04 §3.2):
 	// validate spork mutations and GotAllActiveSporksImplemented BEFORE publishing
 	// to NomStore so concurrent MVCC readers NEVER observe an unknown active spork.
-	if err := mp.validateSingleSporkBeforeCommitLocked(m.Height, fullPatch); err != nil {
+	hadSporkMut := patchHasSporkKey(fullPatch)
+	if err := mp.validateSingleSporkBeforeCommitLocked(m.Height, fullPatch, hadSporkMut); err != nil {
 		mp.opMu.Unlock()
 		return nil, err
 	}
@@ -827,6 +843,8 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 	}
 
 	mp.advanceFinalityLocked(m.Height)
+	needPrune := mp.sporkIdx.EnforcedSporksChangedBetween(curH, m.Height, hadSporkMut) ||
+		mp.accountPoolNeedsPrune.Swap(false)
 	mp.opMu.Unlock()
 
 	var apBatches []accountDeletionBatch
@@ -834,8 +852,10 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		if len(tx.Detailed.AccountBlocks) > 0 {
 			apBatches = mp.accountPool.reconcileMomentumCommitted(tx.Detailed.AccountBlocks)
 		}
-		if pruned := mp.pruneStaleAccountPoolAfterCommit(m.Height); len(pruned) > 0 {
-			apBatches = append(apBatches, pruned...)
+		if needPrune || mp.accountPool.consumeForceAddDirty() {
+			if pruned := mp.pruneStaleAccountPoolAfterCommit(m.Height); len(pruned) > 0 {
+				apBatches = append(apBatches, pruned...)
+			}
 		}
 	}
 
@@ -909,7 +929,8 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	// Pre-commit fail-closed unknown spork guard (P2-05): validate every item
 	// in the coalesced batch BEFORE bc.Commit() so concurrent MVCC readers NEVER
 	// transiently observe any height >= an unknown active spork's enforcement height.
-	if err := mp.validateBatchSporksBeforeCommitLocked(items); err != nil {
+	hasSporkMut, err := mp.validateBatchSporksBeforeCommitLocked(items)
+	if err != nil {
 		bc.Abort()
 		mp.opMu.Unlock()
 		return nil, err
@@ -1002,6 +1023,8 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	}
 
 	mp.advanceFinalityLocked(lastH)
+	needPrune := mp.sporkIdx.EnforcedSporksChangedBetween(curFrontier.Height, lastH, hasSporkMut) ||
+		mp.accountPoolNeedsPrune.Swap(false)
 	mp.opMu.Unlock()
 
 	var apBatches []accountDeletionBatch
@@ -1009,8 +1032,10 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		if len(allBlocks) > 0 {
 			apBatches = mp.accountPool.reconcileMomentumCommitted(allBlocks)
 		}
-		if pruned := mp.pruneStaleAccountPoolAfterCommit(lastH); len(pruned) > 0 {
-			apBatches = append(apBatches, pruned...)
+		if needPrune || mp.accountPool.consumeForceAddDirty() {
+			if pruned := mp.pruneStaleAccountPoolAfterCommit(lastH); len(pruned) > 0 {
+				apBatches = append(apBatches, pruned...)
+			}
 		}
 	}
 
@@ -1034,8 +1059,8 @@ func patchHasSporkKey(p *storage.Patch) bool {
 	return false
 }
 
-func (mp *MomentumPool) validateSingleSporkBeforeCommitLocked(height uint64, fullPatch *storage.Patch) error {
-	if !patchHasSporkKey(fullPatch) {
+func (mp *MomentumPool) validateSingleSporkBeforeCommitLocked(height uint64, fullPatch *storage.Patch, hasSporkMut bool) error {
+	if !hasSporkMut {
 		if ok, unknownID := mp.sporkIdx.GotAllActiveSporksImplemented(height); !ok {
 			return fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, height, unknownID)
 		}
@@ -1051,7 +1076,7 @@ func (mp *MomentumPool) validateSingleSporkBeforeCommitLocked(height uint64, ful
 	return nil
 }
 
-func (mp *MomentumPool) validateBatchSporksBeforeCommitLocked(items []CoalescedMomentumItem) error {
+func (mp *MomentumPool) validateBatchSporksBeforeCommitLocked(items []CoalescedMomentumItem) (bool, error) {
 	hasSporkMut := false
 	for _, item := range items {
 		if patchHasSporkKey(item.FullPatch) {
@@ -1063,22 +1088,22 @@ func (mp *MomentumPool) validateBatchSporksBeforeCommitLocked(items []CoalescedM
 		for _, item := range items {
 			h := item.Detailed.Momentum.Height
 			if ok, unknownID := mp.sporkIdx.GotAllActiveSporksImplemented(h); !ok {
-				return fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, h, unknownID)
+				return false, fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, h, unknownID)
 			}
 		}
-		return nil
+		return false, nil
 	}
 	probe := mp.sporkIdx.Clone()
 	for _, item := range items {
 		h := item.Detailed.Momentum.Height
 		if err := probe.ApplyPatch(h, item.FullPatch); err != nil {
-			return err
+			return true, err
 		}
 		if ok, unknownID := probe.GotAllActiveSporksImplemented(h); !ok {
-			return fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, h, unknownID)
+			return true, fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, h, unknownID)
 		}
 	}
-	return nil
+	return true, nil
 }
 
 func (mp *MomentumPool) pruneStaleAccountPoolAfterCommit(newFrontierH uint64) []accountDeletionBatch {
@@ -1220,6 +1245,7 @@ func (mp *MomentumPool) Pop() error {
 		mp.opMu.Unlock()
 		return errors.Join(ErrCanonicalStateUncertain, err)
 	}
+	mp.accountPoolNeedsPrune.Store(true)
 	mp.opMu.Unlock()
 
 	mp.notifyDelete(popped)
@@ -1279,6 +1305,7 @@ func (mp *MomentumPool) RollbackToDeferred(targetHeight uint64) (*DeferredChainE
 		mp.opMu.Unlock()
 		return nil, errors.Join(ErrCanonicalStateUncertain, err)
 	}
+	mp.accountPoolNeedsPrune.Store(true)
 	mp.opMu.Unlock()
 
 	return &DeferredChainEvents{
@@ -1318,6 +1345,11 @@ func (mp *MomentumPool) syncIndexesAfterPopLocked(targetHeight uint64) error {
 					return initErr
 				}
 			} else {
+				return err
+			}
+		}
+		if !mp.sporkIdx.HasFullHistory() && targetHeight > 0 {
+			if err := mp.sporkIdx.PopulateActivatedHeightsFromCache(mp.chainCache); err != nil {
 				return err
 			}
 		}

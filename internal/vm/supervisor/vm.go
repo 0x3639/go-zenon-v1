@@ -111,26 +111,35 @@ func (vm *VM) EnoughPlasma(ctx *AccountVmContext, block *nom.AccountBlock) error
 		return nil
 	}
 
-	isDP := ctx.IsSporkActive(types.DynamicPlasmaSpork)
-	sporkMask := ctx.SporkMask()
-
-	fusedQsr, baselineChainPlasma, err := resolvePlasmaSnapshot(ctx, block.Address, block.MomentumAcknowledged)
+	isDP, err := ctx.IsSporkActiveErr(abi_common.DynamicPlasmaSporkID(ctx, nil))
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
-	curChainPlasma, err := ctx.GetAccountStore().ChainPlasma()
+	sporkMask, err := ctx.SporkMaskErr()
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 
-	var usedSinceMA common.Uint256
-	if curChainPlasma.Cmp(baselineChainPlasma) > 0 {
-		usedSinceMA, _ = curChainPlasma.Sub(baselineChainPlasma)
-	}
+	var curChainPlasma common.Uint256
+	if block.FusedPlasma > 0 {
+		fusedQsr, baselineChainPlasma, err := resolvePlasmaSnapshot(ctx, block.Address, block.MomentumAcknowledged)
+		if err != nil {
+			return err
+		}
+		curChainPlasma, err = ctx.GetAccountStore().ChainPlasma()
+		if err != nil {
+			return err
+		}
 
-	available := pow.AvailableFusionPlasma(fusedQsr, usedSinceMA, isDP)
-	if block.FusedPlasma > available {
-		return vmerr.ErrNotEnoughPlasma
+		var usedSinceMA common.Uint256
+		if curChainPlasma.Cmp(baselineChainPlasma) > 0 {
+			usedSinceMA, _ = curChainPlasma.Sub(baselineChainPlasma)
+		}
+
+		available := pow.AvailableFusionPlasma(fusedQsr, usedSinceMA, isDP)
+		if block.FusedPlasma > available {
+			return vmerr.ErrNotEnoughPlasma
+		}
 	}
 
 	powPlasma := pow.PoWPlasma(block.Difficulty, isDP)
@@ -153,7 +162,14 @@ func (vm *VM) EnoughPlasma(ctx *AccountVmContext, block *nom.AccountBlock) error
 	block.BasePlasma = basePlasma
 	block.TotalPlasma = totalPlasma
 
-	return ctx.GetAccountStore().AddChainPlasma(block.FusedPlasma)
+	if block.FusedPlasma > 0 {
+		nextChainPlasma, overflow := curChainPlasma.Add(common.FromUint64(block.FusedPlasma))
+		if overflow {
+			return chain.ErrChainPlasmaOverflow
+		}
+		return ctx.GetAccountStore().SetChainPlasma(nextChainPlasma)
+	}
+	return ctx.GetAccountStore().AddChainPlasma(0)
 }
 
 func resolvePlasmaSnapshot(
@@ -281,11 +297,18 @@ func (vm *VM) ApplySend(ctx *AccountVmContext, block *nom.AccountBlock) error {
 	}
 
 	if types.IsEmbeddedAddress(block.ToAddress) {
-		method, err := vm.registry.GetMethod(ctx.SporkMask(), block.ToAddress, block.Data)
+		sporkMask, err := ctx.SporkMaskErr()
+		if err != nil {
+			return vmerr.InternalError(err)
+		}
+		method, err := vm.registry.GetMethod(sporkMask, block.ToAddress, block.Data)
 		if err != nil {
 			return err
 		}
-		isDP := ctx.IsSporkActive(types.DynamicPlasmaSpork)
+		isDP, err := ctx.IsSporkActiveErr(abi_common.DynamicPlasmaSporkID(ctx, nil))
+		if err != nil {
+			return vmerr.InternalError(err)
+		}
 		if isDP {
 			if abiMethod := method.ABI(); abiMethod != nil {
 				if trailing, tErr := abi.HasTrailingBytes(abiMethod, block.Data); tErr == nil && trailing {
@@ -307,15 +330,15 @@ func (vm *VM) ApplySend(ctx *AccountVmContext, block *nom.AccountBlock) error {
 }
 
 // ApplyTransfer executes the balance deduction for a send block (spec/05 §4 #2).
-// When block.TokenStandard != ZeroTokenStandard, verifies balance >= Amount
-// (vmerr.ErrInsufficientBalance) and writes 32-byte BE SubBalance (even when
-// block.Amount == 0).
+// Verifies balance >= Amount (vmerr.ErrInsufficientBalance) when
+// block.TokenStandard != ZeroTokenStandard, and ALWAYS writes the 32-byte BE
+// SubBalance entry (including 32 zero bytes for ZeroTokenStandard; P4-01).
 func (vm *VM) ApplyTransfer(ctx *AccountVmContext, block *nom.AccountBlock) error {
 	if ctx == nil || block == nil {
 		return vmerr.ErrInvalidArguments
 	}
 	if block.TokenStandard == types.ZeroTokenStandard {
-		return nil
+		return ctx.SubBalance(block.TokenStandard, block.Amount)
 	}
 	bal, err := ctx.Balance(block.TokenStandard)
 	if err != nil {
@@ -474,10 +497,8 @@ func (vm *VM) ApplyReceive(ctx *AccountVmContext, block *nom.AccountBlock) error
 	if err := ctx.GetAccountStore().MarkAsReceived(block.FromBlockHash); err != nil {
 		return err
 	}
-	if sendBlock.TokenStandard != types.ZeroTokenStandard {
-		if err := ctx.AddBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
-			return err
-		}
+	if err := ctx.AddBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
+		return err
 	}
 	return nil
 }
@@ -522,6 +543,7 @@ func (vm *VM) GenerateEmbeddedReceive(
 	}
 
 	var maMom *nom.Momentum
+	refundSporkID := abi_common.EmbeddedRefundSporkID(ctx, nil)
 	if targetMA == types.ZeroHashHeight {
 		maHeight := confHeight
 		if ctx.address == types.TokenContract &&
@@ -530,12 +552,12 @@ func (vm *VM) GenerateEmbeddedReceive(
 			var sel [4]byte
 			copy(sel[:], sendBlock.Data[:4])
 			if sel == vmerr.TokenBurnSelector {
-				activeAtSend, err := isSporkActiveAtHeight(ms, confHeight, types.EmbeddedRefundSpork)
+				activeAtSend, err := isSporkActiveAtHeight(ms, confHeight, refundSporkID)
 				if err != nil {
 					return nil, nil, err
 				}
 				if !activeAtSend {
-					if recH, found, recErr := verifier.EmbeddedRefundRecoveryHeight(ms, confHeight); recErr != nil {
+					if recH, found, recErr := verifier.EmbeddedRefundRecoveryHeightWithParams(ms, confHeight, ctx.Params()); recErr != nil {
 						return nil, nil, recErr
 					} else if found {
 						maHeight = recH
@@ -543,24 +565,32 @@ func (vm *VM) GenerateEmbeddedReceive(
 				}
 			}
 		}
-		maMom, err = ms.ByHeight(maHeight)
-		if err != nil {
-			return nil, nil, err
-		}
-		if maMom == nil {
-			return nil, nil, vmerr.ErrABMAMissing
+		if ctx.frontierMomentum != nil && ctx.frontierMomentum.Height == maHeight {
+			maMom = ctx.frontierMomentum
+		} else {
+			maMom, err = ms.ByHeight(maHeight)
+			if err != nil {
+				return nil, nil, err
+			}
+			if maMom == nil {
+				return nil, nil, vmerr.ErrABMAMissing
+			}
 		}
 		targetMA = maMom.Identifier()
 	} else {
 		if targetMA.Height == 0 || targetMA.Hash == types.ZeroHash {
 			return nil, nil, vmerr.ErrABMAMissing
 		}
-		maMom, err = ms.ByHeight(targetMA.Height)
-		if err != nil {
-			return nil, nil, err
-		}
-		if maMom == nil || maMom.Hash != targetMA.Hash {
-			return nil, nil, vmerr.ErrABMAMissing
+		if ctx.frontierMomentum != nil && ctx.frontierMomentum.Identifier() == targetMA {
+			maMom = ctx.frontierMomentum
+		} else {
+			maMom, err = ms.ByHeight(targetMA.Height)
+			if err != nil {
+				return nil, nil, err
+			}
+			if maMom == nil || maMom.Hash != targetMA.Hash {
+				return nil, nil, vmerr.ErrABMAMissing
+			}
 		}
 		if confHeight > targetMA.Height {
 			return nil, nil, vmerr.ErrABFromBlockMissing
@@ -570,6 +600,7 @@ func (vm *VM) GenerateEmbeddedReceive(
 	// Bind spork & frontier context strictly to canonical targetMA.
 	ctx.sporkHeight = targetMA.Height
 	ctx.frontierMomentum = maMom
+	ctx.frontierResolved = true
 
 	// Step 1: SequencerPopFront() BEFORE Save() so [0x07] survives Reset()!
 	mailbox := ms.GetAccountMailbox(ctx.address)
@@ -604,20 +635,26 @@ func (vm *VM) GenerateEmbeddedReceive(
 	}
 
 	// Step 2: Post-EmbeddedRefundSpork contract-to-contract empty-data refund deposit.
-	if ctx.IsSporkActive(types.EmbeddedRefundSpork) &&
+	refundActive, err := ctx.IsSporkActiveErr(refundSporkID)
+	if err != nil {
+		return nil, nil, vmerr.InternalError(err)
+	}
+	if refundActive &&
 		types.IsEmbeddedAddress(sendBlock.Address) &&
 		len(sendBlock.Data) == 0 {
-		if sendBlock.TokenStandard != types.ZeroTokenStandard {
-			if err := ctx.AddBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
-				return nil, nil, err
-			}
+		if err := ctx.AddBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
+			return nil, nil, err
 		}
 		tx, err := vm.finalizeEmbedded(ctx, sendBlock, targetMA, nil, nil)
 		return tx, nil, err
 	}
 
 	// Step 3: GetMethod BEFORE Save() (Reset() with no Save() is a no-op, keeping [0x07]!).
-	method, err := vm.registry.GetMethod(ctx.SporkMask(), ctx.address, sendBlock.Data)
+	sporkMask, err := ctx.SporkMaskErr()
+	if err != nil {
+		return nil, nil, vmerr.InternalError(err)
+	}
+	method, err := vm.registry.GetMethod(sporkMask, ctx.address, sendBlock.Data)
 	if err != nil {
 		tx, rErr := vm.rollbackEmbedded(ctx, sendBlock, targetMA, err)
 		return tx, err, rErr
@@ -625,17 +662,19 @@ func (vm *VM) GenerateEmbeddedReceive(
 
 	// Step 4: Save(), AddBalance, and ReceiveBlock.
 	ctx.Save()
-	if sendBlock.TokenStandard != types.ZeroTokenStandard {
-		if err := ctx.AddBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
-			if isInternalReceiveErr(err) {
-				ctx.Reset()
-				return nil, err, vmerr.InternalError(err)
-			}
-			tx, rErr := vm.rollbackEmbedded(ctx, sendBlock, targetMA, err)
-			return tx, err, rErr
+	if err := ctx.AddBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
+		if isInternalReceiveErr(err) {
+			ctx.Reset()
+			return nil, err, vmerr.InternalError(err)
 		}
+		tx, rErr := vm.rollbackEmbedded(ctx, sendBlock, targetMA, err)
+		return tx, err, rErr
 	}
 	descendants, err := method.ReceiveBlock(ctx, sendBlock)
+	if sporkErr := ctx.SporkErr(); sporkErr != nil {
+		ctx.Reset()
+		return nil, sporkErr, vmerr.InternalError(sporkErr)
+	}
 	if err != nil {
 		if isInternalReceiveErr(err) {
 			ctx.Reset()
@@ -664,6 +703,10 @@ func (vm *VM) GenerateEmbeddedReceive(
 		dblock.Address = ctx.address
 		dblock.MomentumAcknowledged = targetMA
 		if err := vm.ApplySend(ctx, dblock); err != nil {
+			if isInternalReceiveErr(err) {
+				ctx.Reset()
+				return nil, err, vmerr.InternalError(err)
+			}
 			tx, rErr := vm.rollbackEmbedded(ctx, sendBlock, targetMA, err)
 			return tx, err, rErr
 		}
@@ -677,7 +720,7 @@ func (vm *VM) GenerateEmbeddedReceive(
 
 // rollbackEmbedded executes spec/05 §4 #5:
 //   - Reset() (rewinds to Save(), keeping pre-Save() SequencerPopFront()).
-//   - AddBalance(sendBlock.TokenStandard, sendBlock.Amount).
+//   - AddBalance(sendBlock.TokenStandard, sendBlock.Amount) (unconditionally, P4-01).
 //   - If sendBlock.Amount > 0: build refund ContractSend (ToAddress = sendBlock.Address,
 //     Data = []); pre-EmbeddedRefundSpork or user recipient runs ApplySend (stalling
 //     pre-spork contract-to-contract refunds with ErrContractMethodNotFound);
@@ -690,10 +733,8 @@ func (vm *VM) rollbackEmbedded(
 	methodErr error,
 ) (*chain.AccountBlockTransaction, error) {
 	ctx.Reset()
-	if sendBlock.TokenStandard != types.ZeroTokenStandard {
-		if err := ctx.AddBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
-			return nil, err
-		}
+	if err := ctx.AddBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
+		return nil, err
 	}
 
 	var refundDescendants []*nom.AccountBlock
@@ -709,7 +750,11 @@ func (vm *VM) rollbackEmbedded(
 		refund.ChainIdentifier = resolveChainID(ctx)
 		refund.MomentumAcknowledged = targetMA
 
-		if ctx.IsSporkActive(types.EmbeddedRefundSpork) && types.IsEmbeddedAddress(sendBlock.Address) {
+		refundActive, err := ctx.IsSporkActiveErr(abi_common.EmbeddedRefundSporkID(ctx, nil))
+		if err != nil {
+			return nil, vmerr.InternalError(err)
+		}
+		if refundActive && types.IsEmbeddedAddress(sendBlock.Address) {
 			if err := vm.ApplyTransfer(ctx, refund); err != nil {
 				return nil, err
 			}

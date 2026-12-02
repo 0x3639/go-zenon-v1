@@ -15,7 +15,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
-var defaultAlphanetWindows = common.AlphanetParams().Config().CommunitySporkWindows
+var defaultAlphanetParams = common.AlphanetParams()
 
 // VmContext exposes the sandboxed per-transaction account state, read-only
 // momentum context, spork state, protocol parameters, and ContractSend emitter
@@ -71,12 +71,41 @@ func NewContractSendBlock(
 	}
 }
 
-// ResolveParams returns params if non-nil, otherwise a fresh AlphanetParams.
+// ResolveParams returns params if non-nil, otherwise the immutable AlphanetParams.
 func ResolveParams(params *common.ProtocolParams) *common.ProtocolParams {
 	if params != nil {
 		return params
 	}
-	return common.AlphanetParams()
+	return defaultAlphanetParams
+}
+
+func resolveContextParams(ctx VmContext, fallback *common.ProtocolParams) *common.ProtocolParams {
+	if ctx != nil {
+		if p := ctx.Params(); p != nil {
+			return p
+		}
+	}
+	return ResolveParams(fallback)
+}
+
+// AcceleratorSporkID returns the configured AcceleratorSpork ID from ctx/fallback params.
+func AcceleratorSporkID(ctx VmContext, fallback *common.ProtocolParams) types.Hash {
+	return types.Hash(resolveContextParams(ctx, fallback).Config().AcceleratorSporkID)
+}
+
+// DynamicPlasmaSporkID returns the configured DynamicPlasmaSpork ID from ctx/fallback params.
+func DynamicPlasmaSporkID(ctx VmContext, fallback *common.ProtocolParams) types.Hash {
+	return types.Hash(resolveContextParams(ctx, fallback).Config().DynamicPlasmaSporkID)
+}
+
+// EmbeddedRefundSporkID returns the configured EmbeddedRefundSpork ID from ctx/fallback params.
+func EmbeddedRefundSporkID(ctx VmContext, fallback *common.ProtocolParams) types.Hash {
+	return types.Hash(resolveContextParams(ctx, fallback).Config().EmbeddedRefundSporkID)
+}
+
+// EpochRewardTermsSporkID returns the configured EpochRewardTermsSpork ID from ctx/fallback params.
+func EpochRewardTermsSporkID(ctx VmContext, fallback *common.ProtocolParams) types.Hash {
+	return types.Hash(resolveContextParams(ctx, fallback).Config().EpochRewardTermsSporkID)
 }
 
 // ResolveSporkAddress returns the genesis spork authority address from params,
@@ -112,7 +141,8 @@ func CheckSporkAuthoritySend(params *common.ProtocolParams, sender types.Address
 
 // CheckSporkAuthorityReceive verifies spork authority at receive time:
 // genesis SporkAddress is always authorized; CommunitySporkAddress requires an
-// active height window at frontier.Height (spec/05 §1.3, spec/06 §2.2, §7).
+// active height window at frontier.Height (regardless of chain ID; spec/05 §1.3,
+// spec/06 §2.2, §7).
 func CheckSporkAuthorityReceive(params *common.ProtocolParams, frontier *nom.Momentum, sender types.Address) error {
 	if sender == ResolveSporkAddress(params) {
 		return nil
@@ -123,23 +153,7 @@ func CheckSporkAuthorityReceive(params *common.ProtocolParams, frontier *nom.Mom
 	if frontier == nil {
 		return vmerr.ErrPermissionDenied
 	}
-
-	chainID := frontier.ChainIdentifier
-	if chainID == 0 && params != nil {
-		chainID = params.ChainIdentifier()
-	}
-	if params != nil {
-		// Hardcoded mainnet windows apply strictly on ChainIdentifier == 1 unless
-		// a non-mainnet test explicitly overrides CommunitySporkWindows.
-		if chainID != 1 && params.Config().CommunitySporkWindows == defaultAlphanetWindows {
-			return vmerr.ErrPermissionDenied
-		}
-		if !vmerr.IsCommunitySporkWindowActiveWithParams(params, frontier.Height) {
-			return vmerr.ErrPermissionDenied
-		}
-		return nil
-	}
-	if !vmerr.IsCommunitySporkWindowActive(chainID, frontier.Height) {
+	if !vmerr.IsCommunitySporkWindowActiveWithParams(params, frontier.Height) {
 		return vmerr.ErrPermissionDenied
 	}
 	return nil

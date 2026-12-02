@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -174,21 +175,28 @@ func (s *HTTPServer) Stop() error {
 }
 
 func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	// 1. Virtual Host check (spec/08 §3.1: empty Host, "*", or literal IP always pass).
+	// 1. Virtual Host check (spec/08 §3.1: empty Host, "*", or literal IP always pass;
+	//    explicit empty HTTPVirtualHosts []string{} rejects non-IP hostnames, P7-18).
 	if !s.isAllowedVhost(r.Host) {
 		http.Error(w, "invalid host specified", http.StatusForbidden)
 		return
 	}
 
-	// 2. CORS headers & preflight handling.
-	corsMatched := s.applyCORS(w, r)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusOK)
+	// 2. Non-root paths return 404 Not Found (P7-18).
+	if r.URL.Path != "/" && r.URL.Path != "" {
+		http.NotFound(w, r)
 		return
 	}
 
-	// 3. Empty GET / health check -> 200 OK (spec/08 §3.1).
-	if r.Method == http.MethodGet && r.ContentLength <= 0 && (r.URL.Path == "/" || r.URL.Path == "") {
+	// 3. CORS headers & preflight handling (OPTIONS -> 204 No Content, P7-18).
+	_ = s.applyCORS(w, r)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	// 4. Empty GET / health check -> 200 OK (spec/08 §3.1).
+	if r.Method == http.MethodGet && r.ContentLength <= 0 {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -197,15 +205,7 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3b. Cross-Origin Content-Type CSRF Guard: browser requests (Origin != "")
-	//     not explicitly permitted by HTTPCors MUST send Content-Type: application/json
-	//     (rejecting simple text/plain & form-urlencoded CSRF requests with 415).
-	if r.Header.Get("Origin") != "" && !corsMatched && !isJSONContentType(r.Header.Get("Content-Type")) {
-		http.Error(w, "unsupported media type: application/json required", http.StatusUnsupportedMediaType)
-		return
-	}
-
-	// 4. Concurrency Gate (256 max concurrent requests) checked STRICTLY BEFORE
+	// 5. Concurrency Gate (256 max concurrent requests) checked STRICTLY BEFORE
 	//    reading r.Body -> HTTP 503 + JSON-RPC -32005 (spec/08 §3.1, spec/02 §7, spec/09 §3.8)!
 	if !s.gate.TryAcquire() {
 		payload := MarshalErrorResponse(nil, ErrCodeLimitExceeded, "too many concurrent requests")
@@ -214,7 +214,13 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.gate.Release()
 
-	// 5. Body size cap (5 MiB) -> HTTP 413 Request Entity Too Large (spec/08 §3.1).
+	// 6. Strict Content-Type: application/json enforcement on all POST requests (P7-18).
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		http.Error(w, "unsupported media type: application/json required", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	// 7. Body size cap (5 MiB) -> HTTP 413 Request Entity Too Large (spec/08 §3.1).
 	if r.ContentLength > MaxHTTPBodySize {
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
@@ -229,7 +235,13 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 6. Execute JSON-RPC 2.0 single or batch request (HTTP context has no wsConn
+	// 8. Empty POST body -> empty 200 OK (P7-18).
+	if len(bytes.TrimSpace(body)) == 0 {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// 9. Execute JSON-RPC 2.0 single or batch request (HTTP context has no wsConn
 	//    so ledger.subscribe / ledger.unsubscribe reject with -32000!).
 	respBytes, hasResp := s.dispatcher.HandlePayload(r.Context(), body)
 	if !hasResp {
@@ -268,7 +280,7 @@ func acceptsGzip(header string) bool {
 }
 
 func (s *HTTPServer) isAllowedVhost(hostHeader string) bool {
-	if hostHeader == "" || len(s.cfg.HTTPVirtualHosts) == 0 {
+	if hostHeader == "" {
 		return true
 	}
 	host := hostHeader
@@ -374,13 +386,12 @@ func (s *Server) HTTPServer() *HTTPServer { return s.httpSrv }
 func (s *Server) WSServer() *WSServer { return s.wsSrv }
 
 // Start launches enabled HTTP and WS servers and hooks SubscriptionManager
-// onto MomentumPool and AccountPool when configured.
+// onto MomentumPool when configured (P7-04: account-block subscriptions fire
+// strictly on confirmed momentums via InsertDetailedMomentum, never on
+// uncommitted AccountPool admissions).
 func (s *Server) Start(ctx context.Context) error {
 	if s.backend.MomentumPool != nil {
 		s.backend.MomentumPool.RegisterListener(s.subs)
-	}
-	if s.backend.AccountPool != nil {
-		s.backend.AccountPool.RegisterListener(s.subs)
 	}
 	if s.httpSrv != nil {
 		if err := s.httpSrv.Start(ctx); err != nil {
@@ -421,8 +432,5 @@ func (s *Server) Stop() error {
 func (s *Server) unregisterListeners() {
 	if s.backend.MomentumPool != nil {
 		s.backend.MomentumPool.UnregisterListener(s.subs)
-	}
-	if s.backend.AccountPool != nil {
-		s.backend.AccountPool.UnregisterListener(s.subs)
 	}
 }

@@ -224,7 +224,7 @@ func (ar *AutoReceiver) generateNextForContract(contractAddr types.Address) (*no
 		return nil, false, fatalErr
 	}
 
-	isDP := frontierMom.Height > 1 && frontierStore.IsSporkActive(types.DynamicPlasmaSpork)
+	isDP := frontierMom.Height > 1 && frontierStore.IsSporkActive(types.Hash(ar.sup.Params().Config().DynamicPlasmaSporkID))
 	pF, pW := pow.ActivePrices(frontierMom.Version, frontierMom.NextFusionPrice, frontierMom.NextWorkPrice)
 
 	if err := ar.ap.AddAccountBlockTransaction(tx, isDP, pF, pW); err != nil {
@@ -388,7 +388,7 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 		return nil, ErrEmptyChain
 	}
 
-	isDP := frontierMom.Height > 1 && frontierStore.IsSporkActive(types.DynamicPlasmaSpork)
+	isDP := frontierMom.Height > 1 && frontierStore.IsSporkActive(types.Hash(cu.params.Config().DynamicPlasmaSporkID))
 	pF, pW := pow.ActivePrices(frontierMom.Version, frontierMom.NextFusionPrice, frontierMom.NextWorkPrice)
 	sporkMask := frontierStore.SporkMask()
 
@@ -592,7 +592,7 @@ func (cu *ContractUpdater) contractNeedsUpdate(
 	cfg := cu.params.Config()
 
 	if target == types.AcceleratorContract {
-		if !frontierStore.IsSporkActive(types.AcceleratorSpork) {
+		if !frontierStore.IsSporkActive(types.Hash(cfg.AcceleratorSporkID)) {
 			return false, nil
 		}
 		genesisTs := cfg.GenesisTimestampSec

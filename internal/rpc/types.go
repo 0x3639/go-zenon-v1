@@ -4,11 +4,13 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
@@ -267,6 +269,11 @@ func (c Config) withDefaults() Config {
 	if c.WSHost == "" {
 		c.WSHost = DefaultWSHost
 	}
+	// Preserve explicit empty slice []string{} (rejects non-IP hosts); only
+	// default to ["localhost"] when HTTPVirtualHosts is nil (unspecified).
+	if c.HTTPVirtualHosts == nil {
+		c.HTTPVirtualHosts = []string{"localhost"}
+	}
 	if c.MaxSubscriptionsPerConn <= 0 {
 		c.MaxSubscriptionsPerConn = DefaultMaxSubsPerConn
 	}
@@ -326,33 +333,36 @@ var errReadOnlyContext = errors.New("rpc: read-only vm context")
 // AccountStore into abi_common.VmContext so all 12 embedded contract getters
 // execute directly against live MVCC snapshots with zero mutations.
 type rpcVmContext struct {
-	ms       *chain.MomentumStore
-	as       *chain.AccountStore
-	frontier *nom.Momentum
-	params   *common.ProtocolParams
-	cons     engine.EpochStatsProvider
+	ms           *chain.MomentumStore
+	as           *chain.AccountStore
+	frontierOnce sync.Once
+	frontier     *nom.Momentum
+	params       *common.ProtocolParams
+	cons         engine.EpochStatsProvider
 }
 
 func newRPCVmContext(ms *chain.MomentumStore, contractAddr types.Address, params *common.ProtocolParams, cons engine.EpochStatsProvider) (*rpcVmContext, error) {
 	if ms == nil {
 		return nil, &RPCError{Code: ErrCodeDefault, Message: "momentum store unavailable"}
 	}
-	frontier, err := ms.Frontier()
-	if err != nil {
-		return nil, err
-	}
 	return &rpcVmContext{
-		ms:       ms,
-		as:       ms.GetAccountStore(contractAddr),
-		frontier: frontier,
-		params:   params,
-		cons:     cons,
+		ms:     ms,
+		as:     ms.GetAccountStore(contractAddr),
+		params: params,
+		cons:   cons,
 	}, nil
 }
 
-func (c *rpcVmContext) GetAccountStore() *chain.AccountStore          { return c.as }
-func (c *rpcVmContext) GetMomentumStore() *chain.MomentumStore        { return c.ms }
-func (c *rpcVmContext) FrontierMomentum() *nom.Momentum               { return c.frontier }
+func (c *rpcVmContext) GetAccountStore() *chain.AccountStore   { return c.as }
+func (c *rpcVmContext) GetMomentumStore() *chain.MomentumStore { return c.ms }
+func (c *rpcVmContext) FrontierMomentum() *nom.Momentum {
+	c.frontierOnce.Do(func() {
+		if m, err := c.ms.Frontier(); err == nil {
+			c.frontier = m
+		}
+	})
+	return c.frontier
+}
 func (c *rpcVmContext) GetBlock() *nom.AccountBlock                   { return nil }
 func (c *rpcVmContext) Params() *common.ProtocolParams                { return c.params }
 func (c *rpcVmContext) EpochStatsProvider() engine.EpochStatsProvider { return c.cons }
@@ -396,78 +406,118 @@ var _ abi_common.VmContext = (*rpcVmContext)(nil)
 // Parameter decoding & pagination helpers
 // -----------------------------------------------------------------------------
 
+func isJSONNull(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+// sanitizeJSONErr formats encoding/json unmarshal errors without leaking
+// internal Go struct or package type names (P7-22).
+func sanitizeJSONErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ut *json.UnmarshalTypeError
+	if errors.As(err, &ut) {
+		if ut.Field != "" {
+			return fmt.Sprintf("cannot unmarshal %s into field %s", ut.Value, ut.Field)
+		}
+		return fmt.Sprintf("cannot unmarshal %s into expected type", ut.Value)
+	}
+	var se *json.SyntaxError
+	if errors.As(err, &se) {
+		return "invalid JSON syntax"
+	}
+	return err.Error()
+}
+
 func decodeParams(raw json.RawMessage, minCount, maxCount int) ([]json.RawMessage, error) {
-	if len(raw) == 0 || string(raw) == "null" {
+	if isJSONNull(raw) {
 		if minCount > 0 {
-			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("expected at least %d params, got 0", minCount)}
+			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("too few arguments, want at least %d", minCount)}
 		}
 		return nil, nil
 	}
 	var params []json.RawMessage
 	if err := json.Unmarshal(raw, &params); err != nil {
-		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid params array: %v", err)}
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid params: expected JSON array"}
 	}
-	if len(params) < minCount || (maxCount >= 0 && len(params) > maxCount) {
-		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid param count: got %d, want [%d..%d]", len(params), minCount, maxCount)}
+	if len(params) < minCount {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("too few arguments, want at least %d", minCount)}
+	}
+	if maxCount >= 0 && len(params) > maxCount {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("too many arguments, want at most %d", maxCount)}
 	}
 	return params, nil
 }
 
-func decodeParam[T any](raw json.RawMessage) (T, error) {
+func decodeArg[T any](params []json.RawMessage, idx int) (T, error) {
 	var v T
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return v, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid parameter: %v", err)}
+	if idx < 0 || idx >= len(params) || isJSONNull(params[idx]) {
+		return v, nil
+	}
+	if err := json.Unmarshal(params[idx], &v); err != nil {
+		return v, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument %d: %s", idx, sanitizeJSONErr(err))}
 	}
 	return v, nil
 }
 
-func decodeAddressParam(raw json.RawMessage) (types.Address, error) {
-	s, err := decodeParam[string](raw)
+func decodeAddressArg(params []json.RawMessage, idx int) (types.Address, error) {
+	if idx < 0 || idx >= len(params) || isJSONNull(params[idx]) {
+		return types.ZeroAddress, nil
+	}
+	s, err := decodeArg[string](params, idx)
 	if err != nil {
 		return types.ZeroAddress, err
 	}
 	addr, err := types.ParseAddress(s)
 	if err != nil {
-		return types.ZeroAddress, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid address: %v", err)}
+		return types.ZeroAddress, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument %d: invalid address: %v", idx, err)}
 	}
 	return addr, nil
 }
 
-func decodeHashParam(raw json.RawMessage) (types.Hash, error) {
-	s, err := decodeParam[string](raw)
+func decodeHashArg(params []json.RawMessage, idx int) (types.Hash, error) {
+	if idx < 0 || idx >= len(params) || isJSONNull(params[idx]) {
+		return types.ZeroHash, nil
+	}
+	s, err := decodeArg[string](params, idx)
 	if err != nil {
 		return types.ZeroHash, err
 	}
 	h, err := types.HexToHash(s)
 	if err != nil {
-		return types.ZeroHash, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid hash: %v", err)}
+		return types.ZeroHash, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument %d: invalid hash: %v", idx, err)}
 	}
 	return h, nil
 }
 
-func decodeZTSParam(raw json.RawMessage) (types.ZenonTokenStandard, error) {
-	s, err := decodeParam[string](raw)
+func decodeZTSArg(params []json.RawMessage, idx int) (types.ZenonTokenStandard, error) {
+	if idx < 0 || idx >= len(params) || isJSONNull(params[idx]) {
+		return types.ZeroTokenStandard, nil
+	}
+	s, err := decodeArg[string](params, idx)
 	if err != nil {
 		return types.ZeroTokenStandard, err
 	}
 	zts, err := types.ParseZTS(s)
 	if err != nil {
-		return types.ZeroTokenStandard, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid token standard: %v", err)}
+		return types.ZeroTokenStandard, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument %d: invalid token standard: %v", idx, err)}
 	}
 	return zts, nil
 }
 
 func decodePageParams(params []json.RawMessage, idxOffset int, maxPageSize uint32) (pageIndex, pageSize uint32, err error) {
-	pIdx, err := decodeParam[uint32](params[idxOffset])
+	pIdx, err := decodeArg[uint32](params, idxOffset)
 	if err != nil {
 		return 0, 0, err
 	}
-	pSize, err := decodeParam[uint32](params[idxOffset+1])
+	pSize, err := decodeArg[uint32](params, idxOffset+1)
 	if err != nil {
 		return 0, 0, err
 	}
 	if pSize > maxPageSize {
-		return 0, 0, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("pageSize %d exceeds max %d", pSize, maxPageSize)}
+		return 0, 0, &RPCError{Code: ErrCodeDefault, Message: fmt.Sprintf("pageSize %d exceeds max %d", pSize, maxPageSize)}
 	}
 	return pIdx, pSize, nil
 }

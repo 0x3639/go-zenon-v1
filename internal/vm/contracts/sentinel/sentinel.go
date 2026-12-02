@@ -428,7 +428,7 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	resolved := abi_common.ResolveParams(params)
 	cfg := resolved.Config()
 	maxEpochs := math.MaxInt32
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) {
+	if ctx.IsSporkActive(types.Hash(cfg.DynamicPlasmaSporkID)) {
 		maxEpochs = cfg.MaxRewardEpochsPerCall
 	}
 

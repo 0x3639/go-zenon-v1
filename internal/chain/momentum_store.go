@@ -25,6 +25,12 @@ const (
 	PrefixMomentumAccountHeaderByHash byte = 0x09 // [0x09] || blockHash[32] -> AccountHeaderProto
 )
 
+// ErrHistoricalSporkStateUnavailable is returned when an acknowledgement recency
+// check requires historical spork state at M < P on a backed MomentumStore whose
+// SporkIndex, storeLoader, and ChainCache cannot determine M's state (fail closed,
+// P2-01/P2-16).
+var ErrHistoricalSporkStateUnavailable = errors.New("chain: historical spork state unavailable for acknowledgement check")
+
 // MomentumStore provides typed read and staged-write access to global Zenon
 // momentum state (momentums, account stores, mailboxes, confirmation heights,
 // cached ZNN balances, account headers, sporks, and timestamp binary search).
@@ -37,6 +43,7 @@ type MomentumStore struct {
 	delegIdx    *DelegationIndex
 	chainCache  *cache.ChainCache
 	storeLoader func(types.HashHeight) (*MomentumStore, func(), error)
+	anchorTip   types.HashHeight
 }
 
 // NewMomentumStoreReader constructs a read-only MomentumStore over reader
@@ -126,6 +133,46 @@ func (ms *MomentumStore) SetStoreLoader(fn func(types.HashHeight) (*MomentumStor
 		return
 	}
 	ms.storeLoader = fn
+}
+
+// SetAnchorTip records the committed canonical tip (Hash, Height) of the
+// underlying FrontierView from which a non-frontier historical MomentumStore
+// was reconstructed, enabling O(1) SporkIndex / ChainCache historical spork
+// lookups without linear rollback scans (P2-01/P2-16).
+func (ms *MomentumStore) SetAnchorTip(hh types.HashHeight) {
+	if ms == nil {
+		return
+	}
+	ms.anchorTip = hh
+}
+
+// AnchorTip returns the anchored canonical tip recorded via SetAnchorTip, or
+// types.ZeroHashHeight if unset.
+func (ms *MomentumStore) AnchorTip() types.HashHeight {
+	if ms == nil {
+		return types.ZeroHashHeight
+	}
+	return ms.anchorTip
+}
+
+// WithReader returns a read-only MomentumStore over reader that inherits ms's
+// metadata accelerators (SporkIndex, TimestampIndex, DelegationIndex,
+// ChainCache, storeLoader, anchorTip) without inheriting ms's HotStateCache or
+// FlatOverlay. Used when layering per-account block overrides over an immutable
+// parent MomentumStore.
+func (ms *MomentumStore) WithReader(reader storage.KVReader) *MomentumStore {
+	if ms == nil {
+		return NewMomentumStoreReader(reader, nil, nil, nil)
+	}
+	return &MomentumStore{
+		reader:      reader,
+		sporkIdx:    ms.sporkIdx,
+		timeIdx:     ms.timeIdx,
+		delegIdx:    ms.delegIdx,
+		chainCache:  ms.chainCache,
+		storeLoader: ms.storeLoader,
+		anchorTip:   ms.anchorTip,
+	}
 }
 
 // HasStoreLoader reports whether ms has a custom storeLoader attached.
@@ -715,9 +762,18 @@ func (ms *MomentumStore) EnforcedSporks() ([]SporkRecord, error) {
 
 // areAllSporksActiveAtHistoricalHeight verifies whether every spork in ids was
 // recorded, activated, and enforced as of targetHH's own state on the canonical
-// chain ending at frontierHH. Returns (allActive, known, err); known is false
-// only when ms is an isolated single-height overlay with no historical store,
-// ChainCache, or rollback patches.
+// chain ending at frontierHH.
+//
+// Resolution order (all O(1) per spork, zero linear rollback scans; P2-01/P2-16):
+//  1. SporkIndex per-spork landing height / undo history (lock-free O(1) on tip
+//     and non-frontier historical stores anchored via SetAnchorTip).
+//  2. Attached storeLoader (e.g. Stage-4 coalesced sync staged heights).
+//  3. Attached ChainCache (O(1) per-spork seek, never pruned).
+//
+// Fails closed with ErrHistoricalSporkStateUnavailable on any backed/read-only
+// store when none of the above can determine targetHH's spork state. Returns
+// (true, false, nil) ONLY for isolated single-snapshot synthetic overlays
+// (overlay != nil with no reader, storeLoader, or chainCache).
 func (ms *MomentumStore) areAllSporksActiveAtHistoricalHeight(
 	frontierHH types.HashHeight,
 	targetHH types.HashHeight,
@@ -742,11 +798,16 @@ func (ms *MomentumStore) areAllSporksActiveAtHistoricalHeight(
 		return true, true, nil
 	}
 
-	// Path 1: O(spork mutations) pure-RAM check via SporkIndex undo history.
+	anchor := frontierHH
+	if ms.anchorTip.Height >= frontierHH.Height && ms.anchorTip.Hash != types.ZeroHash {
+		anchor = ms.anchorTip
+	}
+
+	// Path 1: O(1) pure-RAM check via SporkIndex landing heights / undo history.
 	if ms.sporkIdx != nil && ms.overlay == nil {
 		allMatched := true
 		for _, id := range ids {
-			active, matched := ms.sporkIdx.IsSporkActiveAtHistoricalHeight(frontierHH, targetHH.Height, id)
+			active, matched := ms.sporkIdx.IsSporkActiveAtHistoricalHeight(anchor, targetHH.Height, id)
 			if !matched {
 				allMatched = false
 				break
@@ -784,11 +845,11 @@ func (ms *MomentumStore) areAllSporksActiveAtHistoricalHeight(
 		}
 	}
 
-	// Path 3: O(1) per-spork prefix seek via ChainCache when frontier matches
+	// Path 3: O(1) per-spork prefix seek via ChainCache when anchor matches
 	// ChainCache's exact canonical tip (sporks are never pruned from ChainCache).
 	if ms.chainCache != nil && ms.overlay == nil &&
-		ms.chainCache.Height() == frontierHH.Height &&
-		ms.chainCache.Hash() == frontierHH.Hash {
+		ms.chainCache.Height() == anchor.Height &&
+		ms.chainCache.Hash() == anchor.Hash {
 		for _, id := range ids {
 			raw, found, cacheErr := ms.chainCache.GetSporkRaw(id, targetHH.Height)
 			if cacheErr != nil {
@@ -801,75 +862,20 @@ func (ms *MomentumStore) areAllSporksActiveAtHistoricalHeight(
 			if decErr != nil {
 				return false, true, decErr
 			}
-			if !rec.Activated || rec.EnforcementHeight > targetHH.Height {
+			if !IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, targetHH.Height) {
 				return false, true, nil
 			}
 		}
 		return true, true, nil
 	}
 
-	// Path 4: Rewind spork keys directly from pinned MVCC FrontierView rollback patches.
-	if ms.overlay == nil {
-		if view, ok := ms.reader.(*storage.FrontierView); ok && view != nil &&
-			view.Height == frontierHH.Height && view.Hash == frontierHH.Hash &&
-			targetHH.Height < view.Height {
-			type sporkState struct {
-				present bool
-				raw     []byte
-			}
-			keys := make(map[types.Hash][nomKeyLenSpork]byte, len(ids))
-			states := make(map[types.Hash]sporkState, len(ids))
-			for _, id := range ids {
-				k := NomSporkKey(id)
-				keys[id] = k
-				raw, found, getErr := ms.get(k[:])
-				if getErr != nil {
-					return false, true, getErr
-				}
-				states[id] = sporkState{present: found, raw: raw}
-			}
-			for h := view.Height; h > targetHH.Height; h-- {
-				rb, rbErr := view.GetRollbackPatch(h)
-				if rbErr != nil {
-					return false, true, rbErr
-				}
-				if rb == nil || rb.Len() == 0 {
-					continue
-				}
-				for _, entry := range rb.Entries() {
-					id, valid := parseNomSporkKey(entry.Key)
-					if !valid {
-						continue
-					}
-					if _, tracked := keys[id]; !tracked {
-						continue
-					}
-					if entry.Deleted {
-						states[id] = sporkState{present: false}
-					} else {
-						states[id] = sporkState{present: true, raw: entry.Value}
-					}
-				}
-			}
-			for _, id := range ids {
-				st := states[id]
-				if !st.present {
-					return false, true, nil
-				}
-				rec, decErr := DecodeSporkRecord(st.raw)
-				if decErr != nil {
-					return false, true, decErr
-				}
-				if !rec.Activated || rec.EnforcementHeight > targetHH.Height {
-					return false, true, nil
-				}
-			}
-			return true, true, nil
-		}
+	// Isolated single-snapshot synthetic overlay with no backing store.
+	if ms.overlay != nil && ms.reader == nil && ms.storeLoader == nil && ms.chainCache == nil {
+		return true, false, nil
 	}
 
-	// Single-snapshot overlay with no historical backing store.
-	return true, false, nil
+	// Fail closed: historical spork state at targetHH cannot be proven.
+	return false, true, ErrHistoricalSporkStateUnavailable
 }
 
 // ApplyAccountBlockCommit replays an account block's stored AccountPool patch

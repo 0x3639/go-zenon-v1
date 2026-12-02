@@ -14,14 +14,15 @@ import (
 // SporkContract storage ([0x01] || sporkId[32], spec/06 §7).
 const sporkInfoStoragePrefix byte = 0x01
 
+var defaultAlphanetParams = common.AlphanetParams()
+
 // isSporkActiveAtHeight reports whether sporkID is active and enforced at
 // canonical momentum height h according to SporkContract storage in ms.
 //
 // Per spec/05 §1.2, sporks are NEVER active at height <= 1.
-// Because ActivateSpork sets EnforcementHeight = activationHeight + 6 and is
-// irreversible on a canonical chain, checking rec.Activated &&
-// rec.EnforcementHeight > 0 && rec.EnforcementHeight <= h against ms's
-// SporkContract storage is exact for any canonical h <= ms.Frontier().Height.
+// A spork is enforced at height h iff height > 1 && rec.Activated &&
+// rec.EnforcementHeight <= h (allowing EnforcementHeight == 0 when pre-activated
+// in genesis).
 func isSporkActiveAtHeight(ms *chain.MomentumStore, height uint64, sporkID types.Hash) (bool, error) {
 	if height <= 1 || ms == nil {
 		return false, nil
@@ -41,33 +42,38 @@ func isSporkActiveAtHeight(ms *chain.MomentumStore, height uint64, sporkID types
 	if err != nil {
 		return false, err
 	}
-	return rec.Activated && rec.EnforcementHeight > 0 && rec.EnforcementHeight <= height, nil
+	return chain.IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height), nil
 }
 
 // sporkMaskAtHeight computes the canonical 5-bit embedded contract variant mask
-// with downward closure at canonical momentum height h (spec/05 §1.2).
-// Always returns 0 when height <= 1.
-func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64) (uint8, error) {
+// with downward closure at canonical momentum height h (spec/05 §1.2), routing
+// spork IDs through params instead of global variables. Always returns 0 when
+// height <= 1.
+func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint8, error) {
 	if height <= 1 || ms == nil {
 		return 0, nil
 	}
-	acc, err := isSporkActiveAtHeight(ms, height, types.AcceleratorSpork)
+	if params == nil {
+		params = defaultAlphanetParams
+	}
+	cfg := params.Config()
+	acc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.AcceleratorSporkID))
 	if err != nil {
 		return 0, err
 	}
-	bl, err := isSporkActiveAtHeight(ms, height, types.BridgeAndLiquiditySpork)
+	bl, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.BridgeAndLiquiditySporkID))
 	if err != nil {
 		return 0, err
 	}
-	htlc, err := isSporkActiveAtHeight(ms, height, types.HtlcSpork)
+	htlc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.HtlcSporkID))
 	if err != nil {
 		return 0, err
 	}
-	dp, err := isSporkActiveAtHeight(ms, height, types.DynamicPlasmaSpork)
+	dp, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.DynamicPlasmaSporkID))
 	if err != nil {
 		return 0, err
 	}
-	ptlc, err := isSporkActiveAtHeight(ms, height, types.PtlcSpork)
+	ptlc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.PtlcSporkID))
 	if err != nil {
 		return 0, err
 	}
@@ -85,9 +91,19 @@ func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64) (uint8, error) {
 // Returns (0, false, nil) if sendConfHeight == 0, sendConfHeight > frontier, or
 // EmbeddedRefundSpork is not yet active at frontier.
 func EmbeddedRefundRecoveryHeight(ms *chain.MomentumStore, sendConfHeight uint64) (uint64, bool, error) {
+	return EmbeddedRefundRecoveryHeightWithParams(ms, sendConfHeight, nil)
+}
+
+// EmbeddedRefundRecoveryHeightWithParams performs the same recovery-height
+// binary search using the EmbeddedRefundSporkID configured in params.
+func EmbeddedRefundRecoveryHeightWithParams(ms *chain.MomentumStore, sendConfHeight uint64, params *common.ProtocolParams) (uint64, bool, error) {
 	if ms == nil {
 		return 0, false, chain.ErrNilStore
 	}
+	if params == nil {
+		params = defaultAlphanetParams
+	}
+	refundSporkID := types.Hash(params.Config().EmbeddedRefundSporkID)
 	frontierHH, err := ms.Identifier()
 	if err != nil {
 		return 0, false, err
@@ -96,7 +112,7 @@ func EmbeddedRefundRecoveryHeight(ms *chain.MomentumStore, sendConfHeight uint64
 		return 0, false, nil
 	}
 	return EmbeddedRefundRecoveryHeightWithChecker(sendConfHeight, frontierHH.Height, func(h uint64) (bool, error) {
-		return isSporkActiveAtHeight(ms, h, types.EmbeddedRefundSpork)
+		return isSporkActiveAtHeight(ms, h, refundSporkID)
 	})
 }
 

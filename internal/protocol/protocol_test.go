@@ -409,13 +409,23 @@ func TestWireQueryHelpers(t *testing.T) {
 	ms, rel := env.mp.GetFrontierMomentumStore()
 	defer rel()
 
-	// Descending backward walk from height 11 (returns heights 10, 9, 8, 7).
+	// P6-10: 0x13 GetBlockHashesMsg returns oldest-first ascending order INCLUDING origin!
+	// From height 11 with amount 4 -> [h8, h9, h10, h11].
 	back, err := protocol.CollectBlockHashesBackward(ms, chainHashes[10], 4)
 	if err != nil || len(back) != 4 {
 		t.Fatalf("CollectBlockHashesBackward = (%d, %v), want 4", len(back), err)
 	}
-	if back[0] != chainHashes[9] || back[3] != chainHashes[6] {
-		t.Fatalf("CollectBlockHashesBackward order mismatch")
+	if back[0] != chainHashes[7] || back[1] != chainHashes[8] || back[2] != chainHashes[9] || back[3] != chainHashes[10] {
+		t.Fatalf("CollectBlockHashesBackward order mismatch: got %v", back)
+	}
+	// From height 3 with amount 512 -> [h1, h2, h3]; from genesis with amount 5 -> [genesis].
+	back3, err := protocol.CollectBlockHashesBackward(ms, chainHashes[2], 512)
+	if err != nil || len(back3) != 3 || back3[0] != chainHashes[0] || back3[1] != chainHashes[1] || back3[2] != chainHashes[2] {
+		t.Fatalf("CollectBlockHashesBackward(h3, 512) = (%v, %v), want [h1, h2, h3]", back3, err)
+	}
+	backGen, err := protocol.CollectBlockHashesBackward(ms, chainHashes[0], 5)
+	if err != nil || len(backGen) != 1 || backGen[0] != chainHashes[0] {
+		t.Fatalf("CollectBlockHashesBackward(genesis, 5) = (%v, %v), want [genesis]", backGen, err)
 	}
 
 	// Ascending forward helper from height 3 (returns heights 3, 4, 5, 6).
@@ -436,8 +446,19 @@ func TestWireQueryHelpers(t *testing.T) {
 		t.Fatalf("CollectBlockHashesFromNumber order mismatch: got %v", desc)
 	}
 
-	// BuildBlocksResponse deduplication, miss counting, and Genesis height-1 strip.
-	reqHashes := []types.Hash{chainHashes[0], chainHashes[0], makeHash(999), chainHashes[5]}
+	// P6-06: 0x18 with Number=0 MUST NOT coerce 0->1: (0, 5) -> 4 hashes [h4, h3, h2, h1]; (0, 1) -> empty!
+	descZero5, err := protocol.CollectBlockHashesFromNumber(ms, 0, 5)
+	if err != nil || len(descZero5) != 4 ||
+		descZero5[0] != chainHashes[3] || descZero5[1] != chainHashes[2] || descZero5[2] != chainHashes[1] || descZero5[3] != chainHashes[0] {
+		t.Fatalf("CollectBlockHashesFromNumber(0, 5) = (%v, %v), want [h4, h3, h2, h1]", descZero5, err)
+	}
+	descZero1, err := protocol.CollectBlockHashesFromNumber(ms, 0, 1)
+	if err != nil || len(descZero1) != 0 {
+		t.Fatalf("CollectBlockHashesFromNumber(0, 1) = (%v, %v), want empty", descZero1, err)
+	}
+
+	// BuildBlocksResponse deduplication, miss counting, Genesis height-1 strip, and P6-13 stop-after-genesis.
+	reqHashes := []types.Hash{chainHashes[5], chainHashes[5], makeHash(999), chainHashes[0], chainHashes[2]}
 	payload, cnt, unique, misses, err := protocol.BuildBlocksResponse(ms, reqHashes)
 	if err != nil {
 		t.Fatalf("BuildBlocksResponse: %v", err)
@@ -446,8 +467,17 @@ func TestWireQueryHelpers(t *testing.T) {
 		t.Fatalf("BuildBlocksResponse stats = (cnt=%d unique=%d misses=%d), want (2, 3, 1)", cnt, unique, misses)
 	}
 	decoded, err := protocol.DecodeBlocksMsg(payload)
-	if err != nil || len(decoded) != 2 || decoded[0].Momentum.Height != 1 || decoded[1].Momentum.Height != 6 {
+	if err != nil || len(decoded) != 2 || decoded[0].Momentum.Height != 6 || decoded[1].Momentum.Height != 1 {
 		t.Fatalf("BuildBlocksResponse decoded mismatch: %v", err)
+	}
+	// P6-13: [genesis, h2, h3] stops immediately after emitting genesis.
+	genFirstPayload, genCnt, _, _, err := protocol.BuildBlocksResponse(ms, []types.Hash{chainHashes[0], chainHashes[1], chainHashes[2]})
+	if err != nil || genCnt != 1 {
+		t.Fatalf("BuildBlocksResponse([genesis, h2, h3]) = (cnt=%d, err=%v), want cnt=1", genCnt, err)
+	}
+	genDecoded, err := protocol.DecodeBlocksMsg(genFirstPayload)
+	if err != nil || len(genDecoded) != 1 || genDecoded[0].Momentum.Height != 1 {
+		t.Fatalf("BuildBlocksResponse([genesis, h2, h3]) decoded = %+v, err=%v", genDecoded, err)
 	}
 }
 
@@ -2017,8 +2047,8 @@ type trackingSyncPeer struct {
 	discReason   p2p.DiscReason
 }
 
-func (p *trackingSyncPeer) ID() p2p.NodeID               { return p.id }
-func (p *trackingSyncPeer) Head() (types.Hash, uint64)   { return p.headHash, p.headHeight }
+func (p *trackingSyncPeer) ID() p2p.NodeID                         { return p.id }
+func (p *trackingSyncPeer) Head() (types.Hash, uint64)             { return p.headHash, p.headHeight }
 func (p *trackingSyncPeer) RequestHashes(types.Hash, uint64) error { return nil }
 func (p *trackingSyncPeer) RequestHashesFromNumber(from, count uint64) error {
 	if p.onReqHashes != nil {

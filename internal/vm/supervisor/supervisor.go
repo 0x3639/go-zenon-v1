@@ -137,6 +137,15 @@ func (s *Supervisor) ApplyBlock(
 		if err := verifier.VerifyAccountBlock(vctx, block, opts.StrictPoW); err != nil {
 			return nil, err
 		}
+		if opts.External {
+			// Run transaction-level verification (hash, signature, producer,
+			// plasmaFields, descendants) BEFORE building the VM context and
+			// executing contract send validation (P4-06).
+			verifyTx := &chain.AccountBlockTransaction{Block: block}
+			if err := verifier.VerifyAccountBlockTransaction(vctx, verifyTx, opts.ContractReceiveRules, opts.StrictPoW); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	frontierStore, releaseFrontier, err := vctx.FrontierStore()
@@ -170,6 +179,7 @@ func (s *Supervisor) ApplyBlock(
 		ChainCache:       s.chainCache,
 		StoreLoader:      s.effectiveStoreLoader(vctx, opts.StoreLoader),
 	})
+	defer vmCtx.Release()
 
 	execErr := runSafe(func() error {
 		if err := s.vm.EnoughPlasma(vmCtx, work); err != nil {
@@ -187,6 +197,9 @@ func (s *Supervisor) ApplyBlock(
 	if execErr != nil {
 		return nil, execErr
 	}
+	if sporkErr := vmCtx.SporkErr(); sporkErr != nil {
+		return nil, vmerr.InternalError(sporkErr)
+	}
 
 	changes := vmCtx.Changes()
 	if !opts.External {
@@ -198,26 +211,21 @@ func (s *Supervisor) ApplyBlock(
 	}
 
 	if opts.External {
-		// External block hash re-check (spec/05 §4 #2, PR #339): preserve
-		// ErrABHashMissing when Hash == ZeroHash, and reject dirty ABI scalar
-		// padding or pre-DP trailing bytes mutated by canonical repacking with
-		// ErrABHashInvalid (never fooled by a pre-repack PreverifiedBlock).
+		// External block hash re-check (spec/05 §4 #2, PR #339, P4-06):
+		// preserve ErrABHashMissing when Hash == ZeroHash, and re-run
+		// transaction verification ONLY when execution mutated the block hash
+		// (e.g. canonical ABI repacking stripping dirty scalar padding or
+		// pre-DP trailing bytes), rejecting with ErrABHashInvalid.
 		if preExecHash == types.ZeroHash {
 			return nil, vmerr.ErrABHashMissing
 		}
 		if work.ComputeHash() != preExecHash {
+			if !opts.SkipVerify {
+				if err := verifier.VerifyAccountBlockTransaction(vctx, tx, opts.ContractReceiveRules, opts.StrictPoW); err != nil {
+					return nil, err
+				}
+			}
 			return nil, vmerr.ErrABHashInvalid
-		}
-		if !opts.SkipVerify {
-			// Verify original block pointer (preserving Stage-2 PreverifiedBlock hits
-			// when work.Data was unchanged) since work.ComputeHash() == preExecHash.
-			verifyTx := &chain.AccountBlockTransaction{
-				Block:   block,
-				Changes: changes,
-			}
-			if err := verifier.VerifyAccountBlockTransaction(vctx, verifyTx, opts.ContractReceiveRules, opts.StrictPoW); err != nil {
-				return nil, err
-			}
 		}
 	}
 
@@ -269,6 +277,7 @@ func (s *Supervisor) GenerateContractReceive(
 		ChainCache:       s.chainCache,
 		StoreLoader:      s.effectiveStoreLoader(vctx, storeLoader),
 	})
+	defer vmCtx.Release()
 
 	var genTx *chain.AccountBlockTransaction
 	var rbCause error
@@ -383,6 +392,7 @@ func (s *Supervisor) VerifyAndApplyContractReceive(
 		ChainCache:       s.chainCache,
 		StoreLoader:      s.effectiveStoreLoader(vctx, opts.StoreLoader),
 	})
+	defer vmCtx.Release()
 
 	var generated *chain.AccountBlockTransaction
 	execErr := runSafe(func() error {

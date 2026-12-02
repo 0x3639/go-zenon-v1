@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
@@ -23,6 +24,10 @@ const (
 	ReplyBytesRatePerSec uint64 = 16 * 1024 * 1024
 	// ReplyBytesBurst is the maximum outbound reply byte burst (64 MiB).
 	ReplyBytesBurst uint64 = 64 * 1024 * 1024
+
+	// DefaultMaxPaceWait is the maximum delay ProtocolManager paces an honest
+	// syncing peer's temporarily rate-limited request before rejecting (P6-07).
+	DefaultMaxPaceWait = 4 * time.Second
 )
 
 // ErrRequestBudgetExceeded indicates a peer exhausted its lookup or reply-byte
@@ -37,7 +42,11 @@ type BudgetConfig struct {
 	ReplyBytesRatePerSec uint64
 	ReplyBytesBurst      uint64
 	ReplyBytesMaxDebt    uint64 // defaults to ReplyBytesBurst when 0
-	Clock                common.Clock
+	// MaxPaceWait caps how long AdmitOrPace/SettlePostWork sleeps to pace an
+	// honest peer on a real wall clock (< 0 disables pacing; 0 uses DefaultMaxPaceWait
+	// for RealClock and disables wall-clock sleep for deterministic mock clocks).
+	MaxPaceWait time.Duration
+	Clock       common.Clock
 }
 
 // BudgetSnapshot is a point-in-time read of a RequestBudget's token and debt levels.
@@ -131,6 +140,27 @@ func (b *tokenBucket) charge(cost uint64) bool {
 	return true
 }
 
+// waitNeeded computes how long the caller must wait for b to have at least
+// targetTokens available (used by P6-07 pacing). Returns (0, false) if cost
+// alone exceeds burst (single unaffordable request).
+func (b *tokenBucket) waitNeeded(cost uint64) (time.Duration, bool) {
+	if cost > uint64(b.burst) {
+		return 0, false
+	}
+	if b.tokens >= int64(cost) {
+		return 0, true
+	}
+	if b.ratePerSec <= 0 {
+		return 0, false
+	}
+	deficit := int64(cost) - b.tokens
+	// Ceiling division: ceil(deficit * 1e9 / ratePerSec) without overflow.
+	secs := deficit / b.ratePerSec
+	rem := deficit % b.ratePerSec
+	remNs := (rem*int64(time.Second) + b.ratePerSec - 1) / b.ratePerSec
+	return time.Duration(secs)*time.Second + time.Duration(remNs), true
+}
+
 // RequestBudget enforces Zenon's dual per-peer token buckets (spec/08 §2.2,
 // spec/09 §3.7):
 //   - Lookup bucket: 8,192 lookups/s, 32,768 burst, 8x miss penalty.
@@ -139,12 +169,13 @@ func (b *tokenBucket) charge(cost uint64) bool {
 // Both buckets enforce bounded debt (-maxDebt) and return
 // ErrRequestBudgetExceeded when a burst drives either bucket past its floor.
 type RequestBudget struct {
-	mu       sync.Mutex
-	clock    common.Clock
-	last     time.Time
-	lookups  tokenBucket
-	replyB   tokenBucket
-	exceeded bool
+	mu          sync.Mutex
+	clock       common.Clock
+	maxPaceWait time.Duration
+	last        time.Time
+	lookups     tokenBucket
+	replyB      tokenBucket
+	exceeded    bool
 }
 
 // NewRequestBudget constructs a RequestBudget with defaults from spec/08 §2.2
@@ -172,11 +203,20 @@ func NewRequestBudget(cfg BudgetConfig) *RequestBudget {
 	if clk == nil {
 		clk = common.RealClock{}
 	}
+	paceWait := cfg.MaxPaceWait
+	if paceWait < 0 {
+		paceWait = 0
+	} else if paceWait == 0 {
+		if _, isReal := clk.(common.RealClock); isReal {
+			paceWait = DefaultMaxPaceWait
+		}
+	}
 	return &RequestBudget{
-		clock:   clk,
-		last:    clk.Now(),
-		lookups: newTokenBucket(cfg.LookupRatePerSec, cfg.LookupBurst, cfg.LookupMaxDebt),
-		replyB:  newTokenBucket(cfg.ReplyBytesRatePerSec, cfg.ReplyBytesBurst, cfg.ReplyBytesMaxDebt),
+		clock:       clk,
+		maxPaceWait: paceWait,
+		last:        clk.Now(),
+		lookups:     newTokenBucket(cfg.LookupRatePerSec, cfg.LookupBurst, cfg.LookupMaxDebt),
+		replyB:      newTokenBucket(cfg.ReplyBytesRatePerSec, cfg.ReplyBytesBurst, cfg.ReplyBytesMaxDebt),
 	}
 }
 
@@ -223,6 +263,128 @@ func (rb *RequestBudget) ChargeGetBlockHashes(amount, returnedLen uint64) error 
 func (rb *RequestBudget) ChargeGetBlocks(uniqueCount, missCount, replyBytes uint64) error {
 	cost := 1 + uniqueCount + LookupMissExtraCost*missCount
 	return rb.Charge(cost, replyBytes)
+}
+
+// AdmitOrPace performs pre-work admission for an inbound P2P query (P6-07):
+//   - Rejects immediately (before doing DB reads) if a single charge exceeds burst
+//     or if required pacing wait exceeds MaxPaceWait and would cross -maxDebt.
+//   - When temporarily depleted on a real wall clock (or explicit MaxPaceWait > 0)
+//     and wait <= MaxPaceWait, paces/sleeps until tokens refill instead of falsely
+//     disconnecting and quarantining an honest syncing peer!
+func (rb *RequestBudget) AdmitOrPace(ctx context.Context, lookupCost, estReplyBytes uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if rb.maxPaceWait <= 0 {
+		return rb.Charge(lookupCost, estReplyBytes)
+	}
+
+	rb.mu.Lock()
+	rb.refillLocked()
+
+	waitL, okL := rb.lookups.waitNeeded(lookupCost)
+	waitB, okB := rb.replyB.waitNeeded(estReplyBytes)
+	if !okL || !okB {
+		_ = rb.lookups.charge(lookupCost)
+		_ = rb.replyB.charge(estReplyBytes)
+		rb.exceeded = true
+		rb.mu.Unlock()
+		return ErrRequestBudgetExceeded
+	}
+
+	wait := waitL
+	if waitB > wait {
+		wait = waitB
+	}
+	if wait > 0 {
+		if wait > rb.maxPaceWait {
+			ok1 := rb.lookups.charge(lookupCost)
+			ok2 := rb.replyB.charge(estReplyBytes)
+			if !ok1 || !ok2 {
+				rb.exceeded = true
+				rb.mu.Unlock()
+				return ErrRequestBudgetExceeded
+			}
+			rb.mu.Unlock()
+			return nil
+		}
+		rb.mu.Unlock()
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+
+		rb.mu.Lock()
+		rb.refillLocked()
+	}
+
+	ok1 := rb.lookups.charge(lookupCost)
+	ok2 := rb.replyB.charge(estReplyBytes)
+	if !ok1 || !ok2 {
+		rb.exceeded = true
+		rb.mu.Unlock()
+		return ErrRequestBudgetExceeded
+	}
+	rb.mu.Unlock()
+	return nil
+}
+
+// SettlePostWork charges actual post-query miss penalties and reply bytes (P6-07).
+// Miss penalties (extraLookups > 0) are charged directly without pacing forgiveness
+// so miss-spam attackers still trigger ErrRequestBudgetExceeded + quarantine;
+// pure reply-byte bursts from honest peers pace up to MaxPaceWait instead of
+// disconnecting.
+func (rb *RequestBudget) SettlePostWork(ctx context.Context, extraLookups, replyBytes uint64) error {
+	if extraLookups == 0 && replyBytes == 0 {
+		return nil
+	}
+	if extraLookups > 0 || rb.maxPaceWait <= 0 {
+		return rb.Charge(extraLookups, replyBytes)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	rb.mu.Lock()
+	rb.refillLocked()
+	// If replyBytes fits within current tokens or bounded debt without crossing
+	// -maxDebt, charge immediately (next request's AdmitOrPace will pace smoothly).
+	if replyBytes <= uint64(rb.replyB.burst)+uint64(rb.replyB.maxDebt) &&
+		rb.replyB.tokens-int64(replyBytes) >= -rb.replyB.maxDebt {
+		_ = rb.replyB.charge(replyBytes)
+		rb.mu.Unlock()
+		return nil
+	}
+	waitB, okB := rb.replyB.waitNeeded(replyBytes)
+	if !okB || waitB > rb.maxPaceWait {
+		_ = rb.replyB.charge(replyBytes)
+		rb.exceeded = true
+		rb.mu.Unlock()
+		return ErrRequestBudgetExceeded
+	}
+	rb.mu.Unlock()
+
+	timer := time.NewTimer(waitB)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+	}
+
+	rb.mu.Lock()
+	rb.refillLocked()
+	if !rb.replyB.charge(replyBytes) {
+		rb.exceeded = true
+		rb.mu.Unlock()
+		return ErrRequestBudgetExceeded
+	}
+	rb.mu.Unlock()
+	return nil
 }
 
 // Snapshot returns the current token and debt balances after refilling to now.

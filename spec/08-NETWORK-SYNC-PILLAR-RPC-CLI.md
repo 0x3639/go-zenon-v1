@@ -48,12 +48,12 @@ This document specifies Layers 2, 7, 8, and 9 (`internal/p2p`, `internal/protoco
 - `0x10` `StatusMsg`: `[61, ChainId: u32, TD: u64(Height), CurrentBlock: Hash, GenesisBlock: Hash]` (`5s` simultaneous exchange).
 - `0x11` `NewBlockHashesMsg`: `[Hash, ...]`.
 - `0x12` `TxMsg`: `[AccountBlock, ...]` (skips committed, skips `ContractSend (4)`, skips contract blocks with `frontier.Height - MA.Height >= 360`).
-- `0x13` `GetBlockHashesMsg`: `[Hash, Amount: u64]` (`<= 512`, walks canonical chain **backwards** / descending height; charges `1 + Amount` lookups + `len*33` bytes).
+- `0x13` `GetBlockHashesMsg`: `[Hash, Amount: u64]` (`<= 512`, walks canonical chain backwards ending at and **including** `Origin`, returning hashes in **oldest-first ascending** height order `[..., prev, Origin]`; charges `1 + Amount` lookups + `len*33` bytes).
 - `0x14` `BlockHashesMsg`: `[Hash, ...]`.
-- `0x15` `GetBlocksMsg`: `[Hash, ...]` (reads `<= 256` hashes, `1` base + `1`/unique + `7`/miss; replies up to `128` blocks or `> 2,097,152` B `SoftResponseLimit` checked *after* append).
+- `0x15` `GetBlocksMsg`: `[Hash, ...]` (reads `<= 256` hashes, `1` base + `1`/unique + `7`/miss; replies up to `128` blocks or `> 2,097,152` B `SoftResponseLimit` checked *after* append, stopping immediately after emitting genesis height-1).
 - `0x16` `BlocksMsg`: `[DetailedMomentum, ...]` (**Genesis Height-1 strips `Content = []` and `AccountBlocks = []` on wire!**).
 - `0x17` `NewBlockMsg`: `[Momentum, [AccountBlock, ...]]` (admitted when `SyncDone` or direct child of head, max `1` child/peer/head, cap `1024`).
-- `0x18` `GetBlockHashesFromNumberMsg`: `[Number: u64, Amount: u64]` (`<= 512`, returns canonical hashes in **ascending** height order `[Number, Number+1, ...]`).
+- `0x18` `GetBlockHashesFromNumberMsg`: `[Number: u64, Amount: u64]` (`<= 512`, returns existing canonical hashes in `[Number, Number+Amount-1]` without coercing `0 -> 1`, in canonical **newest-first descending** height order `[top, ..., bottom]`).
 
 ### 2.2 Budgets, Downloader, Quarantine & 30-Block Reorg Rules
 - **`requestBudget`**: Lookup (`8,192/s`, burst `32,768`, miss cost `8`) + Reply bytes (`16 MiB/s`, burst `64 MiB`).
@@ -103,7 +103,7 @@ This document specifies Layers 2, 7, 8, and 9 (`internal/p2p`, `internal/protoco
 | `ledger.getMomentumsByPage` | `[pageIndex, pageSize]` | `pageSize <= 1024`; newest-first | `{"list":[Momentum,...],"count":int}` |
 | `ledger.getDetailedMomentumsByHeight` | `[height, count]` | `height >= 1`, `count <= 1024`, **`10,000,000` B** cap | `{"list":[{"blocks":[AccountBlock,...],"momentum":Momentum},...],"count":int,"more"?:true}` |
 | `ledger.subscribe` | `["momentums"]` \| `["allAccountBlocks"]` \| `["accountBlocksByAddress", addr]` \| `["unreceivedAccountBlocksByAddress", addr]` | WS only (`-32000` on HTTP) | `"0x<32-hex>"`; pushes `{"hash", "height"}` or `{"blockType", "hash", "height", "address", "toAddress", "fromHash"}` |
-| `ledger.unsubscribe` | `[id]` | WS only | `true` (or `-32601`) |
+| `ledger.unsubscribe` | `[id]` | WS only | `true` (or `-32000`) |
 
 #### 3. `stats` (4 Methods)
 | Method | Params | Response Schema |

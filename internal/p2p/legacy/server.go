@@ -582,6 +582,11 @@ func (s *LegacyServer) maintainPeersOnce(ctx context.Context) {
 	if effectiveMin <= 0 {
 		return
 	}
+	// In production configs (MinPeers >= DefaultMinPeers, MaxPeers >= DefaultMinConnectedPeers),
+	// proactively dial up to DefaultMinConnectedPeers (16) for healthy multi-peer sync fanout.
+	if s.cfg.MinPeers >= p2p.DefaultMinPeers && s.cfg.MaxPeers >= p2p.DefaultMinConnectedPeers && effectiveMin < p2p.DefaultMinConnectedPeers {
+		effectiveMin = p2p.DefaultMinConnectedPeers
+	}
 
 	s.mu.RLock()
 	if s.stopped {

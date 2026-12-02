@@ -100,8 +100,8 @@ type viewRefStripe struct {
 }
 
 type viewAcquireSlot struct {
-	active atomic.Int64
-	_      [56]byte // 64-byte cache-line padding
+	active [2]atomic.Int64
+	_      [48]byte // 64-byte cache-line padding
 }
 
 // FrontierView is a lock-free striped-refcount MVCC read view over a committed
@@ -118,6 +118,8 @@ type FrontierView struct {
 	snap                KVSnapshot
 	prefReader          PrefixedKVReader
 	prefViewer          PrefixedKVViewer
+	store               *VersionedStore // back-pointer for writer-side snapshot close handoff
+	nextClose           *FrontierView   // intrusive lock-free stack link on store.readyClose
 	preserveEmptyValues bool
 	fullDelete          bool
 
@@ -133,12 +135,13 @@ type FrontierView struct {
 	stripes [viewStripeCount]viewRefStripe
 }
 
-func newFrontierView(height uint64, hash types.Hash, epoch uint64, snap KVSnapshot, preserveEmpty, fullDelete bool) *FrontierView {
+func newFrontierView(store *VersionedStore, height uint64, hash types.Hash, epoch uint64, snap KVSnapshot, preserveEmpty, fullDelete bool) *FrontierView {
 	v := &FrontierView{
 		Height:              height,
 		Hash:                hash,
 		epoch:               epoch,
 		snap:                snap,
+		store:               store,
 		preserveEmptyValues: preserveEmpty,
 		fullDelete:          fullDelete,
 	}
@@ -176,8 +179,11 @@ func (v *FrontierView) Retain() {
 	v.closeMu.Unlock()
 }
 
-// Release decrements the reference count on v and closes its underlying
-// KVSnapshot once retired and the last reader reference drops to zero.
+// Release decrements the reference count on v and hands its underlying
+// KVSnapshot off for closing once retired and the last reader reference drops
+// to zero. Handing off to the writer's lock-free readyClose stack while the
+// store is open prevents preempted readers from holding Pebble's DB mutex
+// across scheduler quanta.
 func (v *FrontierView) Release() {
 	if v == nil {
 		return
@@ -187,7 +193,7 @@ func (v *FrontierView) Release() {
 	if !v.retired.Load() {
 		return
 	}
-	v.tryCloseRetired()
+	v.tryCloseRetired(true)
 }
 
 // retire marks v as superseded by a newer view (or store Close) after all
@@ -195,10 +201,23 @@ func (v *FrontierView) Release() {
 // remain.
 func (v *FrontierView) retire() {
 	v.retired.Swap(true)
-	v.tryCloseRetired()
+	v.tryCloseRetired(false)
 }
 
-func (v *FrontierView) tryCloseRetired() {
+func (v *FrontierView) tryCloseRetired(fromReader bool) {
+	if v.closedFlag.Load() {
+		return
+	}
+	// Lock-free pre-check avoids closeMu contention when many readers release a
+	// newly retired view simultaneously. Safe because every Release decrements
+	// its stripe before scanning, so the final releasing goroutine observes sum == 0.
+	var fastSum int64
+	for i := range v.stripes {
+		fastSum += v.stripes[i].count.Load()
+	}
+	if fastSum > 0 {
+		return
+	}
 	v.closeMu.Lock()
 	var sum int64
 	for i := range v.stripes {
@@ -216,9 +235,19 @@ func (v *FrontierView) tryCloseRetired() {
 	v.closedFlag.Store(true)
 	snap := v.snap
 	v.closeMu.Unlock()
-	if snap != nil {
-		_ = snap.Close()
+	if snap == nil {
+		return
 	}
+	if fromReader {
+		if s := v.store; s != nil && !s.closedFlag.Load() {
+			s.pushReadyClose(v)
+			if s.closedFlag.Load() {
+				s.drainReadyClose()
+			}
+			return
+		}
+	}
+	_ = snap.Close()
 }
 
 func (v *FrontierView) rawGetFrontier(logicalKey []byte) ([]byte, io.Closer, error) {
@@ -497,30 +526,38 @@ type VersionedStore struct {
 	engine KVEngine
 	opts   VersionedOptions
 
-	commitMu   sync.Mutex // lock rank L5: serializes writes & Pop
-	closed     bool
-	closedFlag atomic.Bool
-	height     uint64
-	hash       types.Hash
-	current    *FrontierView // writer-owned mirror of frontierPtr under commitMu
+	commitMu sync.Mutex // lock rank L5: serializes writes & Pop
+	closed   bool
+	height   uint64
+	hash     types.Hash
+	current  *FrontierView // writer-owned mirror of frontierPtr under commitMu
 
-	// Writer-only scratch buffers guarded by commitMu (eliminates heap escapes
-	// when dispatching through KVBatch / KVEngine interfaces).
+	// Writer-only scratch buffers and deferred 2-phase QSBR retirement queues
+	// guarded by commitMu (drained synchronously only in Close after closed=true).
 	writeKeyBuf   [128]byte
 	writeValBuf   [128]byte
 	lookupScratch []byte
 	heightKeyBuf  [9]byte
 	hashMetaBuf   [11]byte
 	hhBuf         [40]byte
+	pending       [2][]*FrontierView
 
 	// Read-mostly lock-free frontier publication & epoch state (own cache line).
 	_               [64]byte
 	frontierPtr     atomic.Pointer[FrontierView]
+	curPhase        atomic.Uint64 // 0 or 1; flipped only under commitMu (or Close)
+	closedFlag      atomic.Bool
 	mutationSeq     atomic.Uint64 // even when quiescent, odd while updating HotCache + FrontierView
 	finalizedHeight atomic.Uint64
-	_               [40]byte
+	_               [24]byte
 
-	// Per-P cache-line-padded reader acquire-section counters.
+	// Intrusive lock-free Treiber stack of retired views whose refcount reached 0
+	// on a reader goroutine; drained on the writer goroutine (and Close) so readers
+	// never contend on Pebble's DB mutex during oversubscribed commits.
+	readyClose atomic.Pointer[FrontierView]
+	_          [56]byte
+
+	// Per-P cache-line-padded two-phase reader acquire-section counters.
 	slots [viewStripeCount]viewAcquireSlot
 }
 
@@ -565,7 +602,7 @@ func NewVersionedStore(engine KVEngine, opts VersionedOptions) (*VersionedStore,
 		}
 	}
 
-	view := newFrontierView(s.height, s.hash, 0, engine.NewSnapshot(), opts.PreserveEmptyValues, opts.FullDelete)
+	view := newFrontierView(s, s.height, s.hash, 0, engine.NewSnapshot(), opts.PreserveEmptyValues, opts.FullDelete)
 	s.current = view
 	s.frontierPtr.Store(view)
 	return s, nil
@@ -607,14 +644,28 @@ func (s *VersionedStore) endHotMutation(nextEpoch uint64) {
 // shared atomic cache-line bouncing across cores. Callers MUST call
 // view.Release() once finished. Returns nil if the store has been closed.
 func (s *VersionedStore) AcquireView() *FrontierView {
+	if s.closedFlag.Load() {
+		return nil
+	}
 	idx := acquireStripeIdx(viewStripeMask)
 	slot := &s.slots[idx]
-	slot.active.Add(1)
+	var p uint64
+	for {
+		p = s.curPhase.Load() & 1
+		slot.active[p].Add(1)
+		if s.curPhase.Load()&1 == p {
+			break
+		}
+		slot.active[p].Add(-1)
+		if s.closedFlag.Load() {
+			return nil
+		}
+	}
 	v := s.frontierPtr.Load()
 	if v != nil {
 		v.stripes[idx].count.Add(1)
 	}
-	slot.active.Add(-1)
+	slot.active[p].Add(-1)
 	return v
 }
 
@@ -652,16 +703,65 @@ func (s *VersionedStore) FinalizedHeight() uint64 {
 	return s.finalizedHeight.Load()
 }
 
-func (s *VersionedStore) drainAcquireSlots() {
+func (s *VersionedStore) allSlotsZero(phase uint64) bool {
 	for i := range s.slots {
-		for s.slots[i].active.Load() > 0 {
-			runtime.Gosched()
+		if s.slots[i].active[phase].Load() != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// stepDrainPendingLocked advances the non-blocking 2-phase QSBR retirement
+// state machine with ZERO spinning, yielding, or reader-side mutex contention.
+// Caller must hold commitMu (or own exclusive writer state in Close).
+func (s *VersionedStore) stepDrainPendingLocked(dst []*FrontierView) []*FrontierView {
+	p := s.curPhase.Load() & 1
+	other := p ^ 1
+
+	if s.allSlotsZero(other) {
+		if len(s.pending[other]) > 0 {
+			dst = append(dst, s.pending[other]...)
+			clear(s.pending[other])
+			s.pending[other] = s.pending[other][:0]
+		}
+		if len(s.pending[p]) > 0 {
+			s.curPhase.Store(other)
+			if s.allSlotsZero(p) {
+				dst = append(dst, s.pending[p]...)
+				clear(s.pending[p])
+				s.pending[p] = s.pending[p][:0]
+			}
+		}
+	}
+	return dst
+}
+
+func (s *VersionedStore) pushReadyClose(v *FrontierView) {
+	for {
+		head := s.readyClose.Load()
+		v.nextClose = head
+		if s.readyClose.CompareAndSwap(head, v) {
+			return
 		}
 	}
 }
 
+func (s *VersionedStore) drainReadyClose() {
+	head := s.readyClose.Swap(nil)
+	for head != nil {
+		next := head.nextClose
+		head.nextClose = nil
+		if head.snap != nil {
+			_ = head.snap.Close()
+		}
+		head = next
+	}
+}
+
 func (s *VersionedStore) publishViewLocked(height uint64, hash types.Hash, epoch uint64) {
-	newView := newFrontierView(height, hash, epoch, s.engine.NewSnapshot(), s.opts.PreserveEmptyValues, s.opts.FullDelete)
+	s.drainReadyClose()
+	newView := newFrontierView(s, height, hash, epoch, s.engine.NewSnapshot(), s.opts.PreserveEmptyValues, s.opts.FullDelete)
 
 	old := s.frontierPtr.Swap(newView)
 	s.current = newView
@@ -669,9 +769,15 @@ func (s *VersionedStore) publishViewLocked(height uint64, hash types.Hash, epoch
 	s.hash = hash
 
 	if old != nil {
-		s.drainAcquireSlots()
-		old.retire()
+		var buf [4]*FrontierView
+		p := s.curPhase.Load() & 1
+		s.pending[p] = append(s.pending[p], old)
+		toRetire := s.stepDrainPendingLocked(buf[:0])
+		for _, v := range toRetire {
+			v.retire()
+		}
 	}
+	s.drainReadyClose()
 }
 
 // isEffectiveDelete reports whether e represents a logical deletion under the
@@ -1390,10 +1496,24 @@ func (s *VersionedStore) Close() error {
 	s.current = nil
 	s.commitMu.Unlock()
 
+	// After closed=true under commitMu, no writer can mutate s.pending and
+	// closedFlag prevents any new reader from entering AcquireView slots.
+	// Synchronously drain both phases so Snapshots.Count == 0 is deterministic.
 	if old != nil {
-		s.drainAcquireSlots()
-		old.retire()
+		p := s.curPhase.Load() & 1
+		s.pending[p] = append(s.pending[p], old)
 	}
+	var buf [8]*FrontierView
+	for len(s.pending[0]) > 0 || len(s.pending[1]) > 0 {
+		toRetire := s.stepDrainPendingLocked(buf[:0])
+		for _, v := range toRetire {
+			v.retire()
+		}
+		if len(s.pending[0]) > 0 || len(s.pending[1]) > 0 {
+			runtime.Gosched()
+		}
+	}
+	s.drainReadyClose()
 	return nil
 }
 

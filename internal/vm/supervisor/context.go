@@ -46,11 +46,14 @@ type AccountVmContextConfig struct {
 type AccountVmContext struct {
 	address          types.Address
 	overlay          *storage.FlatOverlay
+	ownedOverlay     bool
 	accountStore     *chain.AccountStore
 	momentumStore    *chain.MomentumStore
 	frontierMomentum *nom.Momentum
+	frontierResolved bool
 	block            *nom.AccountBlock
 	sporkHeight      uint64
+	sporkErr         error
 	params           *common.ProtocolParams
 	epochStats       engine.EpochStatsProvider
 	chainCache       *cache.ChainCache
@@ -60,12 +63,15 @@ type AccountVmContext struct {
 var _ abi_common.VmContext = (*AccountVmContext)(nil)
 
 // NewAccountVmContext constructs an AccountVmContext from cfg.
-// If cfg.Overlay is nil, a fresh FlatOverlay is layered over cfg.BaseAccountStore
-// (or cfg.MomentumStore.GetAccountStore(cfg.Address) if BaseAccountStore is nil).
+// If cfg.Overlay is nil, a pooled FlatOverlay is acquired from storage.OverlayPool
+// layered over cfg.BaseAccountStore (or cfg.MomentumStore.GetAccountStore(cfg.Address)
+// if BaseAccountStore is nil); callers should invoke Release() once Changes() has
+// been exported to return the overlay to the pool.
 func NewAccountVmContext(cfg AccountVmContextConfig) *AccountVmContext {
 	params := abi_common.ResolveParams(cfg.Params)
 
 	ov := cfg.Overlay
+	var ownedOverlay bool
 	if ov == nil {
 		baseAS := cfg.BaseAccountStore
 		if baseAS == nil && cfg.MomentumStore != nil {
@@ -75,37 +81,33 @@ func NewAccountVmContext(cfg AccountVmContextConfig) *AccountVmContext {
 		if baseAS != nil {
 			baseReader = &accountStoreKVReader{as: baseAS}
 		}
-		ov = storage.NewFlatOverlay(baseReader, nil, nil)
+		ov = storage.AcquireOverlay(baseReader, nil, nil)
+		ownedOverlay = true
 	}
 
 	sporkHeight := cfg.SporkHeight
 	if sporkHeight == 0 && cfg.Block != nil && cfg.Block.MomentumAcknowledged.Height > 0 {
 		sporkHeight = cfg.Block.MomentumAcknowledged.Height
 	}
-
 	frontier := cfg.FrontierMomentum
-	if frontier == nil && cfg.MomentumStore != nil {
-		if sporkHeight > 0 {
-			if m, err := cfg.MomentumStore.ByHeight(sporkHeight); err == nil && m != nil {
-				frontier = m
+	if sporkHeight == 0 {
+		if frontier != nil {
+			sporkHeight = frontier.Height
+		} else if cfg.MomentumStore != nil {
+			if hh, err := cfg.MomentumStore.Identifier(); err == nil && hh.Height > 0 {
+				sporkHeight = hh.Height
 			}
 		}
-		if frontier == nil {
-			if m, err := cfg.MomentumStore.Frontier(); err == nil {
-				frontier = m
-			}
-		}
-	}
-	if sporkHeight == 0 && frontier != nil {
-		sporkHeight = frontier.Height
 	}
 
 	return &AccountVmContext{
 		address:          cfg.Address,
 		overlay:          ov,
+		ownedOverlay:     ownedOverlay,
 		accountStore:     chain.NewAccountStoreOverlay(cfg.Address, ov),
 		momentumStore:    cfg.MomentumStore,
 		frontierMomentum: frontier,
+		frontierResolved: frontier != nil,
 		block:            cfg.Block,
 		sporkHeight:      sporkHeight,
 		params:           params,
@@ -113,6 +115,17 @@ func NewAccountVmContext(cfg AccountVmContextConfig) *AccountVmContext {
 		chainCache:       cfg.ChainCache,
 		storeLoader:      cfg.StoreLoader,
 	}
+}
+
+// Release returns any internally acquired FlatOverlay back to storage.OverlayPool.
+// Safe to call multiple times; no-op when cfg.Overlay was supplied by the caller.
+func (c *AccountVmContext) Release() {
+	if c == nil || !c.ownedOverlay || c.overlay == nil {
+		return
+	}
+	storage.ReleaseOverlay(c.overlay)
+	c.overlay = nil
+	c.ownedOverlay = false
 }
 
 // Address returns the account address executing inside this context.
@@ -127,8 +140,27 @@ func (c *AccountVmContext) GetAccountStore() *chain.AccountStore { return c.acco
 // GetMomentumStore returns the read-only MomentumStore snapshot.
 func (c *AccountVmContext) GetMomentumStore() *chain.MomentumStore { return c.momentumStore }
 
-// FrontierMomentum returns the momentum context for contract execution.
-func (c *AccountVmContext) FrontierMomentum() *nom.Momentum { return c.frontierMomentum }
+// FrontierMomentum returns the momentum context for contract execution,
+// lazily decoding the acknowledged/frontier momentum only when requested.
+func (c *AccountVmContext) FrontierMomentum() *nom.Momentum {
+	if c == nil {
+		return nil
+	}
+	if c.frontierMomentum == nil && !c.frontierResolved && c.momentumStore != nil {
+		c.frontierResolved = true
+		if c.sporkHeight > 0 {
+			if m, err := c.momentumStore.ByHeight(c.sporkHeight); err == nil && m != nil {
+				c.frontierMomentum = m
+			}
+		}
+		if c.frontierMomentum == nil {
+			if m, err := c.momentumStore.Frontier(); err == nil {
+				c.frontierMomentum = m
+			}
+		}
+	}
+	return c.frontierMomentum
+}
 
 // GetBlock returns the AccountBlock currently being executed.
 func (c *AccountVmContext) GetBlock() *nom.AccountBlock { return c.block }
@@ -142,33 +174,95 @@ func (c *AccountVmContext) EpochStatsProvider() engine.EpochStatsProvider { retu
 // SporkHeight returns the momentum height used for spork queries in this context.
 func (c *AccountVmContext) SporkHeight() uint64 { return c.sporkHeight }
 
-// IsSporkActive reports whether spork id is active and enforced at c.sporkHeight
-// (always false when sporkHeight <= 1; spec/05 §1.2).
-func (c *AccountVmContext) IsSporkActive(id types.Hash) bool {
-	if c.momentumStore == nil {
-		return false
+// SporkErr returns the first storage/decode error observed during an
+// IsSporkActive or SporkMask call on this context, allowing callers to fail closed.
+func (c *AccountVmContext) SporkErr() error {
+	if c == nil {
+		return nil
+	}
+	return c.sporkErr
+}
+
+// IsSporkActiveErr reports whether spork id is active and enforced at
+// c.sporkHeight (always false when sporkHeight <= 1; spec/05 §1.2), propagating
+// any storage or decode errors instead of swallowing them as inactive.
+func (c *AccountVmContext) IsSporkActiveErr(id types.Hash) (bool, error) {
+	if c == nil || c.momentumStore == nil {
+		return false, nil
 	}
 	if c.sporkHeight == 0 {
-		return c.momentumStore.IsSporkActive(id)
+		return c.momentumStore.IsSporkActiveErr(id)
 	}
-	active, err := isSporkActiveAtHeight(c.momentumStore, c.sporkHeight, id)
+	if c.sporkHeight <= 1 {
+		return false, nil
+	}
+	hh, err := c.momentumStore.Identifier()
 	if err != nil {
+		return false, err
+	}
+	if hh.Height == c.sporkHeight {
+		return c.momentumStore.IsSporkActiveErr(id)
+	}
+	return isSporkActiveAtHeight(c.momentumStore, c.sporkHeight, id)
+}
+
+// IsSporkActive reports whether spork id is active and enforced at c.sporkHeight
+// (always false when sporkHeight <= 1; spec/05 §1.2). Any underlying storage I/O
+// error is recorded on c.SporkErr() so the VM fails closed instead of committing
+// a corrupt pre-spork transition.
+func (c *AccountVmContext) IsSporkActive(id types.Hash) bool {
+	active, err := c.IsSporkActiveErr(id)
+	if err != nil {
+		if c.sporkErr == nil {
+			c.sporkErr = err
+		}
 		return false
 	}
 	return active
 }
 
+// SporkMaskErr returns the canonical 5-bit embedded contract variant mask with
+// downward closure at c.sporkHeight (always 0 when sporkHeight <= 1; spec/05 §1.2),
+// routing spork IDs through c.params and propagating any storage or decode errors.
+func (c *AccountVmContext) SporkMaskErr() (uint8, error) {
+	if c == nil || c.momentumStore == nil {
+		return 0, nil
+	}
+	defaultIDs := hasDefaultSporkIDs(c.params)
+	if c.sporkHeight == 0 {
+		if defaultIDs {
+			return c.momentumStore.SporkMaskErr()
+		}
+		hh, err := c.momentumStore.Identifier()
+		if err != nil {
+			return 0, err
+		}
+		return sporkMaskAtHeight(c.momentumStore, hh.Height, c.params)
+	}
+	if c.sporkHeight <= 1 {
+		return 0, nil
+	}
+	if defaultIDs {
+		hh, err := c.momentumStore.Identifier()
+		if err != nil {
+			return 0, err
+		}
+		if hh.Height == c.sporkHeight {
+			return c.momentumStore.SporkMaskErr()
+		}
+	}
+	return sporkMaskAtHeight(c.momentumStore, c.sporkHeight, c.params)
+}
+
 // SporkMask returns the canonical 5-bit embedded contract variant mask with
 // downward closure at c.sporkHeight (always 0 when sporkHeight <= 1; spec/05 §1.2).
+// Any underlying storage I/O error is recorded on c.SporkErr().
 func (c *AccountVmContext) SporkMask() uint8 {
-	if c.momentumStore == nil {
-		return 0
-	}
-	if c.sporkHeight == 0 {
-		return c.momentumStore.SporkMask()
-	}
-	mask, err := sporkMaskAtHeight(c.momentumStore, c.sporkHeight)
+	mask, err := c.SporkMaskErr()
 	if err != nil {
+		if c.sporkErr == nil {
+			c.sporkErr = err
+		}
 		return 0
 	}
 	return mask
@@ -267,6 +361,20 @@ func (c *AccountVmContext) FullChanges() *storage.Patch {
 	return c.overlay.Changes()
 }
 
+var defaultSporkCfg = abi_common.ResolveParams(nil).Config()
+
+func hasDefaultSporkIDs(params *common.ProtocolParams) bool {
+	if params == nil {
+		return true
+	}
+	cfg := params.Config()
+	return cfg.AcceleratorSporkID == defaultSporkCfg.AcceleratorSporkID &&
+		cfg.BridgeAndLiquiditySporkID == defaultSporkCfg.BridgeAndLiquiditySporkID &&
+		cfg.HtlcSporkID == defaultSporkCfg.HtlcSporkID &&
+		cfg.DynamicPlasmaSporkID == defaultSporkCfg.DynamicPlasmaSporkID &&
+		cfg.PtlcSporkID == defaultSporkCfg.PtlcSporkID
+}
+
 func isSporkActiveAtHeight(ms *chain.MomentumStore, height uint64, sporkID types.Hash) (bool, error) {
 	if height <= 1 || ms == nil {
 		return false, nil
@@ -283,30 +391,31 @@ func isSporkActiveAtHeight(ms *chain.MomentumStore, height uint64, sporkID types
 	if err != nil {
 		return false, err
 	}
-	return rec.Activated && rec.EnforcementHeight > 0 && rec.EnforcementHeight <= height, nil
+	return chain.IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height), nil
 }
 
-func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64) (uint8, error) {
+func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint8, error) {
 	if height <= 1 || ms == nil {
 		return 0, nil
 	}
-	acc, err := isSporkActiveAtHeight(ms, height, types.AcceleratorSpork)
+	cfg := abi_common.ResolveParams(params).Config()
+	acc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.AcceleratorSporkID))
 	if err != nil {
 		return 0, err
 	}
-	bl, err := isSporkActiveAtHeight(ms, height, types.BridgeAndLiquiditySpork)
+	bl, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.BridgeAndLiquiditySporkID))
 	if err != nil {
 		return 0, err
 	}
-	htlc, err := isSporkActiveAtHeight(ms, height, types.HtlcSpork)
+	htlc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.HtlcSporkID))
 	if err != nil {
 		return 0, err
 	}
-	dp, err := isSporkActiveAtHeight(ms, height, types.DynamicPlasmaSpork)
+	dp, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.DynamicPlasmaSporkID))
 	if err != nil {
 		return 0, err
 	}
-	ptlc, err := isSporkActiveAtHeight(ms, height, types.PtlcSpork)
+	ptlc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.PtlcSporkID))
 	if err != nil {
 		return 0, err
 	}

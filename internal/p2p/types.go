@@ -53,11 +53,13 @@ var (
 // uniquely identifying a Zenon network node.
 type NodeID [64]byte
 
-// ParseNodeID decodes a 128-character hex string (optional 0x prefix rejected by
-// strict callers; see ParseEnode) and validates that (X, Y) lies on secp256k1
-// with 0 < X, Y < p.
+// ParseNodeID decodes a 128-character hex string (with optional 0x/0X prefix)
+// and validates that (X, Y) lies on secp256k1 with 0 < X, Y < p.
 func ParseNodeID(hexStr string) (NodeID, error) {
 	var id NodeID
+	if len(hexStr) == 130 && (hexStr[0:2] == "0x" || hexStr[0:2] == "0X") {
+		hexStr = hexStr[2:]
+	}
 	if len(hexStr) != 128 {
 		return id, fmt.Errorf("%w: expected 128 hex chars, got %d", ErrInvalidNodeID, len(hexStr))
 	}

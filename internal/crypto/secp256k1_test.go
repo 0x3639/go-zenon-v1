@@ -579,7 +579,7 @@ func TestSecp256k1FastArithmeticAndGLVRegressions(t *testing.T) {
 		pMinus1,
 		{secpP[0] - 2, secpP[1], secpP[2], secpP[3]},
 		{^uint64(0), ^uint64(0), ^uint64(0), (uint64(1) << 61) - 1}, // 2^253 - 1
-		{0, 0, 0, uint64(1) << 61},                                 // 2^253
+		{0, 0, 0, uint64(1) << 61},                                  // 2^253
 		{^uint64(0), ^uint64(0), ^uint64(0), (uint64(1) << 62) - 1}, // 2^254 - 1
 		{^uint64(0), ^uint64(0), ^uint64(0), (uint64(1) << 63) - 1}, // 2^255 - 1
 		{^uint64(0), ^uint64(0), ^uint64(0), 0},                     // 2^192 - 1
@@ -621,9 +621,9 @@ func TestSecp256k1FastArithmeticAndGLVRegressions(t *testing.T) {
 		{15, 0, 0, 0},
 		{16, 0, 0, 0},
 		{17, 0, 0, 0},
-		{^uint64(0), ^uint64(0), 0, 0},       // 2^128 - 1
-		{0, 0, 1, 0},                         // 2^128
-		{1, 0, 1, 0},                         // 2^128 + 1
+		{^uint64(0), ^uint64(0), 0, 0}, // 2^128 - 1
+		{0, 0, 1, 0},                   // 2^128
+		{1, 0, 1, 0},                   // 2^128 + 1
 		secpLambda,
 		scSecpAdd(secpLambda, scSecp{1, 0, 0, 0}),
 		scSecpNeg(secpLambda),

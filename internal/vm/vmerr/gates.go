@@ -32,12 +32,10 @@ const (
 var CommunitySporkAddress = types.CommunitySporkAddress
 
 // IsCommunitySporkWindowActive reports whether CommunitySporkAddress is active
-// at height on chainID using the canonical Alphanet half-open windows
-// [10,109,240, 13,243,712) and [14,567,887, 19,791,986) when chainID == 1.
+// at height using the canonical half-open windows [10,109,240, 13,243,712) and
+// [14,567,887, 19,791,986). Windows apply regardless of chainID.
 func IsCommunitySporkWindowActive(chainID, height uint64) bool {
-	if chainID != 1 {
-		return false
-	}
+	_ = chainID
 	return (height >= CommunitySporkWindow1Start && height < CommunitySporkWindow1End) ||
 		(height >= CommunitySporkWindow2Start && height < CommunitySporkWindow2End)
 }

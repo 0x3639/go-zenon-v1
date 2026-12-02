@@ -488,9 +488,10 @@ func LoadMomentumAccountBlocks(ms *chain.MomentumStore, m *nom.Momentum) ([]*nom
 	return blocks, nil
 }
 
-// CollectBlockHashesBackward resolves GetBlockHashesMsg (0x13): starting strictly
-// below origin's height (walking backwards via PreviousHash / descending height)
-// up to min(amount, MaxHashFetch) canonical hashes (spec/08 §2.1).
+// CollectBlockHashesBackward resolves GetBlockHashesMsg (0x13) per P6-10 / spec/08 §2.1:
+// collects up to min(amount, MaxHashFetch) canonical hashes ending at and INCLUDING
+// origin, returned in oldest-first ascending height order [..., prev, origin].
+// Returns nil if origin is unknown or amount == 0.
 func CollectBlockHashesBackward(ms *chain.MomentumStore, origin types.Hash, amount uint64) ([]types.Hash, error) {
 	if ms == nil || amount == 0 {
 		return nil, nil
@@ -499,13 +500,63 @@ func CollectBlockHashesBackward(ms *chain.MomentumStore, origin types.Hash, amou
 		amount = MaxHashFetch
 	}
 	start, err := ms.ByHash(origin)
-	if err != nil || start == nil {
+	if err != nil || start == nil || start.Height == 0 {
 		return nil, err
 	}
-	var out []types.Hash
-	h := start.Height
-	for uint64(len(out)) < amount && h > 1 {
-		h--
+	low := uint64(1)
+	if amount < start.Height {
+		low = start.Height - amount + 1
+	}
+	count := start.Height - low + 1
+	out := make([]types.Hash, 0, count)
+	for h := low; h < start.Height; h++ {
+		m, err := ms.ByHeight(h)
+		if err != nil {
+			return nil, err
+		}
+		if m == nil {
+			return nil, nil
+		}
+		out = append(out, m.Hash)
+	}
+	out = append(out, start.Hash)
+	return out, nil
+}
+
+// CollectBlockHashesAscending returns existing canonical hashes within the
+// closed window [number, number+min(amount, MaxHashFetch)-1] in strictly
+// ascending height order without coercing number==0 to 1 (P6-06).
+func CollectBlockHashesAscending(ms *chain.MomentumStore, number, amount uint64) ([]types.Hash, error) {
+	if ms == nil || amount == 0 {
+		return nil, nil
+	}
+	if amount > MaxHashFetch {
+		amount = MaxHashFetch
+	}
+	frontier, err := ms.Identifier()
+	if err != nil || frontier.Height == 0 {
+		return nil, err
+	}
+	var endH uint64
+	if ^uint64(0)-number < amount-1 {
+		endH = ^uint64(0)
+	} else {
+		endH = number + amount - 1
+	}
+	startH := number
+	if startH == 0 {
+		startH = 1
+	}
+	stopH := endH
+	if stopH > frontier.Height {
+		stopH = frontier.Height
+	}
+	if startH > stopH {
+		return nil, nil
+	}
+	avail := stopH - startH + 1
+	out := make([]types.Hash, 0, avail)
+	for h := startH; h <= stopH; h++ {
 		m, err := ms.ByHeight(h)
 		if err != nil {
 			return nil, err
@@ -518,44 +569,10 @@ func CollectBlockHashesBackward(ms *chain.MomentumStore, origin types.Hash, amou
 	return out, nil
 }
 
-// CollectBlockHashesAscending returns canonical hashes in strictly ascending
-// height order [number, number+1, ...] up to min(amount, MaxHashFetch).
-func CollectBlockHashesAscending(ms *chain.MomentumStore, number, amount uint64) ([]types.Hash, error) {
-	if ms == nil || amount == 0 {
-		return nil, nil
-	}
-	if amount > MaxHashFetch {
-		amount = MaxHashFetch
-	}
-	if number == 0 {
-		number = 1
-	}
-	frontier, err := ms.Identifier()
-	if err != nil || frontier.Height < number {
-		return nil, err
-	}
-	avail := frontier.Height - number + 1
-	if amount > avail {
-		amount = avail
-	}
-	out := make([]types.Hash, 0, amount)
-	for i := uint64(0); i < amount; i++ {
-		m, err := ms.ByHeight(number + i)
-		if err != nil {
-			return nil, err
-		}
-		if m == nil {
-			break
-		}
-		out = append(out, m.Hash)
-	}
-	return out, nil
-}
-
 // CollectBlockHashesFromNumber resolves GetBlockHashesFromNumberMsg (0x18) in
-// canonical Zenon wire order: descending (newest-first)
-// [number+avail-1, ..., number] up to min(amount, MaxHashFetch), matching
-// go-zenon/protocol/handler.go and zenon-rs/crates/zenon-protocol/src/handler.rs.
+// canonical Zenon wire order: descending (newest-first) over existing canonical
+// heights in [number, number+min(amount, MaxHashFetch)-1] without coercing
+// number==0 to 1 (P6-06, spec/08 §2.1).
 func CollectBlockHashesFromNumber(ms *chain.MomentumStore, number, amount uint64) ([]types.Hash, error) {
 	hashes, err := CollectBlockHashesAscending(ms, number, amount)
 	if err != nil || len(hashes) <= 1 {
@@ -567,11 +584,12 @@ func CollectBlockHashesFromNumber(ms *chain.MomentumStore, number, amount uint64
 	return hashes, nil
 }
 
-// BuildBlocksResponse serves GetBlocksMsg (0x15) per spec/08 §2.1:
+// BuildBlocksResponse serves GetBlocksMsg (0x15) per spec/08 §2.1 & P6-13:
 //   - processes up to MaxBlockFetch (256) unique hashes,
 //   - emits up to MaxBlocksResponse (128) blocks,
 //   - checks SoftResponseLimit (2,097,152 B) AFTER appending each encoded block,
-//   - strips Genesis height-1 Content & AccountBlocks via EncodeBlocksMsgWireRLP,
+//   - strips Genesis height-1 Content & AccountBlocks via EncodeBlocksMsgWireRLP
+//     and stops emitting further blocks after genesis (P6-13),
 //   - returns the raw BlocksMsg RLP payload plus exact lookup stats (uniqueCount, missCount).
 func BuildBlocksResponse(ms *chain.MomentumStore, hashes []types.Hash) (payload []byte, blockCount int, uniqueCount uint64, missCount uint64, err error) {
 	if len(hashes) > MaxBlockFetch {
@@ -604,6 +622,10 @@ func BuildBlocksResponse(ms *chain.MomentumStore, hashes []types.Hash) (payload 
 		}
 		body = append(body, enc...)
 		blockCount++
+		// P6-13: stop response after emitting genesis height-1 momentum.
+		if dm.Momentum != nil && dm.Momentum.Height == 1 {
+			break
+		}
 		// Spec/08 §2.1: SoftResponseLimit (2,097,152 B) is checked AFTER append!
 		if blockCount >= MaxBlocksResponse || len(body) > SoftResponseLimit {
 			break

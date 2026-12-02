@@ -1179,3 +1179,73 @@ func TestLegacyServerWildcardBindWithDiscovery(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscV4BondedFindNodeTokenBucketBurst(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clk := common.NewMockClock(time.Unix(1_700_000_000, 0).UTC())
+	keyA := mustKey(t)
+	keyB := mustKey(t)
+
+	discA, err := NewDiscoveryV4(DiscoveryV4Config{
+		Key:        keyA,
+		ListenAddr: "127.0.0.1:0",
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discA.Stop()
+
+	discB, err := NewDiscoveryV4(DiscoveryV4Config{
+		Key:        keyB,
+		ListenAddr: "127.0.0.1:0",
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discB.Stop()
+
+	knownKey := mustKey(t)
+	discB.AddNode(&p2p.Enode{ID: knownKey.NodeID(), IP: net.IPv4(10, 1, 1, 2), TCP: 35995, UDP: 35995})
+
+	if err := discA.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := discB.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := discA.Ping(ctx, discB.SelfEnode()); err != nil {
+		t.Fatalf("discA.Ping(B): %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !discB.db.HasBondWithIP(keyA.NodeID(), net.IPv4(127, 0, 0, 1), DiscV4BondExpiration) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Legitimate 150ms-apart bonded FINDNODE burst (10 consecutive calls at 8/s refill) MUST succeed!
+	for i := 0; i < 10; i++ {
+		if _, err := discA.FindNode(ctx, discB.SelfEnode(), knownKey.NodeID()); err != nil {
+			t.Fatalf("150ms-spaced bonded FindNode #%d failed: %v", i, err)
+		}
+		clk.Advance(150 * time.Millisecond)
+	}
+
+	// Instant flood of DiscV4FindNodeBurst (8) requests at dt=0 succeeds, 9th is rate-limited until refill!
+	clk.Advance(2 * time.Second)
+	for i := 0; i < DiscV4FindNodeBurst; i++ {
+		if _, err := discA.FindNode(ctx, discB.SelfEnode(), knownKey.NodeID()); err != nil {
+			t.Fatalf("burst FindNode #%d failed: %v", i, err)
+		}
+	}
+	if _, err := discA.FindNode(ctx, discB.SelfEnode(), knownKey.NodeID()); !errors.Is(err, ErrDiscTimeout) {
+		t.Fatalf("post-burst FindNode flood err = %v, want ErrDiscTimeout", err)
+	}
+	clk.Advance(DiscV4FindNodeCooldown)
+	if _, err := discA.FindNode(ctx, discB.SelfEnode(), knownKey.NodeID()); err != nil {
+		t.Fatalf("FindNode after 1-token refill failed: %v", err)
+	}
+}

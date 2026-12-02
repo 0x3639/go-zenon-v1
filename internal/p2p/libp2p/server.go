@@ -122,6 +122,20 @@ func WriteStreamFrame(w io.Writer, msg p2p.Msg, maxCap uint32) error {
 	if plen > uint64(maxCap) || plen > uint64(p2p.MaxMsgSize) {
 		return fmt.Errorf("%w: %d > %d", ErrStreamPayloadCap, plen, maxCap)
 	}
+	// Coalesce header + small payload (e.g. Disc, Ping/Pong, Handshake, GetBlocks)
+	// into a single Write call so control frames are delivered atomically in one
+	// Yamux/Noise frame without splitting header and body across writes.
+	if len(msg.Payload) <= 4096 {
+		var stackBuf [8 + 4096]byte
+		n := 8 + len(msg.Payload)
+		binary.BigEndian.PutUint32(stackBuf[0:4], uint32(msg.Code))
+		binary.BigEndian.PutUint32(stackBuf[4:8], uint32(plen))
+		copy(stackBuf[8:n], msg.Payload)
+		if _, err := w.Write(stackBuf[:n]); err != nil {
+			return err
+		}
+		return nil
+	}
 	var hdr [8]byte
 	binary.BigEndian.PutUint32(hdr[0:4], uint32(msg.Code))
 	binary.BigEndian.PutUint32(hdr[4:8], uint32(plen))

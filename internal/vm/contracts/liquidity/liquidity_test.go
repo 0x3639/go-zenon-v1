@@ -253,10 +253,13 @@ func TestLiquidityFundAndBurnZnn(t *testing.T) {
 		t.Fatalf("BurnZnn(pre-accel) = (%d, %v), want (0, nil)", len(blks), err)
 	}
 
-	// Post-AcceleratorSpork: 0 amounts roll back!
+	// Post-AcceleratorSpork: Fund emits BOTH Donate blocks unconditionally (even
+	// when either or both components are 0 -> zero-amount Donate fails VM Step 5
+	// with ErrInvalidTokenOrAmount and rolls back; P5-08)!
 	ctx.sporks[types.AcceleratorSpork] = true
-	if _, err := execLiq(t, full, ctx, SelectorFund, &nom.AccountBlock{Address: sporkAddr, Data: fundZero}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
-		t.Fatalf("Fund(0,0 post-accel) err = %v, want ErrInvalidTokenOrAmount", err)
+	zeroFundBlks, err := execLiq(t, full, ctx, SelectorFund, &nom.AccountBlock{Address: sporkAddr, Data: fundZero})
+	if err != nil || len(zeroFundBlks) != 2 || !zeroFundBlks[0].Amount.IsZero() || !zeroFundBlks[1].Amount.IsZero() {
+		t.Fatalf("Fund(0,0 post-accel) = (%+v, %v), want 2 zero-amount Donate descendants", zeroFundBlks, err)
 	}
 	if _, err := execLiq(t, full, ctx, SelectorBurnZnn, &nom.AccountBlock{Address: sporkAddr, Data: burnZero}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
 		t.Fatalf("BurnZnn(0 post-accel) err = %v, want ErrInvalidTokenOrAmount", err)
@@ -763,5 +766,172 @@ func TestListLiquidityStakeEntriesByAddressBoundedPrefix(t *testing.T) {
 	empty, err := ListLiquidityStakeEntriesByAddress(spy, unseenAddr)
 	if err != nil || len(empty) != 0 || len(spy.visitedKeys) != 0 {
 		t.Fatalf("unseenAddr: empty=%d visited=%d err=%v, want 0/0/nil", len(empty), len(spy.visitedKeys), err)
+	}
+}
+
+// TestP5_08_P5_09_FundAndBurnZnnParity verifies P5-08 & P5-09:
+//   - Liquidity.Fund unconditionally emits BOTH ZNN and QSR Donate descendants
+//     even when one component is 0 (leaving zero-amount rejection to VM Step 5).
+//   - Liquidity.Fund and Liquidity.BurnZnn accept non-zero block.Amount on both
+//     ValidateSendBlock and ReceiveBlock.
+func TestP5_08_P5_09_FundAndBurnZnnParity(t *testing.T) {
+	t.Parallel()
+	c := NewFullContract(nil)
+	ctx := newLiqVmCtx(100, 1_700_000_000, nil)
+	ctx.sporks[types.AcceleratorSpork] = true
+	sporkAddr := types.DefaultSporkAddress
+
+	_ = ctx.AddBalance(types.ZnnTokenStandard, common.FromUint64(1_000))
+	_ = ctx.AddBalance(types.QsrTokenStandard, common.FromUint64(1_000))
+
+	// P5-08: Fund(100, 0) and Fund(0, 100) BOTH emit 2 Donate descendants (one with Amount == 0).
+	for _, tc := range []struct {
+		name     string
+		znn, qsr uint64
+	}{
+		{"znn_only", 100, 0},
+		{"qsr_only", 0, 100},
+	} {
+		data, _ := ABI().PackMethod("Fund", common.FromUint64(tc.znn), common.FromUint64(tc.qsr))
+		blk := &nom.AccountBlock{
+			Address: sporkAddr, TokenStandard: types.ZnnTokenStandard, Amount: common.FromUint64(7), Data: data,
+		}
+		// P5-09: Fund ValidateSendBlock accepts Amount > 0!
+		fundM, _ := c.GetMethod(SelectorFund)
+		if err := fundM.ValidateSendBlock(blk); err != nil {
+			t.Fatalf("P5-09 Fund(%s) ValidateSendBlock(Amount>0): %v", tc.name, err)
+		}
+		descs, err := execLiq(t, c, ctx, SelectorFund, blk)
+		if err != nil {
+			t.Fatalf("P5-08 Fund(%s) ReceiveBlock: %v", tc.name, err)
+		}
+		if len(descs) != 2 {
+			t.Fatalf("P5-08 Fund(%s) emitted %d descendants, want 2", tc.name, len(descs))
+		}
+		if descs[0].ToAddress != types.AcceleratorContract || descs[0].TokenStandard != types.ZnnTokenStandard || descs[0].Amount != common.FromUint64(tc.znn) {
+			t.Fatalf("P5-08 Fund(%s) desc[0] = (%s, %s, %s)", tc.name, descs[0].ToAddress, descs[0].TokenStandard, descs[0].Amount)
+		}
+		if descs[1].ToAddress != types.AcceleratorContract || descs[1].TokenStandard != types.QsrTokenStandard || descs[1].Amount != common.FromUint64(tc.qsr) {
+			t.Fatalf("P5-08 Fund(%s) desc[1] = (%s, %s, %s)", tc.name, descs[1].ToAddress, descs[1].TokenStandard, descs[1].Amount)
+		}
+	}
+
+	// P5-09: BurnZnn ValidateSendBlock and ReceiveBlock accept Amount > 0!
+	burnData, _ := ABI().PackMethod("BurnZnn", common.FromUint64(50))
+	burnBlk := &nom.AccountBlock{
+		Address: sporkAddr, TokenStandard: types.ZnnTokenStandard, Amount: common.FromUint64(9), Data: burnData,
+	}
+	burnM, _ := c.GetMethod(SelectorBurnZnn)
+	if err := burnM.ValidateSendBlock(burnBlk); err != nil {
+		t.Fatalf("P5-09 BurnZnn ValidateSendBlock(Amount>0): %v", err)
+	}
+	descs, err := execLiq(t, c, ctx, SelectorBurnZnn, burnBlk)
+	if err != nil {
+		t.Fatalf("P5-09 BurnZnn ReceiveBlock(Amount>0): %v", err)
+	}
+	if len(descs) != 1 || descs[0].ToAddress != types.TokenContract || descs[0].Amount != common.FromUint64(50) {
+		t.Fatalf("BurnZnn descendants = %+v", descs)
+	}
+}
+
+// TestP5_10_LiquidityStakeSendAndReceivePrecedence verifies P5-10:
+//   - LiquidityStake ValidateSendBlock validates ONLY duration (accepting Amount == 0
+//     and TokenStandard == ZeroTokenStandard).
+//   - LiquidityStake ReceiveBlock checks token tuple membership (ErrInvalidToken)
+//     BEFORE MinAmount (ErrInvalidTokenOrAmount).
+func TestP5_10_LiquidityStakeSendAndReceivePrecedence(t *testing.T) {
+	t.Parallel()
+	c := NewFullContract(nil)
+	ctx := newLiqVmCtx(100, 1_700_000_000, nil)
+	seedGuardians(t, ctx)
+	li, _ := GetLiquidityInfo(ctx)
+	li.TokenTuples = []TokenTuple{
+		{TokenStandard: liqZTS(0x55).String(), ZnnPercentage: 10_000, QsrPercentage: 10_000, MinAmount: common.FromUint64(500)},
+	}
+	_ = SaveLiquidityInfo(ctx, li)
+
+	stakeM, _ := c.GetMethod(SelectorLiquidityStake)
+	dur := ctx.Params().Config().StakeTimeMinSec
+	validData, _ := ABI().PackMethod("LiquidityStake", dur)
+
+	// Send with Amount == 0 and TokenStandard == ZeroTokenStandard MUST pass ValidateSendBlock!
+	zeroBlk := &nom.AccountBlock{
+		Address: liqAddr(9), TokenStandard: types.ZeroTokenStandard, Amount: common.ZeroUint256(), Data: validData,
+	}
+	if err := stakeM.ValidateSendBlock(zeroBlk); err != nil {
+		t.Fatalf("P5-10 LiquidityStake ValidateSendBlock(Amount=0, ZeroZTS): %v", err)
+	}
+	// Send with invalid duration STILL fails ValidateSendBlock!
+	badDurData, _ := ABI().PackMethod("LiquidityStake", int64(1))
+	if err := stakeM.ValidateSendBlock(&nom.AccountBlock{Address: liqAddr(9), Data: badDurData}); !errors.Is(err, vmerr.ErrInvalidStakingPeriod) {
+		t.Fatalf("LiquidityStake invalid duration: got %v, want ErrInvalidStakingPeriod", err)
+	}
+
+	// Receive with disallowed token AND Amount == 0 (< MinAmount) MUST return ErrInvalidToken (not ErrInvalidTokenOrAmount)!
+	if _, err := execLiq(t, c, ctx, SelectorLiquidityStake, zeroBlk); !errors.Is(err, vmerr.ErrInvalidToken) {
+		t.Fatalf("P5-10 ReceiveBlock(disallowed ZTS, Amount=0): got %v, want ErrInvalidToken", err)
+	}
+	// Receive with allowed token AND Amount < MinAmount returns ErrInvalidTokenOrAmount!
+	lowAmtBlk := &nom.AccountBlock{
+		Address: liqAddr(9), TokenStandard: liqZTS(0x55), Amount: common.FromUint64(10), Data: validData,
+	}
+	if _, err := execLiq(t, c, ctx, SelectorLiquidityStake, lowAmtBlk); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("ReceiveBlock(allowed ZTS, Amount<MinAmount): got %v, want ErrInvalidTokenOrAmount", err)
+	}
+}
+
+// TestP5_11_SetTokenTupleRawParseZTSErrorAndP4_09CustomSpork verifies P5-11 and P4-09:
+// - SetTokenTuple returns types.ParseZTS's raw error (not ErrForbiddenParam) on malformed ZTS.
+// - SetTokenTuple returns ErrForbiddenParam on ZeroTokenStandard or duplicate ZTS.
+// - SetTokenTuple honors custom ProtocolParams.DynamicPlasmaSporkID for the 10,000 bps guard.
+func TestP5_11_SetTokenTupleRawParseZTSErrorAndP4_09CustomSpork(t *testing.T) {
+	t.Parallel()
+	customDP := types.Hash{0xcc, 0x05}
+	cfg := common.AlphanetParams().WithGenesis(1_700_000_000, types.DefaultSporkAddress).Config()
+	cfg.DynamicPlasmaSporkID = customDP
+	cfg.ImplementedSporks[5].ID = customDP
+	params, err := common.NewProtocolParams(cfg)
+	if err != nil {
+		t.Fatalf("NewProtocolParams: %v", err)
+	}
+
+	c := NewFullContract(params)
+	ctx := newLiqVmCtx(100, 1_700_000_000, params)
+	seedGuardians(t, ctx)
+	li, _ := GetLiquidityInfo(ctx)
+	admin := li.Administrator
+
+	// 1. Malformed ZTS string -> raw ParseZTS error (NOT ErrForbiddenParam!).
+	badZtsData, _ := ABI().PackMethod("SetTokenTuple", []string{"not-a-valid-zts"}, []uint32{10_000}, []uint32{10_000}, []common.Uint256{common.FromUint64(1)})
+	_, err = execLiq(t, c, ctx, SelectorSetTokenTuple, &nom.AccountBlock{Address: admin, Data: badZtsData})
+	if err == nil || errors.Is(err, vmerr.ErrForbiddenParam) {
+		t.Fatalf("P5-11 malformed ZTS: got %v, want raw types.ParseZTS error (not ErrForbiddenParam)", err)
+	}
+
+	// 2. ZeroTokenStandard -> ErrForbiddenParam.
+	zeroZtsData, _ := ABI().PackMethod("SetTokenTuple", []string{types.ZeroTokenStandard.String()}, []uint32{10_000}, []uint32{10_000}, []common.Uint256{common.FromUint64(1)})
+	if _, err := execLiq(t, c, ctx, SelectorSetTokenTuple, &nom.AccountBlock{Address: admin, Data: zeroZtsData}); !errors.Is(err, vmerr.ErrForbiddenParam) {
+		t.Fatalf("ZeroTokenStandard: got %v, want ErrForbiddenParam", err)
+	}
+
+	// 3. Duplicate ZTS -> ErrForbiddenParam.
+	z := types.ZnnTokenStandard.String()
+	dupZtsData, _ := ABI().PackMethod("SetTokenTuple", []string{z, z}, []uint32{5_000, 5_000}, []uint32{5_000, 5_000}, []common.Uint256{common.FromUint64(1), common.FromUint64(1)})
+	if _, err := execLiq(t, c, ctx, SelectorSetTokenTuple, &nom.AccountBlock{Address: admin, Data: dupZtsData}); !errors.Is(err, vmerr.ErrForbiddenParam) {
+		t.Fatalf("duplicate ZTS: got %v, want ErrForbiddenParam", err)
+	}
+
+	// 4. P4-09: custom DynamicPlasmaSporkID activates post-DP uint64 10,000 bps check (ignoring default global).
+	// 10_001 + 0xFFFFFFFF wraps to 10_000 in uint32 (passes pre-DP!) but fails post-DP uint64 check (> 10_000)!
+	q := types.QsrTokenStandard.String()
+	wrapSumData, _ := ABI().PackMethod("SetTokenTuple", []string{z, q}, []uint32{10_001, 0xFFFFFFFF}, []uint32{10_001, 0xFFFFFFFF}, []common.Uint256{common.FromUint64(1), common.FromUint64(1)})
+	ctx.sporks[types.DynamicPlasmaSpork] = true // default global ONLY -> must be ignored!
+	if _, err := execLiq(t, c, ctx, SelectorSetTokenTuple, &nom.AccountBlock{Address: admin, Data: wrapSumData}); err != nil {
+		t.Fatalf("P4-09 custom params should ignore default DynamicPlasmaSpork global, got %v", err)
+	}
+	ctx.sporks[types.DynamicPlasmaSpork] = false
+	ctx.sporks[customDP] = true // custom ID active -> must enforce strict post-DP 10,000 bps check!
+	if _, err := execLiq(t, c, ctx, SelectorSetTokenTuple, &nom.AccountBlock{Address: admin, Data: wrapSumData}); !errors.Is(err, vmerr.ErrInvalidPercentages) {
+		t.Fatalf("P4-09 custom DP spork active: got %v, want ErrInvalidPercentages", err)
 	}
 }

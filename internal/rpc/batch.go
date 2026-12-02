@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -153,6 +154,63 @@ func MarshalErrorResponse(id json.RawMessage, code int, msg string) []byte {
 	return b
 }
 
+// extractFirstJSONValue isolates and validates the first complete top-level
+// JSON value in trimmed with O(1) Go stack depth, allowing trailing tokens
+// after a valid JSON object or array (P7-18) while still enforcing RFC 8259
+// syntax and jsonx.MaxDescendantDepth on that value.
+func extractFirstJSONValue(trimmed []byte, maxDepth int) ([]byte, error) {
+	if len(trimmed) == 0 {
+		return nil, jsonx.ErrInvalidJSON
+	}
+	if trimmed[0] != '{' && trimmed[0] != '[' {
+		err := jsonx.CheckDepth(trimmed, maxDepth)
+		if err != nil && !errors.Is(err, jsonx.ErrTrailingTokens) {
+			return nil, err
+		}
+		return trimmed, nil
+	}
+	inString := false
+	escaped := false
+	depth := 0
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > maxDepth {
+				return nil, jsonx.ErrMaxDepthExceeded
+			}
+		case '}', ']':
+			depth--
+			if depth < 0 {
+				return nil, jsonx.ErrInvalidJSON
+			}
+			if depth == 0 {
+				firstVal := trimmed[:i+1]
+				if err := jsonx.CheckDepth(firstVal, maxDepth); err != nil {
+					return nil, err
+				}
+				return firstVal, nil
+			}
+		}
+	}
+	return nil, jsonx.ErrInvalidJSON
+}
+
 // HandlePayload parses and executes a single or batch JSON-RPC 2.0 payload.
 // Returns (responseJSON, hasResponse). Notifications return (nil, false).
 func (d *Dispatcher) HandlePayload(ctx context.Context, raw []byte) ([]byte, bool) {
@@ -160,14 +218,16 @@ func (d *Dispatcher) HandlePayload(ctx context.Context, raw []byte) ([]byte, boo
 	if len(trimmed) == 0 {
 		return MarshalErrorResponse(nil, ErrCodeParseError, "empty request body"), true
 	}
-	// Iterative nesting depth & RFC 8259 syntax validation (O(1) Go stack depth).
-	if err := jsonx.CheckDepth(trimmed, jsonx.MaxDescendantDepth); err != nil {
+	// Iterative nesting depth & RFC 8259 syntax validation (O(1) Go stack depth),
+	// decoding the first complete JSON value even if trailing tokens follow (P7-18).
+	firstVal, err := extractFirstJSONValue(trimmed, jsonx.MaxDescendantDepth)
+	if err != nil {
 		return MarshalErrorResponse(nil, ErrCodeParseError, fmt.Sprintf("parse error: %v", err)), true
 	}
 
-	switch trimmed[0] {
+	switch firstVal[0] {
 	case '{':
-		resp, hasResp := d.executeOneRaw(ctx, trimmed)
+		resp, hasResp := d.executeOneRaw(ctx, firstVal)
 		if !hasResp {
 			return nil, false
 		}
@@ -178,7 +238,7 @@ func (d *Dispatcher) HandlePayload(ctx context.Context, raw []byte) ([]byte, boo
 		return out, true
 
 	case '[':
-		return d.executeBatchRaw(ctx, trimmed)
+		return d.executeBatchRaw(ctx, firstVal)
 
 	default:
 		return MarshalErrorResponse(nil, ErrCodeInvalidRequest, "invalid request: expected JSON object or array"), true
@@ -191,20 +251,10 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RP
 		return RPCResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
-			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: fmt.Sprintf("invalid request: %v", err)},
+			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: fmt.Sprintf("invalid request: %s", sanitizeJSONErr(err))},
 		}, true
 	}
 	isNotification := len(bytes.TrimSpace(req.ID)) == 0
-	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
-		if isNotification {
-			return RPCResponse{}, false
-		}
-		return RPCResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: "unsupported jsonrpc version"},
-		}, true
-	}
 	if req.Method == "" {
 		if isNotification {
 			return RPCResponse{}, false
@@ -256,7 +306,7 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RP
 func (d *Dispatcher) executeBatchRaw(ctx context.Context, raw []byte) ([]byte, bool) {
 	var rawItems []json.RawMessage
 	if err := json.Unmarshal(raw, &rawItems); err != nil {
-		return MarshalErrorResponse(nil, ErrCodeParseError, fmt.Sprintf("parse batch: %v", err)), true
+		return MarshalErrorResponse(nil, ErrCodeParseError, fmt.Sprintf("parse batch: %s", sanitizeJSONErr(err))), true
 	}
 	// Spec/08 §3.1: batch call count must be in [1..1,000] (-32600 otherwise).
 	if len(rawItems) == 0 {
@@ -369,6 +419,10 @@ func isValidRPCID(raw json.RawMessage) bool {
 		return true
 	case 'n':
 		return string(b) == "null"
+	case 't':
+		return string(b) == "true"
+	case 'f':
+		return string(b) == "false"
 	default:
 		return false
 	}

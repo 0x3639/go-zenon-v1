@@ -540,17 +540,20 @@ func EffectiveSporkAddress(cfg *GenesisConfig) types.Address {
 	return types.DefaultSporkAddress
 }
 
-func formatGenesisAmount(u common.Uint256) (string, error) {
+func formatGenesisAmount(u common.Uint256) (json.Number, error) {
 	s := u.String()
 	if err := jsonx.CheckAmountDigits(s); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalidAmount, err)
 	}
-	return s, nil
+	return json.Number(s), nil
 }
 
 // MarshalGenesisJSON encodes a GenesisConfig into canonical indented JSON,
-// formatting every Uint256 amount as a validated <= 77-digit base-10 decimal
-// string and rejecting nil entries so ParseGenesisJSON always round-trips losslessly.
+// formatting every Uint256 amount as a validated <= 77-digit base-10 JSON
+// number, emitting canonical "LegacyEntries" / "NumPillars", "withdrawHeight" /
+// "beneficiaryAddress", and object-form "GenesisBlocks": {"Blocks": [...]},
+// and rejecting nil entries so ParseGenesisJSON and reference Zenon parsers
+// round-trip losslessly (P2-03).
 func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 	if cfg == nil {
 		return nil, ErrNilGenesisConfig
@@ -561,25 +564,29 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 		BlockProducingAddress        types.Address `json:"BlockProducingAddress"`
 		RewardWithdrawAddress        types.Address `json:"RewardWithdrawAddress"`
 		StakeAddress                 types.Address `json:"StakeAddress"`
-		Amount                       string        `json:"Amount"`
+		Amount                       json.Number   `json:"Amount"`
 		RegistrationTime             int64         `json:"RegistrationTime"`
 		RevokeTime                   int64         `json:"RevokeTime"`
 		GiveBlockRewardPercentage    uint8         `json:"GiveBlockRewardPercentage"`
 		GiveDelegateRewardPercentage uint8         `json:"GiveDelegateRewardPercentage"`
 		PillarType                   uint8         `json:"PillarType"`
 	}
+	type jsonLegacyEntry struct {
+		KeyIdHash  types.Hash `json:"KeyIdHash"`
+		NumPillars uint8      `json:"NumPillars"`
+	}
 	type jsonPillarCfg struct {
-		Pillars       []jsonPillar               `json:"Pillars"`
-		Delegations   []*DelegationGenesisInfo   `json:"Delegations,omitempty"`
-		LegacyPillars []*LegacyPillarGenesisInfo `json:"LegacyPillars,omitempty"`
+		Pillars       []jsonPillar             `json:"Pillars"`
+		Delegations   []*DelegationGenesisInfo `json:"Delegations,omitempty"`
+		LegacyEntries []jsonLegacyEntry        `json:"LegacyEntries,omitempty"`
 	}
 	type jsonToken struct {
 		Owner         types.Address            `json:"Owner"`
 		TokenName     string                   `json:"TokenName"`
 		TokenSymbol   string                   `json:"TokenSymbol"`
 		TokenDomain   string                   `json:"TokenDomain"`
-		TotalSupply   string                   `json:"TotalSupply"`
-		MaxSupply     string                   `json:"MaxSupply"`
+		TotalSupply   json.Number              `json:"TotalSupply"`
+		MaxSupply     json.Number              `json:"MaxSupply"`
 		Decimals      uint8                    `json:"Decimals"`
 		IsMintable    bool                     `json:"IsMintable"`
 		IsBurnable    bool                     `json:"IsBurnable"`
@@ -592,7 +599,7 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 	type jsonFusion struct {
 		Owner              types.Address `json:"Owner"`
 		Id                 types.Hash    `json:"Id"`
-		Amount             string        `json:"Amount"`
+		Amount             json.Number   `json:"Amount"`
 		WithdrawHeight     uint64        `json:"withdrawHeight"`
 		BeneficiaryAddress types.Address `json:"beneficiaryAddress"`
 	}
@@ -600,16 +607,16 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 		Fusions []jsonFusion `json:"Fusions"`
 	}
 	type jsonSwapEntry struct {
-		KeyIdHash types.Hash `json:"KeyIdHash"`
-		Znn       string     `json:"Znn"`
-		Qsr       string     `json:"Qsr"`
+		KeyIdHash types.Hash  `json:"KeyIdHash"`
+		Znn       json.Number `json:"Znn"`
+		Qsr       json.Number `json:"Qsr"`
 	}
 	type jsonSwapCfg struct {
 		Entries []jsonSwapEntry `json:"Entries"`
 	}
 	type jsonBlock struct {
-		Address     types.Address     `json:"Address"`
-		BalanceList map[string]string `json:"BalanceList"`
+		Address     types.Address          `json:"Address"`
+		BalanceList map[string]json.Number `json:"BalanceList"`
 	}
 	type jsonGenesisBlocks struct {
 		Blocks []jsonBlock `json:"Blocks"`
@@ -649,15 +656,23 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 				return nil, fmt.Errorf("%w at index %d", ErrInvalidDelegation, i)
 			}
 		}
-		for i, lp := range cfg.PillarConfig.LegacyPillars {
-			if lp == nil {
-				return nil, fmt.Errorf("%w at index %d", ErrInvalidLegacyPillar, i)
+		var legacyEntries []jsonLegacyEntry
+		if len(cfg.PillarConfig.LegacyPillars) > 0 {
+			legacyEntries = make([]jsonLegacyEntry, 0, len(cfg.PillarConfig.LegacyPillars))
+			for i, lp := range cfg.PillarConfig.LegacyPillars {
+				if lp == nil {
+					return nil, fmt.Errorf("%w at index %d", ErrInvalidLegacyPillar, i)
+				}
+				legacyEntries = append(legacyEntries, jsonLegacyEntry{
+					KeyIdHash:  lp.KeyIdHash,
+					NumPillars: lp.PillarCount,
+				})
 			}
 		}
 		pc := &jsonPillarCfg{
 			Pillars:       make([]jsonPillar, 0, len(cfg.PillarConfig.Pillars)),
 			Delegations:   cfg.PillarConfig.Delegations,
-			LegacyPillars: cfg.PillarConfig.LegacyPillars,
+			LegacyEntries: legacyEntries,
 		}
 		for i, p := range cfg.PillarConfig.Pillars {
 			if p == nil {
@@ -769,7 +784,7 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 		if b == nil {
 			return nil, fmt.Errorf("%w at index %d", ErrNilGenesisBlock, i)
 		}
-		bm := make(map[string]string, len(b.BalanceList))
+		bm := make(map[string]json.Number, len(b.BalanceList))
 		for zts, amt := range b.BalanceList {
 			amtStr, err := formatGenesisAmount(amt)
 			if err != nil {

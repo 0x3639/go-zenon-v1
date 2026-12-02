@@ -68,9 +68,10 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 		params = ctx.Params()
 	}
 	resolved := abi_common.ResolveParams(params)
+	cfg := resolved.Config()
 	maxEpochs := math.MaxInt32
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) {
-		maxEpochs = resolved.Config().MaxRewardEpochsPerCall
+	if ctx.IsSporkActive(types.Hash(cfg.DynamicPlasmaSporkID)) {
+		maxEpochs = cfg.MaxRewardEpochsPerCall
 	}
 
 	lastEpoch, err := abi_common.GetLastEpochUpdate(ctx)
@@ -78,7 +79,7 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 		return nil, err
 	}
 
-	useEpochTerms := ctx.IsSporkActive(types.EpochRewardTermsSpork)
+	useEpochTerms := ctx.IsSporkActive(types.Hash(cfg.EpochRewardTermsSporkID))
 	for count := 0; count < maxEpochs; count++ {
 		if err := abi_common.CheckAndPerformUpdateEpochRecord(ctx, lastEpoch); err != nil {
 			if errors.Is(err, vmerr.ErrEpochUpdateTooRecent) {
@@ -225,21 +226,19 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 			return err
 		}
 
-		if toGiveBig.Sign() > 0 {
-			for _, addr := range backerAddrs {
-				bw := detail.Backers[addr]
-				if bw.IsZero() {
-					continue
-				}
-				shareBig := new(big.Int).Mul(toGiveBig, bw.ToBigInt())
-				shareBig.Quo(shareBig, backersTotalBig)
-				share, err := common.FromBigInt(shareBig)
-				if err != nil {
-					return err
-				}
-				if err := abi_common.AddReward(ctx, epoch, addr, share, common.ZeroUint256()); err != nil {
-					return err
-				}
+		// Always invoke AddReward for every backer returned for the epoch (even
+		// when weight == 0 or toGive == 0) so [0x80] & [0x84] 64-byte records
+		// are written/re-put canonically (spec/06 §1.3, P4-02).
+		for _, addr := range backerAddrs {
+			bw := detail.Backers[addr]
+			shareBig := new(big.Int).Mul(toGiveBig, bw.ToBigInt())
+			shareBig.Quo(shareBig, backersTotalBig)
+			share, err := common.FromBigInt(shareBig)
+			if err != nil {
+				return err
+			}
+			if err := abi_common.AddReward(ctx, epoch, addr, share, common.ZeroUint256()); err != nil {
+				return err
 			}
 		}
 	}

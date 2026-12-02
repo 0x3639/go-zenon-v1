@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
@@ -71,7 +70,7 @@ func registerEmbeddedSwapAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		keyIDHash, err := decodeHashParam(params[0])
+		keyIDHash, err := decodeHashArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -129,9 +128,10 @@ func registerEmbeddedSwapAPI(d *Dispatcher, b *Backend) {
 
 		out := make(map[string]rpcSwapAssetAmounts)
 		for it.First(); it.Valid(); it.Next() {
-			key := it.Key()
-			// SwapEntry keys are bare 32-byte keyIdHash inside contract [0x04] storage.
-			sub := extractStorageSubkey(key)
+			// P7-08: AccountStore.NewStorageIter already strips [0x03]||addr||[0x04];
+			// SwapEntry keys are bare 32-byte keyIdHash values (which may legitimately
+			// begin with 0x04), so NEVER strip any leading byte from it.Key()!
+			sub := it.Key()
 			if len(sub) != types.HashSize {
 				continue
 			}
@@ -227,7 +227,6 @@ type rpcPhaseWithVotes struct {
 
 type rpcProject struct {
 	ID                  string           `json:"id"`
-	VotingID            string           `json:"votingId"`
 	Owner               string           `json:"owner"`
 	Name                string           `json:"name"`
 	Description         string           `json:"description"`
@@ -311,7 +310,6 @@ func toRPCProject(vctx abi_common.VmContext, p *accelerator.Project) (rpcProject
 	}
 	return rpcProject{
 		ID:                  p.Id.String(),
-		VotingID:            p.Id.String(),
 		Owner:               p.Owner.String(),
 		Name:                p.Name,
 		Description:         p.Description,
@@ -369,7 +367,7 @@ func registerEmbeddedAcceleratorAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		id, err := decodeHashParam(params[0])
+		id, err := decodeHashArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -397,7 +395,7 @@ func registerEmbeddedAcceleratorAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		id, err := decodeHashParam(params[0])
+		id, err := decodeHashArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -432,7 +430,7 @@ func registerEmbeddedAcceleratorAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		id, err := decodeHashParam(params[0])
+		id, err := decodeHashArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -453,25 +451,33 @@ func registerEmbeddedAcceleratorAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		name, err := decodeParam[string](params[0])
+		name, err := decodeArg[string](params, 0)
 		if err != nil {
 			return nil, err
 		}
 		if len(name) > MaxPillarNameLen {
-			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "pillar name exceeds 40 bytes"}
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "pillar name exceeds 40 bytes"}
 		}
-		hashStrs, err := decodeParam[[]string](params[1])
+		rawHashes, err := decodeArg[[]json.RawMessage](params, 1)
 		if err != nil {
 			return nil, err
 		}
-		if len(hashStrs) > MaxPillarVoteHashes {
-			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("hashes count %d exceeds max %d", len(hashStrs), MaxPillarVoteHashes)}
+		if len(rawHashes) > MaxPillarVoteHashes {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: fmt.Sprintf("hashes count %d exceeds max %d", len(rawHashes), MaxPillarVoteHashes)}
 		}
-		hashes := make([]types.Hash, len(hashStrs))
-		for i, hs := range hashStrs {
+		hashes := make([]types.Hash, len(rawHashes))
+		for i, rh := range rawHashes {
+			if isJSONNull(rh) {
+				hashes[i] = types.ZeroHash
+				continue
+			}
+			var hs string
+			if err := json.Unmarshal(rh, &hs); err != nil {
+				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 1: %s", sanitizeJSONErr(err))}
+			}
 			h, err := types.HexToHash(hs)
 			if err != nil {
-				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid hash at index %d: %v", i, err)}
+				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 1: invalid hash at index %d: %v", i, err)}
 			}
 			hashes[i] = h
 		}
@@ -529,7 +535,7 @@ func registerEmbeddedHTLCAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		id, err := decodeHashParam(params[0])
+		id, err := decodeHashArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -567,7 +573,7 @@ func registerEmbeddedHTLCAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -613,7 +619,7 @@ func registerEmbeddedPTLCAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		id, err := decodeHashParam(params[0])
+		id, err := decodeHashArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -650,7 +656,7 @@ func registerEmbeddedPTLCAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		id, err := decodeHashParam(params[0])
+		id, err := decodeHashArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -689,6 +695,13 @@ type rpcSecurityInfo struct {
 	SoftDelay          uint64   `json:"softDelay"`
 }
 
+// RPCTimeChallengeList wraps PascalCase TimeChallengeInfo items in
+// {"count": len, "list": [...]} for Bridge and Liquidity getTimeChallengesInfo (P7-10).
+type RPCTimeChallengeList struct {
+	Count int                    `json:"count"`
+	List  []RPCTimeChallengeInfo `json:"list"`
+}
+
 func querySecurityInfo(b *Backend, contractAddr types.Address) (rpcSecurityInfo, error) {
 	ms, rel, err := requireMomentumStore(b)
 	if err != nil {
@@ -719,20 +732,21 @@ func querySecurityInfo(b *Backend, contractAddr types.Address) (rpcSecurityInfo,
 	}, nil
 }
 
-// queryTimeChallengesInfo returns PascalCase RPCTimeChallengeInfo entries (spec/08 §3.1–§3.2)!
-func queryTimeChallengesInfo(b *Backend, contractAddr types.Address) ([]RPCTimeChallengeInfo, error) {
+// queryTimeChallengesInfo returns {"count": len, "list": [...]} with PascalCase
+// RPCTimeChallengeInfo entries (P7-10, spec/08 §3.1–§3.2)!
+func queryTimeChallengesInfo(b *Backend, contractAddr types.Address) (RPCTimeChallengeList, error) {
 	ms, rel, err := requireMomentumStore(b)
 	if err != nil {
-		return nil, err
+		return RPCTimeChallengeList{}, err
 	}
 	defer rel()
 	vctx, err := newRPCVmContext(ms, contractAddr, b.params(), b.Consensus)
 	if err != nil {
-		return nil, err
+		return RPCTimeChallengeList{}, err
 	}
 	it, err := vctx.NewStorageIter([]byte{abi_common.PrefixTimeChallengeInfo})
 	if err != nil {
-		return nil, err
+		return RPCTimeChallengeList{}, err
 	}
 	defer it.Close()
 
@@ -749,9 +763,12 @@ func queryTimeChallengesInfo(b *Backend, contractAddr types.Address) ([]RPCTimeC
 		})
 	}
 	if err := it.Error(); err != nil {
-		return nil, err
+		return RPCTimeChallengeList{}, err
 	}
-	return out, nil
+	return RPCTimeChallengeList{
+		Count: len(out),
+		List:  out,
+	}, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -914,7 +931,7 @@ func listAllBridgeNetworks(vctx abi_common.VmContext) ([]rpcNetworkInfo, error) 
 
 	var all []rpcNetworkInfo
 	for it.First(); it.Valid(); it.Next() {
-		sub := extractStorageSubkey(it.Key())
+		sub := it.Key()
 		if len(sub) < 9 || sub[0] != bridge.PrefixNetworkInfo {
 			continue
 		}
@@ -939,7 +956,7 @@ func listAllUnwrapRequests(vctx abi_common.VmContext) ([]rpcUnwrapTokenRequest, 
 
 	var all []rpcUnwrapTokenRequest
 	for it.First(); it.Valid(); it.Next() {
-		sub := extractStorageSubkey(it.Key())
+		sub := it.Key()
 		if len(sub) < 1+types.HashSize+4 || sub[0] != bridge.PrefixUnwrapRequest {
 			continue
 		}
@@ -1069,11 +1086,11 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		netClass, err := decodeParam[uint32](params[0])
+		netClass, err := decodeArg[uint32](params, 0)
 		if err != nil {
 			return nil, err
 		}
-		chainID, err := decodeParam[uint32](params[1])
+		chainID, err := decodeArg[uint32](params, 1)
 		if err != nil {
 			return nil, err
 		}
@@ -1131,7 +1148,7 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		id, err := decodeHashParam(params[0])
+		id, err := decodeHashArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1191,7 +1208,7 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		toAddr, err := decodeParam[string](params[0])
+		toAddr, err := decodeArg[string](params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1228,15 +1245,15 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		toAddr, err := decodeParam[string](params[0])
+		toAddr, err := decodeArg[string](params, 0)
 		if err != nil {
 			return nil, err
 		}
-		netClass, err := decodeParam[uint32](params[1])
+		netClass, err := decodeArg[uint32](params, 1)
 		if err != nil {
 			return nil, err
 		}
-		chainID, err := decodeParam[uint32](params[2])
+		chainID, err := decodeArg[uint32](params, 2)
 		if err != nil {
 			return nil, err
 		}
@@ -1322,11 +1339,11 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		txHash, err := decodeHashParam(params[0])
+		txHash, err := decodeHashArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
-		logIdx, err := decodeParam[uint32](params[1])
+		logIdx, err := decodeArg[uint32](params, 1)
 		if err != nil {
 			return nil, err
 		}
@@ -1382,7 +1399,7 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		toAddr, err := decodeAddressParam(params[0])
+		toAddr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1420,7 +1437,7 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		zts, err := decodeZTSParam(params[0])
+		zts, err := decodeZTSArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1451,7 +1468,7 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 }
 
 // -----------------------------------------------------------------------------
-// 15. embedded.liquidity (6 Methods — tokenTuples: null before first SetTokenTuple!)
+// 15. embedded.liquidity (6 Methods — empty tokenTuples: []!)
 // -----------------------------------------------------------------------------
 
 type rpcTokenTuple struct {
@@ -1461,8 +1478,7 @@ type rpcTokenTuple struct {
 	MinAmount     AmountJSON `json:"minAmount"`
 }
 
-// rpcLiquidityInfo keeps TokenTuples as nil (JSON null) before the first
-// SetTokenTuple (spec/08 §3.2)!
+// rpcLiquidityInfo emits TokenTuples as [] (non-null empty array) when empty (P7-19).
 type rpcLiquidityInfo struct {
 	Administrator string          `json:"administrator"`
 	IsHalted      bool            `json:"isHalted"`
@@ -1491,7 +1507,7 @@ type rpcLiquidityStakeEntryList struct {
 func registerEmbeddedLiquidityAPI(d *Dispatcher, b *Backend) {
 	d.RegisterModule("embedded.liquidity")
 
-	// 1. embedded.liquidity.getLiquidityInfo([]) -> tokenTuples: null before SetTokenTuple!
+	// 1. embedded.liquidity.getLiquidityInfo([]) -> empty tokenTuples: [] (P7-19)!
 	d.RegisterMethod("embedded.liquidity.getLiquidityInfo", func(_ context.Context, raw json.RawMessage) (any, error) {
 		if _, err := decodeParams(raw, 0, 0); err != nil {
 			return nil, err
@@ -1509,16 +1525,13 @@ func registerEmbeddedLiquidityAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		var tuples []rpcTokenTuple
-		if len(li.TokenTuples) > 0 {
-			tuples = make([]rpcTokenTuple, len(li.TokenTuples))
-			for i, tt := range li.TokenTuples {
-				tuples[i] = rpcTokenTuple{
-					TokenStandard: tt.TokenStandard,
-					ZnnPercentage: tt.ZnnPercentage,
-					QsrPercentage: tt.QsrPercentage,
-					MinAmount:     AmountJSON(tt.MinAmount),
-				}
+		tuples := make([]rpcTokenTuple, len(li.TokenTuples))
+		for i, tt := range li.TokenTuples {
+			tuples[i] = rpcTokenTuple{
+				TokenStandard: tt.TokenStandard,
+				ZnnPercentage: tt.ZnnPercentage,
+				QsrPercentage: tt.QsrPercentage,
+				MinAmount:     AmountJSON(tt.MinAmount),
 			}
 		}
 		return rpcLiquidityInfo{
@@ -1544,7 +1557,7 @@ func registerEmbeddedLiquidityAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1599,7 +1612,7 @@ func registerEmbeddedLiquidityAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1612,7 +1625,7 @@ func registerEmbeddedLiquidityAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1623,26 +1636,11 @@ func registerEmbeddedLiquidityAPI(d *Dispatcher, b *Backend) {
 		return queryRewardHistoryByPage(b, types.LiquidityContract, addr, pIdx, pSize)
 	})
 
-	// 6. embedded.liquidity.getTimeChallengesInfo([]) -> PascalCase!
+	// 6. embedded.liquidity.getTimeChallengesInfo([]) -> {"count", "list"} with PascalCase items!
 	d.RegisterMethod("embedded.liquidity.getTimeChallengesInfo", func(_ context.Context, raw json.RawMessage) (any, error) {
 		if _, err := decodeParams(raw, 0, 0); err != nil {
 			return nil, err
 		}
 		return queryTimeChallengesInfo(b, types.LiquidityContract)
 	})
-}
-
-// extractStorageSubkey strips [0x03]||addr[20]||[0x04] or [0x04] prefix from an
-// AccountStore storage iterator key, returning the raw contract storage subkey.
-func extractStorageSubkey(fullKey []byte) []byte {
-	const fullHdr = 1 + types.AddressSize + 1
-	if len(fullKey) >= fullHdr &&
-		fullKey[0] == chain.PrefixMomentumAccountStore &&
-		fullKey[1+types.AddressSize] == chain.PrefixAccountContractStorage {
-		return fullKey[fullHdr:]
-	}
-	if len(fullKey) >= 1 && fullKey[0] == chain.PrefixAccountContractStorage {
-		return fullKey[1:]
-	}
-	return fullKey
 }

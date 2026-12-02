@@ -771,7 +771,12 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		return nil, fmt.Errorf("%w: slot=%d frontier=%d", ErrStaleSlotTimestamp, slotUnix, parentMom.TimestampUnix)
 	}
 
-	isDP := parentMom.Height > 1 && parentStore.IsSporkActive(types.DynamicPlasmaSpork)
+	params := cs.params
+	if params == nil {
+		params = common.AlphanetParams()
+	}
+	cfg := params.Config()
+	isDP := parentMom.Height > 1 && parentStore.IsSporkActive(types.Hash(cfg.DynamicPlasmaSporkID))
 	vars := pow.DefaultPlasmaVariables()
 	if isDP {
 		vars, err = loadPlasmaVariables(parentStore)
@@ -780,7 +785,7 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		}
 	}
 	pF, pW := pow.ActivePrices(parentMom.Version, parentMom.NextFusionPrice, parentMom.NextWorkPrice)
-	budgets := ComputeBudgets(isDP, vars, cs.params)
+	budgets := ComputeBudgets(isDP, vars, params)
 
 	ackReq, err := chain.NewAcknowledgementRequirement(parentStore)
 	if err != nil {
@@ -814,10 +819,10 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	}
 
 	nextHeight := parentMom.Height + 1
-	contractReceiveRules := vmerr.ContractReceiveRulesActiveWithParams(cs.params, nextHeight)
+	contractReceiveRules := vmerr.ContractReceiveRulesActiveWithParams(params, nextHeight)
 	sup := cs.mvm.Supervisor()
 
-	vctx := verifier.NewStoreContext(parentStore, cs.mp, cs.ap, cs.params)
+	vctx := verifier.NewStoreContext(parentStore, cs.mp, cs.ap, params)
 	if cs.storeLoader != nil {
 		vctx = vctx.WithMomentumStoreLoader(cs.storeLoader)
 	}
@@ -833,7 +838,7 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		if !canon {
 			return 0, vmerr.ErrABMAMissing
 		}
-		mask, err := sporkMaskAtHeight(parentStore, blk.MomentumAcknowledged.Height)
+		mask, err := sporkMaskAtHeight(parentStore, blk.MomentumAcknowledged.Height, params)
 		if err != nil {
 			return 0, err
 		}
@@ -867,7 +872,6 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		return nil, err
 	}
 
-	cfg := cs.params.Config()
 	chainID := parentMom.ChainIdentifier
 	if chainID == 0 {
 		chainID = cfg.ChainIdentifier
@@ -880,20 +884,37 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		nextWork = pow.NextResourcePrice(pW, sel.UsedWorkPlasma, vars.PowPlasmaTarget, vars)
 	}
 
+	// Sort and index-align AccountBlocks identically to Momentum.Content
+	// (AccountBlocks[i].Header() == Content[i] for every i) BEFORE VM execution
+	// and BEFORE P2P broadcast (P7-02).
+	orderedBlocks := make([]*nom.AccountBlock, 0, len(sel.Selected))
+	for _, b := range sel.Selected {
+		if b != nil {
+			orderedBlocks = append(orderedBlocks, b)
+		}
+	}
+	slices.SortStableFunc(orderedBlocks, func(a, b *nom.AccountBlock) int {
+		return a.Header().Cmp(b.Header())
+	})
+	content := make(nom.MomentumContent, len(orderedBlocks))
+	for i, b := range orderedBlocks {
+		content[i] = b.Header()
+	}
+
 	candidateMom := &nom.Momentum{
 		Version:         version,
 		ChainIdentifier: chainID,
 		PreviousHash:    parentMom.Hash,
 		Height:          nextHeight,
 		TimestampUnix:   slotUnix,
-		Content:         nom.NewMomentumContent(sel.Selected),
+		Content:         content,
 		NextFusionPrice: nextFusion,
 		NextWorkPrice:   nextWork,
 	}
 
 	detailed := &nom.DetailedMomentum{
 		Momentum:      candidateMom,
-		AccountBlocks: sel.Selected,
+		AccountBlocks: orderedBlocks,
 	}
 
 	tx, err := cs.mvm.ApplyMomentum(parentStore, detailed, supervisor.ApplyMomentumOptions{
@@ -916,7 +937,7 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	outMom.Signature = sig[:]
 
 	if cs.sealVerifier != nil {
-		verifyCtx := verifier.NewStoreContext(parentStore, cs.mp, nil, cs.params)
+		verifyCtx := verifier.NewStoreContext(parentStore, cs.mp, nil, params)
 		if cs.storeLoader != nil {
 			verifyCtx = verifyCtx.WithMomentumStoreLoader(cs.storeLoader)
 		}
@@ -943,29 +964,33 @@ func loadPlasmaVariables(ms *chain.MomentumStore) (pow.PlasmaVariables, error) {
 	return pow.DecodeABI(raw)
 }
 
-func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64) (uint8, error) {
+func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint8, error) {
 	if height <= 1 || ms == nil {
 		return 0, nil
 	}
+	if params == nil {
+		params = common.AlphanetParams()
+	}
+	pCfg := params.Config()
 	enforced, err := ms.EnforcedSporks()
 	if err != nil {
 		return 0, err
 	}
 	var accel, bridgeLiq, htlc, dp, ptlc bool
 	for _, rec := range enforced {
-		if !rec.Activated || rec.EnforcementHeight == 0 || rec.EnforcementHeight > height {
+		if !chain.IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height) {
 			continue
 		}
 		switch rec.ID {
-		case types.AcceleratorSpork:
+		case types.Hash(pCfg.AcceleratorSporkID):
 			accel = true
-		case types.BridgeAndLiquiditySpork:
+		case types.Hash(pCfg.BridgeAndLiquiditySporkID):
 			bridgeLiq = true
-		case types.HtlcSpork:
+		case types.Hash(pCfg.HtlcSporkID):
 			htlc = true
-		case types.DynamicPlasmaSpork:
+		case types.Hash(pCfg.DynamicPlasmaSporkID):
 			dp = true
-		case types.PtlcSpork:
+		case types.Hash(pCfg.PtlcSporkID):
 			ptlc = true
 		}
 	}

@@ -544,7 +544,9 @@ func TestCheckSporkAuthorityWindows(t *testing.T) {
 		{1, 14_567_887, true},
 		{1, 19_791_985, true},
 		{1, 19_791_986, false},
-		{2, 10_109_240, false}, // non-mainnet chainID != 1
+		{2, 10_109_240, true},  // community spork windows apply regardless of chainID (P4-09)
+		{2, 10_109_239, false}, // outside window on non-mainnet chainID
+		{321, 14_567_887, true},
 	}
 	for _, tc := range windowTests {
 		err := abi_common.CheckSporkAuthorityReceive(params, &nom.Momentum{ChainIdentifier: tc.chainID, Height: tc.height}, vmerr.CommunitySporkAddress)

@@ -363,8 +363,10 @@ func TestMainnetHeightGatesAndParamsInjection(t *testing.T) {
 		{1, 14_567_887, true},
 		{1, 19_791_985, true},
 		{1, 19_791_986, false},
-		{2, 10_109_240, false},
-		{321, 14_567_887, false},
+		{2, 10_109_240, true},
+		{321, 14_567_887, true},
+		{2, 10_109_239, false},
+		{321, 19_791_986, false},
 	}
 	for _, tc := range cases {
 		if got := IsCommunitySporkWindowActive(tc.chainID, tc.height); got != tc.want {

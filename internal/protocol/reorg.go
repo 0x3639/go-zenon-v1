@@ -256,6 +256,35 @@ func (rm *ReorgManager) ApplyBatch(
 	originPeer p2p.NodeID,
 	batch []*nom.DetailedMomentum,
 ) (ReorgOutcome, error) {
+	return rm.applyBatchInternal(ctx, originPeer, batch, nil)
+}
+
+// ApplyBatchPreverified validates and imports a contiguous batch whose Stage-2
+// stateless cryptographic verdicts have already been computed outside L1
+// AcquireInsert() (P6-08).
+func (rm *ReorgManager) ApplyBatchPreverified(
+	ctx context.Context,
+	originPeer p2p.NodeID,
+	pre []*pipeline.PreverifiedDetailed,
+) (ReorgOutcome, error) {
+	if len(pre) == 0 {
+		return ReorgOutcome{}, ErrEmptyBatch
+	}
+	batch := make([]*nom.DetailedMomentum, len(pre))
+	for i, it := range pre {
+		if it != nil {
+			batch[i] = it.Detailed
+		}
+	}
+	return rm.applyBatchInternal(ctx, originPeer, batch, pre)
+}
+
+func (rm *ReorgManager) applyBatchInternal(
+	ctx context.Context,
+	originPeer p2p.NodeID,
+	batch []*nom.DetailedMomentum,
+	pre []*pipeline.PreverifiedDetailed,
+) (ReorgOutcome, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -288,6 +317,26 @@ func (rm *ReorgManager) ApplyBatch(
 		}
 	}
 
+	// P6-08: Run Stage-2 parallel stateless pre-verification and Stage-3 MVCC
+	// prefetch strictly OUTSIDE L1 AcquireInsert() on the fast frontier-extension path!
+	var readAhead *pipeline.ReadAheadCache
+	if rm.pipe != nil &&
+		batch[0].Momentum.Height == rm.mp.Height()+1 &&
+		batch[0].Momentum.PreviousHash == rm.mp.Hash() {
+		if pre == nil {
+			var preErr error
+			pre, preErr = rm.pipe.Preverify(ctx, batch)
+			if preErr != nil {
+				return ReorgOutcome{}, preErr
+			}
+		}
+		if len(batch) <= pipeline.DefaultMaxBatchSize {
+			if ra, raErr := rm.pipe.Prefetch(ctx, batch); raErr == nil {
+				readAhead = ra
+			}
+		}
+	}
+
 	nowUnix := uint64(rm.clock.Now().Unix())
 
 	applyLocked := func() (ReorgOutcome, func(), *chain.AcknowledgementRequirement, error) {
@@ -300,7 +349,7 @@ func (rm *ReorgManager) ApplyBatch(
 
 		// Fast path: batch directly extends the live canonical frontier.
 		if batch[0].Momentum.Height == ourHeight+1 && batch[0].Momentum.PreviousHash == ourHash {
-			imported, failedIdx, notifyFn, err := rm.importContiguousLocked(ctx, batch, nowUnix, false)
+			imported, failedIdx, notifyFn, err := rm.importFastPathLocked(ctx, batch, pre, readAhead, nowUnix)
 			outcome := ReorgOutcome{
 				Imported:  imported,
 				Reorged:   false,
@@ -518,6 +567,25 @@ func (rm *ReorgManager) classifyImportError(
 		return rm.rejectOrigin(originPeer, h, ht, err)
 	}
 	return err
+}
+
+func (rm *ReorgManager) importFastPathLocked(
+	ctx context.Context,
+	batch []*nom.DetailedMomentum,
+	pre []*pipeline.PreverifiedDetailed,
+	readAhead *pipeline.ReadAheadCache,
+	nowUnix uint64,
+) (imported int, failedIdx int, notifyFn func(), err error) {
+	if rm.pipe != nil && len(pre) == len(batch) {
+		res, pErr := rm.pipe.ExecutePreverified(ctx, pre, pipeline.ImportOptions{
+			NowUnix:        nowUnix,
+			SkipInsertLock: true,
+			AtomicChunk:    false,
+			ReadAhead:      readAhead,
+		})
+		return res.Imported, res.FirstFailedIndex, res.DeferredNotify, pErr
+	}
+	return rm.importContiguousLocked(ctx, batch, nowUnix, false)
 }
 
 func (rm *ReorgManager) importContiguousLocked(

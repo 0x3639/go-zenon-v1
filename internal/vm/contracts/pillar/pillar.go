@@ -1075,7 +1075,7 @@ func (m *UpdatePillarMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *n
 
 	pctChanged := param.GiveBlockRewardPercentage != info.GiveBlockRewardPercentage ||
 		param.GiveDelegateRewardPercentage != info.GiveDelegateRewardPercentage
-	if pctChanged && ctx.IsSporkActive(types.EpochRewardTermsSpork) {
+	if pctChanged && ctx.IsSporkActive(abi_common.EpochRewardTermsSporkID(ctx, m.params)) {
 		if err := recordUpdatedEpochTerms(ctx, info, param.GiveBlockRewardPercentage, param.GiveDelegateRewardPercentage); err != nil {
 			return nil, err
 		}

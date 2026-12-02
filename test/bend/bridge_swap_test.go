@@ -233,9 +233,10 @@ func (r *bendRunner) runBridgeSwapTraceBatch(lines []string) ([]string, error) {
 type bridgeSwapNodeState struct {
 	baseParams *common.ProtocolParams
 
-	tssPriv   [32]byte
-	tssPubB64 string
-	swapKeys  map[uint64]bsSwapKey
+	tssPriv      [32]byte
+	tssPubB64    string
+	tssDecompB64 string
+	swapKeys     map[uint64]bsSwapKey
 
 	swapCtx *rwVmCtx
 
@@ -257,12 +258,17 @@ func newBridgeSwapNodeState() (*bridgeSwapNodeState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init tss key: %w", err)
 	}
+	tssPub65, err := crypto.DecompressPubkey(tssPub33[:])
+	if err != nil {
+		return nil, fmt.Errorf("decompress tss key: %w", err)
+	}
 
 	st := &bridgeSwapNodeState{
-		baseParams: params,
-		tssPriv:    tssPriv,
-		tssPubB64:  base64.StdEncoding.EncodeToString(tssPub33[:]),
-		swapKeys:   make(map[uint64]bsSwapKey, 16),
+		baseParams:   params,
+		tssPriv:      tssPriv,
+		tssPubB64:    base64.StdEncoding.EncodeToString(tssPub33[:]),
+		tssDecompB64: base64.StdEncoding.EncodeToString(tssPub65[:]),
+		swapKeys:     make(map[uint64]bsSwapKey, 16),
 	}
 	if err := st.resetAll(); err != nil {
 		return nil, err
@@ -292,11 +298,12 @@ func (st *bridgeSwapNodeState) signTSS(hash types.Hash) (string, error) {
 
 func (st *bridgeSwapNodeState) seedBootstrappedBridge(ctx *rwVmCtx, halted bool, pairs []bridge.TokenPair) error {
 	bi := &bridge.BridgeInfo{
-		Administrator:             bsAdminAddr,
-		CompressedTssECDSAPubKey:  st.tssPubB64,
-		Halted:                    halted,
-		UnhaltedAt:                0,
-		UnhaltDurationInMomentums: 0,
+		Administrator:              bsAdminAddr,
+		CompressedTssECDSAPubKey:   st.tssPubB64,
+		DecompressedTssECDSAPubKey: st.tssDecompB64,
+		Halted:                     halted,
+		UnhaltedAt:                 0,
+		UnhaltDurationInMomentums:  0,
 	}
 	if err := bridge.SaveBridgeInfo(ctx, bi); err != nil {
 		return err
@@ -601,6 +608,7 @@ func (st *bridgeSwapNodeState) evalCanAct(initFlag bool, numG uint64, halted boo
 	if initFlag {
 		bi.Administrator = bsAdminAddr
 		bi.CompressedTssECDSAPubKey = st.tssPubB64
+		bi.DecompressedTssECDSAPubKey = st.tssDecompB64
 	}
 	if err := bridge.SaveBridgeInfo(ctx, bi); err != nil {
 		return false, err

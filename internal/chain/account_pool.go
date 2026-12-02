@@ -174,8 +174,9 @@ type AccountPool struct {
 	maxUncommittedAccounts    int
 	maxUncommittedBlocksTotal int
 
-	cachedRel  atomic.Pointer[cachedViewRelease]
-	momHelpers atomic.Pointer[accountPoolMomentumHelpers]
+	cachedRel     atomic.Pointer[cachedViewRelease]
+	momHelpers    atomic.Pointer[accountPoolMomentumHelpers]
+	forceAddDirty atomic.Bool
 
 	mu                sync.RWMutex
 	managers          map[types.Address]*accountManager
@@ -185,6 +186,13 @@ type AccountPool struct {
 
 	listenersMu sync.RWMutex
 	listeners   []AccountEventListener
+}
+
+func (ap *AccountPool) consumeForceAddDirty() bool {
+	if ap == nil {
+		return false
+	}
+	return ap.forceAddDirty.Swap(false)
 }
 
 // attachMomentumHelpers wires MomentumPool's SporkIndex and ChainCache into ap
@@ -1054,6 +1062,7 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 			storedPatch: storedPatch,
 		})
 		ap.totalBlocks++
+		ap.forceAddDirty.Store(true)
 		inserted = append(inserted, incoming.Copy())
 		ap.mu.Unlock()
 		ap.notifyEvents(addr, deleted, inserted)
@@ -1109,6 +1118,7 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 			storedPatch: storedPatch,
 		})
 		ap.totalBlocks += 1 - poppedCount
+		ap.forceAddDirty.Store(true)
 		inserted = append(inserted, incoming.Copy())
 
 		// Replay higher uncommitted blocks cleanly (same identifier preserves links).
@@ -1142,6 +1152,7 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 		storedPatch: storedPatch,
 	})
 	ap.totalBlocks += 1 - poppedCount
+	ap.forceAddDirty.Store(true)
 	inserted = append(inserted, incoming.Copy())
 
 	ap.mu.Unlock()
@@ -1227,6 +1238,9 @@ func (ap *AccountPool) RestoreUncommitted(snap *AccountPoolSnapshot) {
 			mgr.entries = cp
 			ap.totalBlocks += len(cp)
 		}
+		if ap.totalBlocks > 0 {
+			ap.forceAddDirty.Store(true)
+		}
 		return
 	}
 
@@ -1250,6 +1264,9 @@ func (ap *AccountPool) RestoreUncommitted(snap *AccountPoolSnapshot) {
 			mgr.entries = cp
 			ap.totalBlocks += len(cp)
 		}
+	}
+	if ap.totalBlocks > 0 {
+		ap.forceAddDirty.Store(true)
 	}
 }
 

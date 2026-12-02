@@ -16,12 +16,12 @@ type Enode struct {
 	UDP uint16
 }
 
-// ParseEnode strictly parses a Legacy DevP2P enode URL according to PR #353 (spec/08 §1.2):
+// ParseEnode parses a Legacy DevP2P enode URL according to PR #353 (spec/08 §1.2):
 //   - Checks url.Parse error BEFORE inspecting u.Scheme.
-//   - Requires scheme == "enode", no password, no path, no fragment.
-//   - Requires 128-hex on-curve secp256k1 NodeID (0 < X, Y < p).
+//   - Requires scheme == "enode", non-nil userinfo, and no password.
+//   - Requires 128-hex (optionally 0x-prefixed) on-curve secp256k1 NodeID (0 < X, Y < p).
 //   - Requires literal IP via net.ParseIP (rejects DNS names and IPv6 %zone IDs).
-//   - Requires uint16 TCP port and optional ?discport=<uint16> (defaults UDP = TCP).
+//   - Requires uint16 TCP port and optional ?discport=<uint16> (empty defaults UDP = TCP).
 func ParseEnode(raw string) (*Enode, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -35,12 +35,6 @@ func ParseEnode(raw string) (*Enode, error) {
 	}
 	if _, hasPassword := u.User.Password(); hasPassword {
 		return nil, fmt.Errorf("%w: unexpected password in userinfo", ErrInvalidEnode)
-	}
-	if u.Path != "" {
-		return nil, fmt.Errorf("%w: unexpected path %q", ErrInvalidEnode, u.Path)
-	}
-	if u.Fragment != "" {
-		return nil, fmt.Errorf("%w: unexpected fragment %q", ErrInvalidEnode, u.Fragment)
 	}
 
 	id, err := ParseNodeID(u.User.Username())
@@ -74,20 +68,13 @@ func ParseEnode(raw string) (*Enode, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid query %q: %v", ErrInvalidEnode, u.RawQuery, err)
 		}
-		for key := range qv {
-			if key != "discport" {
-				return nil, fmt.Errorf("%w: unknown query parameter %q", ErrInvalidEnode, key)
+		if discStr := qv.Get("discport"); discStr != "" {
+			parsedUDP, err := strconv.ParseUint(discStr, 10, 16)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid discport %q: %v", ErrInvalidEnode, discStr, err)
 			}
+			udpPort = parsedUDP
 		}
-		vals := qv["discport"]
-		if len(vals) != 1 || vals[0] == "" {
-			return nil, fmt.Errorf("%w: invalid discport query parameter", ErrInvalidEnode)
-		}
-		parsedUDP, err := strconv.ParseUint(vals[0], 10, 16)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid discport %q: %v", ErrInvalidEnode, vals[0], err)
-		}
-		udpPort = parsedUDP
 	}
 
 	return &Enode{

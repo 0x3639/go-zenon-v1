@@ -1797,3 +1797,253 @@ func TestPillarWorker_OnFatalErrorPropagation(t *testing.T) {
 		t.Fatalf("OnFatalError count = %d, want exact 2 (1 direct + 1 background)", len(fatalErrs))
 	}
 }
+
+// -----------------------------------------------------------------------------
+// 12. P7-01 & P7-02 Regression Tests
+// -----------------------------------------------------------------------------
+
+func TestSporkMaskAtHeight_EnforcementHeightZeroAndParamsIDs(t *testing.T) {
+	const genesisTs = uint64(1_700_000_000)
+
+	t.Run("enforcement_height_zero_active_above_height_1", func(t *testing.T) {
+		tl := newTestLedger(t, nil, genesisTs)
+
+		// Pre-activate AcceleratorSpork and DynamicPlasmaSpork with EnforcementHeight == 0.
+		tl.commitStatePatch(genesisTs+10, false, 0, 0, func(p *storage.Patch) {
+			tl.putActiveSpork(p, types.AcceleratorSpork, "accelerator", 0)
+			tl.putActiveSpork(p, types.DynamicPlasmaSpork, "dynamic-plasma", 0)
+		})
+
+		ms, rel := tl.mp.GetFrontierMomentumStore()
+		defer rel()
+
+		// Height <= 1 MUST still yield mask 0.
+		for _, h := range []uint64{0, 1} {
+			mask, err := sporkMaskAtHeight(ms, h, tl.params)
+			if err != nil {
+				t.Fatalf("sporkMaskAtHeight(%d): %v", h, err)
+			}
+			if mask != 0 {
+				t.Fatalf("sporkMaskAtHeight(%d) = %d, want 0", h, mask)
+			}
+		}
+
+		// Height == 2 MUST treat Activated && EnforcementHeight==0 as active (P7-01)!
+		wantMask := common.SporkVariantKey(true, false, false, true, false)
+		mask2, err := sporkMaskAtHeight(ms, 2, tl.params)
+		if err != nil {
+			t.Fatalf("sporkMaskAtHeight(2): %v", err)
+		}
+		if mask2 != wantMask {
+			t.Fatalf("sporkMaskAtHeight(2) = %d, want %d (Accelerator+DynamicPlasma at EH=0)", mask2, wantMask)
+		}
+	})
+
+	t.Run("uses_params_spork_ids_over_globals", func(t *testing.T) {
+		customAccel := types.Hash{0xaa, 0x01}
+		customDP := types.Hash{0xbb, 0x02}
+
+		pCfg := common.AlphanetParams().Config()
+		pCfg.AcceleratorSporkID = customAccel
+		pCfg.DynamicPlasmaSporkID = customDP
+		pCfg.ImplementedSporks[0] = common.SporkDef{Name: "AcceleratorSpork", ID: customAccel}
+		pCfg.ImplementedSporks[5] = common.SporkDef{Name: "DynamicPlasmaSpork", ID: customDP}
+		customParams, err := common.NewProtocolParams(pCfg)
+		if err != nil {
+			t.Fatalf("NewProtocolParams: %v", err)
+		}
+
+		tl := newTestLedger(t, customParams, genesisTs)
+		tl.commitStatePatch(genesisTs+10, false, 0, 0, func(p *storage.Patch) {
+			tl.putActiveSpork(p, customAccel, "custom-accel", 0)
+			tl.putActiveSpork(p, customDP, "custom-dp", 0)
+		})
+
+		ms, rel := tl.mp.GetFrontierMomentumStore()
+		defer rel()
+
+		wantMask := common.SporkVariantKey(true, false, false, true, false)
+		gotMask, err := sporkMaskAtHeight(ms, 2, customParams)
+		if err != nil {
+			t.Fatalf("sporkMaskAtHeight(custom): %v", err)
+		}
+		if gotMask != wantMask {
+			t.Fatalf("sporkMaskAtHeight(custom) = %d, want %d", gotMask, wantMask)
+		}
+
+		// With default AlphanetParams, custom IDs must NOT match.
+		defaultMask, err := sporkMaskAtHeight(ms, 2, common.AlphanetParams())
+		if err != nil {
+			t.Fatalf("sporkMaskAtHeight(default): %v", err)
+		}
+		if defaultMask != 0 {
+			t.Fatalf("sporkMaskAtHeight(default) = %d, want 0 for non-default IDs", defaultMask)
+		}
+	})
+}
+
+func TestSelectAndBuildMomentum_AlignsAccountBlocksWithContent_MixedEmbeddedAndUsers(t *testing.T) {
+	const genesisTs = uint64(1_700_000_000)
+	tl := newTestLedger(t, nil, genesisTs)
+
+	// Create 3 distinct user keypairs and sort them ascending by Address so we can
+	// deliberately bid HIGHEST plasma on the LARGEST address (forcing ContentSelector's
+	// selection order to differ from canonical Momentum.Content AccountHeader order!).
+	users := []*wallet.KeyPair{
+		testKeyPair(t, 0x61),
+		testKeyPair(t, 0x62),
+		testKeyPair(t, 0x63),
+	}
+	for i := 0; i < len(users); i++ {
+		for j := i + 1; j < len(users); j++ {
+			if users[j].Address.Cmp(users[i].Address) < 0 {
+				users[i], users[j] = users[j], users[i]
+			}
+		}
+	}
+	userSmall, userMid, userLarge := users[0], users[1], users[2]
+	recv := testUserAddr(0xef)
+
+	qsrLarge, _ := common.FromUint64(500).Mul(tl.params.Config().OneCoin)
+	znnLarge, _ := common.FromUint64(500).Mul(tl.params.Config().OneCoin)
+	tl.commitStatePatch(genesisTs+10, false, 0, 0, func(p *storage.Patch) {
+		for _, u := range users {
+			tl.putBalance(p, u.Address, types.ZnnTokenStandard, znnLarge)
+			tl.putBalance(p, u.Address, types.QsrTokenStandard, qsrLarge)
+			tl.putFusedQsr(p, u.Address, qsrLarge)
+		}
+	})
+
+	// Commit user sends to PlasmaContract & PillarContract in height 3 so embedded
+	// mailboxes have pending receives to auto-generate in height 4.
+	fuseData, err := plasma.ABI().PackMethod("Fuse", userSmall.Address)
+	if err != nil {
+		t.Fatalf("PackMethod Fuse: %v", err)
+	}
+	tenQsr, _ := common.FromUint64(10).Mul(tl.params.Config().OneCoin)
+	depData := abi_common.PackDepositQsr()
+	tl.signAndPoolUserSend(userSmall, types.PlasmaContract, types.QsrTokenStandard, tenQsr, fuseData, pow.EmbeddedSimplePlasma, types.ZeroHashHeight)
+	tl.signAndPoolUserSend(userMid, types.PillarContract, types.QsrTokenStandard, tenQsr, depData, pow.EmbeddedSimplePlasma, types.ZeroHashHeight)
+
+	cs := NewContentSelector(ContentSelectorConfig{
+		MomentumPool: tl.mp,
+		AccountPool:  tl.ap,
+		MomentumVM:   tl.mvm,
+		Params:       tl.params,
+	})
+	tl.mp.AcquireInsert()
+	prepRes, err := cs.SelectAndBuildMomentum(context.Background(), BuildRequest{
+		SlotStartTime: time.Unix(int64(genesisTs+20), 0).UTC(),
+		ProducerKey:   tl.producer,
+		NowUnix:       genesisTs + 20,
+	})
+	if err != nil {
+		tl.mp.ReleaseInsert()
+		t.Fatalf("prep SelectAndBuildMomentum: %v", err)
+	}
+	prepEv, err := tl.mp.AddMomentumTransactionDeferred(prepRes.Tx)
+	tl.mp.ReleaseInsert()
+	if err != nil {
+		t.Fatalf("commit height 3: %v", err)
+	}
+	prepEv.Notify()
+
+	// Generate embedded ContractReceive blocks for PlasmaContract + PillarContract.
+	ar, err := NewAutoReceiver(AutoReceiverConfig{
+		MomentumPool: tl.mp,
+		AccountPool:  tl.ap,
+		Supervisor:   tl.sup,
+	})
+	if err != nil {
+		t.Fatalf("NewAutoReceiver: %v", err)
+	}
+	autoBlocks, err := ar.GenerateRoundRobin(context.Background(), 10)
+	if err != nil || len(autoBlocks) != 2 {
+		t.Fatalf("GenerateRoundRobin got %d blocks (err=%v), want 2", len(autoBlocks), err)
+	}
+
+	// Queue mixed user sends with strictly DESCENDING plasma relative to address order
+	// (userLarge bids 90k, userMid bids 60k, userSmall bids 21k + a second contiguous height-2 block)
+	// so sel.Selected puts userLarge BEFORE userMid BEFORE userSmall — opposite of Content order!
+	tl.signAndPoolUserSend(userLarge, recv, types.ZnnTokenStandard, common.FromUint64(1), nil, 90_000, types.ZeroHashHeight)
+	tl.signAndPoolUserSend(userMid, recv, types.ZnnTokenStandard, common.FromUint64(2), nil, 60_000, types.ZeroHashHeight)
+	tl.signAndPoolUserSend(userSmall, recv, types.ZnnTokenStandard, common.FromUint64(3), nil, 21_000, types.ZeroHashHeight)
+	tl.signAndPoolUserSend(userSmall, recv, types.ZnnTokenStandard, common.FromUint64(4), nil, 21_000, types.ZeroHashHeight)
+
+	// Build & broadcast via PillarWorker.ProduceSlot to verify alignment BOTH before
+	// MomentumVM.ApplyMomentum AND on the broadcasted DetailedMomentum!
+	var broadcasted *nom.DetailedMomentum
+	rb := &recordingBroadcaster{
+		onCalled: func(dm *nom.DetailedMomentum, _ bool) {
+			broadcasted = dm
+		},
+	}
+	slotStart := time.Unix(int64(genesisTs+30), 0).UTC()
+	clk := common.NewMockClock(slotStart)
+	w, err := NewPillarWorker(WorkerConfig{
+		MomentumPool: tl.mp,
+		AccountPool:  tl.ap,
+		MomentumVM:   tl.mvm,
+		ProducerKey:  tl.producer,
+		Params:       tl.params,
+		Broadcaster:  rb,
+		Clock:        clk,
+	})
+	if err != nil {
+		t.Fatalf("NewPillarWorker: %v", err)
+	}
+
+	// Capture parent store before ProduceSlot so we can also run full verifier.VerifyMomentum.
+	parentStore, relParent := tl.mp.GetFrontierMomentumStore()
+	defer relParent()
+
+	prodRes, err := w.ProduceSlot(context.Background(), SlotEvent{
+		Producer:  tl.producer.Address,
+		StartTime: slotStart,
+		EndTime:   slotStart.Add(10 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("ProduceSlot mixed embedded+user blocks: %v", err)
+	}
+	if !prodRes.Broadcasted || broadcasted == nil {
+		t.Fatalf("expected momentum to be broadcasted")
+	}
+
+	dm := prodRes.Detailed
+	if len(dm.AccountBlocks) != 6 || len(dm.Momentum.Content) != 6 {
+		t.Fatalf("got %d blocks / %d headers, want 6 (2 embedded + 4 user)", len(dm.AccountBlocks), len(dm.Momentum.Content))
+	}
+
+	// Confirm selection order genuinely differed from Content order (so this test catches P7-02!).
+	orderDiffered := false
+	for i, b := range prodRes.Selection.Selected {
+		if b.Header() != dm.Momentum.Content[i] {
+			orderDiffered = true
+			break
+		}
+	}
+	if !orderDiffered {
+		t.Fatalf("expected Selection.Selected order to differ from canonical Content order")
+	}
+
+	// Assert exact 1:1 positional alignment on BOTH produced AND broadcasted DetailedMomentum!
+	for label, target := range map[string]*nom.DetailedMomentum{
+		"produced":    dm,
+		"broadcasted": broadcasted,
+	} {
+		if err := verifier.VerifyDetailedContentMatch(target); err != nil {
+			t.Fatalf("%s VerifyDetailedContentMatch failed: %v", label, err)
+		}
+		for i, hdr := range target.Momentum.Content {
+			if target.AccountBlocks[i].Header() != hdr {
+				t.Fatalf("%s index %d misaligned: block=%+v header=%+v", label, i, target.AccountBlocks[i].Header(), hdr)
+			}
+		}
+	}
+
+	// Verify the produced DetailedMomentum passes full verifier.VerifyMomentum against parentStore.
+	vctx := verifier.NewStoreContext(parentStore, nil, nil, tl.params)
+	if err := verifier.VerifyMomentum(vctx, dm, genesisTs+30); err != nil {
+		t.Fatalf("verifier.VerifyMomentum failed on produced mixed momentum: %v", err)
+	}
+}

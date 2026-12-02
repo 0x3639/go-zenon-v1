@@ -327,6 +327,11 @@ func (m *SetTokenPairMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *n
 	if bi.Administrator != sendBlock.Address {
 		return nil, vmerr.ErrPermissionDenied
 	}
+	// Verify network existence BEFORE starting/writing [0x87] time challenge (P5-05).
+	ni, err := GetNetworkInfo(ctx, p.NetworkClass, p.ChainId)
+	if err != nil {
+		return nil, err
+	}
 	si, err := abi_common.GetSecurityInfo(ctx)
 	if err != nil {
 		return nil, err
@@ -337,11 +342,6 @@ func (m *SetTokenPairMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *n
 	}
 	if started {
 		return nil, nil
-	}
-
-	ni, err := GetNetworkInfo(ctx, p.NetworkClass, p.ChainId)
-	if err != nil {
-		return nil, err
 	}
 	lowerAddr := strings.ToLower(p.TokenAddress)
 	ztsIdx := -1
@@ -523,14 +523,11 @@ func (m *HaltMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Accou
 		return nil, vmerr.ErrBridgeHalted
 	}
 	if sendBlock.Address != bi.Administrator {
-		if bi.CompressedTssECDSAPubKey == "" {
-			return nil, vmerr.ErrBridgeNotInitialized
-		}
 		msgHash, err := HaltMessageHash(resolveChainID(ctx, m.params), bi.TssNonce)
 		if err != nil {
 			return nil, err
 		}
-		if err := verifyTSSSignatureB64Key(bi.CompressedTssECDSAPubKey, sig, msgHash); err != nil {
+		if err := verifyTSSSignatureDecompressedB64(bi.DecompressedTssECDSAPubKey, sig, msgHash); err != nil {
 			return nil, err
 		}
 		bi.TssNonce++
@@ -689,15 +686,15 @@ func (*ChangeTssECDSAPubKeyMethod) validateSend(block *nom.AccountBlock, repack 
 	if err := ABI().UnpackMethod(&p, "ChangeTssECDSAPubKey", block.Data); err != nil {
 		return p, nil, vmerr.ErrUnpackError
 	}
-	if !block.Amount.IsZero() {
-		return p, nil, vmerr.ErrInvalidTokenOrAmount
-	}
 	pubBytes, err := base64.StdEncoding.DecodeString(p.PubKey)
 	if err != nil {
 		return p, nil, vmerr.ErrInvalidB64Decode
 	}
 	if len(pubBytes) != 33 {
 		return p, nil, vmerr.ErrInvalidCompressedECDSAPubKeyLength
+	}
+	if !block.Amount.IsZero() {
+		return p, nil, vmerr.ErrInvalidTokenOrAmount
 	}
 	if repack {
 		packed, err := ABI().PackMethod("ChangeTssECDSAPubKey", p.PubKey, p.OldPubKeySignature, p.NewPubKeySignature)
@@ -733,7 +730,7 @@ func (m *ChangeTssECDSAPubKeyMethod) ReceiveBlock(ctx abi_common.VmContext, send
 	}
 
 	var dPubKeyBytes []byte
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) {
+	if ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params)) {
 		// Post-DP: 65-byte zero-padded [0x04] || LeftPad32(X) || LeftPad32(Y).
 		dPubKeyBytes = d65[:]
 	} else {
@@ -765,12 +762,13 @@ func (m *ChangeTssECDSAPubKeyMethod) ReceiveBlock(ctx abi_common.VmContext, send
 		if err != nil {
 			return nil, err
 		}
-		if bi.CompressedTssECDSAPubKey != "" {
-			if err := verifyTSSSignatureB64Key(bi.CompressedTssECDSAPubKey, p.OldPubKeySignature, msgHash); err != nil {
-				return nil, err
-			}
+		// Never skip old-key check even when no TSS key is installed; verify
+		// strictly against stored 65-byte DecompressedTssECDSAPubKey and
+		// strict 65-byte dPubKeyBytes (P5-03).
+		if err := verifyTSSSignatureDecompressedB64(bi.DecompressedTssECDSAPubKey, p.OldPubKeySignature, msgHash); err != nil {
+			return nil, err
 		}
-		if err := verifyTSSSignature(pubBytes, p.NewPubKeySignature, msgHash); err != nil {
+		if err := verifyTSSSignatureDecompressed(dPubKeyBytes, p.NewPubKeySignature, msgHash); err != nil {
 			return nil, err
 		}
 		bi.TssNonce++
@@ -840,9 +838,7 @@ func (m *SetAllowKeyGenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 	if err != nil {
 		return nil, err
 	}
-	if bi.Administrator != sendBlock.Address {
-		return nil, vmerr.ErrPermissionDenied
-	}
+	// Run security & halt checks BEFORE administrator permission check (P5-11).
 	if _, err := abi_common.CheckSecurityInitialized(ctx); err != nil {
 		return nil, err
 	}
@@ -850,6 +846,9 @@ func (m *SetAllowKeyGenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 		frontier.Height <= bi.UnhaltedAt ||
 		frontier.Height-bi.UnhaltedAt <= bi.UnhaltDurationInMomentums {
 		return nil, vmerr.ErrBridgeHalted
+	}
+	if bi.Administrator != sendBlock.Address {
+		return nil, vmerr.ErrPermissionDenied
 	}
 	oi, err := CheckOrchestratorInfoInitialized(ctx)
 	if err != nil {
@@ -1146,7 +1145,7 @@ func (m *NominateGuardiansMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlo
 	if err != nil {
 		return nil, err
 	}
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) {
+	if ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, params)) {
 		cfg := abi_common.ResolveParams(params).Config()
 		if len(guardians) < cfg.MinGuardians || len(guardians) > cfg.MaxGuardiansPostDP {
 			return nil, vmerr.ErrInvalidGuardians
@@ -1275,7 +1274,7 @@ func (m *ProposeAdministratorMethod) ReceiveBlock(ctx abi_common.VmContext, send
 
 	// Strict majority votes > len(Guardians)/2: uint8 counter pre-DP, int post-DP!
 	var reached bool
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) {
+	if ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params)) {
 		count := 0
 		for _, v := range si.GuardiansVotes {
 			if v == proposed {

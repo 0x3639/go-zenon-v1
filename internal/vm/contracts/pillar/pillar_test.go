@@ -610,3 +610,143 @@ func TestPillarUpdateRewardsEpochTermsZeroBackerFallbackAndCap50(t *testing.T) {
 		t.Fatalf("custom params P2 reward = %s, want 1986666660", rCustom.Znn)
 	}
 }
+
+// TestP4_02_PillarUpdateZeroWeightAndZeroToGiveBackersWriteRewardRecords verifies
+// P4-02 (height 27,071 parity vector): Pillar.Update calls AddReward for EVERY
+// epoch backer even when backer weight is 0 or toGive == 0 (persisting the
+// 64-byte [0x80] and [0x84] zero reward records into ChangesHash), while
+// preserving the backersTotal == 0 fallback to RewardWithdrawAddress.
+// Also verifies P4-09 custom DynamicPlasmaSporkID routing in Pillar.Update.
+func TestP4_02_PillarUpdateZeroWeightAndZeroToGiveBackersWriteRewardRecords(t *testing.T) {
+	t.Parallel()
+	const t0 = uint64(1_700_000_000)
+	params := common.AlphanetParams().WithGenesis(int64(t0), types.DefaultSporkAddress)
+
+	var prod1, rew1, stake1, backerPos, backerZero types.Address
+	prod1[19], rew1[19], stake1[19], backerPos[19], backerZero[19] = 1, 2, 3, 4, 5
+	var prod2, rew2, stake2, backerZeroShare types.Address
+	prod2[19], rew2[19], stake2[19], backerZeroShare[19] = 11, 12, 13, 14
+	var prod3, rew3, stake3, backerAllZero types.Address
+	prod3[19], rew3[19], stake3[19], backerAllZero[19] = 21, 22, 23, 24
+
+	ticker := election.NewTicker(t0)
+	prov := &mockEpochStats{
+		ticker: ticker,
+		stats: map[uint64]*engine.EpochStats{
+			0: {
+				TotalWeight: common.FromUint64(300),
+				Pillars: map[string]*engine.PillarEpochStat{
+					"P1": {Name: "P1", ProducedBlockNum: 10, ExpectedBlockNum: 10, Weight: common.FromUint64(100)},
+					"P2": {Name: "P2", ProducedBlockNum: 10, ExpectedBlockNum: 10, Weight: common.FromUint64(100)},
+					"P3": {Name: "P3", ProducedBlockNum: 10, ExpectedBlockNum: 10, Weight: common.FromUint64(100)},
+				},
+			},
+		},
+		delegations: map[uint64]map[string]*engine.PillarDelegationDetail{
+			0: {
+				"P1": {
+					Name:   "P1",
+					Weight: common.FromUint64(100),
+					Backers: map[types.Address]common.Uint256{
+						backerPos:  common.FromUint64(100),
+						backerZero: common.ZeroUint256(), // 0-weight backer alongside positive backer!
+					},
+				},
+				"P2": {
+					Name:   "P2",
+					Weight: common.FromUint64(100),
+					Backers: map[types.Address]common.Uint256{
+						backerZeroShare: common.FromUint64(100), // giveBlock=0, giveDelegate=0 -> toGive == 0!
+					},
+				},
+				"P3": {
+					Name:   "P3",
+					Weight: common.FromUint64(100),
+					Backers: map[types.Address]common.Uint256{
+						backerAllZero: common.ZeroUint256(), // backersTotal == 0 fallback!
+					},
+				},
+			},
+		},
+	}
+
+	ctx := newPillarTestCtx(400, t0+86_400+3_600, params)
+	ctx.provider = prov
+	_ = pillar.SavePillarInfo(ctx, &pillar.PillarInfo{
+		Name: "P1", BlockProducingAddress: prod1, RewardWithdrawAddress: rew1, StakeAddress: stake1,
+		Amount: common.FromUint64(1_500_000_000_000), RegistrationTime: int64(t0),
+		GiveBlockRewardPercentage: 0, GiveDelegateRewardPercentage: 100, PillarType: pillar.PillarTypeNormal,
+	})
+	_ = pillar.SavePillarInfo(ctx, &pillar.PillarInfo{
+		Name: "P2", BlockProducingAddress: prod2, RewardWithdrawAddress: rew2, StakeAddress: stake2,
+		Amount: common.FromUint64(1_500_000_000_000), RegistrationTime: int64(t0),
+		GiveBlockRewardPercentage: 0, GiveDelegateRewardPercentage: 0, PillarType: pillar.PillarTypeNormal,
+	})
+	_ = pillar.SavePillarInfo(ctx, &pillar.PillarInfo{
+		Name: "P3", BlockProducingAddress: prod3, RewardWithdrawAddress: rew3, StakeAddress: stake3,
+		Amount: common.FromUint64(1_500_000_000_000), RegistrationTime: int64(t0),
+		GiveBlockRewardPercentage: 50, GiveDelegateRewardPercentage: 50, PillarType: pillar.PillarTypeNormal,
+	})
+
+	contract := pillar.NewContract(params)
+	updM, _ := contract.GetMethod(abi_common.SelectorUpdate)
+	if _, err := updM.ReceiveBlock(ctx, &nom.AccountBlock{Address: stake1, Data: abi_common.PackUpdate()}); err != nil {
+		t.Fatalf("Pillar.Update: %v", err)
+	}
+
+	zero64 := make([]byte, 64)
+	checkZeroRecordWritten := func(label string, addr types.Address) {
+		t.Helper()
+		depKey := abi_common.RewardDepositKey(addr)
+		depRaw, err := ctx.GetStorage(depKey[:])
+		if err != nil || !bytes.Equal(depRaw, zero64) {
+			t.Fatalf("%s [0x80] RewardDeposit raw = (%x, %v), want 64 zero bytes written", label, depRaw, err)
+		}
+		histKey := abi_common.RewardDepositHistoryKey(addr, 0)
+		histRaw, err := ctx.GetStorage(histKey[:])
+		if err != nil || !bytes.Equal(histRaw, zero64) {
+			t.Fatalf("%s [0x84] RewardDepositHistory raw = (%x, %v), want 64 zero bytes written", label, histRaw, err)
+		}
+	}
+
+	// Case A: zero-weight backer on P1 MUST have both [0x80] and [0x84] zero records written.
+	checkZeroRecordWritten("P1 zero-weight backer", backerZero)
+	rPos, err := abi_common.GetRewardDepositHistory(ctx, backerPos, 0)
+	if err != nil || rPos.Znn.IsZero() {
+		t.Fatalf("P1 positive backer reward = (%s, %v), want > 0", rPos.Znn, err)
+	}
+
+	// Case B: backer on P2 (toGive == 0) MUST still have both [0x80] and [0x84] zero records written!
+	checkZeroRecordWritten("P2 zero-toGive backer", backerZeroShare)
+
+	// Case C: P3 (backersTotal == 0 with toGive > 0) MUST credit full reward (including fallback) to rew3!
+	rP2, _ := abi_common.GetRewardDepositHistory(ctx, rew2, 0)
+	rP3, _ := abi_common.GetRewardDepositHistory(ctx, rew3, 0)
+	if rP3.Znn != rP2.Znn || rP3.Znn.IsZero() {
+		t.Fatalf("P3 backersTotal==0 fallback reward = %s, want equal to P2 full reward %s", rP3.Znn, rP2.Znn)
+	}
+
+	// P4-09: custom DynamicPlasmaSporkID in ProtocolParams controls 50-epoch cap!
+	customDP := types.Hash{0xbb, 0x05}
+	cfg := params.Config()
+	cfg.DynamicPlasmaSporkID = customDP
+	cfg.ImplementedSporks[5].ID = customDP
+	customParams, err := common.NewProtocolParams(cfg)
+	if err != nil {
+		t.Fatalf("NewProtocolParams: %v", err)
+	}
+	ctxCustomDP := newPillarTestCtx(300, t0+65*86_400+3_600, customParams)
+	ctxCustomDP.provider = prov
+	ctxCustomDP.sporks[customDP] = true // ONLY custom ID active, NOT default global!
+	if _, err := pillar.NewContract(customParams).GetMethod(abi_common.SelectorUpdate); !err {
+		t.Fatalf("missing Update method")
+	}
+	updCustom, _ := pillar.NewContract(customParams).GetMethod(abi_common.SelectorUpdate)
+	if _, err := updCustom.ReceiveBlock(ctxCustomDP, &nom.AccountBlock{Address: stake1, Data: abi_common.PackUpdate()}); err != nil {
+		t.Fatalf("custom DP Update: %v", err)
+	}
+	le, _ := abi_common.GetLastEpochUpdate(ctxCustomDP)
+	if le.LastEpoch != 49 {
+		t.Fatalf("custom DP LastEpoch = %d, want 49 (50-epoch cap via custom ProtocolParams.DynamicPlasmaSporkID)", le.LastEpoch)
+	}
+}

@@ -187,7 +187,7 @@ func (m *AccountMailbox) newIter(relLower, relUpper []byte) (storage.KVIterator,
 //  1. Writes [0x04] || sendBlock.Hash -> be_u64(1) (8B permanent index).
 //  2. Writes [0x05] || sendBlock.Hash -> be_u64(1) (8B pending index).
 //  3. If m.address is an embedded contract: appends sendBlock.Header() to
-//     [0x08] || be_u64(numInserted) and increments [0x07] -> be_u64(numInserted+1).
+//     [0x08] || be_u64(numInserted+1) and increments [0x07] -> be_u64(numInserted+1).
 func (m *AccountMailbox) ConfirmSend(sendBlock *nom.AccountBlock) error {
 	if m.overlay == nil {
 		return ErrReadOnly

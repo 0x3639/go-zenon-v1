@@ -23,8 +23,11 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/switcher"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/storage/pebble"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
@@ -954,10 +957,10 @@ func callHTTPURL(url, method string, params any) (json.RawMessage, error) {
 }
 
 // -----------------------------------------------------------------------------
-// 5. Genesis Reopen Mismatch, Auto-Discovery, 0700 DataPath, PeerIP & Fail-Stop
+// 5. Genesis Reopen Mismatch, Explicit GenesisFile, 0700 DataPath, PeerIP & Fail-Stop
 // -----------------------------------------------------------------------------
 
-func TestReopenGenesisMismatchAndAutoDiscoverGenesisJSON(t *testing.T) {
+func TestReopenGenesisMismatchAndExplicitGenesisFile(t *testing.T) {
 	baseDir := t.TempDir()
 	dataDir := filepath.Join(baseDir, "znn-data")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
@@ -974,14 +977,15 @@ func TestReopenGenesisMismatchAndAutoDiscoverGenesisJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MarshalGenesisJSON: %v", err)
 	}
-	// Place genesis.json inside DataPath with neither GenesisConfig nor GenesisFile set.
-	if err := os.WriteFile(filepath.Join(dataDir, "genesis.json"), rawGen, 0o600); err != nil {
+	genPath := filepath.Join(dataDir, "genesis.json")
+	if err := os.WriteFile(genPath, rawGen, 0o600); err != nil {
 		t.Fatalf("WriteFile genesis.json: %v", err)
 	}
 
 	cfg := DefaultConfig()
 	cfg.DataPath = dataDir
 	cfg.WalletPath = filepath.Join(dataDir, "wallet")
+	cfg.GenesisFile = genPath
 	cfg.LogLevel = "error"
 	cfg.RPC.EnableHTTP = false
 	cfg.RPC.EnableWS = false
@@ -1003,7 +1007,7 @@ func TestReopenGenesisMismatchAndAutoDiscoverGenesisJSON(t *testing.T) {
 		t.Fatalf("New n1: %v", err)
 	}
 	if err := n1.Start(context.Background()); err != nil {
-		t.Fatalf("Start n1 (auto-discover <DataPath>/genesis.json): %v", err)
+		t.Fatalf("Start n1 (explicit GenesisFile): %v", err)
 	}
 	if runtime.GOOS != "windows" {
 		if fi, statErr := os.Stat(dataDir); statErr != nil || fi.Mode().Perm() != 0o700 {
@@ -1025,6 +1029,7 @@ func TestReopenGenesisMismatchAndAutoDiscoverGenesisJSON(t *testing.T) {
 		t.Fatalf("BuildTestGenesis wrongGen: %v", err)
 	}
 	emptyPS := ""
+	cfg.GenesisFile = ""
 	cfg.Net.PeerstoreDir = &emptyPS
 	nBad, err := New(cfg, Options{
 		GenesisConfig:       wrongGen,
@@ -1100,5 +1105,363 @@ func TestExtractPeerIPAndFatalErrorPropagation(t *testing.T) {
 	}
 	if !errors.Is(n.FatalError(), chain.ErrUnknownActiveSpork) {
 		t.Fatalf("FatalError = %v, want ErrUnknownActiveSpork", n.FatalError())
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 6. P7-14, P7-16, P7-17 Regression Tests
+// -----------------------------------------------------------------------------
+
+func TestFreshNodeDefaultsToEmbeddedAlphanetGenesis(t *testing.T) {
+	dataDir := t.TempDir()
+
+	// Place a decoy custom genesis.json inside DataPath while leaving BOTH
+	// Options.GenesisConfig == nil and Config.GenesisFile == "".
+	// Node MUST ignore <DataPath>/genesis.json and boot embedded Alphanet genesis (P7-14).
+	p1 := NewDeterministicKeyPair(0x71)
+	sporkKP := NewDeterministicKeyPair(0x72)
+	decoyCfg, err := BuildTestGenesis(321, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis decoy: %v", err)
+	}
+	decoyRaw, err := MarshalGenesisJSON(decoyCfg)
+	if err != nil {
+		t.Fatalf("MarshalGenesisJSON decoy: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "genesis.json"), decoyRaw, 0o600); err != nil {
+		t.Fatalf("WriteFile decoy genesis.json: %v", err)
+	}
+
+	emptyPS := ""
+	cfg := DefaultConfig()
+	cfg.DataPath = dataDir
+	cfg.WalletPath = filepath.Join(dataDir, "wallet")
+	cfg.GenesisFile = ""
+	cfg.LogLevel = "error"
+	cfg.RPC.EnableHTTP = false
+	cfg.RPC.EnableWS = false
+	cfg.Net.PeerstoreDir = &emptyPS
+
+	n1, err := New(cfg, Options{
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+		DisableP2P:          true,
+		DisableDiscovery:    true,
+		DisableAutoSlotLoop: true,
+		LogWriter:           io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("New n1: %v", err)
+	}
+	if err := n1.Start(context.Background()); err != nil {
+		t.Fatalf("Start fresh node with embedded Alphanet fallback: %v", err)
+	}
+	wantAlphanetHash := types.Hash(common.AlphanetParams().Config().AlphanetGenesisHash)
+	if n1.GenesisHash() != wantAlphanetHash {
+		_ = n1.Stop()
+		t.Fatalf("GenesisHash = %s, want canonical Alphanet %s (did it auto-load decoy genesis.json?)",
+			n1.GenesisHash(), wantAlphanetHash)
+	}
+	if n1.Params().ChainIdentifier() != 1 || n1.MomentumPool().Height() != 1 {
+		_ = n1.Stop()
+		t.Fatalf("unexpected Alphanet boot state: chainID=%d height=%d",
+			n1.Params().ChainIdentifier(), n1.MomentumPool().Height())
+	}
+	if err := n1.Stop(); err != nil {
+		t.Fatalf("Stop n1: %v", err)
+	}
+
+	// Reopening persisted Alphanet DataPath without GenesisConfig/GenesisFile also succeeds cleanly.
+	n2, err := New(cfg, Options{
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+		DisableP2P:          true,
+		DisableDiscovery:    true,
+		DisableAutoSlotLoop: true,
+		LogWriter:           io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("New n2: %v", err)
+	}
+	if err := n2.Start(context.Background()); err != nil {
+		t.Fatalf("Start reopen Alphanet: %v", err)
+	}
+	defer func() { _ = n2.Stop() }()
+	if n2.GenesisHash() != wantAlphanetHash {
+		t.Fatalf("reopened GenesisHash = %s, want %s", n2.GenesisHash(), wantAlphanetHash)
+	}
+}
+
+func TestPebbleAndCacheSizing(t *testing.T) {
+	// 1. Verify exact P7-16 defaults: 160 MiB SharedCache, 32 MiB HotCache,
+	//    nom (32 MiB / 3 / 1024) and aux (4 MiB / 2 / 128; total FDs 1536 < 2048).
+	def := resolvePebbleSizing(DefaultConfig(), Options{}, nil, nil)
+	if def.sharedCacheBytes != 160<<20 {
+		t.Fatalf("default SharedCacheBytes = %d, want %d (160 MiB)", def.sharedCacheBytes, int64(160<<20))
+	}
+	if def.hotCacheBytes != 32<<20 {
+		t.Fatalf("default HotCacheBytes = %d, want %d (32 MiB)", def.hotCacheBytes, int64(32<<20))
+	}
+	if def.nomCfg.MemTableSize != 32<<20 || def.nomCfg.MemTableStopWritesThreshold != 3 || def.nomCfg.MaxOpenFiles != 1024 {
+		t.Fatalf("unexpected nom DB sizing: memtable=%d stopWrites=%d maxOpenFiles=%d",
+			def.nomCfg.MemTableSize, def.nomCfg.MemTableStopWritesThreshold, def.nomCfg.MaxOpenFiles)
+	}
+	if def.auxCfg.MemTableSize != 4<<20 || def.auxCfg.MemTableStopWritesThreshold != 2 || def.auxCfg.MaxOpenFiles != 128 {
+		t.Fatalf("unexpected aux DB sizing: memtable=%d stopWrites=%d maxOpenFiles=%d",
+			def.auxCfg.MemTableSize, def.auxCfg.MemTableStopWritesThreshold, def.auxCfg.MaxOpenFiles)
+	}
+	if totalFDs := def.nomCfg.MaxOpenFiles + 4*def.auxCfg.MaxOpenFiles; totalFDs != 1536 || totalFDs >= pebble.DefaultMaxOpenFiles {
+		t.Fatalf("total MaxOpenFiles = %d, want 1536 (< %d)", totalFDs, pebble.DefaultMaxOpenFiles)
+	}
+
+	// 2. Verify config.json SharedCacheBytes / HotCacheBytes overlay and HotCache capping.
+	cfg := DefaultConfig()
+	if err := OverlayConfigJSON(cfg, []byte(`{"sharedcachebytes": 16777216, "hotcachebytes": 67108864}`)); err != nil {
+		t.Fatalf("OverlayConfigJSON cache sizing: %v", err)
+	}
+	if cfg.SharedCacheBytes != 16<<20 || cfg.HotCacheBytes != 64<<20 {
+		t.Fatalf("overlay cache bytes = (%d, %d), want (%d, %d)", cfg.SharedCacheBytes, cfg.HotCacheBytes, 16<<20, 64<<20)
+	}
+	fromCfg := resolvePebbleSizing(cfg, Options{}, nil, nil)
+	if fromCfg.sharedCacheBytes != 16<<20 || fromCfg.hotCacheBytes != 16<<20 {
+		t.Fatalf("HotCache must clamp to SharedCacheBytes: got (%d, %d), want (16MiB, 16MiB)",
+			fromCfg.sharedCacheBytes, fromCfg.hotCacheBytes)
+	}
+
+	// Negative cache sizes MUST be rejected by Validate().
+	badCfg := DefaultConfig()
+	if err := OverlayConfigJSON(badCfg, []byte(`{"SharedCacheBytes": -1}`)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for negative SharedCacheBytes, got %v", err)
+	}
+
+	// 3. Verify Options.SharedCacheBytes and Options.PebbleMemTableBytes overrides:
+	//    larger PebbleMemTableBytes applies ONLY to nom (aux stays 4 MiB);
+	//    smaller PebbleMemTableBytes clamps aux as well.
+	bigOverride := resolvePebbleSizing(DefaultConfig(), Options{
+		SharedCacheBytes:    80 << 20,
+		HotCacheBytes:       24 << 20,
+		PebbleMemTableBytes: 64 << 20,
+	}, nil, nil)
+	if bigOverride.sharedCacheBytes != 80<<20 || bigOverride.hotCacheBytes != 24<<20 {
+		t.Fatalf("bigOverride caches = (%d, %d), want (80MiB, 24MiB)", bigOverride.sharedCacheBytes, bigOverride.hotCacheBytes)
+	}
+	if bigOverride.nomCfg.MemTableSize != 64<<20 || bigOverride.auxCfg.MemTableSize != 4<<20 {
+		t.Fatalf("bigOverride memtables = (nom=%d, aux=%d), want (64MiB, 4MiB)",
+			bigOverride.nomCfg.MemTableSize, bigOverride.auxCfg.MemTableSize)
+	}
+
+	smallOverride := resolvePebbleSizing(DefaultConfig(), Options{
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+	}, nil, nil)
+	if smallOverride.sharedCacheBytes != 4<<20 || smallOverride.hotCacheBytes != 4<<20 {
+		t.Fatalf("smallOverride caches = (%d, %d), want (4MiB, 4MiB)", smallOverride.sharedCacheBytes, smallOverride.hotCacheBytes)
+	}
+	if smallOverride.nomCfg.MemTableSize != 2<<20 || smallOverride.auxCfg.MemTableSize != 2<<20 {
+		t.Fatalf("smallOverride memtables = (nom=%d, aux=%d), want (2MiB, 2MiB)",
+			smallOverride.nomCfg.MemTableSize, smallOverride.auxCfg.MemTableSize)
+	}
+}
+
+func TestStartupFailsClosedOnUnimplementedGenesisSpork(t *testing.T) {
+	p1 := NewDeterministicKeyPair(0x81)
+	sporkKP := NewDeterministicKeyPair(0x82)
+	unknownID := types.Hash{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04}
+
+	makeGen := func(sporkID types.Hash, activated bool, enfHeight uint64) *genesis.GenesisConfig {
+		t.Helper()
+		genCfg, err := BuildTestGenesis(321, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+		if err != nil {
+			t.Fatalf("BuildTestGenesis: %v", err)
+		}
+		replaced := false
+		for _, sp := range genCfg.SporkConfig.Sporks {
+			if sp.Id == sporkID {
+				sp.Activated = activated
+				sp.EnforcementHeight = enfHeight
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			genCfg.SporkConfig.Sporks = append(genCfg.SporkConfig.Sporks, &genesis.SporkGenesisInfo{
+				Id:                sporkID,
+				Name:              "unknown-spork",
+				Description:       "unimplemented genesis spork",
+				Activated:         activated,
+				EnforcementHeight: enfHeight,
+			})
+		}
+		return genCfg
+	}
+
+	baseNodeCfg := func(dir string) *Config {
+		emptyPS := ""
+		cfg := DefaultConfig()
+		cfg.DataPath = dir
+		cfg.WalletPath = filepath.Join(dir, "wallet")
+		cfg.LogLevel = "error"
+		cfg.RPC.EnableHTTP = false
+		cfg.RPC.EnableWS = false
+		cfg.Net.PeerstoreDir = &emptyPS
+		return cfg
+	}
+
+	// 1 & 2. Fresh genesis init with unimplemented spork pre-activated at height 0 or 1 MUST fail closed
+	// with error containing "detected unimplemented spork(s)" and IsFatalStateError == false (znnd exit 1).
+	for _, enfHeight := range []uint64{0, 1} {
+		t.Run(fmt.Sprintf("fresh_genesis_eh_%d", enfHeight), func(t *testing.T) {
+			dir := t.TempDir()
+			genCfg := makeGen(unknownID, true, enfHeight)
+			n, err := New(baseNodeCfg(dir), Options{
+				GenesisConfig:       genCfg,
+				SharedCacheBytes:    4 << 20,
+				PebbleMemTableBytes: 2 << 20,
+				DisableP2P:          true,
+				DisableDiscovery:    true,
+				DisableAutoSlotLoop: true,
+				LogWriter:           io.Discard,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			err = n.Start(context.Background())
+			if err == nil {
+				_ = n.Stop()
+				t.Fatalf("expected startup failure for unimplemented genesis spork at EH=%d", enfHeight)
+			}
+			if !strings.Contains(err.Error(), "detected unimplemented spork(s)") {
+				t.Fatalf("error %q missing 'detected unimplemented spork(s)'", err.Error())
+			}
+			if IsFatalStateError(err) {
+				t.Fatalf("genesis startup error must exit 1 (not IsFatalStateError exit 2): %v", err)
+			}
+		})
+	}
+
+	// 3. Existing-DB reopen at height == 1 (without GenesisConfig or GenesisFile) MUST ALSO fail closed!
+	for _, enfHeight := range []uint64{0, 1} {
+		t.Run(fmt.Sprintf("reopen_existing_db_height_1_eh_%d", enfHeight), func(t *testing.T) {
+			dir := t.TempDir()
+			genCfg := makeGen(unknownID, true, enfHeight)
+			genRes, err := genesis.BuildGenesis(genCfg)
+			if err != nil {
+				t.Fatalf("BuildGenesis: %v", err)
+			}
+
+			// Seed height-1 genesis directly into <dir>/nom as if created externally.
+			sc := pebble.NewSharedCache(4 << 20)
+			pCfg := pebble.DefaultConfig(sc)
+			pCfg.MemTableSize = 2 << 20
+			nomDB, err := pebble.Open(filepath.Join(dir, "nom"), pCfg)
+			if err != nil {
+				sc.Unref()
+				t.Fatalf("pebble.Open nom: %v", err)
+			}
+			vOpts := storage.DefaultVersionedOptions()
+			vOpts.FullDelete = true
+			vOpts.StoreForwardPatches = true
+			vs, err := storage.NewVersionedStore(nomDB.AsKVEngine(), vOpts)
+			if err != nil {
+				_ = nomDB.Close()
+				sc.Unref()
+				t.Fatalf("NewVersionedStore: %v", err)
+			}
+			if err := vs.Add(1, genRes.GenesisHash, genRes.MomentumPatch); err != nil {
+				_ = vs.Close()
+				_ = nomDB.Close()
+				sc.Unref()
+				t.Fatalf("vs.Add(1): %v", err)
+			}
+			if err := genesis.BindGenesisSporkAddress(vs, genesis.EffectiveSporkAddress(genCfg)); err != nil {
+				_ = vs.Close()
+				_ = nomDB.Close()
+				sc.Unref()
+				t.Fatalf("BindGenesisSporkAddress: %v", err)
+			}
+			_ = vs.Close()
+			_ = nomDB.Close()
+			sc.Unref()
+
+			// Reopen with NO GenesisConfig and NO GenesisFile.
+			n, err := New(baseNodeCfg(dir), Options{
+				SharedCacheBytes:    4 << 20,
+				PebbleMemTableBytes: 2 << 20,
+				DisableP2P:          true,
+				DisableDiscovery:    true,
+				DisableAutoSlotLoop: true,
+				LogWriter:           io.Discard,
+			})
+			if err != nil {
+				t.Fatalf("New reopen: %v", err)
+			}
+			err = n.Start(context.Background())
+			if err == nil {
+				_ = n.Stop()
+				t.Fatalf("expected reopen failure at height 1 for unimplemented genesis spork at EH=%d", enfHeight)
+			}
+			if !strings.Contains(err.Error(), "detected unimplemented spork(s)") {
+				t.Fatalf("reopen error %q missing 'detected unimplemented spork(s)'", err.Error())
+			}
+			if IsFatalStateError(err) {
+				t.Fatalf("reopen genesis startup error must exit 1 (not IsFatalStateError exit 2): %v", err)
+			}
+		})
+	}
+
+	// 4. Control cases: inactive unimplemented spork AND implemented pre-activated spork MUST boot cleanly!
+	for _, tc := range []struct {
+		name      string
+		id        types.Hash
+		activated bool
+		enfHeight uint64
+	}{
+		{"inactive_unimplemented_allowed", unknownID, false, 0},
+		{"implemented_preactivated_eh0_allowed", types.DynamicPlasmaSpork, true, 0},
+		{"implemented_preactivated_eh1_allowed", types.AcceleratorSpork, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			n, err := New(baseNodeCfg(dir), Options{
+				GenesisConfig:       makeGen(tc.id, tc.activated, tc.enfHeight),
+				SharedCacheBytes:    4 << 20,
+				PebbleMemTableBytes: 2 << 20,
+				DisableP2P:          true,
+				DisableDiscovery:    true,
+				DisableAutoSlotLoop: true,
+				LogWriter:           io.Discard,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if err := n.Start(context.Background()); err != nil {
+				t.Fatalf("Start control %s failed: %v", tc.name, err)
+			}
+			_ = n.Stop()
+		})
+	}
+}
+
+func TestConfigPreservesExplicitEmptyHTTPVirtualHosts(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, DefaultConfigFilename)
+	raw := `{"RPC":{"HTTPVirtualHosts":[],"HTTPCors":[],"WSOrigins":[]}}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := LoadConfig(cfgPath, dir)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.RPC.HTTPVirtualHosts == nil || len(cfg.RPC.HTTPVirtualHosts) != 0 {
+		t.Fatalf("LoadConfig HTTPVirtualHosts = %#v, want non-nil empty []string{}", cfg.RPC.HTTPVirtualHosts)
+	}
+	cloned := cfg.Clone()
+	if cloned.RPC.HTTPVirtualHosts == nil || len(cloned.RPC.HTTPVirtualHosts) != 0 {
+		t.Fatalf("Clone HTTPVirtualHosts = %#v, want non-nil empty []string{}", cloned.RPC.HTTPVirtualHosts)
+	}
+	srvCfg := cloned.RPC.ToServerConfig()
+	if srvCfg.HTTPVirtualHosts == nil || len(srvCfg.HTTPVirtualHosts) != 0 {
+		t.Fatalf("ToServerConfig HTTPVirtualHosts = %#v, want non-nil empty []string{}", srvCfg.HTTPVirtualHosts)
 	}
 }

@@ -707,11 +707,11 @@ func TestAllLedgerAndStatsMethodsAndJSONQuirks(t *testing.T) {
 	if unrecv.Count != 1 || len(unrecv.List) != 1 || unrecv.List[0].Hash != send2.Hash.String() {
 		t.Fatalf("unreceived blocks mismatch: %+v", unrecv)
 	}
-	if _, err = callRPC(t, d, "ledger.getUnreceivedBlocksByAddress", []any{bob.addr.String(), 0, 51}); err == nil || err.Code != rpc.ErrCodeInvalidParams {
-		t.Fatalf("pageSize 51 must fail with -32602, got %v", err)
+	if _, err = callRPC(t, d, "ledger.getUnreceivedBlocksByAddress", []any{bob.addr.String(), 0, 51}); err == nil || err.Code != rpc.ErrCodeDefault {
+		t.Fatalf("pageSize 51 must fail with -32000, got %v", err)
 	}
-	if _, err = callRPC(t, d, "ledger.getUnreceivedBlocksByAddress", []any{bob.addr.String(), 200, 50}); err == nil || err.Code != rpc.ErrCodeInvalidParams {
-		t.Fatalf("pageIndex*pageSize == 10000 must fail with -32602, got %v", err)
+	if _, err = callRPC(t, d, "ledger.getUnreceivedBlocksByAddress", []any{bob.addr.String(), 200, 50}); err == nil || err.Code != rpc.ErrCodeDefault {
+		t.Fatalf("pageIndex*pageSize == 10000 must fail with -32000, got %v", err)
 	}
 
 	// ledger.getFrontierMomentum ("timestamp" override!)
@@ -1157,8 +1157,9 @@ func TestAll12EmbeddedNamespacesAndJSONQuirks(t *testing.T) {
 		}
 	}
 	res, err = callRPC(t, d, "embedded.bridge.getTimeChallengesInfo", []any{})
-	if err != nil || !strings.Contains(string(res), `"MethodName":"ChangeAdministrator"`) || !strings.Contains(string(res), `"ChallengeStartHeight":100`) {
-		t.Fatalf("bridge.getTimeChallengesInfo MUST use PascalCase keys, got (%s, %v)", res, err)
+	if err != nil || !strings.Contains(string(res), `"count":1`) || !strings.Contains(string(res), `"list":[`) ||
+		!strings.Contains(string(res), `"MethodName":"ChangeAdministrator"`) || !strings.Contains(string(res), `"ChallengeStartHeight":100`) {
+		t.Fatalf("bridge.getTimeChallengesInfo MUST return {count,list} with PascalCase keys, got (%s, %v)", res, err)
 	}
 	// Known network vs unknown network (tokenPairs: null!).
 	if _, err := callRPC(t, d, "embedded.bridge.getNetworkInfo", []any{2, 1}); err != nil {
@@ -1213,10 +1214,10 @@ func TestAll12EmbeddedNamespacesAndJSONQuirks(t *testing.T) {
 		t.Fatalf("bridge.getFeeTokenPair = (%s, %v)", res, err)
 	}
 
-	// --- Verify embedded.liquidity (6 — tokenTuples: null before SetTokenTuple + PascalCase TimeChallenges!) ---
+	// --- Verify embedded.liquidity (6 — tokenTuples: [] before SetTokenTuple + {count,list} PascalCase TimeChallenges!) ---
 	res, err = callRPC(t, d, "embedded.liquidity.getLiquidityInfo", []any{})
-	if err != nil || !strings.Contains(string(res), `"tokenTuples":null`) {
-		t.Fatalf("liquidity.getLiquidityInfo before SetTokenTuple MUST emit tokenTuples:null, got (%s, %v)", res, err)
+	if err != nil || !strings.Contains(string(res), `"tokenTuples":[]`) {
+		t.Fatalf("liquidity.getLiquidityInfo before SetTokenTuple MUST emit tokenTuples:[], got (%s, %v)", res, err)
 	}
 	if _, err := callRPC(t, d, "embedded.liquidity.getSecurityInfo", []any{}); err != nil {
 		t.Fatalf("liquidity.getSecurityInfo: %v", err)
@@ -1231,8 +1232,9 @@ func TestAll12EmbeddedNamespacesAndJSONQuirks(t *testing.T) {
 		t.Fatalf("liquidity.getFrontierRewardByPage: %v", err)
 	}
 	res, err = callRPC(t, d, "embedded.liquidity.getTimeChallengesInfo", []any{})
-	if err != nil || !strings.Contains(string(res), `"MethodName":"ChangeAdministrator"`) {
-		t.Fatalf("liquidity.getTimeChallengesInfo MUST use PascalCase keys, got (%s, %v)", res, err)
+	if err != nil || !strings.Contains(string(res), `"count":1`) || !strings.Contains(string(res), `"list":[`) ||
+		!strings.Contains(string(res), `"MethodName":"ChangeAdministrator"`) {
+		t.Fatalf("liquidity.getTimeChallengesInfo MUST return {count,list} with PascalCase keys, got (%s, %v)", res, err)
 	}
 }
 
@@ -1297,6 +1299,7 @@ func TestHTTPConcurrencyGate256BodyCap5MiBBatchCapsVhostsCORSGzipAndHealth(t *te
 		rec = httptest.NewRecorder()
 		req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"test.echo"}`))
 		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("Vhost %q status = %d, want 200", host, rec.Code)
@@ -1305,24 +1308,26 @@ func TestHTTPConcurrencyGate256BodyCap5MiBBatchCapsVhostsCORSGzipAndHealth(t *te
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"test.echo"}`))
 	req.Host = "evil.example:35997"
+	req.Header.Set("Content-Type", "application/json")
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("disallowed Vhost status = %d, want 403", rec.Code)
 	}
 
-	// 3. CORS + OPTIONS preflight + gzip response compression!
+	// 3. CORS + OPTIONS preflight (204 No Content, P7-18) + gzip response compression!
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodOptions, "/", nil)
 	req.Host = "localhost"
 	req.Header.Set("Origin", "https://allowed.znn")
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "https://allowed.znn" {
+	if rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Origin") != "https://allowed.znn" {
 		t.Fatalf("CORS preflight failed: code=%d hdr=%q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
 	}
 
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"test.echo","params":["hello"]}`))
 	req.Host = "localhost"
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept-Encoding", "gzip")
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
@@ -1348,6 +1353,7 @@ func TestHTTPConcurrencyGate256BodyCap5MiBBatchCapsVhostsCORSGzipAndHealth(t *te
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/", tr)
 	req.Host = "localhost"
+	req.Header.Set("Content-Type", "application/json")
 	handler.ServeHTTP(rec, req)
 	for i := 0; i < rpc.DefaultMaxConcurrentHTTPRequests; i++ {
 		httpSrv.Gate().Release()
@@ -1367,6 +1373,7 @@ func TestHTTPConcurrencyGate256BodyCap5MiBBatchCapsVhostsCORSGzipAndHealth(t *te
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(overBody))
 	req.Host = "localhost"
+	req.Header.Set("Content-Type", "application/json")
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized body HTTP status = %d, want 413", rec.Code)
@@ -1633,16 +1640,17 @@ func TestWebSocketRFC6455SubscriptionsCapsFrameCapPerIPAndGracefulShutdown(t *te
 		subIDs[i] = envResp.Result
 	}
 
-	// 5th subscription on c1 exceeds MaxSubscriptionsPerConn (4) -> -32005!
+	// 5th subscription on c1 exceeds MaxSubscriptionsPerConn (4) -> -32000 (P7-13)!
 	if err := c1.writeMaskedFrame(0x1, true, []byte(`{"jsonrpc":"2.0","id":105,"method":"ledger.subscribe","params":["momentums"]}`)); err != nil {
 		t.Fatalf("write 5th sub: %v", err)
 	}
 	_, rawCap, err := c1.readServerFrame(2 * time.Second)
-	if err != nil || !strings.Contains(string(rawCap), fmt.Sprintf(`"code":%d`, rpc.ErrCodeLimitExceeded)) {
-		t.Fatalf("per-conn sub cap expected -32005, got (%s, %v)", rawCap, err)
+	if err != nil || !strings.Contains(string(rawCap), fmt.Sprintf(`"code":%d`, rpc.ErrCodeDefault)) {
+		t.Fatalf("per-conn sub cap expected -32000, got (%s, %v)", rawCap, err)
 	}
 
-	// 4. Trigger live Momentum + AccountBlock events -> verify push notifications arrive on all 4 streams!
+	// 4. Trigger live Momentum + AccountBlock events -> verify push notifications arrive on all 4 streams
+	//    strictly on momentum confirmation (InsertAccountBlock is a no-op, P7-04)!
 	sendBlk := signUserBlock(t, alice, &nom.AccountBlock{
 		Version:              1,
 		ChainIdentifier:      env.params.ChainIdentifier(),
@@ -1682,7 +1690,7 @@ func TestWebSocketRFC6455SubscriptionsCapsFrameCapPerIPAndGracefulShutdown(t *te
 		}
 	}
 
-	// 5. ledger.unsubscribe -> true on 1st call, -32601 on 2nd call!
+	// 5. ledger.unsubscribe -> true on 1st call, -32000 on 2nd call (P7-13)!
 	unsubReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":201,"method":"ledger.unsubscribe","params":[%q]}`, subIDs[0])
 	_ = c1.writeMaskedFrame(0x1, true, []byte(unsubReq))
 	_, rawUnsub1, err := c1.readServerFrame(2 * time.Second)
@@ -1691,8 +1699,8 @@ func TestWebSocketRFC6455SubscriptionsCapsFrameCapPerIPAndGracefulShutdown(t *te
 	}
 	_ = c1.writeMaskedFrame(0x1, true, []byte(unsubReq))
 	_, rawUnsub2, err := c1.readServerFrame(2 * time.Second)
-	if err != nil || !strings.Contains(string(rawUnsub2), fmt.Sprintf(`"code":%d`, rpc.ErrCodeMethodNotFound)) {
-		t.Fatalf("second unsubscribe = (%s, %v), want -32601", rawUnsub2, err)
+	if err != nil || !strings.Contains(string(rawUnsub2), fmt.Sprintf(`"code":%d`, rpc.ErrCodeDefault)) {
+		t.Fatalf("second unsubscribe = (%s, %v), want -32000", rawUnsub2, err)
 	}
 
 	// 6. Connect c2 (2nd conn from 127.0.0.1 == MaxWSConnectionsPerIP), then 3rd conn -> HTTP 429!
@@ -1707,7 +1715,7 @@ func TestWebSocketRFC6455SubscriptionsCapsFrameCapPerIPAndGracefulShutdown(t *te
 		t.Fatalf("3rd WS conn from same IP = (%d, %v), want 429", status3, err)
 	}
 
-	// 7. Global subscription cap (c1 has 3 active subs; c2 subscribes 2 -> hits global cap=5; 3rd fails -32005)!
+	// 7. Global subscription cap (c1 has 3 active subs; c2 subscribes 2 -> hits global cap=5; 3rd fails -32000)!
 	for k := 0; k < 2; k++ {
 		_ = c2.writeMaskedFrame(0x1, true, []byte(`{"jsonrpc":"2.0","id":301,"method":"ledger.subscribe","params":["momentums"]}`))
 		_, raw, _ := c2.readServerFrame(2 * time.Second)
@@ -1717,8 +1725,8 @@ func TestWebSocketRFC6455SubscriptionsCapsFrameCapPerIPAndGracefulShutdown(t *te
 	}
 	_ = c2.writeMaskedFrame(0x1, true, []byte(`{"jsonrpc":"2.0","id":303,"method":"ledger.subscribe","params":["momentums"]}`))
 	_, rawGlobalCap, err := c2.readServerFrame(2 * time.Second)
-	if err != nil || !strings.Contains(string(rawGlobalCap), fmt.Sprintf(`"code":%d`, rpc.ErrCodeLimitExceeded)) {
-		t.Fatalf("global sub cap expected -32005, got (%s, %v)", rawGlobalCap, err)
+	if err != nil || !strings.Contains(string(rawGlobalCap), fmt.Sprintf(`"code":%d`, rpc.ErrCodeDefault)) {
+		t.Fatalf("global sub cap expected -32000, got (%s, %v)", rawGlobalCap, err)
 	}
 
 	// 8. Oversized 15 MiB + 1 B WS frame header -> server immediately closes with RFC 6455 1009 (Message Too Big)!
@@ -2014,15 +2022,39 @@ func TestWebSocketConfirmedUnreceivedAndContractSendDescendants(t *testing.T) {
 		if err := json.Unmarshal(raw, &notif); err != nil {
 			return pushedEvent{}, err
 		}
-		if notif.Method != "ledger.subscription" || len(notif.Params.Result) != 1 {
+		if notif.Method != "ledger.subscription" || len(notif.Params.Result) == 0 {
 			return pushedEvent{}, fmt.Errorf("unexpected push: %s", raw)
 		}
 		return pushedEvent{sub: notif.Params.Subscription, ev: notif.Params.Result[0]}, nil
 	}
 
+	type pushedBatch struct {
+		sub    string
+		events []rpc.SubAccountBlockEvent
+	}
+	readPushBatch := func(timeout time.Duration) (pushedBatch, error) {
+		_, raw, err := ws.readServerFrame(timeout)
+		if err != nil {
+			return pushedBatch{}, err
+		}
+		var notif struct {
+			Method string `json:"method"`
+			Params struct {
+				Subscription string                     `json:"subscription"`
+				Result       []rpc.SubAccountBlockEvent `json:"result"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(raw, &notif); err != nil {
+			return pushedBatch{}, err
+		}
+		if notif.Method != "ledger.subscription" || len(notif.Params.Result) == 0 {
+			return pushedBatch{}, fmt.Errorf("unexpected push: %s", raw)
+		}
+		return pushedBatch{sub: notif.Params.Subscription, events: notif.Params.Result}, nil
+	}
+
 	// 1. Uncommitted UserSend (alice -> bob) enters AccountPool:
-	//    MUST emit allAccountBlocks + accountBlocksByAddress(alice & bob),
-	//    and MUST NOT emit unreceivedAccountBlocksByAddress(bob) before confirmation!
+	//    P7-04: MUST NOT emit ANY subscription notification before momentum confirmation!
 	send1 := signUserBlock(t, alice, &nom.AccountBlock{
 		Version:              1,
 		ChainIdentifier:      env.params.ChainIdentifier(),
@@ -2038,42 +2070,29 @@ func TestWebSocketConfirmedUnreceivedAndContractSendDescendants(t *testing.T) {
 	if _, rpcErr := callRPC(t, srv.Dispatcher(), "ledger.publishRawTransaction", []any{rpc.ToRPCAccountBlock(send1, nil, env.params, false)}); rpcErr != nil {
 		t.Fatalf("publishRawTransaction(send1): %v", rpcErr)
 	}
-
-	gotUncommitted := make(map[string]rpc.SubAccountBlockEvent)
-	for i := 0; i < 3; i++ {
-		pe, err := readPush(2 * time.Second)
-		if err != nil {
-			t.Fatalf("expected 3 uncommitted notifications, failed at %d: %v", i, err)
-		}
-		gotUncommitted[pe.sub] = pe.ev
-	}
-	if gotUncommitted[subBobUnrecv].Hash != "" {
-		t.Fatalf("unreceivedAccountBlocksByAddress fired prematurely on unconfirmed block!")
-	}
-	for _, sid := range []string{subAll, subAliceAddr, subBobAddr} {
-		if gotUncommitted[sid].Hash != send1.Hash.String() {
-			t.Fatalf("missing uncommitted push on %s: %+v", sid, gotUncommitted[sid])
-		}
-	}
-	// Confirm zero extra unconfirmed frames are queued.
 	if pe, err := readPush(60 * time.Millisecond); err == nil {
-		t.Fatalf("unexpected extra unconfirmed notification: %+v", pe)
+		t.Fatalf("P7-04 violation: uncommitted AccountPool block emitted premature WS notification: %+v", pe)
 	}
 
 	// 2. Commit send1 in Momentum 2:
-	//    MUST fire unreceivedAccountBlocksByAddress(bob) NOW, and MUST NOT duplicate
-	//    send1 on allAccountBlocks or accountBlocksByAddress!
+	//    NOW fires allAccountBlocks, accountBlocksByAddress(alice & bob), AND
+	//    unreceivedAccountBlocksByAddress(bob) cleanly on confirmation!
 	m2 := env.commitMomentumWithBlocks(t, []*nom.AccountBlock{send1}, 10)
-	peConf, err := readPush(2 * time.Second)
-	if err != nil {
-		t.Fatalf("expected confirmed unreceived push for send1: %v", err)
+	gotConfirmed := make(map[string]rpc.SubAccountBlockEvent)
+	for i := 0; i < 4; i++ {
+		pe, err := readPush(2 * time.Second)
+		if err != nil {
+			t.Fatalf("expected 4 confirmed notifications for send1, failed at %d: %v", i, err)
+		}
+		gotConfirmed[pe.sub] = pe.ev
 	}
-	if peConf.sub != subBobUnrecv || peConf.ev.Hash != send1.Hash.String() ||
-		peConf.ev.BlockType != nom.BlockTypeUserSend || peConf.ev.ToAddress != bob.addr.String() {
-		t.Fatalf("unexpected confirmed push for send1: %+v", peConf)
+	for _, sid := range []string{subAll, subAliceAddr, subBobAddr, subBobUnrecv} {
+		if gotConfirmed[sid].Hash != send1.Hash.String() {
+			t.Fatalf("missing confirmed push on %s: %+v", sid, gotConfirmed[sid])
+		}
 	}
 	if pe, err := readPush(60 * time.Millisecond); err == nil {
-		t.Fatalf("duplicate notification emitted on confirmation of mempool block: %+v", pe)
+		t.Fatalf("unexpected extra notification on confirmation of send1: %+v", pe)
 	}
 
 	// 3. Synced momentum block (bob -> alice) NEVER added to AccountPool, PLUS a
@@ -2106,7 +2125,8 @@ func TestWebSocketConfirmedUnreceivedAndContractSendDescendants(t *testing.T) {
 		}
 	}
 
-	// Verify InsertDetailedMomentum recursively walks DescendantBlocks (BlockTypeContractSend)!
+	// Verify InsertDetailedMomentum recursively walks DescendantBlocks (BlockTypeContractSend)
+	// and batches parent + descendant into ONE momentum notification per subscription (P7-04)!
 	contractSend := &nom.AccountBlock{
 		Version:              1,
 		ChainIdentifier:      env.params.ChainIdentifier(),
@@ -2133,13 +2153,10 @@ func TestWebSocketConfirmedUnreceivedAndContractSendDescendants(t *testing.T) {
 	}
 	contractRecv.Hash = contractRecv.ComputeHash()
 
-	// Even if Pillar pre-pushed parent ContractReceive to AccountPool, the nested
-	// ContractSend descendant MUST still push to allAccountBlocks, accountBlocksByAddress(alice),
-	// AND unreceivedAccountBlocksByAddress(alice) on momentum confirmation!
+	// InsertAccountBlock is a no-op (P7-04): zero notifications before InsertDetailedMomentum.
 	srv.Subscriptions().InsertAccountBlock(types.StakeContract, contractRecv)
-	peParent, err := readPush(2 * time.Second)
-	if err != nil || peParent.sub != subAll || peParent.ev.Hash != contractRecv.Hash.String() {
-		t.Fatalf("expected parent ContractReceive on allAccountBlocks, got (%+v, %v)", peParent, err)
+	if pe, err := readPush(60 * time.Millisecond); err == nil {
+		t.Fatalf("InsertAccountBlock must not emit uncommitted notification, got %+v", pe)
 	}
 
 	srv.Subscriptions().InsertDetailedMomentum(&nom.DetailedMomentum{
@@ -2147,21 +2164,25 @@ func TestWebSocketConfirmedUnreceivedAndContractSendDescendants(t *testing.T) {
 		AccountBlocks: []*nom.AccountBlock{contractRecv},
 	})
 
-	gotDesc := make(map[string]rpc.SubAccountBlockEvent)
+	gotDesc := make(map[string][]rpc.SubAccountBlockEvent)
 	for i := 0; i < 3; i++ {
-		pe, err := readPush(2 * time.Second)
+		pb, err := readPushBatch(2 * time.Second)
 		if err != nil {
-			t.Fatalf("expected 3 descendant notifications for ContractSend, failed at %d: %v", i, err)
+			t.Fatalf("expected 3 batched descendant notifications, failed at %d: %v", i, err)
 		}
-		gotDesc[pe.sub] = pe.ev
+		gotDesc[pb.sub] = pb.events
 	}
-	for _, sid := range []string{subAll, subAliceAddr, subAliceUnrecv} {
-		ev := gotDesc[sid]
-		if ev.Hash != contractSend.Hash.String() ||
-			ev.BlockType != nom.BlockTypeContractSend ||
-			ev.Address != types.StakeContract.String() ||
-			ev.ToAddress != alice.addr.String() {
-			t.Fatalf("ContractSend descendant mismatch on %s: %+v", sid, ev)
+	// allAccountBlocks receives BOTH contractRecv and contractSend in ONE batched event!
+	if len(gotDesc[subAll]) != 2 || gotDesc[subAll][0].Hash != contractRecv.Hash.String() || gotDesc[subAll][1].Hash != contractSend.Hash.String() {
+		t.Fatalf("allAccountBlocks batched events mismatch: %+v", gotDesc[subAll])
+	}
+	for _, sid := range []string{subAliceAddr, subAliceUnrecv} {
+		evs := gotDesc[sid]
+		if len(evs) != 1 || evs[0].Hash != contractSend.Hash.String() ||
+			evs[0].BlockType != nom.BlockTypeContractSend ||
+			evs[0].Address != types.StakeContract.String() ||
+			evs[0].ToAddress != alice.addr.String() {
+			t.Fatalf("ContractSend descendant mismatch on %s: %+v", sid, evs)
 		}
 	}
 	if pe, err := readPush(60 * time.Millisecond); err == nil {
@@ -2348,54 +2369,36 @@ func TestHTTPCrossOriginCSRFGuardAndBatchContextCancellation(t *testing.T) {
 
 	bodyJSON := `{"jsonrpc":"2.0","id":1,"method":"test.ping"}`
 
-	// 1. Empty Origin (curl / Go SDK / httptest) with text/plain or empty Content-Type -> 200 OK!
-	for _, ct := range []string{"", "text/plain", "application/json"} {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(bodyJSON))
-		req.Host = "localhost"
-		if ct != "" {
-			req.Header.Set("Content-Type", ct)
-		}
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("empty Origin with Content-Type=%q returned %d, want 200", ct, rec.Code)
+	// 1. Strict Content-Type: application/json required on all POSTs (P7-18)!
+	for _, ct := range []string{"", "text/plain", "text/plain; charset=utf-8", "application/x-www-form-urlencoded", "multipart/form-data; boundary=abc"} {
+		for _, orig := range []string{"", "https://evil.example", "https://trusted.znn"} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(bodyJSON))
+			req.Host = "localhost"
+			if orig != "" {
+				req.Header.Set("Origin", orig)
+			}
+			if ct != "" {
+				req.Header.Set("Content-Type", ct)
+			}
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnsupportedMediaType {
+				t.Fatalf("POST (Origin=%q, Content-Type=%q) returned %d, want 415", orig, ct, rec.Code)
+			}
 		}
 	}
 
-	// 2. Untrusted cross-origin browser POST with simple CSRF Content-Type -> 415 Unsupported Media Type!
-	for _, ct := range []string{"", "text/plain", "text/plain; charset=utf-8", "application/x-www-form-urlencoded", "multipart/form-data; boundary=abc"} {
+	// 2. application/json (with or without charset parameter) succeeds -> 200 OK!
+	for _, ct := range []string{"application/json", "application/json; charset=utf-8"} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(bodyJSON))
 		req.Host = "localhost"
 		req.Header.Set("Origin", "https://evil.example")
-		if ct != "" {
-			req.Header.Set("Content-Type", ct)
-		}
+		req.Header.Set("Content-Type", ct)
 		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusUnsupportedMediaType {
-			t.Fatalf("cross-origin POST with Content-Type=%q returned %d, want 415", ct, rec.Code)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST with Content-Type=%q returned %d, want 200", ct, rec.Code)
 		}
-	}
-
-	// 3. Cross-origin POST with application/json (non-simple, preflighted) or CORS-whitelisted Origin -> 200 OK!
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(bodyJSON))
-	req.Host = "localhost"
-	req.Header.Set("Origin", "https://evil.example")
-	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("application/json POST returned %d, want 200", rec.Code)
-	}
-
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(bodyJSON))
-	req.Host = "localhost"
-	req.Header.Set("Origin", "https://trusted.znn")
-	req.Header.Set("Content-Type", "text/plain")
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("CORS-whitelisted Origin POST returned %d, want 200", rec.Code)
 	}
 
 	// 4. Batch loop checks ctx.Err() at the top of each iteration and aborts remaining calls promptly!

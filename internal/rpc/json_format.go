@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -32,13 +33,13 @@ func (a AmountJSON) MarshalJSON() ([]byte, error) {
 }
 
 func (a *AmountJSON) UnmarshalJSON(data []byte) error {
-	if string(data) == "null" {
+	if isJSONNull(data) {
 		*a = AmountJSON(common.ZeroUint256())
 		return nil
 	}
 	var s string
 	if err := json.Unmarshal(data, &s); err != nil {
-		return fmt.Errorf("amount must be a base-10 string: %w", err)
+		return fmt.Errorf("amount must be a base-10 string: %s", sanitizeJSONErr(err))
 	}
 	if err := jsonx.CheckAmountDigits(s); err != nil {
 		return err
@@ -63,13 +64,14 @@ func (b NullableB64Bytes) MarshalJSON() ([]byte, error) {
 }
 
 func (b *NullableB64Bytes) UnmarshalJSON(data []byte) error {
-	if string(data) == "null" || string(data) == `""` {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || string(trimmed) == "null" || string(trimmed) == `""` {
 		*b = nil
 		return nil
 	}
 	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
-		return err
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return fmt.Errorf("invalid base64 value: %s", sanitizeJSONErr(err))
 	}
 	dec, err := base64.StdEncoding.DecodeString(s)
 	if err != nil {
@@ -88,13 +90,14 @@ func (b B64Bytes) MarshalJSON() ([]byte, error) {
 }
 
 func (b *B64Bytes) UnmarshalJSON(data []byte) error {
-	if string(data) == "null" || string(data) == `""` {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || string(trimmed) == "null" || string(trimmed) == `""` {
 		*b = nil
 		return nil
 	}
 	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
-		return err
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return fmt.Errorf("invalid base64 value: %s", sanitizeJSONErr(err))
 	}
 	dec, err := base64.StdEncoding.DecodeString(s)
 	if err != nil {
@@ -221,6 +224,35 @@ type RPCConfirmationDetail struct {
 	MomentumTimestamp int64  `json:"momentumTimestamp"`
 }
 
+// RPCDescendantBlock is the JSON wire representation of a nested descendant
+// AccountBlock inside RPCAccountBlock.DescendantBlocks. Per canonical Zenon
+// schema (P7-19), descendants omit top-level RPC wrapper fields (token,
+// confirmationDetail, pairedAccountBlock).
+type RPCDescendantBlock struct {
+	Version              uint64                `json:"version"`
+	ChainIdentifier      uint64                `json:"chainIdentifier"`
+	BlockType            uint64                `json:"blockType"`
+	Hash                 string                `json:"hash"`
+	PreviousHash         string                `json:"previousHash"`
+	Height               uint64                `json:"height"`
+	MomentumAcknowledged RPCHashHeight         `json:"momentumAcknowledged"`
+	Address              string                `json:"address"`
+	ToAddress            string                `json:"toAddress"`
+	Amount               AmountJSON            `json:"amount"`
+	TokenStandard        string                `json:"tokenStandard"`
+	FromBlockHash        string                `json:"fromBlockHash"`
+	DescendantBlocks     []*RPCDescendantBlock `json:"descendantBlocks"`
+	Data                 B64Bytes              `json:"data"`
+	FusedPlasma          uint64                `json:"fusedPlasma"`
+	Difficulty           uint64                `json:"difficulty"`
+	Nonce                string                `json:"nonce"`
+	BasePlasma           uint64                `json:"basePlasma"`
+	UsedPlasma           uint64                `json:"usedPlasma"`
+	ChangesHash          string                `json:"changesHash"`
+	PublicKey            NullableB64Bytes      `json:"publicKey"`
+	Signature            NullableB64Bytes      `json:"signature"`
+}
+
 // RPCAccountBlock is the JSON wire representation of nom.AccountBlock with
 // exact spec/08 §3.1 overrides ("usedPlasma" from TotalPlasma, 16-hex nonce,
 // null empty publicKey/signature, and wrapper fields token, confirmationDetail,
@@ -238,7 +270,7 @@ type RPCAccountBlock struct {
 	Amount               AmountJSON             `json:"amount"`
 	TokenStandard        string                 `json:"tokenStandard"`
 	FromBlockHash        string                 `json:"fromBlockHash"`
-	DescendantBlocks     []*RPCAccountBlock     `json:"descendantBlocks"`
+	DescendantBlocks     []*RPCDescendantBlock  `json:"descendantBlocks"`
 	Data                 B64Bytes               `json:"data"`
 	FusedPlasma          uint64                 `json:"fusedPlasma"`
 	Difficulty           uint64                 `json:"difficulty"`
@@ -253,6 +285,71 @@ type RPCAccountBlock struct {
 	PairedAccountBlock   *RPCAccountBlock       `json:"pairedAccountBlock"`
 }
 
+func buildRPCDescendantBlock(src *nom.AccountBlock) *RPCDescendantBlock {
+	return &RPCDescendantBlock{
+		Version:              src.Version,
+		ChainIdentifier:      src.ChainIdentifier,
+		BlockType:            src.BlockType,
+		Hash:                 src.Hash.String(),
+		PreviousHash:         src.PreviousHash.String(),
+		Height:               src.Height,
+		MomentumAcknowledged: toRPCHashHeight(src.MomentumAcknowledged),
+		Address:              src.Address.String(),
+		ToAddress:            src.ToAddress.String(),
+		Amount:               AmountJSON(src.Amount),
+		TokenStandard:        src.TokenStandard.String(),
+		FromBlockHash:        src.FromBlockHash.String(),
+		DescendantBlocks:     []*RPCDescendantBlock{},
+		Data:                 B64Bytes(src.Data),
+		FusedPlasma:          src.FusedPlasma,
+		Difficulty:           src.Difficulty,
+		Nonce:                src.Nonce.String(),
+		BasePlasma:           src.BasePlasma,
+		UsedPlasma:           src.TotalPlasma,
+		ChangesHash:          src.ChangesHash.String(),
+		PublicKey:            NullableB64Bytes(src.PublicKey),
+		Signature:            NullableB64Bytes(src.Signature),
+	}
+}
+
+func populateRPCDescendants(srcRoot *nom.AccountBlock) []*RPCDescendantBlock {
+	if len(srcRoot.DescendantBlocks) == 0 {
+		return []*RPCDescendantBlock{}
+	}
+	type workItem struct {
+		src *nom.AccountBlock
+		dst *RPCDescendantBlock
+	}
+	topList := make([]*RPCDescendantBlock, len(srcRoot.DescendantBlocks))
+	var stack []workItem
+	for i, d := range srcRoot.DescendantBlocks {
+		if d == nil {
+			continue
+		}
+		child := buildRPCDescendantBlock(d)
+		topList[i] = child
+		if len(d.DescendantBlocks) > 0 {
+			stack = append(stack, workItem{src: d, dst: child})
+		}
+	}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		cur.dst.DescendantBlocks = make([]*RPCDescendantBlock, len(cur.src.DescendantBlocks))
+		for i, d := range cur.src.DescendantBlocks {
+			if d == nil {
+				continue
+			}
+			child := buildRPCDescendantBlock(d)
+			cur.dst.DescendantBlocks[i] = child
+			if len(d.DescendantBlocks) > 0 {
+				stack = append(stack, workItem{src: d, dst: child})
+			}
+		}
+	}
+	return topList
+}
+
 // ToRPCAccountBlock converts a domain *nom.AccountBlock into its enriched RPC
 // wrapper using an optional read-only MomentumStore (for token metadata,
 // confirmationDetail, and pairedAccountBlock). Iterative over descendants!
@@ -262,66 +359,70 @@ func ToRPCAccountBlock(blk *nom.AccountBlock, ms *chain.MomentumStore, params *c
 	}
 	var frontierH uint64
 	if ms != nil {
-		if f, err := ms.Frontier(); err == nil && f != nil {
-			frontierH = f.Height
+		if hh, err := ms.Identifier(); err == nil {
+			frontierH = hh.Height
 		}
 	}
 
-	buildOne := func(src *nom.AccountBlock, withPaired bool) *RPCAccountBlock {
-		out := &RPCAccountBlock{
-			Version:              src.Version,
-			ChainIdentifier:      src.ChainIdentifier,
-			BlockType:            src.BlockType,
-			Hash:                 src.Hash.String(),
-			PreviousHash:         src.PreviousHash.String(),
-			Height:               src.Height,
-			MomentumAcknowledged: toRPCHashHeight(src.MomentumAcknowledged),
-			Address:              src.Address.String(),
-			ToAddress:            src.ToAddress.String(),
-			Amount:               AmountJSON(src.Amount),
-			TokenStandard:        src.TokenStandard.String(),
-			FromBlockHash:        src.FromBlockHash.String(),
-			DescendantBlocks:     []*RPCAccountBlock{},
-			Data:                 B64Bytes(src.Data),
-			FusedPlasma:          src.FusedPlasma,
-			Difficulty:           src.Difficulty,
-			Nonce:                src.Nonce.String(),
-			BasePlasma:           src.BasePlasma,
-			UsedPlasma:           src.TotalPlasma,
-			ChangesHash:          src.ChangesHash.String(),
-			PublicKey:            NullableB64Bytes(src.PublicKey),
-			Signature:            NullableB64Bytes(src.Signature),
+	out := &RPCAccountBlock{
+		Version:              blk.Version,
+		ChainIdentifier:      blk.ChainIdentifier,
+		BlockType:            blk.BlockType,
+		Hash:                 blk.Hash.String(),
+		PreviousHash:         blk.PreviousHash.String(),
+		Height:               blk.Height,
+		MomentumAcknowledged: toRPCHashHeight(blk.MomentumAcknowledged),
+		Address:              blk.Address.String(),
+		ToAddress:            blk.ToAddress.String(),
+		Amount:               AmountJSON(blk.Amount),
+		TokenStandard:        blk.TokenStandard.String(),
+		FromBlockHash:        blk.FromBlockHash.String(),
+		DescendantBlocks:     populateRPCDescendants(blk),
+		Data:                 B64Bytes(blk.Data),
+		FusedPlasma:          blk.FusedPlasma,
+		Difficulty:           blk.Difficulty,
+		Nonce:                blk.Nonce.String(),
+		BasePlasma:           blk.BasePlasma,
+		UsedPlasma:           blk.TotalPlasma,
+		ChangesHash:          blk.ChangesHash.String(),
+		PublicKey:            NullableB64Bytes(blk.PublicKey),
+		Signature:            NullableB64Bytes(blk.Signature),
+	}
+	if ms != nil {
+		if blk.TokenStandard != types.ZeroTokenStandard {
+			if vctx, err := newRPCVmContext(ms, types.TokenContract, params, nil); err == nil {
+				if ti, tErr := token.GetTokenInfo(vctx, blk.TokenStandard); tErr == nil && ti != nil {
+					out.Token = toRPCToken(ti)
+				}
+			}
 		}
-		if ms != nil {
-			if src.TokenStandard != types.ZeroTokenStandard {
-				if vctx, err := newRPCVmContext(ms, types.TokenContract, params, nil); err == nil {
-					if ti, tErr := token.GetTokenInfo(vctx, src.TokenStandard); tErr == nil && ti != nil {
-						out.Token = toRPCToken(ti)
-					}
+		if confH, ok, err := ms.GetBlockConfirmationHeight(blk.Hash); err == nil && ok && confH > 0 {
+			if m, mErr := ms.ByHeight(confH); mErr == nil && m != nil {
+				numConf := uint64(1)
+				if frontierH >= confH {
+					numConf = frontierH - confH + 1
+				}
+				out.ConfirmationDetail = &RPCConfirmationDetail{
+					NumConfirmations:  numConf,
+					MomentumHeight:    confH,
+					MomentumHash:      m.Hash.String(),
+					MomentumTimestamp: int64(m.TimestampUnix),
 				}
 			}
-			if confH, ok, err := ms.GetBlockConfirmationHeight(src.Hash); err == nil && ok && confH > 0 {
-				if m, mErr := ms.ByHeight(confH); mErr == nil && m != nil {
-					numConf := uint64(1)
-					if frontierH >= confH {
-						numConf = frontierH - confH + 1
-					}
-					out.ConfirmationDetail = &RPCConfirmationDetail{
-						NumConfirmations:  numConf,
-						MomentumHeight:    confH,
-						MomentumHash:      m.Hash.String(),
-						MomentumTimestamp: int64(m.TimestampUnix),
-					}
-				}
-			}
-			if withPaired {
+		}
+		if includePaired {
+			if blk.BlockType == nom.BlockTypeGenesisReceive {
+				// Canonical Zenon emits a zero-valued pairedAccountBlock on
+				// height-1 genesis receive blocks (P7-19).
+				out.PairedAccountBlock = ToRPCAccountBlock(&nom.AccountBlock{}, nil, params, false)
+			} else {
 				var paired *nom.AccountBlock
-				if src.FromBlockHash != types.ZeroHash {
-					if pb, err := ms.GetAccountBlockByHash(src.FromBlockHash); err == nil && pb != nil {
+				if blk.FromBlockHash != types.ZeroHash {
+					if pb, err := ms.GetAccountBlockByHash(blk.FromBlockHash); err == nil && pb != nil {
 						paired = pb
 					}
-				} else if src.BlockType == nom.BlockTypeUserSend || src.BlockType == nom.BlockTypeContractSend {
-					if recvHdr, err := ms.GetAccountMailbox(src.Address).GetReceivingBlock(src.Hash); err == nil && recvHdr != nil {
+				} else if blk.BlockType == nom.BlockTypeUserSend || blk.BlockType == nom.BlockTypeContractSend {
+					if recvHdr, err := ms.GetAccountMailbox(blk.Address).GetReceivingBlock(blk.Hash); err == nil && recvHdr != nil {
 						if pb, err := ms.GetAccountStore(recvHdr.Address).ByHeight(recvHdr.Height); err == nil && pb != nil {
 							paired = pb
 						}
@@ -332,34 +433,8 @@ func ToRPCAccountBlock(blk *nom.AccountBlock, ms *chain.MomentumStore, params *c
 				}
 			}
 		}
-		return out
 	}
-
-	root := buildOne(blk, includePaired)
-	type workItem struct {
-		src *nom.AccountBlock
-		dst *RPCAccountBlock
-	}
-	stack := []workItem{{src: blk, dst: root}}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if len(cur.src.DescendantBlocks) == 0 {
-			continue
-		}
-		cur.dst.DescendantBlocks = make([]*RPCAccountBlock, len(cur.src.DescendantBlocks))
-		for i, d := range cur.src.DescendantBlocks {
-			if d == nil {
-				continue
-			}
-			child := buildOne(d, false)
-			cur.dst.DescendantBlocks[i] = child
-			if len(d.DescendantBlocks) > 0 {
-				stack = append(stack, workItem{src: d, dst: child})
-			}
-		}
-	}
-	return root
+	return out
 }
 
 // ParseIncomingAccountBlockJSON parses an incoming AccountBlock JSON parameter
@@ -367,11 +442,13 @@ func ToRPCAccountBlock(blk *nom.AccountBlock, ms *chain.MomentumStore, params *c
 // enforcing MaxDescendantDepth (10,000) and MaxAmountDigits (77) (spec/08 §3.2,
 // spec/02 §7).
 func ParseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "account block must not be null"}
+	if isJSONNull(raw) {
+		// P7-13: publishRawTransaction([null]) decodes nil *AccountBlock and
+		// returns -32000 from the handler rather than -32602.
+		return nil, &RPCError{Code: ErrCodeDefault, Message: "account block must not be null"}
 	}
 	if err := jsonx.CheckDepth(raw, jsonx.MaxDescendantDepth); err != nil {
-		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("account block JSON invalid or exceeds max depth: %v", err)}
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: account block JSON invalid or exceeds max depth: %v", err)}
 	}
 
 	type wireBlock struct {
@@ -403,7 +480,7 @@ func ParseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, erro
 	parseOne := func(rawItem json.RawMessage) (*nom.AccountBlock, []json.RawMessage, error) {
 		var w wireBlock
 		if err := json.Unmarshal(rawItem, &w); err != nil {
-			return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid account block JSON: %v", err)}
+			return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: %s", sanitizeJSONErr(err))}
 		}
 		blk := &nom.AccountBlock{
 			Version:         w.Version,
@@ -424,19 +501,19 @@ func ParseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, erro
 		var err error
 		if w.Hash != "" {
 			if blk.Hash, err = types.HexToHash(w.Hash); err != nil {
-				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid hash: %v", err)}
+				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid hash: %v", err)}
 			}
 		}
 		if w.PreviousHash != "" {
 			if blk.PreviousHash, err = types.HexToHash(w.PreviousHash); err != nil {
-				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid previousHash: %v", err)}
+				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid previousHash: %v", err)}
 			}
 		}
 		if w.MomentumAcknowledged != nil {
 			if w.MomentumAcknowledged.Hash != "" {
 				h, err := types.HexToHash(w.MomentumAcknowledged.Hash)
 				if err != nil {
-					return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid momentumAcknowledged.hash: %v", err)}
+					return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid momentumAcknowledged.hash: %v", err)}
 				}
 				blk.MomentumAcknowledged.Hash = h
 			}
@@ -444,39 +521,39 @@ func ParseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, erro
 		}
 		if w.Address != "" {
 			if blk.Address, err = types.ParseAddress(w.Address); err != nil {
-				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid address: %v", err)}
+				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid address: %v", err)}
 			}
 		}
 		if w.ToAddress != "" {
 			if blk.ToAddress, err = types.ParseAddress(w.ToAddress); err != nil {
-				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid toAddress: %v", err)}
+				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid toAddress: %v", err)}
 			}
 		}
-		if len(w.Amount) > 0 && string(w.Amount) != "null" {
+		if !isJSONNull(w.Amount) {
 			var amt AmountJSON
 			if err := amt.UnmarshalJSON(w.Amount); err != nil {
-				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid amount: %v", err)}
+				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid amount: %v", err)}
 			}
 			blk.Amount = common.Uint256(amt)
 		}
 		if w.TokenStandard != "" {
 			if blk.TokenStandard, err = types.ParseZTS(w.TokenStandard); err != nil {
-				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid tokenStandard: %v", err)}
+				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid tokenStandard: %v", err)}
 			}
 		}
 		if w.FromBlockHash != "" {
 			if blk.FromBlockHash, err = types.HexToHash(w.FromBlockHash); err != nil {
-				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid fromBlockHash: %v", err)}
+				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid fromBlockHash: %v", err)}
 			}
 		}
 		if w.Nonce != "" {
 			if blk.Nonce, err = nom.ParseNonce(w.Nonce); err != nil {
-				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid nonce: %v", err)}
+				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid nonce: %v", err)}
 			}
 		}
 		if w.ChangesHash != "" {
 			if blk.ChangesHash, err = types.HexToHash(w.ChangesHash); err != nil {
-				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid changesHash: %v", err)}
+				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid changesHash: %v", err)}
 			}
 		}
 		return blk, w.DescendantBlocks, nil
@@ -500,10 +577,14 @@ func ParseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, erro
 		top := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		if top.depth > jsonx.MaxDescendantDepth {
-			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "descendantBlocks exceeds max depth 10000"}
+			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid argument 0: descendantBlocks exceeds max depth 10000"}
 		}
 		top.parent.DescendantBlocks = make([]*nom.AccountBlock, 0, len(top.descs))
 		for _, rawDesc := range top.descs {
+			if isJSONNull(rawDesc) {
+				top.parent.DescendantBlocks = append(top.parent.DescendantBlocks, nil)
+				continue
+			}
 			child, grandDescs, err := parseOne(rawDesc)
 			if err != nil {
 				return nil, err

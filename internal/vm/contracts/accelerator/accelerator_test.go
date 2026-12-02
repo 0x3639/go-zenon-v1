@@ -305,7 +305,7 @@ func TestAcceleratorFullLifecycleUpdatePhaseActiveOnlyTallyAndPayout(t *testing.
 		t.Fatalf("VoteByProdAddress P2: %v", err)
 	}
 
-	// Update() at height 300 accepts project -> Status = StatusActive (1) and deletes [0x86]!
+	// Update() at height 300 accepts project -> Status = StatusActive (1) and MUST preserve [0x86] (P5-02)!
 	if _, err := updateM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner, Data: abi_common.PackUpdate()}); err != nil {
 		t.Fatalf("Update #1 (accept project): %v", err)
 	}
@@ -313,9 +313,8 @@ func TestAcceleratorFullLifecycleUpdatePhaseActiveOnlyTallyAndPayout(t *testing.
 	if err != nil || proj.Status != accelerator.StatusActive {
 		t.Fatalf("project after Update #1 = (%+v, %v), want StatusActive", proj, err)
 	}
-	// Voting on accepted project must now fail ErrDataNonExistent.
-	if _, err := voteByProdM.ReceiveBlock(ctx, &nom.AccountBlock{Address: p3Prod, Data: v2Data}); !errors.Is(err, vmerr.ErrDataNonExistent) {
-		t.Fatalf("vote on accepted project: got %v, want ErrDataNonExistent", err)
+	if _, err := abi_common.GetVotableHash(ctx, projID); err != nil {
+		t.Fatalf("Update #1 must NOT delete project [0x86] votableHash (P5-02): %v", err)
 	}
 
 	// 2. AddPhase #1 (60 ZNN, 0 QSR) at ts = genesisTs + 2000.
@@ -586,5 +585,134 @@ func TestAcceleratorEndedAnd40BlockUpdateCap(t *testing.T) {
 	}
 	if ph, err := accelerator.GetPhase(ctxCap, phLatest); err != nil || ph.Status != accelerator.StatusVoting {
 		t.Fatalf("latest phase beyond 40-block cap should remain StatusVoting, got (%+v, %v)", ph, err)
+	}
+}
+
+// TestP5_02_UpdatePreservesVotableHashAcrossAllTransitions verifies P5-02:
+// Accelerator.Update NEVER deletes [0x86] || id on project acceptance (StatusActive),
+// project expiry close (StatusClosed), or phase payout (StatusPaid); only
+// Accelerator.UpdatePhase deletes [0x86] || oldPhase.Id.
+func TestP5_02_UpdatePreservesVotableHashAcrossAllTransitions(t *testing.T) {
+	t.Parallel()
+	const genesisTs = int64(1_700_000_000)
+	params := common.AlphanetParams().WithGenesis(genesisTs, types.DefaultSporkAddress)
+	c := accelerator.NewContract(params, true)
+	updateM, _ := c.GetMethod(abi_common.SelectorUpdate)
+	updatePhaseM, _ := c.GetMethod(accelerator.SelectorUpdatePhase)
+
+	var pStake, owner types.Address
+	pStake[19], owner[19] = 0x11, 0x22
+
+	// Frontier timestamp is after AcceleratorProjectVotingPeriodSec so expired project closes.
+	votingPeriod := params.Config().AcceleratorProjectVotingPeriodSec
+	ctx := newAccelTestCtx(400, uint64(genesisTs+votingPeriod+1_000), params)
+	seedPillar(t, ctx, &pillar.PillarInfo{
+		Name:                  "SoloPillar",
+		BlockProducingAddress: pStake,
+		RewardWithdrawAddress: pStake,
+		StakeAddress:          pStake,
+		Amount:                params.Config().PillarRegisterZnnAmount,
+		PillarType:            pillar.PillarTypeNormal,
+	})
+	_ = ctx.AddBalance(types.ZnnTokenStandard, common.FromUint64(1_000_000))
+	_ = ctx.AddBalance(types.QsrTokenStandard, common.FromUint64(1_000_000))
+
+	projAcceptID := types.Hash{0x01}
+	projExpireID := types.Hash{0x02}
+	projPaidID := types.Hash{0x03}
+	phasePaidID := types.Hash{0x04}
+	projReplaceID := types.Hash{0x05}
+	phaseReplaceID := types.Hash{0x06}
+
+	// 1. Voting project that passes quorum -> StatusActive.
+	_ = accelerator.SaveProject(ctx, &accelerator.Project{
+		Id: projAcceptID, Owner: owner, Name: "Accept", Description: "D", Url: "https://zenon.network",
+		ZnnFundsNeeded: common.FromUint64(100), QsrFundsNeeded: common.FromUint64(100),
+		CreationTimestamp: genesisTs + votingPeriod + 500, LastUpdateTimestamp: genesisTs + votingPeriod + 500,
+		Status: accelerator.StatusVoting,
+	})
+	_ = abi_common.SaveVotableHash(ctx, projAcceptID)
+	_ = abi_common.SavePillarVote(ctx, &abi_common.PillarVote{Id: projAcceptID, Name: "SoloPillar", Vote: accelerator.VoteYes})
+
+	// 2. Expired voting project with no quorum -> StatusClosed.
+	_ = accelerator.SaveProject(ctx, &accelerator.Project{
+		Id: projExpireID, Owner: owner, Name: "Expire", Description: "D", Url: "https://zenon.network",
+		ZnnFundsNeeded: common.FromUint64(100), QsrFundsNeeded: common.FromUint64(100),
+		CreationTimestamp: genesisTs + 100, LastUpdateTimestamp: genesisTs + 100,
+		Status: accelerator.StatusVoting,
+	})
+	_ = abi_common.SaveVotableHash(ctx, projExpireID)
+
+	// 3. Active project with passing voting phase -> StatusPaid.
+	_ = accelerator.SaveProject(ctx, &accelerator.Project{
+		Id: projPaidID, Owner: owner, Name: "Pay", Description: "D", Url: "https://zenon.network",
+		ZnnFundsNeeded: common.FromUint64(100), QsrFundsNeeded: common.FromUint64(100),
+		CreationTimestamp: genesisTs + 100, LastUpdateTimestamp: genesisTs + 100,
+		Status: accelerator.StatusActive, PhaseIds: []types.Hash{phasePaidID},
+	})
+	_ = accelerator.SavePhase(ctx, &accelerator.Phase{
+		Id: phasePaidID, ProjectId: projPaidID, Name: "Ph1", Description: "D", Url: "https://zenon.network",
+		ZnnFundsNeeded: common.FromUint64(10), QsrFundsNeeded: common.FromUint64(20),
+		CreationTimestamp: genesisTs + 200, Status: accelerator.StatusVoting,
+	})
+	_ = abi_common.SaveVotableHash(ctx, phasePaidID)
+	_ = abi_common.SavePillarVote(ctx, &abi_common.PillarVote{Id: phasePaidID, Name: "SoloPillar", Vote: accelerator.VoteYes})
+
+	// 4. Separate active project + voting phase for UpdatePhase deletion check.
+	_ = accelerator.SaveProject(ctx, &accelerator.Project{
+		Id: projReplaceID, Owner: owner, Name: "Replace", Description: "D", Url: "https://zenon.network",
+		ZnnFundsNeeded: common.FromUint64(100), QsrFundsNeeded: common.FromUint64(100),
+		CreationTimestamp: genesisTs + 100, LastUpdateTimestamp: genesisTs + 100,
+		Status: accelerator.StatusActive, PhaseIds: []types.Hash{phaseReplaceID},
+	})
+	_ = accelerator.SavePhase(ctx, &accelerator.Phase{
+		Id: phaseReplaceID, ProjectId: projReplaceID, Name: "OldPh", Description: "D", Url: "https://zenon.network",
+		ZnnFundsNeeded: common.FromUint64(10), QsrFundsNeeded: common.FromUint64(20),
+		CreationTimestamp: genesisTs + 300, Status: accelerator.StatusVoting,
+	})
+	_ = abi_common.SaveVotableHash(ctx, phaseReplaceID)
+
+	if _, err := updateM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner, Data: abi_common.PackUpdate()}); err != nil {
+		t.Fatalf("Accelerator.Update: %v", err)
+	}
+
+	// Verify all 3 transitions occurred AND all 3 [0x86] votable hashes were PRESERVED!
+	if p, _ := accelerator.GetProject(ctx, projAcceptID); p == nil || p.Status != accelerator.StatusActive {
+		t.Fatalf("projAccept status = %+v, want StatusActive", p)
+	}
+	if p, _ := accelerator.GetProject(ctx, projExpireID); p == nil || p.Status != accelerator.StatusClosed {
+		t.Fatalf("projExpire status = %+v, want StatusClosed", p)
+	}
+	if ph, _ := accelerator.GetPhase(ctx, phasePaidID); ph == nil || ph.Status != accelerator.StatusPaid {
+		t.Fatalf("phasePaid status = %+v, want StatusPaid", ph)
+	}
+	for _, tc := range []struct {
+		label string
+		id    types.Hash
+	}{
+		{"StatusActive project", projAcceptID},
+		{"StatusClosed project", projExpireID},
+		{"StatusPaid phase", phasePaidID},
+	} {
+		vh, err := abi_common.GetVotableHash(ctx, tc.id)
+		if err != nil || vh == nil {
+			t.Fatalf("P5-02: %s must preserve [0x86] votable hash, got (%v, %v)", tc.label, vh, err)
+		}
+	}
+
+	// Contrast: UpdatePhase MUST delete old phase's [0x86] votable hash and save new phase's [0x86].
+	updData, err := accelerator.ABI().PackMethod("UpdatePhase", projReplaceID, "NewPh", "NewD", "https://zenon.network", common.FromUint64(10), common.FromUint64(20))
+	if err != nil {
+		t.Fatalf("PackMethod UpdatePhase: %v", err)
+	}
+	newPhaseHash := types.Hash{0x99}
+	if _, err := updatePhaseM.ReceiveBlock(ctx, &nom.AccountBlock{Hash: newPhaseHash, Address: owner, Data: updData}); err != nil {
+		t.Fatalf("UpdatePhase: %v", err)
+	}
+	if vh, err := abi_common.GetVotableHash(ctx, phaseReplaceID); !errors.Is(err, vmerr.ErrDataNonExistent) || vh != nil {
+		t.Fatalf("UpdatePhase must delete old phase [0x86], got (%v, %v)", vh, err)
+	}
+	if vh, err := abi_common.GetVotableHash(ctx, newPhaseHash); err != nil || vh == nil {
+		t.Fatalf("UpdatePhase must save new phase [0x86], got (%v, %v)", vh, err)
 	}
 }

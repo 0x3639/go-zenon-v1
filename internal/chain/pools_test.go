@@ -427,6 +427,7 @@ func TestAccountPoolSnapshotRestorePruneAndMomentumReconcile(t *testing.T) {
 	}
 
 	ap := NewAccountPool(vs)
+	ap.attachMomentumHelpers(sporkIdx, nil)
 	alice := testUserAddr(1)
 	bob := testUserAddr(2)
 	carol := testUserAddr(3)

@@ -1,13 +1,19 @@
 package rpc
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,12 +69,12 @@ func TestReadWSMessageIncrementalAllocCap64KiBOn15MiBHeader(t *testing.T) {
 
 func TestStatsOSInfo1sMemStatsTTLCacheOn1000CallBatch(t *testing.T) {
 	var calls atomic.Int64
-	orig := readMemStats
-	readMemStats = func(ms *runtime.MemStats) {
+	orig := readSystemMemory
+	readSystemMemory = func() (uint64, uint64) {
 		calls.Add(1)
-		orig(ms)
+		return orig()
 	}
-	defer func() { readMemStats = orig }()
+	defer func() { readSystemMemory = orig }()
 
 	clk := common.NewMockClock(time.Unix(1_700_000_000, 0))
 	d := NewDispatcher(MaxBatchCalls, MaxBatchResponseBytes)
@@ -94,20 +100,182 @@ func TestStatsOSInfo1sMemStatsTTLCacheOn1000CallBatch(t *testing.T) {
 		t.Fatalf("expected non-empty batch response")
 	}
 	if got := calls.Load(); got != 1 {
-		t.Fatalf("1,000-call stats.osInfo batch triggered %d ReadMemStats STW calls, want 1", got)
+		t.Fatalf("1,000-call stats.osInfo batch triggered %d system memory calls, want 1", got)
 	}
 
-	// Within 1s TTL (e.g. +999ms), still serves cached value with 0 extra STW calls.
+	// Within 1s TTL (e.g. +999ms), still serves cached value with 0 extra calls.
 	clk.Advance(999 * time.Millisecond)
 	_, _ = d.HandlePayload(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"stats.osInfo","params":[]}`))
 	if got := calls.Load(); got != 1 {
-		t.Fatalf("stats.osInfo at +999ms triggered %d ReadMemStats calls, want 1", got)
+		t.Fatalf("stats.osInfo at +999ms triggered %d system memory calls, want 1", got)
 	}
 
 	// Past 1s TTL (+2ms -> 1.001s), refreshes cache cleanly.
 	clk.Advance(2 * time.Millisecond)
 	_, _ = d.HandlePayload(context.Background(), []byte(`{"jsonrpc":"2.0","id":2,"method":"stats.osInfo","params":[]}`))
 	if got := calls.Load(); got != 2 {
-		t.Fatalf("stats.osInfo past 1s TTL triggered %d ReadMemStats calls, want 2", got)
+		t.Fatalf("stats.osInfo past 1s TTL triggered %d system memory calls, want 2", got)
+	}
+}
+
+func TestParseLinuxOSReleaseAndProcMeminfo(t *testing.T) {
+	p, fam, ver := parseOSRelease("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=\"debian\"\nVERSION_ID=\"24.04\"\n")
+	if p != "ubuntu" || fam != "debian" || ver != "24.04" {
+		t.Fatalf("parseOSRelease(ubuntu) = (%q, %q, %q), want (ubuntu, debian, 24.04)", p, fam, ver)
+	}
+	p, fam, ver = parseOSRelease("ID=debian\nVERSION_ID=\"12\"\n")
+	if p != "debian" || fam != "debian" || ver != "12" {
+		t.Fatalf("parseOSRelease(debian) = (%q, %q, %q), want (debian, debian, 12)", p, fam, ver)
+	}
+
+	tot, free := parseProcMeminfo("MemTotal:       16384000 kB\nMemFree:         2000000 kB\nMemAvailable:    8192000 kB\n")
+	if tot != 16384000*1024 || free != 8192000*1024 {
+		t.Fatalf("parseProcMeminfo(available) = (%d, %d)", tot, free)
+	}
+	tot, free = parseProcMeminfo("MemTotal:       8000000 kB\nMemFree:        1234567 kB\n")
+	if tot != 8000000*1024 || free != 1234567*1024 {
+		t.Fatalf("parseProcMeminfo(fallback MemFree) = (%d, %d)", tot, free)
+	}
+}
+
+func TestWSPipelinedOverloadPreservesExactIDs(t *testing.T) {
+	// Shorten backpressure wait so this overload test executes quickly.
+	origTimeout := wsCallBackpressureTimeout
+	wsCallBackpressureTimeout = 40 * time.Millisecond
+	defer func() { wsCallBackpressureTimeout = origTimeout }()
+
+	releaseGate := make(chan struct{})
+	var inHandler atomic.Int64
+	allBlocked := make(chan struct{})
+	var onceBlocked sync.Once
+
+	disp := NewDispatcher(MaxBatchCalls, MaxBatchResponseBytes)
+	disp.RegisterModule("test")
+	disp.RegisterMethod("test.hold", func(ctx context.Context, _ json.RawMessage) (any, error) {
+		if inHandler.Add(1) == MaxWSCallsPerConn {
+			onceBlocked.Do(func() { close(allBlocked) })
+		}
+		select {
+		case <-releaseGate:
+			return "released", nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	cfg := DefaultConfig()
+	cfg.EnableHTTP = false
+	cfg.WSPort = 0
+	subs := NewSubscriptionManager(DefaultMaxSubsPerConn, DefaultMaxSubsGlobal)
+	wsSrv := NewWSServer(cfg, disp, subs)
+	if err := wsSrv.Start(context.Background()); err != nil {
+		t.Fatalf("WSServer.Start: %v", err)
+	}
+	defer func() { _ = wsSrv.Stop() }()
+
+	// Perform RFC 6455 upgrade handshake.
+	conn, err := net.DialTimeout("tcp", wsSrv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial WS: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	handshake := "GET / HTTP/1.1\r\n" +
+		"Host: " + wsSrv.Addr() + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := conn.Write([]byte(handshake)); err != nil {
+		t.Fatalf("write handshake: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("WS upgrade failed: resp=%v err=%v", resp, err)
+	}
+
+	// Fill all 64 worker slots with blocking calls (ids 1..64).
+	for i := 1; i <= MaxWSCallsPerConn; i++ {
+		req := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test.hold"}`, i)
+		if err := writeWSFrame(conn, wsOpText, []byte(req), true); err != nil {
+			t.Fatalf("write hold %d: %v", i, err)
+		}
+	}
+	select {
+	case <-allBlocked:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for all %d WS worker slots to saturate (got %d)", MaxWSCallsPerConn, inHandler.Load())
+	}
+
+	// Send overloaded calls while all 64 slots remain held:
+	// - single numeric id
+	// - single string id
+	// - single boolean id
+	// - notification (must produce NO error response!)
+	// - batch with numeric + string + notification
+	overloadReqs := []string{
+		`{"jsonrpc":"2.0","id":9001,"method":"test.hold"}`,
+		`{"jsonrpc":"2.0","id":"req-str-9002","method":"test.hold"}`,
+		`{"jsonrpc":"2.0","id":true,"method":"test.hold"}`,
+		`{"jsonrpc":"2.0","method":"test.hold"}`,
+		`[{"jsonrpc":"2.0","id":9003,"method":"test.hold"},{"jsonrpc":"2.0","method":"test.hold"},{"jsonrpc":"2.0","id":"batch-9004","method":"test.hold"}]`,
+	}
+	for _, r := range overloadReqs {
+		if err := writeWSFrame(conn, wsOpText, []byte(r), true); err != nil {
+			t.Fatalf("write overload req: %v", err)
+		}
+	}
+
+	readFrame := func() []byte {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, data, err := readWSMessageMode(br, MaxWSFrameSize, false, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("readServerFrame: %v", err)
+		}
+		return data
+	}
+
+	// Expect 4 overload frames (notification produces 0 responses!).
+	f1 := readFrame()
+	if !strings.Contains(string(f1), `"id":9001`) || !strings.Contains(string(f1), fmt.Sprintf(`"code":%d`, ErrCodeLimitExceeded)) {
+		t.Fatalf("numeric overload frame = %s, want id=9001 code=-32005", f1)
+	}
+	f2 := readFrame()
+	if !strings.Contains(string(f2), `"id":"req-str-9002"`) || !strings.Contains(string(f2), fmt.Sprintf(`"code":%d`, ErrCodeLimitExceeded)) {
+		t.Fatalf("string overload frame = %s, want id=\"req-str-9002\" code=-32005", f2)
+	}
+	f3 := readFrame()
+	if !strings.Contains(string(f3), `"id":true`) || !strings.Contains(string(f3), fmt.Sprintf(`"code":%d`, ErrCodeLimitExceeded)) {
+		t.Fatalf("bool overload frame = %s, want id=true code=-32005", f3)
+	}
+	f4 := readFrame()
+	var batchErrs []RPCResponse
+	if err := json.Unmarshal(f4, &batchErrs); err != nil || len(batchErrs) != 2 {
+		t.Fatalf("batch overload frame = %s (err=%v), want 2-element array skipping notification", f4, err)
+	}
+	if string(batchErrs[0].ID) != "9003" || batchErrs[0].Error == nil || batchErrs[0].Error.Code != ErrCodeLimitExceeded {
+		t.Fatalf("batch overload[0] = %+v", batchErrs[0])
+	}
+	if string(batchErrs[1].ID) != `"batch-9004"` || batchErrs[1].Error == nil || batchErrs[1].Error.Code != ErrCodeLimitExceeded {
+		t.Fatalf("batch overload[1] = %+v", batchErrs[1])
+	}
+
+	// Unblock all 64 held calls and verify EVERY SINGLE ONE completes without drops!
+	close(releaseGate)
+	seen := make(map[int]bool, MaxWSCallsPerConn)
+	for i := 0; i < MaxWSCallsPerConn; i++ {
+		raw := readFrame()
+		var r struct {
+			ID     int    `json:"id"`
+			Result string `json:"result"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil || r.Result != "released" {
+			t.Fatalf("held response %d = %s (err=%v)", i, raw, err)
+		}
+		seen[r.ID] = true
+	}
+	if len(seen) != MaxWSCallsPerConn {
+		t.Fatalf("received %d distinct responses, want %d", len(seen), MaxWSCallsPerConn)
 	}
 }

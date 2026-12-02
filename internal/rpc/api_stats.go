@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,8 +14,103 @@ import (
 
 const osMemStatsCacheTTL = time.Second
 
-// readMemStats is overridable in package-internal tests to assert exact STW call counts.
-var readMemStats = runtime.ReadMemStats
+// readSystemMemory is overridable in package-internal tests to assert exact
+// 1-second TTL caching behavior without leaking Go heap stats in production.
+var readSystemMemory = defaultReadSystemMemory
+
+type osHostInfo struct {
+	OS              string
+	Platform        string
+	PlatformFamily  string
+	PlatformVersion string
+	KernelVersion   string
+}
+
+var (
+	hostInfoOnce   sync.Once
+	cachedHostInfo osHostInfo
+)
+
+func getOSHostInfo() osHostInfo {
+	hostInfoOnce.Do(func() {
+		cachedHostInfo = readOSHostInfo()
+	})
+	return cachedHostInfo
+}
+
+func readGoRuntimeMemory() (total, free uint64) {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	total = ms.Sys
+	if ms.Sys > ms.Alloc {
+		free = ms.Sys - ms.Alloc
+	}
+	return total, free
+}
+
+func parseOSRelease(content string) (platform, family, version string) {
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		switch k {
+		case "ID":
+			platform = v
+		case "ID_LIKE":
+			if fields := strings.Fields(v); len(fields) > 0 {
+				family = fields[0]
+			}
+		case "VERSION_ID":
+			version = v
+		}
+	}
+	if family == "" {
+		family = platform
+	}
+	return platform, family, version
+}
+
+func parseProcMeminfo(content string) (total, free uint64) {
+	var memAvailable uint64
+	var memFree uint64
+	var hasAvailable bool
+	for _, line := range strings.Split(content, "\n") {
+		k, rest, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		valKB, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "MemTotal":
+			total = valKB * 1024
+		case "MemAvailable":
+			memAvailable = valKB * 1024
+			hasAvailable = true
+		case "MemFree":
+			memFree = valKB * 1024
+		}
+	}
+	if hasAvailable {
+		free = memAvailable
+	} else {
+		free = memFree
+	}
+	return total, free
+}
 
 // OSInfoResponse matches stats.osInfo (spec/08 §3.2).
 type OSInfoResponse struct {
@@ -54,14 +151,7 @@ func registerStatsAPI(d *Dispatcher, b *Backend) {
 		now := b.clock().Now()
 		memMu.Lock()
 		if !hasCachedMem || now.Before(cachedAt) || now.Sub(cachedAt) >= osMemStatsCacheTTL {
-			var ms runtime.MemStats
-			readMemStats(&ms)
-			cachedTotal = ms.Sys
-			if ms.Sys > ms.Alloc {
-				cachedFree = ms.Sys - ms.Alloc
-			} else {
-				cachedFree = 0
-			}
+			cachedTotal, cachedFree = readSystemMemory()
 			cachedAt = now
 			hasCachedMem = true
 		}
@@ -69,12 +159,13 @@ func registerStatsAPI(d *Dispatcher, b *Backend) {
 		memFree := cachedFree
 		memMu.Unlock()
 
+		host := getOSHostInfo()
 		return OSInfoResponse{
-			OS:              runtime.GOOS,
-			Platform:        runtime.GOOS,
-			PlatformFamily:  runtime.GOARCH,
-			PlatformVersion: runtime.Version(),
-			KernelVersion:   runtime.GOARCH,
+			OS:              host.OS,
+			Platform:        host.Platform,
+			PlatformFamily:  host.PlatformFamily,
+			PlatformVersion: host.PlatformVersion,
+			KernelVersion:   host.KernelVersion,
 			MemoryTotal:     memTotal,
 			MemoryFree:      memFree,
 			NumCPU:          runtime.NumCPU(),

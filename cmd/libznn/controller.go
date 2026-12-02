@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/node"
 )
 
@@ -20,11 +21,12 @@ const StoppedBanner = "znnd successfully stopped\n"
 // Controller manages the singleton embedded Node lifecycle for libznn FFI
 // callers without ever invoking os.Exit or crashing the host process.
 type Controller struct {
-	mu     sync.Mutex
-	active *node.Node
-	cancel context.CancelFunc
-	stdout io.Writer
-	stderr io.Writer
+	mu      sync.Mutex
+	active  *node.Node
+	cancel  context.CancelFunc
+	watchTG *common.TaskGroup
+	stdout  io.Writer
+	stderr  io.Writer
 }
 
 var defaultController = &Controller{
@@ -107,9 +109,48 @@ func (c *Controller) startWithConfig(cfg *node.Config) int {
 		return 1
 	}
 
+	// Watch n.FatalDone() in a structured TaskGroup so any fail-stop runtime error
+	// (ErrCanonicalStateUncertain / ErrUnknownActiveSpork) cleanly stops serving
+	// instead of continuing to serve uncertain state (P7-21).
+	watchTG := common.NewTaskGroup(ctx)
+	watchTG.Go(func(watchCtx context.Context) {
+		select {
+		case <-watchCtx.Done():
+			return
+		case <-n.FatalDone():
+			c.stopOnFatal(n)
+		}
+	})
+
 	c.active = n
 	c.cancel = cancel
+	c.watchTG = watchTG
 	return 0
+}
+
+func (c *Controller) stopOnFatal(target *node.Node) {
+	defer func() {
+		if r := recover(); r != nil {
+			_, _ = fmt.Fprintf(c.stderr, "libznn: recovered panic in fatal watcher: %v\n", r)
+		}
+	}()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.active != target {
+		return
+	}
+	_, _ = fmt.Fprintf(c.stderr, "libznn: fatal runtime node error; stopping node: %v\n", target.FatalError())
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if err := target.Stop(); err != nil {
+		_, _ = fmt.Fprintf(c.stderr, "libznn: node stop error after fatal error: %v\n", err)
+	}
+	c.active = nil
+	c.cancel = nil
+	c.watchTG = nil
 }
 
 // Stop blocks until full reverse-topological teardown completes and prints
@@ -125,13 +166,13 @@ func (c *Controller) Stop() {
 	}()
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if c.active == nil {
+		c.mu.Unlock()
 		return
 	}
 	n := c.active
 	cancel := c.cancel
+	watchTG := c.watchTG
 	if cancel != nil {
 		cancel()
 	}
@@ -140,7 +181,15 @@ func (c *Controller) Stop() {
 	}
 	c.active = nil
 	c.cancel = nil
+	c.watchTG = nil
 	_, _ = fmt.Fprint(c.stdout, StoppedBanner)
+	c.mu.Unlock()
+
+	// Join the fatal-watcher TaskGroup strictly outside c.mu so a concurrent
+	// stopOnFatal(n) racing with Stop() can never deadlock.
+	if watchTG != nil {
+		watchTG.Stop()
+	}
 }
 
 // IsRunning reports whether an embedded node instance is currently running.
@@ -149,6 +198,13 @@ func (c *Controller) IsRunning() bool {
 	running := c.active != nil
 	c.mu.Unlock()
 	return running
+}
+
+func (c *Controller) activeNode() *node.Node {
+	c.mu.Lock()
+	n := c.active
+	c.mu.Unlock()
+	return n
 }
 
 // Go-level wrappers around defaultController used by both C exports and tests.

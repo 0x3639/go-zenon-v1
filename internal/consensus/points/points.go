@@ -204,10 +204,25 @@ func (s *PointStore) ResolveElection(ms *chain.MomentumStore, tick uint64) (*ele
 	if ms == nil {
 		return nil, nil, ErrNilMomentumStore
 	}
+	return s.resolveElectionWithStepper(ms, nil, tick, nil)
+}
+
+func (s *PointStore) resolveElectionWithStepper(
+	ms *chain.MomentumStore,
+	frontier *nom.Momentum,
+	tick uint64,
+	stepper **chain.HistoricalStepper,
+) (*election.ElectionData, *nom.Momentum, error) {
 	proofTime := s.ticker.GenProofTime(tick)
-	proofBlock, err := ms.GetMomentumBeforeTime(proofTime)
-	if err != nil || proofBlock == nil {
-		return nil, nil, err
+	var proofBlock *nom.Momentum
+	var err error
+	if frontier != nil && frontier.TimestampUnix < proofTime {
+		proofBlock = frontier
+	} else {
+		proofBlock, err = ms.GetMomentumBeforeTime(proofTime)
+		if err != nil || proofBlock == nil {
+			return nil, nil, err
+		}
 	}
 
 	if cached, found, err := s.elections.Get(proofBlock.Hash); err != nil {
@@ -216,7 +231,7 @@ func (s *PointStore) ResolveElection(ms *chain.MomentumStore, tick uint64) (*ele
 		return cached, proofBlock, nil
 	}
 
-	dels, err := s.delegationsAt(ms, proofBlock)
+	dels, err := s.delegationsAtWithStepper(ms, frontier, proofBlock, stepper)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -234,11 +249,22 @@ func (s *PointStore) ResolveElection(ms *chain.MomentumStore, tick uint64) (*ele
 	return ed, proofBlock, nil
 }
 
-func (s *PointStore) delegationsAt(ms *chain.MomentumStore, proofBlock *nom.Momentum) ([]types.PillarDelegation, error) {
+func (s *PointStore) delegationsAtWithStepper(
+	ms *chain.MomentumStore,
+	frontier *nom.Momentum,
+	proofBlock *nom.Momentum,
+	stepper **chain.HistoricalStepper,
+) ([]types.PillarDelegation, error) {
 	proofHH := proofBlock.Identifier()
-	msHH, err := ms.Identifier()
-	if err != nil {
-		return nil, err
+	var msHH types.HashHeight
+	if frontier != nil {
+		msHH = frontier.Identifier()
+	} else {
+		var err error
+		msHH, err = ms.Identifier()
+		if err != nil {
+			return nil, err
+		}
 	}
 	if proofHH != msHH && s.histStores == nil && !ms.HasStoreLoader() {
 		return nil, fmt.Errorf("%w: proof height %d != frontier height %d",
@@ -262,26 +288,61 @@ func (s *PointStore) delegationsAt(ms *chain.MomentumStore, proofBlock *nom.Mome
 	target := ms
 	var release func()
 	if proofHH != msHH {
-		if histMS, rel, ok, err := ms.LoadStoreAt(proofHH); ok {
-			if err != nil {
-				if rel != nil {
-					rel()
+		loadedViaStepper := false
+		if stepper != nil {
+			if prov, ok := s.histStores.(HistoricalStepperProvider); ok {
+				if *stepper == nil {
+					var st *chain.HistoricalStepper
+					var stErr error
+					if ms.HasStoreLoader() {
+						// Use committed FrontierView stepper for canonical heights <= committedH.
+						st, stErr = prov.OpenHistoricalStepper(nil)
+					} else {
+						st, stErr = prov.OpenHistoricalStepper(ms)
+					}
+					if stErr != nil {
+						return nil, stErr
+					}
+					*stepper = st
 				}
-				return nil, err
+				if *stepper != nil && !(*stepper).UseLoader() && proofHH.Height <= (*stepper).ViewIdentifier().Height {
+					canon, cErr := (*stepper).IsCanonical(proofHH)
+					if cErr != nil {
+						return nil, cErr
+					}
+					if canon {
+						histMS, sErr := (*stepper).StepTo(proofHH)
+						if sErr != nil {
+							return nil, sErr
+						}
+						target = histMS
+						loadedViaStepper = true
+					}
+				}
 			}
-			target = histMS
-			release = rel
-		} else {
-			if s.histStores == nil {
-				return nil, fmt.Errorf("%w: proof height %d != frontier height %d",
-					ErrHistoricalStoreUnavailable, proofHH.Height, msHH.Height)
+		}
+		if !loadedViaStepper {
+			if histMS, rel, ok, err := ms.LoadStoreAt(proofHH); ok {
+				if err != nil {
+					if rel != nil {
+						rel()
+					}
+					return nil, err
+				}
+				target = histMS
+				release = rel
+			} else {
+				if s.histStores == nil {
+					return nil, fmt.Errorf("%w: proof height %d != frontier height %d",
+						ErrHistoricalStoreUnavailable, proofHH.Height, msHH.Height)
+				}
+				histMS, rel, err := s.histStores.GetMomentumStoreAt(proofHH)
+				if err != nil {
+					return nil, err
+				}
+				target = histMS
+				release = rel
 			}
-			histMS, rel, err := s.histStores.GetMomentumStoreAt(proofHH)
-			if err != nil {
-				return nil, err
-			}
-			target = histMS
-			release = rel
 		}
 	}
 	if release != nil {
@@ -307,23 +368,38 @@ func (s *PointStore) GetPeriodPoint(ms *chain.MomentumStore, tick uint64) (*Cons
 	if ms == nil {
 		return nil, ErrNilMomentumStore
 	}
-	tickStart := s.ticker.TickStart(tick)
-	tickEnd := s.ticker.TickEnd(tick)
-
 	frontier, err := ms.Frontier()
 	if err != nil || frontier == nil {
 		return nil, err
 	}
+	return s.getPeriodPointWithFrontier(ms, frontier, tick, nil)
+}
+
+func (s *PointStore) getPeriodPointWithFrontier(
+	ms *chain.MomentumStore,
+	frontier *nom.Momentum,
+	tick uint64,
+	stepper **chain.HistoricalStepper,
+) (*ConsensusPoint, error) {
+	tickStart := s.ticker.TickStart(tick)
+	tickEnd := s.ticker.TickEnd(tick)
+
 	if frontier.TimestampUnix < tickStart {
 		// Tick has not started at ms's frontier; never fabricate future period points.
 		return nil, nil
 	}
 
-	endBlock, err := ms.GetMomentumBeforeTime(tickEnd)
-	if err != nil || endBlock == nil {
-		return nil, err
-	}
+	var endBlock *nom.Momentum
+	var err error
 	finished := frontier.TimestampUnix >= tickEnd
+	if !finished {
+		endBlock = frontier
+	} else {
+		endBlock, err = ms.GetMomentumBeforeTime(tickEnd)
+		if err != nil || endBlock == nil {
+			return nil, err
+		}
+	}
 
 	if finished {
 		if cached, ok, err := s.loadPeriodPoint(tick, endBlock.Hash); err != nil {
@@ -333,7 +409,7 @@ func (s *PointStore) GetPeriodPoint(ms *chain.MomentumStore, tick uint64) (*Cons
 		}
 	}
 
-	ed, proofBlock, err := s.ResolveElection(ms, tick)
+	ed, proofBlock, err := s.resolveElectionWithStepper(ms, frontier, tick, stepper)
 	if err != nil {
 		return nil, err
 	}
@@ -438,11 +514,16 @@ func (s *PointStore) GetCompoundPoint(ms *chain.MomentumStore, epoch uint64) (*C
 		return nil, nil
 	}
 
-	endBlock, err := ms.GetMomentumBeforeTime(epochEndTs)
-	if err != nil || endBlock == nil {
-		return nil, err
-	}
+	var endBlock *nom.Momentum
 	finished := frontier.TimestampUnix >= epochEndTs
+	if !finished {
+		endBlock = frontier
+	} else {
+		endBlock, err = ms.GetMomentumBeforeTime(epochEndTs)
+		if err != nil || endBlock == nil {
+			return nil, err
+		}
+	}
 
 	if finished {
 		if cached, ok, err := s.loadEpochPoint(epoch, endBlock.Hash); err != nil {
@@ -452,11 +533,24 @@ func (s *PointStore) GetCompoundPoint(ms *chain.MomentumStore, epoch uint64) (*C
 		}
 	}
 
+	var stepper *chain.HistoricalStepper
+	defer func() {
+		if stepper != nil {
+			stepper.Close()
+		}
+	}()
+
 	var result *ConsensusPoint
 	var numPresent uint64
 	for offset := endTick - startTick; offset > 0; offset-- {
 		tick := startTick + offset - 1
-		p, err := s.GetPeriodPoint(ms, tick)
+		if frontier.TimestampUnix < s.ticker.TickStart(tick) {
+			if numPresent == 0 {
+				continue
+			}
+			break
+		}
+		p, err := s.getPeriodPointWithFrontier(ms, frontier, tick, &stepper)
 		if err != nil {
 			return nil, err
 		}

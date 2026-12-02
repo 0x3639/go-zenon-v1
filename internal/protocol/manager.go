@@ -19,7 +19,6 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
 	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
-	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
 // StatusHandshakeTimeout is the simultaneous StatusMsg exchange deadline (spec/08 §2.1).
@@ -336,15 +335,17 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 	}
 
 	pm.downloader = NewDownloader(DownloaderConfig{
-		CurrentHead:  pm.currentHead,
-		HasMomentum:  pm.hasMomentum,
-		ImportBatch:  reorg.ApplyBatch,
-		Quarantine:   reorg.Quarantine(),
-		MinPeers:     cfg.MinPeers,
-		OnDropPeer:   pm.dropPeer,
-		OnFatalError: cfg.OnFatalError,
-		Clock:        clk,
-		Logger:       cfg.Logger,
+		CurrentHead:       pm.currentHead,
+		HasMomentum:       pm.hasMomentum,
+		ImportBatch:       reorg.ApplyBatch,
+		PreverifyBatch:    pipe.Preverify,
+		ImportPreverified: reorg.ApplyBatchPreverified,
+		Quarantine:        reorg.Quarantine(),
+		MinPeers:          cfg.MinPeers,
+		OnDropPeer:        pm.dropPeer,
+		OnFatalError:      cfg.OnFatalError,
+		Clock:             clk,
+		Logger:            cfg.Logger,
 	})
 
 	pm.fetcher = NewFetcher(FetcherConfig{
@@ -817,6 +818,14 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if amount > MaxHashFetch {
 			amount = MaxHashFetch
 		}
+		// P6-07: admit/pace lookup budget BEFORE performing store reads.
+		if err := pp.budget.AdmitOrPace(ctx, 1+amount, 0); err != nil {
+			if errors.Is(err, ErrRequestBudgetExceeded) {
+				pm.quarantinePeer(pp.ID(), pp.RemoteAddr(), err.Error())
+				return p2p.DiscUselessPeer
+			}
+			return err
+		}
 		ms, release := pm.mp.GetFrontierMomentumStore()
 		if ms == nil {
 			return p2p.DiscQuitting
@@ -826,11 +835,12 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if err != nil {
 			return err
 		}
-		if err := pp.budget.ChargeGetBlockHashes(amount, uint64(len(hashes))); err != nil {
+		if err := pp.budget.SettlePostWork(ctx, 0, uint64(len(hashes))*HashRLPByteCost); err != nil {
 			if errors.Is(err, ErrRequestBudgetExceeded) {
 				pm.quarantinePeer(pp.ID(), pp.RemoteAddr(), err.Error())
+				return p2p.DiscUselessPeer
 			}
-			return p2p.DiscUselessPeer
+			return err
 		}
 		payload, err := EncodeHashListMsg(hashes)
 		if err != nil {
@@ -851,20 +861,30 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if err != nil {
 			return p2p.DiscProtocolError
 		}
+		dedup := deduplicateHashes(hashes)
+		// P6-07: admit/pace base lookup budget BEFORE performing store reads.
+		if err := pp.budget.AdmitOrPace(ctx, 1+uint64(len(dedup)), 0); err != nil {
+			if errors.Is(err, ErrRequestBudgetExceeded) {
+				pm.quarantinePeer(pp.ID(), pp.RemoteAddr(), err.Error())
+				return p2p.DiscUselessPeer
+			}
+			return err
+		}
 		ms, release := pm.mp.GetFrontierMomentumStore()
 		if ms == nil {
 			return p2p.DiscQuitting
 		}
-		payload, _, uniqueCount, missCount, err := BuildBlocksResponse(ms, hashes)
+		payload, _, _, missCount, err := BuildBlocksResponse(ms, dedup)
 		release()
 		if err != nil {
 			return err
 		}
-		if err := pp.budget.ChargeGetBlocks(uniqueCount, missCount, uint64(len(payload))); err != nil {
+		if err := pp.budget.SettlePostWork(ctx, LookupMissExtraCost*missCount, uint64(len(payload))); err != nil {
 			if errors.Is(err, ErrRequestBudgetExceeded) {
 				pm.quarantinePeer(pp.ID(), pp.RemoteAddr(), err.Error())
+				return p2p.DiscUselessPeer
 			}
-			return p2p.DiscUselessPeer
+			return err
 		}
 		return pp.writeMsg(BlocksMsg, payload)
 
@@ -874,12 +894,15 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 			return p2p.DiscProtocolError
 		}
 		delivered := pm.downloader.DeliverBlocks(pp.ID(), items)
-		if delivered == 0 {
-			for _, dm := range items {
-				if dm != nil && dm.Momentum != nil {
-					pp.queue.MarkKnownBlock(dm.Momentum.Hash)
-					pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
-					_, _ = pm.fetcher.Enqueue(pp.ID(), dm)
+		if delivered == 0 && len(items) > 0 {
+			// Skip expensive per-block Fetcher fallback on stale multi-block sync replies while actively syncing.
+			if len(items) == 1 || pm.downloader.SyncInfo().State == SyncStateSyncDone {
+				for _, dm := range items {
+					if dm != nil && dm.Momentum != nil {
+						pp.queue.MarkKnownBlock(dm.Momentum.Hash)
+						pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
+						_, _ = pm.fetcher.Enqueue(pp.ID(), dm)
+					}
 				}
 			}
 		}
@@ -911,6 +934,14 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if amount > MaxHashFetch {
 			amount = MaxHashFetch
 		}
+		// P6-07: admit/pace lookup budget BEFORE performing store reads.
+		if err := pp.budget.AdmitOrPace(ctx, 1+amount, 0); err != nil {
+			if errors.Is(err, ErrRequestBudgetExceeded) {
+				pm.quarantinePeer(pp.ID(), pp.RemoteAddr(), err.Error())
+				return p2p.DiscUselessPeer
+			}
+			return err
+		}
 		ms, release := pm.mp.GetFrontierMomentumStore()
 		if ms == nil {
 			return p2p.DiscQuitting
@@ -920,11 +951,12 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if err != nil {
 			return err
 		}
-		if err := pp.budget.ChargeGetBlockHashes(amount, uint64(len(hashes))); err != nil {
+		if err := pp.budget.SettlePostWork(ctx, 0, uint64(len(hashes))*HashRLPByteCost); err != nil {
 			if errors.Is(err, ErrRequestBudgetExceeded) {
 				pm.quarantinePeer(pp.ID(), pp.RemoteAddr(), err.Error())
+				return p2p.DiscUselessPeer
 			}
-			return p2p.DiscUselessPeer
+			return err
 		}
 		payload, err := EncodeHashListMsg(hashes)
 		if err != nil {
@@ -935,6 +967,22 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 	default:
 		return p2p.DiscProtocolError
 	}
+}
+
+func deduplicateHashes(hashes []types.Hash) []types.Hash {
+	if len(hashes) <= 1 {
+		return hashes
+	}
+	seen := make(map[types.Hash]struct{}, len(hashes))
+	out := make([]types.Hash, 0, len(hashes))
+	for _, h := range hashes {
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		out = append(out, h)
+	}
+	return out
 }
 
 // shouldAcceptGossipTx applies the exact spec/08 §2.1 TxMsg admission filters:
@@ -979,12 +1027,10 @@ func (pm *ProtocolManager) AdmitAccountBlock(_ context.Context, blk *nom.Account
 	defer release()
 
 	var (
-		nextHeight uint64 = 1
-		isDP       bool
-		pF, pW     uint64 = pow.MinResourcePrice, pow.MinResourcePrice
+		isDP   bool
+		pF, pW uint64 = pow.MinResourcePrice, pow.MinResourcePrice
 	)
 	if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
-		nextHeight = frontier.Height + 1
 		isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
 		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 	}
@@ -992,7 +1038,7 @@ func (pm *ProtocolManager) AdmitAccountBlock(_ context.Context, blk *nom.Account
 	vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
 	tx, err := pm.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
 		StrictPoW:            true,
-		ContractReceiveRules: vmerr.ContractReceiveRulesActiveWithParams(pm.params, nextHeight),
+		ContractReceiveRules: true,
 		External:             true,
 		MomentumStore:        ms,
 		StoreLoader:          pm.mp.GetMomentumStoreAt,

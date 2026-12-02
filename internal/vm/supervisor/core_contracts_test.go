@@ -281,17 +281,18 @@ func TestCoreContractsEndToEndMomentumPoolAndChainCache(t *testing.T) {
 		t.Helper()
 		ms, rel := h.mp.GetFrontierMomentumStore()
 		defer rel()
+		ordered := sortAccountBlocks(blocks)
 		cand := &nom.Momentum{
 			Version:         1,
 			ChainIdentifier: h.params.ChainIdentifier(),
 			PreviousHash:    prev.Hash,
 			Height:          prev.Height + 1,
 			TimestampUnix:   ts,
-			Content:         nom.NewMomentumContent(blocks),
+			Content:         nom.NewMomentumContent(ordered),
 		}
 		tx, err := mvm.ApplyMomentum(ms, &nom.DetailedMomentum{
 			Momentum:      cand,
-			AccountBlocks: blocks,
+			AccountBlocks: ordered,
 		}, ApplyMomentumOptions{
 			NowUnix:          ts + 5,
 			BuildChangesHash: true,

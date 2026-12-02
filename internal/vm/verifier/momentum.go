@@ -168,7 +168,7 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 	}
 
 	// Step 2: DynamicPlasmaSpork status at parent momentum.
-	isDP, err := isSporkActiveAtHeight(momentumStore, prevM.Height, types.DynamicPlasmaSpork)
+	isDP, err := isSporkActiveAtHeight(momentumStore, prevM.Height, types.Hash(params.Config().DynamicPlasmaSporkID))
 	if err != nil {
 		return vmerr.InternalError(err)
 	}
@@ -182,7 +182,7 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 		expectedChainID = params.ChainIdentifier()
 	}
 	if m.ChainIdentifier != expectedChainID {
-		return fmt.Errorf("%w: got %d, want %d", vmerr.ErrABChainIdentifierMismatch, m.ChainIdentifier, expectedChainID)
+		return fmt.Errorf("%w - expected %d but received %d", vmerr.ErrABChainIdentifierMismatch, expectedChainID, m.ChainIdentifier)
 	}
 
 	// Step 4: version.
@@ -247,7 +247,7 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 					return vmerr.ErrMStaleAcknowledgement
 				}
 				if errors.Is(err, chain.ErrABMAMissing) {
-					return vmerr.ErrABMAMissing
+					return fmt.Errorf("%w: %w", vmerr.ErrMStaleAcknowledgement, vmerr.ErrABMAMissing)
 				}
 				return vmerr.InternalError(err)
 			}
@@ -283,6 +283,34 @@ func mapPowBasePlasmaErr(err error) error {
 	}
 }
 
+// VerifyDetailedContentMatch verifies positional 1:1 equality between
+// detailed.Momentum.Content and detailed.AccountBlocks (same length, non-nil
+// blocks, AccountBlocks[i].Header() == Content[i]).
+//
+// Any mismatch returns a plain non-verdict error (IsValidationError == false,
+// never wrapping ErrMHashInvalid or ErrMChangesHashInvalid) so a peer sending
+// a permuted or mismatched body cannot poison a canonical momentum hash.
+func VerifyDetailedContentMatch(detailed *nom.DetailedMomentum) error {
+	if detailed == nil || detailed.Momentum == nil {
+		return vmerr.ErrMMissing
+	}
+	m := detailed.Momentum
+	if len(m.Content) != len(detailed.AccountBlocks) {
+		return fmt.Errorf("detailed momentum content size mismatch: headers=%d blocks=%d", len(m.Content), len(detailed.AccountBlocks))
+	}
+	for i, hdr := range m.Content {
+		blk := detailed.AccountBlocks[i]
+		if blk == nil {
+			return fmt.Errorf("detailed momentum content block %d is nil", i)
+		}
+		if blk.Header() != hdr {
+			return fmt.Errorf("detailed momentum content mismatch at index %d: block=%s height=%d hash=%s, header=%s height=%d hash=%s",
+				i, blk.Address, blk.Height, blk.Hash, hdr.Address, hdr.Height, hdr.Hash)
+		}
+	}
+	return nil
+}
+
 func verifyMomentumContent(
 	momentumStore *chain.MomentumStore,
 	prevM *nom.Momentum,
@@ -300,36 +328,18 @@ func verifyMomentumContent(
 		if err != nil {
 			return vmerr.InternalError(err)
 		}
-		maxContent = vars.MaxBasePlasmaInMomentum / pow.AccountBlockBasePlasma
+		maxContent = vars.MaxBasePlasmaInMomentum/pow.AccountBlockBasePlasma + vars.MaxBasePlasmaInMomentum/pow.EmbeddedSimplePlasma
 	}
 
 	if uint64(len(m.Content)) > maxContent {
 		return vmerr.ErrMContentTooBig
 	}
 
-	// Verify exact 1:1 bijection between Momentum.Content headers and
-	// DetailedMomentum.AccountBlocks (rejecting nils, mismatches, and duplicates).
-	if len(m.Content) != len(detailed.AccountBlocks) {
-		return fmt.Errorf("%w: content headers (%d) != account blocks (%d)", vmerr.ErrMHashInvalid, len(m.Content), len(detailed.AccountBlocks))
-	}
-	if len(m.Content) > 0 {
-		headerSet := make(map[types.AccountHeader]struct{}, len(m.Content))
-		for _, hdr := range m.Content {
-			if _, dup := headerSet[hdr]; dup {
-				return fmt.Errorf("%w: duplicate header in momentum content", vmerr.ErrMHashInvalid)
-			}
-			headerSet[hdr] = struct{}{}
-		}
-		for i, blk := range detailed.AccountBlocks {
-			if blk == nil {
-				return fmt.Errorf("%w: nil account block at index %d", vmerr.ErrMHashInvalid, i)
-			}
-			hdr := blk.Header()
-			if _, ok := headerSet[hdr]; !ok {
-				return fmt.Errorf("%w: account block %d header missing from momentum content", vmerr.ErrMHashInvalid, i)
-			}
-			delete(headerSet, hdr)
-		}
+	// Verify exact positional equality AccountBlocks[i].Header() == Content[i]
+	// BEFORE any other content work, returning a plain non-verdict error on any
+	// body/content size or order mismatch (P4-04).
+	if err := VerifyDetailedContentMatch(detailed); err != nil {
+		return err
 	}
 
 	if isDP {
@@ -371,9 +381,9 @@ func verifyMomentumContent(
 				return vmerr.InternalError(err)
 			}
 			if !canonicalMA {
-				return vmerr.ErrABMAMissing
+				return fmt.Errorf("%w: %w", vmerr.ErrMStaleAcknowledgement, vmerr.ErrABMAMissing)
 			}
-			mask, err := sporkMaskAtHeight(momentumStore, blk.MomentumAcknowledged.Height)
+			mask, err := sporkMaskAtHeight(momentumStore, blk.MomentumAcknowledged.Height, params)
 			if err != nil {
 				return vmerr.InternalError(err)
 			}
@@ -397,16 +407,16 @@ func verifyMomentumContent(
 
 		wantFusion := pow.NextResourcePrice(pF, usedFused, vars.FusedPlasmaTarget, vars)
 		if m.NextFusionPrice != wantFusion {
-			return vmerr.ErrMFusionPriceMismatch
+			return fmt.Errorf("have %d, want %d: %w", m.NextFusionPrice, wantFusion, vmerr.ErrMFusionPriceMismatch)
 		}
 		wantWork := pow.NextResourcePrice(pW, usedWork, vars.PowPlasmaTarget, vars)
 		if m.NextWorkPrice != wantWork {
-			return vmerr.ErrMWorkPriceMismatch
+			return fmt.Errorf("have %d, want %d: %w", m.NextWorkPrice, wantWork, vmerr.ErrMWorkPriceMismatch)
 		}
 	}
 
-	// Verify per-address gap-free Previous() contiguity starting from each
-	// address's committed frontier in momentumStore.
+	// Verify per-address gap-free Previous() contiguity strictly in Content order
+	// (guaranteed equal to AccountBlocks order by VerifyDetailedContentMatch).
 	return verifyPerAddressContiguity(momentumStore, detailed.AccountBlocks)
 }
 

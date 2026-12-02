@@ -91,9 +91,6 @@ func (m *FundMethod) validateSend(params *common.ProtocolParams, block *nom.Acco
 	if err := ABI().UnpackMethod(&p, "Fund", block.Data); err != nil {
 		return p, vmerr.ErrUnpackError
 	}
-	if !block.Amount.IsZero() {
-		return p, vmerr.ErrInvalidTokenOrAmount
-	}
 	if repack {
 		packed, err := ABI().PackMethod("Fund", p.ZnnReward, p.QsrReward)
 		if err != nil {
@@ -118,45 +115,41 @@ func (m *FundMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Accou
 	if err != nil {
 		return nil, err
 	}
-	if !ctx.IsSporkActive(types.AcceleratorSpork) {
+	if !ctx.IsSporkActive(abi_common.AcceleratorSporkID(ctx, params)) {
 		return nil, nil
 	}
-	if p.ZnnReward.IsZero() && p.QsrReward.IsZero() {
+
+	znnBal, err := ctx.Balance(types.ZnnTokenStandard)
+	if err != nil {
+		return nil, err
+	}
+	if znnBal.Cmp(p.ZnnReward) < 0 {
+		return nil, vmerr.ErrInvalidTokenOrAmount
+	}
+	qsrBal, err := ctx.Balance(types.QsrTokenStandard)
+	if err != nil {
+		return nil, err
+	}
+	if qsrBal.Cmp(p.QsrReward) < 0 {
 		return nil, vmerr.ErrInvalidTokenOrAmount
 	}
 
-	var blocks []*nom.AccountBlock
-	if !p.ZnnReward.IsZero() {
-		bal, err := ctx.Balance(types.ZnnTokenStandard)
-		if err != nil {
-			return nil, err
-		}
-		if bal.Cmp(p.ZnnReward) < 0 {
-			return nil, vmerr.ErrInvalidTokenOrAmount
-		}
-		blocks = append(blocks, ctx.EmitContractSend(
+	// Unconditionally emit BOTH Donate descendants (even when a component is 0
+	// so zero-amount Accelerator.Donate triggers rollback in VM Step 5; P5-08).
+	return []*nom.AccountBlock{
+		ctx.EmitContractSend(
 			types.AcceleratorContract,
 			types.ZnnTokenStandard,
 			p.ZnnReward,
 			abi_common.PackDonate(),
-		))
-	}
-	if !p.QsrReward.IsZero() {
-		bal, err := ctx.Balance(types.QsrTokenStandard)
-		if err != nil {
-			return nil, err
-		}
-		if bal.Cmp(p.QsrReward) < 0 {
-			return nil, vmerr.ErrInvalidTokenOrAmount
-		}
-		blocks = append(blocks, ctx.EmitContractSend(
+		),
+		ctx.EmitContractSend(
 			types.AcceleratorContract,
 			types.QsrTokenStandard,
 			p.QsrReward,
 			abi_common.PackDonate(),
-		))
-	}
-	return blocks, nil
+		),
+	}, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -187,9 +180,6 @@ func (m *BurnZnnMethod) validateSend(params *common.ProtocolParams, block *nom.A
 	if err := ABI().UnpackMethod(&burnAmt, "BurnZnn", block.Data); err != nil {
 		return common.ZeroUint256(), vmerr.ErrUnpackError
 	}
-	if !block.Amount.IsZero() {
-		return common.ZeroUint256(), vmerr.ErrInvalidTokenOrAmount
-	}
 	if repack {
 		packed, err := ABI().PackMethod("BurnZnn", burnAmt)
 		if err != nil {
@@ -214,7 +204,7 @@ func (m *BurnZnnMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Ac
 	if err != nil {
 		return nil, err
 	}
-	if !ctx.IsSporkActive(types.AcceleratorSpork) {
+	if !ctx.IsSporkActive(abi_common.AcceleratorSporkID(ctx, params)) {
 		return nil, nil
 	}
 	if burnAmt.IsZero() {
@@ -283,7 +273,10 @@ func (m *SetTokenTupleMethod) validateSend(params *common.ProtocolParams, block 
 		var sumZ32, sumQ32 uint32
 		for i := 0; i < n; i++ {
 			zts, err := types.ParseZTS(p.TokenStandards[i])
-			if err != nil || zts == types.ZeroTokenStandard {
+			if err != nil {
+				return p, nil, err
+			}
+			if zts == types.ZeroTokenStandard {
 				return p, nil, vmerr.ErrForbiddenParam
 			}
 			norm := zts.String()
@@ -332,7 +325,7 @@ func (m *SetTokenTupleMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *
 	}
 
 	// Post-DP strict check: each percentage <= 10_000 and uint64 sums == 10_000!
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) && len(tuples) > 0 {
+	if ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, params)) && len(tuples) > 0 {
 		bpsDenom := abi_common.ResolveParams(params).Config().BasisPointsDenominator
 		var sumZ64, sumQ64 uint64
 		for i := range p.TokenStandards {
@@ -412,9 +405,6 @@ func (m *LiquidityStakeMethod) validateSend(params *common.ProtocolParams, block
 	cfg := abi_common.ResolveParams(params).Config()
 	if dur < cfg.StakeTimeMinSec || dur > cfg.StakeTimeMaxSec || dur%cfg.StakeTimeUnitSec != 0 {
 		return 0, vmerr.ErrInvalidStakingPeriod
-	}
-	if block.Amount.IsZero() || block.TokenStandard == types.ZeroTokenStandard {
-		return 0, vmerr.ErrInvalidTokenOrAmount
 	}
 	if repack {
 		packed, err := ABI().PackMethod("LiquidityStake", dur)
@@ -544,7 +534,7 @@ func (m *CancelLiquidityStakeMethod) ReceiveBlock(ctx abi_common.VmContext, send
 	if err != nil {
 		return nil, err
 	}
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) && entry.RevokeTime != 0 {
+	if ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params)) && entry.RevokeTime != 0 {
 		return nil, vmerr.ErrStakeAlreadyRevoked
 	}
 	now := int64(frontier.TimestampUnix)
@@ -955,7 +945,7 @@ func (m *NominateGuardiansMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlo
 	if err != nil {
 		return nil, err
 	}
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) {
+	if ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, params)) {
 		cfg := abi_common.ResolveParams(params).Config()
 		if len(guardians) < cfg.MinGuardians || len(guardians) > cfg.MaxGuardiansPostDP {
 			return nil, vmerr.ErrInvalidGuardians
@@ -1080,7 +1070,7 @@ func (m *ProposeAdministratorMethod) ReceiveBlock(ctx abi_common.VmContext, send
 	si.GuardiansVotes[slot] = proposed
 
 	var reached bool
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) {
+	if ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params)) {
 		count := 0
 		for _, v := range si.GuardiansVotes {
 			if v == proposed {

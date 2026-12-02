@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/codec/jsonx"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -43,13 +45,17 @@ const (
 	wsCloseProtoError uint16 = 1002
 	wsCloseTooBig     uint16 = 1009
 
-	wsOutboundQueueCap       = 256
-	wsWriteTimeout           = 10 * time.Second
-	wsCloseWriteBudget       = 200 * time.Millisecond
-	wsReadGrace              = 15 * time.Second
-	wsInitialChunkBytes      = 64 * 1024
-	pushedUncommittedRingCap = 4096
+	wsOutboundQueueCap  = 256
+	wsWriteTimeout      = 10 * time.Second
+	wsCloseWriteBudget  = 200 * time.Millisecond
+	wsReadGrace         = 15 * time.Second
+	wsInitialChunkBytes = 64 * 1024
 )
+
+// wsCallBackpressureTimeout bounds how long a pipelined WebSocket RPC call
+// waits for one of the 64 per-connection worker slots before returning -32005
+// with the caller's exact request id (P7-12). Overridable in internal tests.
+var wsCallBackpressureTimeout = 500 * time.Millisecond
 
 // Subscription stream identifiers for ledger.subscribe (spec/08 §3.2).
 const (
@@ -112,10 +118,6 @@ type SubscriptionManager struct {
 	allBlkSubs map[string]*subEntry
 	addrSubs   map[types.Address]map[string]*subEntry
 	unrecvSubs map[types.Address]map[string]*subEntry
-
-	pushedRing []types.Hash
-	pushedSet  map[types.Hash]struct{}
-	pushedHead int
 }
 
 // Compile-time checks against chain listener interfaces.
@@ -164,12 +166,13 @@ func generateSubID() (string, error) {
 }
 
 // Subscribe registers a subscription for connID on stream (and optional addr),
-// returning its "0x<32-hex>" ID or -32005 when per-conn or global caps are reached.
+// returning its "0x<32-hex>" ID, -32601 on unknown streams, or -32000 when
+// per-conn or global caps are reached (P7-13).
 func (sm *SubscriptionManager) Subscribe(connID uint64, stream string, addr types.Address, send func([]byte)) (string, error) {
 	switch stream {
 	case SubStreamMomentums, SubStreamAllAccountBlocks, SubStreamAccountBlocksByAddr, SubStreamUnreceivedBlocksAddr:
 	default:
-		return "", &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("unknown subscription stream %q", stream)}
+		return "", &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("unknown subscription stream %q", stream)}
 	}
 	id, err := generateSubID()
 	if err != nil {
@@ -180,11 +183,11 @@ func (sm *SubscriptionManager) Subscribe(connID uint64, stream string, addr type
 	defer sm.mu.Unlock()
 
 	if len(sm.subs) >= sm.maxGlobal {
-		return "", &RPCError{Code: ErrCodeLimitExceeded, Message: "global subscription limit reached"}
+		return "", &RPCError{Code: ErrCodeDefault, Message: "global subscription limit reached"}
 	}
 	connMap := sm.byConn[connID]
 	if len(connMap) >= sm.maxPerConn {
-		return "", &RPCError{Code: ErrCodeLimitExceeded, Message: "per-connection subscription limit reached"}
+		return "", &RPCError{Code: ErrCodeDefault, Message: "per-connection subscription limit reached"}
 	}
 	if connMap == nil {
 		connMap = make(map[string]struct{}, 4)
@@ -316,67 +319,6 @@ func (sm *SubscriptionManager) InsertMomentum(m *nom.Momentum) {
 // DeleteMomentum satisfies chain.ChainEventListener.
 func (sm *SubscriptionManager) DeleteMomentum(_ *nom.Momentum) {}
 
-func (sm *SubscriptionManager) recordUncommittedLocked(h types.Hash) {
-	if h == types.ZeroHash {
-		return
-	}
-	if sm.pushedSet == nil {
-		sm.pushedSet = make(map[types.Hash]struct{}, 64)
-	}
-	if _, exists := sm.pushedSet[h]; exists {
-		return
-	}
-	if len(sm.pushedRing) < pushedUncommittedRingCap {
-		sm.pushedRing = append(sm.pushedRing, h)
-		sm.pushedSet[h] = struct{}{}
-		return
-	}
-	old := sm.pushedRing[sm.pushedHead]
-	delete(sm.pushedSet, old)
-	sm.pushedRing[sm.pushedHead] = h
-	sm.pushedSet[h] = struct{}{}
-	sm.pushedHead = (sm.pushedHead + 1) % pushedUncommittedRingCap
-}
-
-func (sm *SubscriptionManager) wasPushedUncommittedRLocked(h types.Hash) bool {
-	if h == types.ZeroHash || sm.pushedSet == nil {
-		return false
-	}
-	_, ok := sm.pushedSet[h]
-	return ok
-}
-
-func accountBlockEvent(blk *nom.AccountBlock) []SubAccountBlockEvent {
-	return []SubAccountBlockEvent{{
-		BlockType: blk.BlockType,
-		Hash:      blk.Hash.String(),
-		Height:    blk.Height,
-		Address:   blk.Address.String(),
-		ToAddress: blk.ToAddress.String(),
-		FromHash:  blk.FromBlockHash.String(),
-	}}
-}
-
-func emitSubAccountBlockTargets(targets []*subEntry, blk *nom.AccountBlock) {
-	if len(targets) == 0 || blk == nil {
-		return
-	}
-	ev := accountBlockEvent(blk)
-	for _, ent := range targets {
-		payload, err := json.Marshal(wsNotification{
-			JSONRPC: "2.0",
-			Method:  "ledger.subscription",
-			Params: wsNotificationEnvelope{
-				Subscription: ent.id,
-				Result:       ev,
-			},
-		})
-		if err == nil && ent.send != nil {
-			ent.send(payload)
-		}
-	}
-}
-
 func flattenCommittedBlocks(roots []*nom.AccountBlock) []*nom.AccountBlock {
 	if len(roots) == 0 {
 		return nil
@@ -416,46 +358,17 @@ func flattenCommittedBlocks(roots []*nom.AccountBlock) []*nom.AccountBlock {
 	return out
 }
 
-// InsertAccountBlock pushes uncommitted mempool account-block notifications to
-// matching subscribers across "allAccountBlocks" and "accountBlocksByAddress"
-// strictly outside rpcSubMu, recording blk.Hash in the bounded 4,096-entry ring
-// so confirmation does not re-emit it. NEVER fires "unreceivedAccountBlocksByAddress"
-// on unconfirmed blocks (preserving receive_only_when_confirmed).
-func (sm *SubscriptionManager) InsertAccountBlock(_ types.Address, blk *nom.AccountBlock) {
-	if blk == nil {
-		return
-	}
-
-	sm.mu.Lock()
-	sm.recordUncommittedLocked(blk.Hash)
-	var targets []*subEntry
-	for _, ent := range sm.allBlkSubs {
-		targets = append(targets, ent)
-	}
-	if m := sm.addrSubs[blk.Address]; len(m) > 0 {
-		for _, ent := range m {
-			targets = append(targets, ent)
-		}
-	}
-	if blk.ToAddress != blk.Address && blk.ToAddress != types.ZeroAddress {
-		if m := sm.addrSubs[blk.ToAddress]; len(m) > 0 {
-			for _, ent := range m {
-				targets = append(targets, ent)
-			}
-		}
-	}
-	sm.mu.Unlock()
-
-	emitSubAccountBlockTargets(targets, blk)
-}
+// InsertAccountBlock satisfies chain.AccountEventListener as a no-op (P7-04):
+// all account-block subscriptions ("allAccountBlocks", "accountBlocksByAddress",
+// and "unreceivedAccountBlocksByAddress") fire strictly on confirmed momentums
+// via InsertDetailedMomentum, never on uncommitted AccountPool admission.
+func (sm *SubscriptionManager) InsertAccountBlock(_ types.Address, _ *nom.AccountBlock) {}
 
 // InsertDetailedMomentum walks every committed block in dm.AccountBlocks and
-// recursively walks blk.DescendantBlocks (including BlockTypeContractSend payouts):
-//   - Fires "unreceivedAccountBlocksByAddress" (toAddress on UserSend and
-//     ContractSend) ONLY here on confirmed momentum blocks.
-//   - Emits "allAccountBlocks" and "accountBlocksByAddress" for any committed
-//     block (such as synced BlocksMsg/NewBlockMsg blocks and all ContractSend
-//     descendant blocks) that was not already pushed on AccountPool insertion.
+// its descendants (including BlockTypeContractSend payouts), delivering ONE
+// momentum-batched notification per matching subscription across all three
+// account-block streams ("allAccountBlocks", "accountBlocksByAddress", and
+// "unreceivedAccountBlocksByAddress") strictly after confirmation (P7-04).
 //
 // Strictly releases rpcSubMu BEFORE marshaling or writing to subscriber channels.
 func (sm *SubscriptionManager) InsertDetailedMomentum(dm *nom.DetailedMomentum) {
@@ -467,48 +380,89 @@ func (sm *SubscriptionManager) InsertDetailedMomentum(dm *nom.DetailedMomentum) 
 		return
 	}
 
-	type pendingBatch struct {
-		blk     *nom.AccountBlock
-		targets []*subEntry
+	events := make([]SubAccountBlockEvent, len(committed))
+	for i, blk := range committed {
+		events[i] = SubAccountBlockEvent{
+			BlockType: blk.BlockType,
+			Hash:      blk.Hash.String(),
+			Height:    blk.Height,
+			Address:   blk.Address.String(),
+			ToAddress: blk.ToAddress.String(),
+			FromHash:  blk.FromBlockHash.String(),
+		}
+	}
+
+	type pendingNotification struct {
+		sub    *subEntry
+		events []SubAccountBlockEvent
 	}
 
 	sm.mu.RLock()
-	batches := make([]pendingBatch, 0, len(committed))
-	for _, blk := range committed {
-		var targets []*subEntry
-		if !sm.wasPushedUncommittedRLocked(blk.Hash) {
-			for _, ent := range sm.allBlkSubs {
-				targets = append(targets, ent)
+	var notifications []pendingNotification
+	if len(sm.allBlkSubs) > 0 {
+		notifications = make([]pendingNotification, 0, len(sm.allBlkSubs))
+		for _, ent := range sm.allBlkSubs {
+			notifications = append(notifications, pendingNotification{sub: ent, events: events})
+		}
+	}
+
+	var addrSubEvents map[*subEntry][]SubAccountBlockEvent
+	var unrecvSubEvents map[*subEntry][]SubAccountBlockEvent
+	for i, blk := range committed {
+		ev := events[i]
+		if m := sm.addrSubs[blk.Address]; len(m) > 0 {
+			if addrSubEvents == nil {
+				addrSubEvents = make(map[*subEntry][]SubAccountBlockEvent, len(m))
 			}
-			if m := sm.addrSubs[blk.Address]; len(m) > 0 {
-				for _, ent := range m {
-					targets = append(targets, ent)
+			for _, ent := range m {
+				addrSubEvents[ent] = append(addrSubEvents[ent], ev)
+			}
+		}
+		if blk.ToAddress != blk.Address && blk.ToAddress != types.ZeroAddress {
+			if m := sm.addrSubs[blk.ToAddress]; len(m) > 0 {
+				if addrSubEvents == nil {
+					addrSubEvents = make(map[*subEntry][]SubAccountBlockEvent, len(m))
 				}
-			}
-			if blk.ToAddress != blk.Address && blk.ToAddress != types.ZeroAddress {
-				if m := sm.addrSubs[blk.ToAddress]; len(m) > 0 {
-					for _, ent := range m {
-						targets = append(targets, ent)
-					}
+				for _, ent := range m {
+					addrSubEvents[ent] = append(addrSubEvents[ent], ev)
 				}
 			}
 		}
 		isSend := blk.BlockType == nom.BlockTypeUserSend || blk.BlockType == nom.BlockTypeContractSend
 		if isSend && blk.ToAddress != types.ZeroAddress {
 			if m := sm.unrecvSubs[blk.ToAddress]; len(m) > 0 {
+				if unrecvSubEvents == nil {
+					unrecvSubEvents = make(map[*subEntry][]SubAccountBlockEvent, len(m))
+				}
 				for _, ent := range m {
-					targets = append(targets, ent)
+					unrecvSubEvents[ent] = append(unrecvSubEvents[ent], ev)
 				}
 			}
 		}
-		if len(targets) > 0 {
-			batches = append(batches, pendingBatch{blk: blk, targets: targets})
-		}
+	}
+	for ent, evs := range addrSubEvents {
+		notifications = append(notifications, pendingNotification{sub: ent, events: evs})
+	}
+	for ent, evs := range unrecvSubEvents {
+		notifications = append(notifications, pendingNotification{sub: ent, events: evs})
 	}
 	sm.mu.RUnlock()
 
-	for _, b := range batches {
-		emitSubAccountBlockTargets(b.targets, b.blk)
+	for _, n := range notifications {
+		if n.sub == nil || n.sub.send == nil || len(n.events) == 0 {
+			continue
+		}
+		payload, err := json.Marshal(wsNotification{
+			JSONRPC: "2.0",
+			Method:  "ledger.subscription",
+			Params: wsNotificationEnvelope{
+				Subscription: n.sub.id,
+				Result:       n.events,
+			},
+		})
+		if err == nil {
+			n.sub.send(payload)
+		}
 	}
 }
 
@@ -525,8 +479,9 @@ type wsConn struct {
 	conn       net.Conn
 	br         *bufio.Reader
 	writeMu    sync.Mutex
-	outCh      chan []byte
-	callGate   *ConcurrencyGate
+	respCh     chan []byte   // RPC responses: blocking backpressure (never dropped, P7-12)
+	subCh      chan []byte   // Subscription notifications: non-blocking drop for slow subscribers
+	callSem    chan struct{} // Bounded 64 concurrent calls/conn with backpressure wait
 	closeOnce  sync.Once
 	closedCh   chan struct{}
 	server     *WSServer
@@ -534,7 +489,18 @@ type wsConn struct {
 	subs       *SubscriptionManager
 }
 
-func (c *wsConn) enqueueText(payload []byte) {
+func (c *wsConn) sendResponse(ctx context.Context, payload []byte) {
+	cp := append([]byte(nil), payload...)
+	select {
+	case <-c.closedCh:
+		return
+	case <-ctx.Done():
+		return
+	case c.respCh <- cp:
+	}
+}
+
+func (c *wsConn) enqueueSub(payload []byte) {
 	select {
 	case <-c.closedCh:
 		return
@@ -542,9 +508,102 @@ func (c *wsConn) enqueueText(payload []byte) {
 	}
 	cp := append([]byte(nil), payload...)
 	select {
-	case c.outCh <- cp:
+	case c.subCh <- cp:
 	default:
-		// Slow subscriber drop protects chain listeners and other peers.
+		// Slow subscriber drop protects chain listeners and RPC responses.
+	}
+}
+
+func (c *wsConn) acquireCallSlot(ctx context.Context) (admitted bool, alive bool) {
+	select {
+	case c.callSem <- struct{}{}:
+		return true, true
+	default:
+	}
+	timer := time.NewTimer(wsCallBackpressureTimeout)
+	defer timer.Stop()
+	select {
+	case c.callSem <- struct{}{}:
+		return true, true
+	case <-c.closedCh:
+		return false, false
+	case <-ctx.Done():
+		return false, false
+	case <-timer.C:
+		return false, true
+	}
+}
+
+func marshalWSOverloadError(payload []byte) ([]byte, bool) {
+	const overloadMsg = "too many concurrent websocket calls"
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg), true
+	}
+	firstVal, err := extractFirstJSONValue(trimmed, jsonx.MaxDescendantDepth)
+	if err != nil {
+		return MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg), true
+	}
+	switch firstVal[0] {
+	case '{':
+		var idProbe struct {
+			ID json.RawMessage `json:"id,omitempty"`
+		}
+		if err := json.Unmarshal(firstVal, &idProbe); err != nil {
+			return MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg), true
+		}
+		if len(bytes.TrimSpace(idProbe.ID)) == 0 {
+			return nil, false
+		}
+		id := idProbe.ID
+		if !isValidRPCID(id) {
+			id = json.RawMessage("null")
+		}
+		return MarshalErrorResponse(id, ErrCodeLimitExceeded, overloadMsg), true
+
+	case '[':
+		var items []json.RawMessage
+		if err := json.Unmarshal(firstVal, &items); err != nil || len(items) == 0 || len(items) > MaxBatchCalls {
+			return MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg), true
+		}
+		var buf bytes.Buffer
+		buf.WriteByte('[')
+		emitted := 0
+		for _, item := range items {
+			it := bytes.TrimSpace(item)
+			if len(it) == 0 || it[0] != '{' {
+				if emitted > 0 {
+					buf.WriteByte(',')
+				}
+				buf.Write(MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg))
+				emitted++
+				continue
+			}
+			var idProbe struct {
+				ID json.RawMessage `json:"id,omitempty"`
+			}
+			_ = json.Unmarshal(it, &idProbe)
+			if len(bytes.TrimSpace(idProbe.ID)) == 0 {
+				continue
+			}
+			id := idProbe.ID
+			if !isValidRPCID(id) {
+				id = json.RawMessage("null")
+			}
+			if emitted > 0 {
+				buf.WriteByte(',')
+			}
+			buf.Write(MarshalErrorResponse(id, ErrCodeLimitExceeded, overloadMsg))
+			emitted++
+		}
+		if emitted == 0 {
+			return nil, false
+		}
+		buf.WriteByte(']')
+		return buf.Bytes(), true
+
+	default:
+		return MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg), true
 	}
 }
 
@@ -743,7 +802,58 @@ func isValidPort(portStr string) bool {
 	return err == nil && p >= 1 && p <= 65535
 }
 
-func (s *WSServer) isAllowedOrigin(origin string) bool {
+func canonicalOriginHost(scheme, hostport string) (host, port string, ok bool) {
+	hp := strings.TrimSpace(hostport)
+	if hp == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(hp, "[") {
+		if strings.HasSuffix(hp, "]") {
+			host = hp[1 : len(hp)-1]
+		} else {
+			h, p, err := net.SplitHostPort(hp)
+			if err != nil || !isValidPort(p) {
+				return "", "", false
+			}
+			host = h
+			port = p
+		}
+	} else if strings.Contains(hp, ":") {
+		h, p, err := net.SplitHostPort(hp)
+		if err != nil || !isValidPort(p) {
+			return "", "", false
+		}
+		host = h
+		port = p
+	} else {
+		host = hp
+	}
+	if host == "" {
+		return "", "", false
+	}
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	return strings.ToLower(host), port, true
+}
+
+func isSameOrigin(origin, hostHeader string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Host == "" {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	oh, op, ok1 := canonicalOriginHost(u.Scheme, u.Host)
+	hh, hp, ok2 := canonicalOriginHost(u.Scheme, hostHeader)
+	if !ok1 || !ok2 {
+		return false
+	}
+	return oh == hh && op == hp
+}
+
+func (s *WSServer) isAllowedOrigin(origin, hostHeader string) bool {
 	if origin == "" {
 		return true
 	}
@@ -752,7 +862,7 @@ func (s *WSServer) isAllowedOrigin(origin string) bool {
 		return false
 	}
 	if len(s.cfg.WSOrigins) == 0 {
-		return isLoopbackOrigin(trimmedOrigin)
+		return isLoopbackOrigin(trimmedOrigin) || isSameOrigin(trimmedOrigin, hostHeader)
 	}
 	for _, allowed := range s.cfg.WSOrigins {
 		a := strings.TrimSpace(allowed)
@@ -779,7 +889,7 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.isAllowedOrigin(r.Header.Get("Origin")) {
+	if !s.isAllowedOrigin(r.Header.Get("Origin"), r.Host) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}
@@ -860,8 +970,9 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		remoteIP:   ip,
 		conn:       netConn,
 		br:         bufrw.Reader,
-		outCh:      make(chan []byte, wsOutboundQueueCap),
-		callGate:   NewConcurrencyGate(MaxWSCallsPerConn),
+		respCh:     make(chan []byte, wsOutboundQueueCap),
+		subCh:      make(chan []byte, wsOutboundQueueCap),
+		callSem:    make(chan struct{}, MaxWSCallsPerConn),
 		closedCh:   make(chan struct{}),
 		server:     s,
 		dispatcher: s.dispatcher,
@@ -906,7 +1017,12 @@ func (s *WSServer) serveConn(srvCtx context.Context, wc *wsConn) {
 				return
 			case <-wc.closedCh:
 				return
-			case msg := <-wc.outCh:
+			case msg := <-wc.respCh:
+				if err := wc.writeFrame(wsOpText, msg); err != nil {
+					wc.closeNow()
+					return
+				}
+			case msg := <-wc.subCh:
 				if err := wc.writeFrame(wsOpText, msg); err != nil {
 					wc.closeNow()
 					return
@@ -960,20 +1076,26 @@ func (s *WSServer) serveConn(srvCtx context.Context, wc *wsConn) {
 			continue
 		}
 
-		// Enforce 64 concurrent calls/connection (spec/08 §3.1).
-		if !wc.callGate.TryAcquire() {
-			wc.enqueueText(MarshalErrorResponse(nil, ErrCodeLimitExceeded, "too many concurrent websocket calls"))
+		// Enforce 64 concurrent calls/connection with bounded backpressure (P7-12).
+		admitted, alive := wc.acquireCallSlot(callCtx)
+		if !alive {
+			return
+		}
+		if !admitted {
+			if errBytes, hasResp := marshalWSOverloadError(payload); hasResp {
+				wc.sendResponse(callCtx, errBytes)
+			}
 			continue
 		}
 		reqPayload := payload
 		if !connTG.Go(func(ctx context.Context) {
-			defer wc.callGate.Release()
+			defer func() { <-wc.callSem }()
 			respBytes, hasResp := wc.dispatcher.HandlePayload(withWSConn(ctx, wc), reqPayload)
 			if hasResp {
-				wc.enqueueText(respBytes)
+				wc.sendResponse(ctx, respBytes)
 			}
 		}) {
-			wc.callGate.Release()
+			<-wc.callSem
 			return
 		}
 		if callCtx.Err() != nil {

@@ -145,6 +145,13 @@ func DecodeSporkRecord(data []byte) (SporkRecord, error) {
 	}, nil
 }
 
+// IsSporkEnforcedAt reports whether a spork record with (activated,
+// enforcementHeight) is active and enforced at momentum height (spec/05 §1.2,
+// P2-02). Sporks are never active at height <= 1.
+func IsSporkEnforcedAt(activated bool, enforcementHeight, height uint64) bool {
+	return height > 1 && activated && enforcementHeight <= height
+}
+
 // sporkEntryFast stores the hot-path activation fields for a single known spork
 // so sporkSnapshot.maskAt and isActiveAt avoid map lookups on hot paths.
 type sporkEntryFast struct {
@@ -160,20 +167,39 @@ func (f sporkEntryFast) activeAt(height uint64) bool {
 // so concurrent readers perform lock-free O(1) spork lookups with exact frontier
 // (Height, Hash) MVCC verification.
 type sporkSnapshot struct {
-	height    uint64
-	hash      types.Hash
-	records   []SporkRecord // sorted ascending by ID
-	byID      map[types.Hash]SporkRecord
-	accel     sporkEntryFast
-	bridgeLiq sporkEntryFast
-	htlc      sporkEntryFast
-	dynPlasma sporkEntryFast
-	ptlc      sporkEntryFast
+	height                uint64
+	hash                  types.Hash
+	records               []SporkRecord // sorted ascending by ID
+	byID                  map[types.Hash]SporkRecord
+	activatedAt           map[types.Hash]uint64 // canonical height where each activated spork record landed (P2-01/P2-16)
+	fullHistoryKnown      bool                  // true when index observed from genesis/height<=1 or populated via ChainCache
+	hasPostActivationEdit bool                  // defensive flag for synthetic tests mutating an already-activated spork
+	hasSporkDelete        bool                  // defensive flag for synthetic tests deleting a spork key
+	accel                 sporkEntryFast
+	bridgeLiq             sporkEntryFast
+	htlc                  sporkEntryFast
+	dynPlasma             sporkEntryFast
+	ptlc                  sporkEntryFast
 }
 
-func newSporkSnapshot(height uint64, hash types.Hash, byID map[types.Hash]SporkRecord) *sporkSnapshot {
+func newSporkSnapshot(
+	height uint64,
+	hash types.Hash,
+	byID map[types.Hash]SporkRecord,
+	activatedAt map[types.Hash]uint64,
+	fullHistoryKnown bool,
+	hasPostActivationEdit bool,
+	hasSporkDelete bool,
+) *sporkSnapshot {
 	clonedMap := make(map[types.Hash]SporkRecord, len(byID))
 	recs := make([]SporkRecord, 0, len(byID))
+	var clonedAct map[types.Hash]uint64
+	if len(activatedAt) > 0 {
+		clonedAct = make(map[types.Hash]uint64, len(activatedAt))
+		for id, h := range activatedAt {
+			clonedAct[id] = h
+		}
+	}
 	var accel, bridgeLiq, htlc, dynPlasma, ptlc sporkEntryFast
 	for id, rec := range byID {
 		clonedMap[id] = rec
@@ -196,15 +222,19 @@ func newSporkSnapshot(height uint64, hash types.Hash, byID map[types.Hash]SporkR
 		return a.ID.Cmp(b.ID)
 	})
 	return &sporkSnapshot{
-		height:    height,
-		hash:      hash,
-		records:   recs,
-		byID:      clonedMap,
-		accel:     accel,
-		bridgeLiq: bridgeLiq,
-		htlc:      htlc,
-		dynPlasma: dynPlasma,
-		ptlc:      ptlc,
+		height:                height,
+		hash:                  hash,
+		records:               recs,
+		byID:                  clonedMap,
+		activatedAt:           clonedAct,
+		fullHistoryKnown:      fullHistoryKnown,
+		hasPostActivationEdit: hasPostActivationEdit,
+		hasSporkDelete:        hasSporkDelete,
+		accel:                 accel,
+		bridgeLiq:             bridgeLiq,
+		htlc:                  htlc,
+		dynPlasma:             dynPlasma,
+		ptlc:                  ptlc,
 	}
 }
 
@@ -269,14 +299,18 @@ func (s *sporkSnapshot) enforcedAt(height uint64) []SporkRecord {
 }
 
 type sporkUndoEntry struct {
-	id      types.Hash
-	hadPrev bool
-	prev    SporkRecord
+	id                 types.Hash
+	hadPrev            bool
+	prev               SporkRecord
+	hadPrevActivatedAt bool
+	prevActivatedAt    uint64
 }
 
 type sporkUndoBlock struct {
-	height  uint64
-	changes []sporkUndoEntry
+	height                    uint64
+	prevHasPostActivationEdit bool
+	prevHasSporkDelete        bool
+	changes                   []sporkUndoEntry
 }
 
 type sporkHeightHash struct {
@@ -293,14 +327,18 @@ type SporkIndex struct {
 	implemented map[types.Hash]bool // immutable after construction
 	snap        atomic.Pointer[sporkSnapshot]
 
-	mu           sync.RWMutex
-	baseHeight   uint64
-	baseHash     types.Hash
-	height       uint64
-	hash         types.Hash
-	current      map[types.Hash]SporkRecord
-	history      []sporkUndoBlock
-	recentHashes []sporkHeightHash
+	mu                    sync.RWMutex
+	baseHeight            uint64
+	baseHash              types.Hash
+	height                uint64
+	hash                  types.Hash
+	current               map[types.Hash]SporkRecord
+	activatedAt           map[types.Hash]uint64
+	fullHistoryKnown      bool
+	hasPostActivationEdit bool
+	hasSporkDelete        bool
+	history               []sporkUndoBlock
+	recentHashes          []sporkHeightHash
 }
 
 // Clone returns an independent deep copy of idx (O(number of sporks), zero DB
@@ -322,13 +360,22 @@ func (idx *SporkIndex) Clone() *SporkIndex {
 	for id, rec := range idx.current {
 		curCopy[id] = rec
 	}
+	actCopy := make(map[types.Hash]uint64, len(idx.activatedAt))
+	for id, h := range idx.activatedAt {
+		actCopy[id] = h
+	}
 	var histCopy []sporkUndoBlock
 	if len(idx.history) > 0 {
 		histCopy = make([]sporkUndoBlock, len(idx.history))
 		for i, blk := range idx.history {
 			ch := make([]sporkUndoEntry, len(blk.changes))
 			copy(ch, blk.changes)
-			histCopy[i] = sporkUndoBlock{height: blk.height, changes: ch}
+			histCopy[i] = sporkUndoBlock{
+				height:                    blk.height,
+				prevHasPostActivationEdit: blk.prevHasPostActivationEdit,
+				prevHasSporkDelete:        blk.prevHasSporkDelete,
+				changes:                   ch,
+			}
 		}
 	}
 	var recentCopy []sporkHeightHash
@@ -337,14 +384,18 @@ func (idx *SporkIndex) Clone() *SporkIndex {
 		copy(recentCopy, idx.recentHashes)
 	}
 	cp := &SporkIndex{
-		implemented:  implCopy,
-		baseHeight:   idx.baseHeight,
-		baseHash:     idx.baseHash,
-		height:       idx.height,
-		hash:         idx.hash,
-		current:      curCopy,
-		history:      histCopy,
-		recentHashes: recentCopy,
+		implemented:           implCopy,
+		baseHeight:            idx.baseHeight,
+		baseHash:              idx.baseHash,
+		height:                idx.height,
+		hash:                  idx.hash,
+		current:               curCopy,
+		activatedAt:           actCopy,
+		fullHistoryKnown:      idx.fullHistoryKnown,
+		hasPostActivationEdit: idx.hasPostActivationEdit,
+		hasSporkDelete:        idx.hasSporkDelete,
+		history:               histCopy,
+		recentHashes:          recentCopy,
 	}
 	cp.snap.Store(idx.snap.Load())
 	return cp
@@ -367,10 +418,12 @@ func NewSporkIndexWithImplemented(implemented map[types.Hash]bool) *SporkIndex {
 		}
 	}
 	idx := &SporkIndex{
-		implemented: implCopy,
-		current:     make(map[types.Hash]SporkRecord),
+		implemented:      implCopy,
+		current:          make(map[types.Hash]SporkRecord),
+		activatedAt:      make(map[types.Hash]uint64),
+		fullHistoryKnown: true,
 	}
-	idx.snap.Store(newSporkSnapshot(0, types.ZeroHash, nil))
+	idx.snap.Store(newSporkSnapshot(0, types.ZeroHash, nil, nil, true, false, false))
 	return idx
 }
 
@@ -394,13 +447,127 @@ func (idx *SporkIndex) BaseHeight() uint64 {
 	return idx.baseHeight
 }
 
+// HasFullHistory reports whether idx knows the exact canonical landing height
+// of every activated spork back to height 1 (either tracked incrementally from
+// genesis/height<=1 or populated via PopulateActivatedHeightsFromCache).
+func (idx *SporkIndex) HasFullHistory() bool {
+	if idx == nil {
+		return false
+	}
+	return idx.snap.Load().fullHistoryKnown
+}
+
+// PopulateActivatedHeightsFromCache recovers the exact canonical landing height
+// (activatedAt[id]) for every activated spork in idx by binary searching
+// cc.GetSporkRaw(id, mid) over [1, idx.Height()] (O(numSporks * log2(height)),
+// ~192 seeks once at startup). Safe to call after RebuildFromStore on node
+// restart or deep reorg so IsSporkActiveAtHistoricalHeight stays lock-free O(1)
+// across arbitrary height gaps (P2-01/P2-16).
+func (idx *SporkIndex) PopulateActivatedHeightsFromCache(cc *cache.ChainCache) error {
+	if idx == nil || cc == nil {
+		return nil
+	}
+	s := idx.snap.Load()
+	if s.height == 0 || s.hash == types.ZeroHash || s.fullHistoryKnown {
+		return nil
+	}
+	if cc.Height() != s.height || cc.Hash() != s.hash {
+		return nil
+	}
+
+	foundHeights := make(map[types.Hash]uint64, len(s.records))
+	allFound := true
+	postEdit := false
+	for _, rec := range s.records {
+		if !rec.Activated {
+			continue
+		}
+		lo, hi := uint64(1), s.height
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			raw, found, err := cc.GetSporkRaw(rec.ID, mid)
+			if err != nil {
+				return err
+			}
+			activatedAtMid := false
+			if found {
+				recMid, decErr := DecodeSporkRecord(raw)
+				if decErr != nil {
+					return decErr
+				}
+				activatedAtMid = recMid.Activated
+			}
+			if activatedAtMid {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		raw, found, err := cc.GetSporkRaw(rec.ID, lo)
+		if err != nil {
+			return err
+		}
+		if !found {
+			allFound = false
+			break
+		}
+		recLo, decErr := DecodeSporkRecord(raw)
+		if decErr != nil {
+			return decErr
+		}
+		if !recLo.Activated {
+			allFound = false
+			break
+		}
+		foundHeights[rec.ID] = lo
+		if recLo.EnforcementHeight != rec.EnforcementHeight {
+			postEdit = true
+		}
+	}
+	if !allFound {
+		return nil
+	}
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.height != s.height || idx.hash != s.hash {
+		return nil
+	}
+	if idx.activatedAt == nil {
+		idx.activatedAt = make(map[types.Hash]uint64, len(foundHeights))
+	}
+	for id, lh := range foundHeights {
+		idx.activatedAt[id] = lh
+	}
+	idx.fullHistoryKnown = true
+	if postEdit {
+		idx.hasPostActivationEdit = true
+	}
+	idx.snap.Store(newSporkSnapshot(
+		idx.height,
+		idx.hash,
+		idx.current,
+		idx.activatedAt,
+		idx.fullHistoryKnown,
+		idx.hasPostActivationEdit,
+		idx.hasSporkDelete,
+	))
+	return nil
+}
+
 // IsSporkActiveAtHistoricalHeight verifies that idx's live state matches
-// frontier (Height, Hash) and that targetHeight lies within idx's retained undo
-// history [baseHeight, frontier.Height], then evaluates whether spork id was
-// recorded, activated, and enforced as of targetHeight's own state without
-// mutating idx (0 DB reads, 0 allocs). Returns (false, false) if frontier does
-// not match or targetHeight < baseHeight so callers can fall back to ChainCache
-// or historical MomentumStore reconstruction.
+// frontier (Height, Hash), then evaluates whether spork id was recorded,
+// activated, and enforced as of targetHeight's own state without mutating idx.
+//
+// Fast path (O(1), lock-free, 0 DB reads, 0 allocs): uses per-spork canonical
+// landing heights (activatedAt[id]) for arbitrary height gaps (even far beyond
+// the 512-block undo window; P2-01/P2-16).
+//
+// Slow path (RLock over retained undo history): used only when synthetic tests
+// modified an already-activated spork or deleted a spork key within
+// [baseHeight, frontier.Height], or when RebuildFromStore ran without
+// PopulateActivatedHeightsFromCache. Returns (false, false) when state cannot
+// be proven so callers fall back to storeLoader/ChainCache or fail closed.
 func (idx *SporkIndex) IsSporkActiveAtHistoricalHeight(
 	frontier types.HashHeight,
 	targetHeight uint64,
@@ -409,17 +576,69 @@ func (idx *SporkIndex) IsSporkActiveAtHistoricalHeight(
 	if idx == nil || frontier.Height == 0 || frontier.Hash == types.ZeroHash {
 		return false, false
 	}
+	if targetHeight > frontier.Height {
+		return false, false
+	}
+
+	s := idx.snap.Load()
+	if s.height == frontier.Height && s.hash != types.ZeroHash && s.hash == frontier.Hash {
+		if targetHeight <= 1 {
+			return false, true
+		}
+		if targetHeight == s.height {
+			return s.isActiveAt(targetHeight, id), true
+		}
+		if !s.hasPostActivationEdit && !s.hasSporkDelete {
+			rec, exists := s.byID[id]
+			if exists && rec.Activated {
+				if landH := s.activatedAt[id]; landH > 0 {
+					if targetHeight < landH {
+						return false, true
+					}
+					return IsSporkEnforcedAt(true, rec.EnforcementHeight, targetHeight), true
+				}
+			} else if s.fullHistoryKnown {
+				return false, true
+			}
+		}
+	}
+
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	if idx.height != frontier.Height || idx.hash == types.ZeroHash || idx.hash != frontier.Hash {
+	if idx.hash == types.ZeroHash || frontier.Height > idx.height {
 		return false, false
 	}
-	if targetHeight > idx.height || targetHeight < idx.baseHeight {
-		return false, false
+	if frontier.Height == idx.height {
+		if idx.hash != frontier.Hash {
+			return false, false
+		}
+	} else {
+		knownHash := idx.lookupHashLocked(frontier.Height)
+		if knownHash == types.ZeroHash || knownHash != frontier.Hash {
+			return false, false
+		}
 	}
 	if targetHeight <= 1 {
 		return false, true
+	}
+
+	if !idx.hasPostActivationEdit && !idx.hasSporkDelete {
+		rec, exists := idx.current[id]
+		if exists && rec.Activated {
+			if landH := idx.activatedAt[id]; landH > 0 {
+				if targetHeight < landH {
+					return false, true
+				}
+				return IsSporkEnforcedAt(true, rec.EnforcementHeight, targetHeight), true
+			}
+		} else if idx.fullHistoryKnown {
+			return false, true
+		}
+	}
+
+	if targetHeight < idx.baseHeight {
+		return false, false
 	}
 
 	rec, present := idx.current[id]
@@ -439,7 +658,7 @@ func (idx *SporkIndex) IsSporkActiveAtHistoricalHeight(
 			}
 		}
 	}
-	return present && rec.Activated && rec.EnforcementHeight <= targetHeight, true
+	return present && IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, targetHeight), true
 }
 
 // GetSpork returns the latest recorded SporkRecord for id, if present.
@@ -518,9 +737,11 @@ func (idx *SporkIndex) EnforcedSporksForFrontier(frontier types.HashHeight) (enf
 
 // GotAllActiveSporksImplemented reports whether every spork active and enforced
 // at height is present in this node's implemented sporks registry (spec/04 §3.2,
-// spec/05 §1.1). If any unknown spork is active at height, returns (false, unknownID).
+// spec/05 §1.1, P2-17). Enforced starting at height 1 so genesis-pre-activated
+// unknown sporks (EnforcementHeight == 0 or 1) fail closed immediately; if any
+// unknown spork is active at height, returns (false, unknownID).
 func (idx *SporkIndex) GotAllActiveSporksImplemented(height uint64) (bool, types.Hash) {
-	if height <= 1 {
+	if height == 0 {
 		return true, types.ZeroHash
 	}
 	for _, rec := range idx.snap.Load().records {
@@ -531,6 +752,27 @@ func (idx *SporkIndex) GotAllActiveSporksImplemented(height uint64) (bool, types
 		}
 	}
 	return true, types.ZeroHash
+}
+
+// EnforcedSporksChangedBetween reports whether the set of enforced sporks at
+// newHeight can differ from prevHeight, allowing commit-path recency pruning
+// to skip scanning AccountPool in O(1) when no spork activated or crossed its
+// enforcement height (P2-07).
+func (idx *SporkIndex) EnforcedSporksChangedBetween(prevHeight, newHeight uint64, hadSporkPatch bool) bool {
+	if hadSporkPatch || idx == nil {
+		return true
+	}
+	if newHeight <= 1 {
+		return false
+	}
+	s := idx.snap.Load()
+	for _, rec := range s.records {
+		if IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, prevHeight) !=
+			IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, newHeight) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsImplemented reports whether id is present in idx's implemented sporks registry.
@@ -621,26 +863,56 @@ func (idx *SporkIndex) ApplyPatch(height uint64, patch *storage.Patch) error {
 		return nil
 	}
 
+	prevHasPostEdit := idx.hasPostActivationEdit
+	prevHasDelete := idx.hasSporkDelete
 	undo := make([]sporkUndoEntry, 0, len(muts))
 	for _, m := range muts {
 		prev, hadPrev := idx.current[m.id]
+		prevAct, hadPrevAct := idx.activatedAt[m.id]
 		undo = append(undo, sporkUndoEntry{
-			id:      m.id,
-			hadPrev: hadPrev,
-			prev:    prev,
+			id:                 m.id,
+			hadPrev:            hadPrev,
+			prev:               prev,
+			hadPrevActivatedAt: hadPrevAct,
+			prevActivatedAt:    prevAct,
 		})
 		if m.deleted {
 			delete(idx.current, m.id)
+			delete(idx.activatedAt, m.id)
+			idx.hasSporkDelete = true
 		} else {
+			if hadPrev && prev.Activated && (!m.rec.Activated || m.rec.EnforcementHeight != prev.EnforcementHeight) {
+				idx.hasPostActivationEdit = true
+			}
+			if m.rec.Activated {
+				if !hadPrev || !prev.Activated {
+					if idx.activatedAt == nil {
+						idx.activatedAt = make(map[types.Hash]uint64)
+					}
+					idx.activatedAt[m.id] = height
+				}
+			} else {
+				delete(idx.activatedAt, m.id)
+			}
 			idx.current[m.id] = m.rec
 		}
 	}
 	idx.history = append(idx.history, sporkUndoBlock{
-		height:  height,
-		changes: undo,
+		height:                    height,
+		prevHasPostActivationEdit: prevHasPostEdit,
+		prevHasSporkDelete:        prevHasDelete,
+		changes:                   undo,
 	})
 	idx.recordRecentHashLocked(height, nextHash)
-	idx.snap.Store(newSporkSnapshot(height, nextHash, idx.current))
+	idx.snap.Store(newSporkSnapshot(
+		height,
+		nextHash,
+		idx.current,
+		idx.activatedAt,
+		idx.fullHistoryKnown,
+		idx.hasPostActivationEdit,
+		idx.hasSporkDelete,
+	))
 	return nil
 }
 
@@ -697,7 +969,17 @@ func (idx *SporkIndex) unwindLocked(targetHeight uint64) {
 			} else {
 				delete(idx.current, u.id)
 			}
+			if u.hadPrevActivatedAt {
+				if idx.activatedAt == nil {
+					idx.activatedAt = make(map[types.Hash]uint64)
+				}
+				idx.activatedAt[u.id] = u.prevActivatedAt
+			} else {
+				delete(idx.activatedAt, u.id)
+			}
 		}
+		idx.hasPostActivationEdit = blk.prevHasPostActivationEdit
+		idx.hasSporkDelete = blk.prevHasSporkDelete
 		changed = true
 	}
 
@@ -709,7 +991,15 @@ func (idx *SporkIndex) unwindLocked(targetHeight uint64) {
 	idx.height = targetHeight
 	idx.hash = restoredHash
 	if changed {
-		idx.snap.Store(newSporkSnapshot(targetHeight, restoredHash, idx.current))
+		idx.snap.Store(newSporkSnapshot(
+			targetHeight,
+			restoredHash,
+			idx.current,
+			idx.activatedAt,
+			idx.fullHistoryKnown,
+			idx.hasPostActivationEdit,
+			idx.hasSporkDelete,
+		))
 		return
 	}
 	prevSnap := idx.snap.Load()
@@ -836,6 +1126,17 @@ func (idx *SporkIndex) rebuildFromReaderWithHash(r storage.KVReader, height uint
 		return closeErr
 	}
 
+	actMap := make(map[types.Hash]uint64)
+	fullHist := height == 0
+	if height == 1 {
+		for id, rec := range rebuilt {
+			if rec.Activated {
+				actMap[id] = 1
+			}
+		}
+		fullHist = true
+	}
+
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.baseHeight = height
@@ -843,9 +1144,13 @@ func (idx *SporkIndex) rebuildFromReaderWithHash(r storage.KVReader, height uint
 	idx.height = height
 	idx.hash = hash
 	idx.current = rebuilt
+	idx.activatedAt = actMap
+	idx.fullHistoryKnown = fullHist
+	idx.hasPostActivationEdit = false
+	idx.hasSporkDelete = false
 	idx.history = nil
 	idx.recentHashes = nil
-	idx.snap.Store(newSporkSnapshot(height, hash, rebuilt))
+	idx.snap.Store(newSporkSnapshot(height, hash, rebuilt, actMap, fullHist, false, false))
 	return nil
 }
 

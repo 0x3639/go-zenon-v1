@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
@@ -110,6 +111,9 @@ type ImportOptions struct {
 	// fire. Default (false) commits the valid prefix before the failing
 	// momentum, matching serial one-by-one import bit-for-bit.
 	AtomicChunk bool
+	// ReadAhead optionally supplies a pre-warmed Stage-3 ReadAheadCache computed
+	// outside L1 AcquireInsert() (verified against baseView's anchor height/hash).
+	ReadAhead *ReadAheadCache
 }
 
 // ImportResult summarizes a completed or partially completed batch import.
@@ -141,37 +145,27 @@ type PreverifiedDetailed struct {
 	StructErr   error
 }
 
-// ValidateStructuralCorrespondence verifies 1:1 bijection between
-// Momentum.Content headers and DetailedMomentum.AccountBlocks (detecting nil
-// entries, length mismatches, duplicate headers, and mismatched headers).
+// ValidateStructuralCorrespondence verifies positional 1:1 correspondence
+// between Momentum.Content headers and DetailedMomentum.AccountBlocks (P4-04):
+// returns a plain non-verdict error on body/content size or order mismatch so
+// a peer sending a permuted body cannot poison a canonical momentum hash.
 func ValidateStructuralCorrespondence(dm *nom.DetailedMomentum) error {
 	if dm == nil || dm.Momentum == nil {
 		return vmerr.ErrMMissing
 	}
 	m := dm.Momentum
 	if len(m.Content) != len(dm.AccountBlocks) {
-		return fmt.Errorf("%w: content headers (%d) != account blocks (%d)",
-			vmerr.ErrMHashInvalid, len(m.Content), len(dm.AccountBlocks))
+		return fmt.Errorf("momentum content headers (%d) != account blocks (%d)",
+			len(m.Content), len(dm.AccountBlocks))
 	}
-	if len(m.Content) == 0 {
-		return nil
-	}
-	headerSet := make(map[types.AccountHeader]struct{}, len(m.Content))
-	for _, hdr := range m.Content {
-		if _, dup := headerSet[hdr]; dup {
-			return fmt.Errorf("%w: duplicate header in momentum content", vmerr.ErrMHashInvalid)
-		}
-		headerSet[hdr] = struct{}{}
-	}
-	for i, blk := range dm.AccountBlocks {
+	for i, hdr := range m.Content {
+		blk := dm.AccountBlocks[i]
 		if blk == nil {
-			return fmt.Errorf("%w: nil account block at index %d", vmerr.ErrMHashInvalid, i)
+			return fmt.Errorf("nil account block at index %d", i)
 		}
-		hdr := blk.Header()
-		if _, ok := headerSet[hdr]; !ok {
-			return fmt.Errorf("%w: account block %d header missing from momentum content", vmerr.ErrMHashInvalid, i)
+		if blk.Header() != hdr {
+			return fmt.Errorf("account block %d header mismatch", i)
 		}
-		delete(headerSet, hdr)
 	}
 	return nil
 }
@@ -525,7 +519,6 @@ func PrefetchBatch(
 
 	entries := make(map[string]prefetchEntry, len(keys)+len(fromHashes)+len(touchedAddrs))
 	var (
-		mu             sync.Mutex
 		secondaryKeys  [][]byte
 		secondaryGuard = make(map[string]struct{})
 	)
@@ -537,60 +530,96 @@ func PrefetchBatch(
 		}
 	}
 
+	type workerKV struct {
+		key      string
+		val      []byte
+		found    bool
+		followUp []byte
+	}
+	readOne := func(k []byte, inspectSecondary bool) (workerKV, error) {
+		val, ok, err := view.GetBytes(k)
+		if err != nil {
+			return workerKV{}, err
+		}
+		var followUp []byte
+		if inspectSecondary && ok {
+			// Follow account frontier -> frontier AccountBlock;
+			// follow [0x09]||fromHash AccountHeader -> sender's AccountBlock.
+			if len(k) == 1+types.AddressSize+1 && k[0] == chain.PrefixMomentumAccountStore && k[1+types.AddressSize] == chain.KeyFrontierIdentifier {
+				if hh, decErr := nom.DecodeHashHeightProto(val); decErr == nil && hh.Height > 0 {
+					var addr types.Address
+					copy(addr[:], k[1:1+types.AddressSize])
+					followUp = makeAccountEntryByHeightKey(addr, hh.Height)
+				}
+			} else if len(k) == 1+types.HashSize && k[0] == chain.PrefixMomentumAccountHeaderByHash {
+				if hdr, decErr := nom.DecodeAccountHeaderProto(val); decErr == nil && hdr.Height > 0 {
+					followUp = makeAccountEntryByHeightKey(hdr.Address, hdr.Height)
+				}
+			}
+		}
+		return workerKV{key: string(k), val: val, found: ok, followUp: followUp}, nil
+	}
+
 	readKeysParallel := func(target [][]byte, inspectSecondary bool) error {
 		if len(target) == 0 {
 			return nil
 		}
+		// Fast path for small/empty-momentum batches: avoid spawning goroutines and channels.
+		if len(target) <= 8 {
+			for _, k := range target {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				kv, err := readOne(k, inspectSecondary)
+				if err != nil {
+					return err
+				}
+				entries[kv.key] = prefetchEntry{val: kv.val, found: kv.found}
+				if kv.followUp != nil {
+					addSecondary(kv.followUp)
+				}
+			}
+			return nil
+		}
+
 		wCount := workers
 		if wCount > len(target) {
 			wCount = len(target)
 		}
-		jobs := make(chan []byte, len(target))
-		for _, k := range target {
-			jobs <- k
-		}
-		close(jobs)
+		perWorker := make([][]workerKV, wCount)
 
 		tg, err := common.NewBoundedTaskGroup(ctx, wCount)
 		if err != nil {
 			return err
 		}
 		var doneWg sync.WaitGroup
+		chunkLen := (len(target) + wCount - 1) / wCount
 		for i := 0; i < wCount; i++ {
+			start := i * chunkLen
+			if start >= len(target) {
+				break
+			}
+			end := start + chunkLen
+			if end > len(target) {
+				end = len(target)
+			}
+			workerIdx := i
+			slice := target[start:end]
 			doneWg.Add(1)
 			if !tg.GoErr(func(wctx context.Context) error {
 				defer doneWg.Done()
-				for k := range jobs {
+				local := make([]workerKV, 0, len(slice))
+				for _, k := range slice {
 					if err := wctx.Err(); err != nil {
 						return err
 					}
-					val, ok, err := view.GetBytes(k)
+					kv, err := readOne(k, inspectSecondary)
 					if err != nil {
 						return err
 					}
-					var followUp []byte
-					if inspectSecondary && ok {
-						// Follow account frontier -> frontier AccountBlock;
-						// follow [0x09]||fromHash AccountHeader -> sender's AccountBlock.
-						if len(k) == 1+types.AddressSize+1 && k[0] == chain.PrefixMomentumAccountStore && k[1+types.AddressSize] == chain.KeyFrontierIdentifier {
-							if hh, decErr := nom.DecodeHashHeightProto(val); decErr == nil && hh.Height > 0 {
-								var addr types.Address
-								copy(addr[:], k[1:1+types.AddressSize])
-								followUp = makeAccountEntryByHeightKey(addr, hh.Height)
-							}
-						} else if len(k) == 1+types.HashSize && k[0] == chain.PrefixMomentumAccountHeaderByHash {
-							if hdr, decErr := nom.DecodeAccountHeaderProto(val); decErr == nil && hdr.Height > 0 {
-								followUp = makeAccountEntryByHeightKey(hdr.Address, hdr.Height)
-							}
-						}
-					}
-					mu.Lock()
-					entries[string(k)] = prefetchEntry{val: val, found: ok}
-					if followUp != nil {
-						addSecondary(followUp)
-					}
-					mu.Unlock()
+					local = append(local, kv)
 				}
+				perWorker[workerIdx] = local
 				return nil
 			}) {
 				doneWg.Done()
@@ -601,7 +630,19 @@ func PrefetchBatch(
 		if err := tg.Err(); err != nil {
 			return err
 		}
-		return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Single lock-free merge after workers join (zero per-key mutex contention).
+		for _, local := range perWorker {
+			for _, kv := range local {
+				entries[kv.key] = prefetchEntry{val: kv.val, found: kv.found}
+				if kv.followUp != nil {
+					addSecondary(kv.followUp)
+				}
+			}
+		}
+		return nil
 	}
 
 	// Pass 1: primary frontiers, balances, mailboxes, and AccountHeaders.
@@ -815,6 +856,46 @@ func (p *Pipeline) Stop() {
 	if tg != nil {
 		tg.Stop()
 	}
+}
+
+// Preverify executes Stage-2 stateless cryptographic pre-verification on batch
+// outside all DB locks using p's configured worker pool and ProtocolParams (P6-08).
+func (p *Pipeline) Preverify(ctx context.Context, batch []*nom.DetailedMomentum) ([]*PreverifiedDetailed, error) {
+	return PreverifyBatch(ctx, batch, p.preverifyWorkers, p.params)
+}
+
+// Prefetch executes Stage-3 parallel MVCC snapshot state prefetching on batch
+// outside L1 AcquireInsert() against the current committed FrontierView (P6-08).
+func (p *Pipeline) Prefetch(ctx context.Context, batch []*nom.DetailedMomentum) (*ReadAheadCache, error) {
+	if p.nomStore == nil || len(batch) == 0 {
+		return nil, nil
+	}
+	view := p.nomStore.AcquireView()
+	if view == nil {
+		return nil, nil
+	}
+	defer view.Release()
+	return PrefetchBatch(ctx, view, batch, p.prefetchWorkers)
+}
+
+// ExecutePreverified runs Stages 3 and 4 over an already Stage-2 pre-verified
+// batch (P6-08), allowing callers such as ReorgManager and Downloader to execute
+// Stage-2 crypto verification strictly outside L1 AcquireInsert().
+func (p *Pipeline) ExecutePreverified(
+	ctx context.Context,
+	pre []*PreverifiedDetailed,
+	opts ImportOptions,
+) (ImportResult, error) {
+	if len(pre) == 0 {
+		return ImportResult{FirstFailedIndex: -1}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ImportResult{FirstFailedIndex: -1}, err
+	}
+	return p.executePreverifiedChunks(ctx, pre, opts)
 }
 
 // ImportBatch executes all 4 pipeline stages over batch (chunked at
@@ -1093,8 +1174,8 @@ func (p *Pipeline) executeSingleChunk(
 
 	// Stage 3: Parallel MVCC FrontierView prefetching OUTSIDE AcquireInsert.
 	// Strictly read-only: populates ONLY ReadAheadCache (never HotStateCache).
-	var readAhead *ReadAheadCache
-	if p.nomStore != nil {
+	readAhead := opts.ReadAhead
+	if readAhead == nil && p.nomStore != nil {
 		prefView := p.nomStore.AcquireView()
 		if prefView != nil {
 			var err error
@@ -1105,6 +1186,8 @@ func (p *Pipeline) executeSingleChunk(
 			}
 			res.PrefetchedKeys = readAhead.Len()
 		}
+	} else if readAhead != nil {
+		res.PrefetchedKeys = readAhead.Len()
 	}
 
 	// Stage 4: Deterministic single-writer execution.
@@ -1231,13 +1314,14 @@ func (p *Pipeline) executeCoalescedChunk(
 
 		preChunkHeight := p.mp.Height()
 
-		// Anchor a staging BatchCommitter and shadow SporkIndex at the current
-		// committed frontier. Whenever a spork boundary is hit mid-chunk, we
-		// flush immediately and reopen a fresh BatchCommitter on the new frontier.
+		// Anchor a staging BatchCommitter, O(1) incremental stagedHistory, and
+		// shadow SporkIndex at the current committed frontier. Whenever a spork
+		// boundary is hit mid-chunk, we flush immediately and reopen a fresh stage.
 		var (
 			bc             *storage.BatchCommitter
 			baseView       *storage.FrontierView
 			stagingOv      *storage.FlatOverlay
+			stagedHist     *stagedHistory
 			stagedSporkIdx *chain.SporkIndex
 			staged         []stagedMomentumCommit
 			baseHeight     uint64
@@ -1249,11 +1333,9 @@ func (p *Pipeline) executeCoalescedChunk(
 				bc.Abort()
 				bc = nil
 			}
-			if baseView != nil {
-				baseView.Release()
-				baseView = nil
-			}
+			baseView = nil
 			stagingOv = nil
+			stagedHist = nil
 			stagedSporkIdx = nil
 			staged = nil
 		}
@@ -1266,7 +1348,7 @@ func (p *Pipeline) executeCoalescedChunk(
 			if err != nil {
 				return err
 			}
-			baseView = p.nomStore.AcquireView()
+			baseView = bc.BaseView()
 			if baseView == nil {
 				bc.Abort()
 				bc = nil
@@ -1284,13 +1366,22 @@ func (p *Pipeline) executeCoalescedChunk(
 			} else {
 				useReadAhead = nil
 			}
-			stagingOv = storage.NewFlatOverlay(baseReader, nil, nil)
+			stagingOv = storage.NewFlatOverlay(baseReader, p.hotCache, nil)
+			if p.hotCache != nil {
+				stagingOv.SetHotEpochCheck(p.nomStore.HotEpochCheck(baseView))
+			}
+			stagedHist = newStagedHistory(baseReader)
 
-			stagedSporkIdx = chain.NewSporkIndex(p.params)
-			if baseView.Height > 0 {
-				if err := stagedSporkIdx.RebuildFromStore(baseView); err != nil {
-					closeStage()
-					return err
+			mpSpork := p.mp.SporkIndex()
+			if mpSpork != nil && mpSpork.Height() == baseView.Height && mpSpork.Identifier().Hash == baseView.Hash {
+				stagedSporkIdx = mpSpork.Clone()
+			} else {
+				stagedSporkIdx = chain.NewSporkIndex(p.params)
+				if baseView.Height > 0 {
+					if err := stagedSporkIdx.RebuildFromStore(baseView); err != nil {
+						closeStage()
+						return err
+					}
 				}
 			}
 			return nil
@@ -1320,7 +1411,9 @@ func (p *Pipeline) executeCoalescedChunk(
 				res.Imported++
 				res.LastHeight = sc.mom.Height
 				res.LastHash = sc.mom.Hash
-				committedMoms = append(committedMoms, sc.mom.Copy())
+				if p.onCommitted != nil {
+					committedMoms = append(committedMoms, sc.mom.Copy())
+				}
 			}
 
 			// Stale ReadAheadCache entries may be outdated after flush; subsequent
@@ -1357,7 +1450,8 @@ func (p *Pipeline) executeCoalescedChunk(
 		}
 
 		// storeLoader resolves historical MomentumStores both at committed
-		// heights (<= baseHeight) AND at heights already staged in this chunk.
+		// heights (<= baseHeight) AND at heights already staged in this chunk
+		// in O(1) via stagedHistory (P6-09, eliminating O(k^2) patch replay!).
 		var storeLoader func(types.HashHeight) (*chain.MomentumStore, func(), error)
 		storeLoader = func(hh types.HashHeight) (*chain.MomentumStore, func(), error) {
 			if hh.Height == 0 || hh.Hash == types.ZeroHash {
@@ -1380,16 +1474,12 @@ func (p *Pipeline) executeCoalescedChunk(
 				ms.SetStoreLoader(storeLoader)
 				return ms, func() {}, nil
 			}
-			// Reconstruct exact intermediate staged height by applying staged[0..offset].
-			var baseR storage.KVReader = baseView
-			if useReadAhead != nil && useReadAhead.Len() > 0 {
-				baseR = &readAheadKVReader{cache: useReadAhead, base: baseView}
+			// O(1) historical view over stagedHistory at exact height hh.Height (P6-09).
+			snapReader := &stagedSnapshotKVReader{
+				hist:      stagedHist,
+				maxHeight: hh.Height,
 			}
-			tmpOv := storage.NewFlatOverlay(baseR, nil, nil)
-			for j := 0; j <= offset; j++ {
-				applyPatchToOverlay(tmpOv, staged[j].fullPatch)
-			}
-			ms := chain.NewMomentumStoreReader(&overlayKVReader{ov: tmpOv}, nil, nil, nil)
+			ms := chain.NewMomentumStoreReader(snapReader, nil, nil, nil)
 			ms.SetStoreLoader(storeLoader)
 			return ms, func() {}, nil
 		}
@@ -1444,12 +1534,13 @@ func (p *Pipeline) executeCoalescedChunk(
 				return handleChunkErr(i, fmt.Errorf("%w: height=%d spork=%s", chain.ErrUnknownActiveSpork, m.Height, unknownID))
 			}
 
-			if err := bc.Stage(m.Height, m.Hash, fullPatch); err != nil {
+			if err := bc.StageOwned(m.Height, m.Hash, fullPatch); err != nil {
 				return handleChunkErr(i, err)
 			}
 			applyPatchToOverlay(stagingOv, fullPatch)
+			stagedHist.appendPatch(m.Height, fullPatch)
 			staged = append(staged, stagedMomentumCommit{
-				mom:       m.Copy(),
+				mom:       m,
 				detailed:  tx.Detailed,
 				fullPatch: fullPatch,
 			})
@@ -1484,9 +1575,9 @@ func (p *Pipeline) executeCoalescedChunk(
 }
 
 func buildMomentumFrontierPatch(m *nom.Momentum, changes *storage.Patch) (*storage.Patch, error) {
-	p := storage.NewPatch()
-	if changes != nil {
-		p = changes.Clone()
+	p := changes
+	if p == nil {
+		p = storage.NewPatch()
 	}
 	momBytes, err := m.SerializeProto()
 	if err != nil {
@@ -1605,4 +1696,149 @@ func (r *overlayKVReader) Get(key []byte) ([]byte, io.Closer, error) {
 
 func (r *overlayKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
 	return r.ov.NewIter(lower, upper)
+}
+
+// -----------------------------------------------------------------------------
+// O(1) Incremental Per-Height Staged History Overlay (P6-09)
+// -----------------------------------------------------------------------------
+
+type stagedVersion struct {
+	height  uint64
+	val     []byte
+	deleted bool
+}
+
+// stagedHistory records per-key versioned mutations across a single coalesced
+// Stage-4 chunk (<= 256 heights) so intra-chunk historical MomentumAcknowledged
+// lookups run in O(1) per Get instead of O(k^2) patch replay (P6-09).
+type stagedHistory struct {
+	base    storage.KVReader
+	byKey   map[string][]stagedVersion
+	keyList []string
+	dirty   bool
+}
+
+func newStagedHistory(base storage.KVReader) *stagedHistory {
+	return &stagedHistory{
+		base:  base,
+		byKey: make(map[string][]stagedVersion, 256),
+	}
+}
+
+func (sh *stagedHistory) appendPatch(height uint64, patch *storage.Patch) {
+	if sh == nil || patch == nil {
+		return
+	}
+	for _, e := range patch.Entries() {
+		ks := string(e.Key)
+		prev, exists := sh.byKey[ks]
+		if !exists {
+			sh.keyList = append(sh.keyList, ks)
+			sh.dirty = true
+		}
+		var val []byte
+		if !e.Deleted {
+			val = e.Value
+		}
+		sh.byKey[ks] = append(prev, stagedVersion{
+			height:  height,
+			val:     val,
+			deleted: e.Deleted,
+		})
+	}
+}
+
+func (sh *stagedHistory) lookupAt(key []byte, maxHeight uint64) (val []byte, found bool, overridden bool) {
+	versions, ok := sh.byKey[string(key)]
+	if !ok || len(versions) == 0 {
+		return nil, false, false
+	}
+	if len(versions) <= 8 {
+		for i := len(versions) - 1; i >= 0; i-- {
+			if versions[i].height <= maxHeight {
+				if versions[i].deleted {
+					return nil, false, true
+				}
+				return versions[i].val, true, true
+			}
+		}
+		return nil, false, false
+	}
+	lo, hi := 0, len(versions)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if versions[mid].height <= maxHeight {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return nil, false, false
+	}
+	v := versions[lo-1]
+	if v.deleted {
+		return nil, false, true
+	}
+	return v.val, true, true
+}
+
+func (sh *stagedHistory) ensureSortedKeys() {
+	if !sh.dirty {
+		return
+	}
+	slices.Sort(sh.keyList)
+	sh.dirty = false
+}
+
+type stagedSnapshotKVReader struct {
+	hist      *stagedHistory
+	maxHeight uint64
+}
+
+func (r *stagedSnapshotKVReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if r.hist != nil {
+		if val, found, overridden := r.hist.lookupAt(key, r.maxHeight); overridden {
+			if !found {
+				return nil, sharedNopCloser, storage.ErrNotFound
+			}
+			return val, sharedNopCloser, nil
+		}
+	}
+	return r.hist.base.Get(key)
+}
+
+func (r *stagedSnapshotKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	if r.hist == nil || len(r.hist.keyList) == 0 {
+		return r.hist.base.NewIter(lower, upper)
+	}
+	r.hist.ensureSortedKeys()
+	keys := r.hist.keyList
+	lo := 0
+	if len(lower) > 0 {
+		lowerStr := string(lower)
+		lo, _ = slices.BinarySearch(keys, lowerStr)
+	}
+	hi := len(keys)
+	if upper != nil {
+		upperStr := string(upper)
+		hi, _ = slices.BinarySearch(keys, upperStr)
+	}
+	if lo >= hi {
+		return r.hist.base.NewIter(lower, upper)
+	}
+	rangeOv := storage.NewFlatOverlay(r.hist.base, nil, nil)
+	for i := lo; i < hi; i++ {
+		k := keys[i]
+		val, found, overridden := r.hist.lookupAt([]byte(k), r.maxHeight)
+		if !overridden {
+			continue
+		}
+		if !found {
+			rangeOv.Delete([]byte(k))
+		} else {
+			rangeOv.Put([]byte(k), val)
+		}
+	}
+	return rangeOv.NewIter(lower, upper)
 }

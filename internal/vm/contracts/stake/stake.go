@@ -207,7 +207,7 @@ func NewContract(params *common.ProtocolParams) *Contract {
 	p := abi_common.ResolveParams(params)
 	list := []abi_common.EmbeddedMethod{
 		&StakeMethod{params: p},
-		&CancelMethod{},
+		&CancelMethod{params: p},
 		&UpdateMethod{params: p},
 		abi_common.CollectRewardMethod{},
 	}
@@ -309,7 +309,9 @@ func (m *StakeMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acco
 }
 
 // CancelMethod implements Stake.Cancel(hash id) (0x5a92fe32).
-type CancelMethod struct{}
+type CancelMethod struct {
+	params *common.ProtocolParams
+}
 
 func (*CancelMethod) Name() string      { return "Cancel" }
 func (*CancelMethod) Selector() [4]byte { return SelectorCancel }
@@ -360,7 +362,7 @@ func (m *CancelMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	}
 	// Post-DynamicPlasmaSpork: already-revoked entry returns ErrStakeAlreadyRevoked.
 	// Pre-DP: overwrites RevokeTime and emits a 0 ZNN ContractSend block (spec/06 §6).
-	if ctx.IsSporkActive(types.DynamicPlasmaSpork) && info.RevokeTime != 0 {
+	if ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params)) && info.RevokeTime != 0 {
 		return nil, vmerr.ErrStakeAlreadyRevoked
 	}
 	now := int64(frontier.TimestampUnix)
@@ -423,7 +425,7 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 		params = ctx.Params()
 	}
 	resolved := abi_common.ResolveParams(params)
-	isDP := ctx.IsSporkActive(types.DynamicPlasmaSpork)
+	isDP := ctx.IsSporkActive(types.Hash(resolved.Config().DynamicPlasmaSporkID))
 	maxEpochs := math.MaxInt32
 	if isDP {
 		maxEpochs = resolved.Config().MaxRewardEpochsPerCall

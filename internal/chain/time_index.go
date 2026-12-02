@@ -163,7 +163,7 @@ func (t *TimestampIndex) TruncateTo(height uint64) {
 	}
 	// Clip capacity to len so subsequent Append calls allocate a fresh backing
 	// array and never overwrite elements still visible to old atomic snapshots.
-	t.timestamps = t.timestamps[:height+1 : height+1]
+	t.timestamps = t.timestamps[: height+1 : height+1]
 	for len(t.recentHashes) > 0 && t.recentHashes[len(t.recentHashes)-1].height > height {
 		t.recentHashes = t.recentHashes[:len(t.recentHashes)-1]
 	}

@@ -96,14 +96,14 @@ func TestHotStateCacheWriteOnceFilterAndZeroAllocReads(t *testing.T) {
 	}
 
 	hotKeys := [][]byte{
-		{0x00},                                                                                                // 1B momentum frontier
+		{0x00}, // 1B momentum frontier
 		append(append([]byte{0x03, 0x00}, make([]byte, 19)...), 0x00),                                         // 22B account frontier
 		append(append([]byte{0x03, 0x00}, make([]byte, 19)...), append([]byte{0x03}, make([]byte, 10)...)...), // 32B token balance
 		append(append([]byte{0x03, 0x01}, make([]byte, 19)...), 0x04, 0x01, 0x02),                             // contract storage
 		append(append([]byte{0x03, 0x00}, make([]byte, 19)...), 0x05),                                         // 22B chainPlasma
 		append(append([]byte{0x04, 0x00}, make([]byte, 19)...), append([]byte{0x05}, make([]byte, 32)...)...), // 54B pending mailbox
 		append([]byte{0x08}, make([]byte, 20)...),                                                             // 21B cached ZNN balance
-		make([]byte, 8),                                                                                       // 8B Bend storageModelKey
+		make([]byte, 8), // 8B Bend storageModelKey
 	}
 	for i, k := range hotKeys {
 		if IsNomWriteOnceKey(k) || !IsNomHotKey(k) {

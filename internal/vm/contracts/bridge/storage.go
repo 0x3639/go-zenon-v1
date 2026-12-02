@@ -952,10 +952,12 @@ func ChangeTssMessageHash(chainID, tssNonce uint64, pubKey33 []byte) (types.Hash
 	return types.Hash(crypto.SHA3256(encoded)), nil
 }
 
-// verifyTSSSignature verifies a base64-encoded 65-byte recoverable secp256k1
-// signature against expectedPub33 over msgHash.
-func verifyTSSSignature(expectedPub33 []byte, sigB64 string, msgHash types.Hash) error {
-	if len(expectedPub33) != 33 {
+// verifyTSSSignatureDecompressed verifies a base64-encoded 65-byte recoverable
+// secp256k1 signature against an uncompressed 65-byte public key over msgHash.
+// Strictly requires len(expectedPub65) == 65 so 64-byte pre-DP leading-zero
+// encodings and empty keys are rejected with ErrInvalidECDSASignature (P5-03).
+func verifyTSSSignatureDecompressed(expectedPub65 []byte, sigB64 string, msgHash types.Hash) error {
+	if len(expectedPub65) != 65 {
 		return vmerr.ErrInvalidECDSASignature
 	}
 	sigBytes, err := base64.StdEncoding.DecodeString(sigB64)
@@ -966,22 +968,20 @@ func verifyTSSSignature(expectedPub33 []byte, sigB64 string, msgHash types.Hash)
 	if err != nil {
 		return vmerr.ErrInvalidECDSASignature
 	}
-	rec33, err := crypto.CompressPubkey(rec65[:])
-	if err != nil {
-		return vmerr.ErrInvalidECDSASignature
-	}
-	if !bytes.Equal(rec33[:], expectedPub33) {
+	if !bytes.Equal(rec65[:], expectedPub65) {
 		return vmerr.ErrInvalidECDSASignature
 	}
 	return nil
 }
 
-func verifyTSSSignatureB64Key(compressedPubB64, sigB64 string, msgHash types.Hash) error {
-	pub33, err := base64.StdEncoding.DecodeString(compressedPubB64)
-	if err != nil || len(pub33) != 33 {
+// verifyTSSSignatureDecompressedB64 decodes the stored DecompressedTssECDSAPubKey
+// base64 string and verifies sigB64 strictly against 65 uncompressed bytes (P5-03).
+func verifyTSSSignatureDecompressedB64(decompressedPubB64, sigB64 string, msgHash types.Hash) error {
+	pub65, err := base64.StdEncoding.DecodeString(decompressedPubB64)
+	if err != nil || len(pub65) != 65 {
 		return vmerr.ErrInvalidECDSASignature
 	}
-	return verifyTSSSignature(pub33, sigB64, msgHash)
+	return verifyTSSSignatureDecompressed(pub65, sigB64, msgHash)
 }
 
 func resolveChainID(ctx abi_common.VmContext, fallback *common.ProtocolParams) uint64 {

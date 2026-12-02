@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,7 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/node"
+	"github.com/0x3639/go-zenon-v1/internal/pillar"
+	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
 
@@ -221,5 +228,153 @@ func TestControllerConcurrentStopAndRestartSerialization(t *testing.T) {
 	ctrl.Stop()
 	if ctrl.IsRunning() {
 		t.Fatalf("expected controller stopped after final Stop()")
+	}
+}
+
+func TestControllerStopsServingOnFatalError(t *testing.T) {
+	var stdout, stderr syncBuffer
+	ctrl := newController(&stdout, &stderr)
+
+	dir := t.TempDir()
+	walletDir := filepath.Join(dir, "wallet")
+	if err := os.MkdirAll(walletDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll wallet: %v", err)
+	}
+
+	const testMnemonic = "abstract affair idle position alien fluid board ordinary exist afraid chapter wood wood guide sun walnut crew perfect place firm poverty model side million"
+	const testPassword = "test-password"
+
+	ks, err := wallet.NewKeyStoreFromMnemonic(testMnemonic)
+	if err != nil {
+		t.Fatalf("NewKeyStoreFromMnemonic: %v", err)
+	}
+	defer ks.Zeroize()
+
+	prodKP, err := ks.DeriveForIndexPath(0)
+	if err != nil {
+		t.Fatalf("DeriveForIndexPath(0): %v", err)
+	}
+	defer prodKP.Zeroize()
+
+	sporkKP, err := ks.DeriveForIndexPath(2)
+	if err != nil {
+		t.Fatalf("DeriveForIndexPath(2): %v", err)
+	}
+	defer sporkKP.Zeroize()
+
+	nowUnix := time.Now().Unix()
+	genesisTs := nowUnix - 5
+
+	kf, err := ks.EncryptAt(testPassword, genesisTs)
+	if err != nil {
+		t.Fatalf("EncryptAt: %v", err)
+	}
+	kfPath := filepath.Join(walletDir, "producer.json")
+	if err := kf.Write(kfPath); err != nil {
+		t.Fatalf("Write keyfile: %v", err)
+	}
+
+	// Build a genesis that boots cleanly at height 1 but enforces an unknown spork
+	// at height 2, triggering chain.ErrUnknownActiveSpork -> n.FatalDone() on height 2!
+	genCfg, err := node.BuildTestGenesis(557, genesisTs, []*wallet.KeyPair{prodKP}, sporkKP, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+	unknownSpork := types.Hash{0xfe, 0xed, 0xfa, 0xce, 0x01, 0x02, 0x03, 0x04}
+	genCfg.SporkConfig.Sporks = append(genCfg.SporkConfig.Sporks, &genesis.SporkGenesisInfo{
+		Id:                unknownSpork,
+		Name:              "unknown-future-spork",
+		Description:       "enforces at height 2 to exercise libznn fatal watcher",
+		Activated:         true,
+		EnforcementHeight: 2,
+	})
+
+	genRaw, err := node.MarshalGenesisJSON(genCfg)
+	if err != nil {
+		t.Fatalf("MarshalGenesisJSON: %v", err)
+	}
+	genPath := filepath.Join(dir, "genesis.json")
+	if err := os.WriteFile(genPath, genRaw, 0o600); err != nil {
+		t.Fatalf("WriteFile genesis: %v", err)
+	}
+
+	cfgJSON := fmt.Sprintf(`{
+		"DataPath": %q,
+		"WalletPath": %q,
+		"GenesisFile": %q,
+		"LogLevel": "error",
+		"SharedCacheBytes": 4194304,
+		"HotCacheBytes": 2097152,
+		"Producer": {
+			"Address": %q,
+			"Index": 0,
+			"KeyFilePath": %q,
+			"Password": %q
+		},
+		"RPC": {"EnableHTTP": true, "HTTPHost": "127.0.0.1", "HTTPPort": 0, "EnableWS": false},
+		"Net": {"ListenHost": "127.0.0.1", "ListenPort": 0, "MinPeers": 0, "MinConnectedPeers": 0, "Seeders": [], "PeerstoreDir": ""}
+	}`, dir, walletDir, genPath, prodKP.Address.String(), kfPath, testPassword)
+
+	if rc := ctrl.RunWithConfigJSON(cfgJSON); rc != 0 {
+		t.Fatalf("RunWithConfigJSON rc=%d, want 0 (stderr=%s)", rc, stderr.String())
+	}
+	defer ctrl.Stop()
+
+	n := ctrl.activeNode()
+	if n == nil || n.PillarWorker() == nil || n.HTTPAddr() == "" {
+		t.Fatalf("expected live node with PillarWorker and HTTPAddr")
+	}
+	httpURL := "http://" + n.HTTPAddr()
+
+	// Confirm HTTP JSON-RPC is actively serving before the fatal error.
+	rpcClient := &http.Client{Timeout: time.Second}
+	rpcReq := `{"jsonrpc":"2.0","id":1,"method":"ledger.getFrontierMomentum","params":[]}`
+	resp, err := rpcClient.Post(httpURL, "application/json", strings.NewReader(rpcReq))
+	if err != nil {
+		t.Fatalf("HTTP RPC before fatal error failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP RPC status = %d, want 200", resp.StatusCode)
+	}
+
+	// Trigger height 2 production -> ErrUnknownActiveSpork -> n.FatalDone()!
+	slotStart := time.Unix(genesisTs+10, 0).UTC()
+	_, prodErr := n.PillarWorker().ProduceSlot(context.Background(), pillar.SlotEvent{
+		Producer:  prodKP.Address,
+		StartTime: slotStart,
+		EndTime:   slotStart.Add(10 * time.Second),
+	})
+	if !errors.Is(prodErr, chain.ErrUnknownActiveSpork) {
+		t.Fatalf("ProduceSlot err = %v, want ErrUnknownActiveSpork", prodErr)
+	}
+
+	// Controller's FatalDone() watcher MUST automatically stop the node so libznn
+	// never continues serving uncertain state (P7-21).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !ctrl.IsRunning() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if ctrl.IsRunning() {
+		t.Fatalf("Controller still running after FatalDone(); expected automatic stop")
+	}
+
+	// HTTP JSON-RPC listener MUST be closed and refuse requests now.
+	if respAfter, errAfter := rpcClient.Post(httpURL, "application/json", strings.NewReader(rpcReq)); errAfter == nil {
+		_ = respAfter.Body.Close()
+		t.Fatalf("expected HTTP RPC to stop serving after fatal error, got status %d", respAfter.StatusCode)
+	}
+	if !strings.Contains(stderr.String(), "fatal runtime node error") {
+		t.Fatalf("expected fatal runtime error log in stderr, got %q", stderr.String())
+	}
+
+	// Subsequent Stop() must be a safe silent no-op.
+	stdout.Reset()
+	ctrl.Stop()
+	if stdout.String() != "" {
+		t.Fatalf("Stop after fatal auto-stop should be a silent no-op, got %q", stdout.String())
 	}
 }

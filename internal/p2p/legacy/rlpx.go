@@ -521,15 +521,9 @@ func (c *RLPxConn) writeMsgLocked(msg p2p.Msg, timeout time.Duration) error {
 	var wireHeader [32]byte
 	copy(wireHeader[0:16], encHdr[:])
 	copy(wireHeader[16:32], hdrMAC[:])
-	if _, err := c.conn.Write(wireHeader[:]); err != nil {
-		return err
-	}
-	if len(body) > 0 {
-		if _, err := c.conn.Write(body); err != nil {
-			return err
-		}
-	}
-	_, err := c.conn.Write(frameMAC[:])
+	// Coalesce wireHeader + body + frameMAC into a single writev/write syscall.
+	bufs := net.Buffers{wireHeader[:], body, frameMAC[:]}
+	_, err := bufs.WriteTo(c.conn)
 	return err
 }
 
@@ -539,11 +533,14 @@ func readFullDoubling(r io.Reader, n int) ([]byte, error) {
 	if n == 0 {
 		return nil, nil
 	}
-	initCap := n
-	if initCap > InitialPayloadBuffer {
-		initCap = InitialPayloadBuffer
+	if n <= InitialPayloadBuffer {
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		return buf, nil
 	}
-	buf := make([]byte, 0, initCap)
+	buf := make([]byte, 0, InitialPayloadBuffer)
 	var chunk [InitialPayloadBuffer]byte
 	for len(buf) < n {
 		want := n - len(buf)
@@ -636,12 +633,11 @@ func (c *RLPxConn) ReadMsg() (p2p.Msg, error) {
 	if uint64(len(payload)) > uint64(p2p.MaxMsgSize) {
 		return p2p.Msg{}, p2p.ErrMsgTooLarge
 	}
-	payloadCopy := make([]byte, len(payload))
-	copy(payloadCopy, payload)
+	// encBody is uniquely owned by this frame; slice payload directly without double-copying.
 	return p2p.Msg{
 		Code:       code,
-		Size:       uint32(len(payloadCopy)),
-		Payload:    payloadCopy,
+		Size:       uint32(len(payload)),
+		Payload:    payload[:len(payload):len(payload)],
 		ReceivedAt: time.Now().UTC(),
 	}, nil
 }

@@ -6,7 +6,12 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -280,4 +285,257 @@ func BenchmarkHotCacheVsUncachedNomWorkload(b *testing.B) {
 
 	b.Run("Uncached", func(b *testing.B) { run(b, false) })
 	b.Run("HotCacheAndKnownNew", func(b *testing.B) { run(b, true) })
+}
+
+// TestOversubscribedReadersNeverStallCommitsOrLeakSnapshots verifies P1-08:
+// under heavy CPU oversubscription (64 readers hammering AcquireView/Release on
+// default procs, and 16 readers on 4 procs), Pebble 64-key commits never stall
+// behind reader acquire slots, keep tight p99 tail latency, and leak zero
+// snapshots — including when Close() races with active hammering readers.
+func TestOversubscribedReadersNeverStallCommitsOrLeakSnapshots(t *testing.T) {
+	runCase := func(t *testing.T, procs, readers, commits int, doGet, disableWAL bool, minCommitsPerSec float64) {
+		if procs > 0 {
+			prev := runtime.GOMAXPROCS(procs)
+			defer runtime.GOMAXPROCS(prev)
+		}
+
+		shared := NewSharedCache(32 << 20)
+		defer shared.Unref()
+		cfg := DefaultConfig(shared)
+		cfg.DisableWAL = disableWAL
+		db, err := Open(filepath.Join(t.TempDir(), "oversub"), cfg)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+				t.Errorf("leaked Pebble snapshots after Close: %d", snaps)
+			}
+			if err := db.Close(); err != nil {
+				t.Errorf("db.Close: %v", err)
+			}
+		}()
+
+		store, err := storage.NewVersionedStore(db.AsKVEngine(), storage.DefaultVersionedOptions())
+		if err != nil {
+			t.Fatalf("NewVersionedStore: %v", err)
+		}
+
+		// Seed height 1 so readers observe live keys.
+		seed := storage.NewPatchWithCap(64)
+		var seedKey [33]byte
+		seedKey[0] = 0x05
+		val32 := bytes.Repeat([]byte{0xab}, 32)
+		for j := 0; j < 64; j++ {
+			binary.BigEndian.PutUint64(seedKey[1:9], 1)
+			binary.BigEndian.PutUint64(seedKey[9:17], uint64(j))
+			seed.Put(seedKey[:], val32)
+		}
+		if err := store.Add(1, makeIntegrationHash('O', 1), seed); err != nil {
+			t.Fatalf("seed Add: %v", err)
+		}
+		readKey := append([]byte(nil), seedKey[:]...)
+
+		var stop atomic.Bool
+		var started atomic.Int64
+		var totalAcquires atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(readers)
+		for r := 0; r < readers; r++ {
+			go func() {
+				defer wg.Done()
+				started.Add(1)
+				for !stop.Load() {
+					v := store.AcquireView()
+					if v == nil {
+						return
+					}
+					if doGet {
+						if _, closer, err := v.Get(readKey); err == nil && closer != nil {
+							_ = closer.Close()
+						}
+					}
+					v.Release()
+					totalAcquires.Add(1)
+				}
+			}()
+		}
+		for started.Load() < int64(readers) {
+			runtime.Gosched()
+		}
+
+		latencies := make([]time.Duration, commits)
+		var kbuf [33]byte
+		kbuf[0] = 0x05
+		start := time.Now()
+		for i := 0; i < commits; i++ {
+			h := uint64(i + 2)
+			p := storage.NewPatchWithCap(64)
+			for j := 0; j < 64; j++ {
+				binary.BigEndian.PutUint64(kbuf[1:9], h)
+				binary.BigEndian.PutUint64(kbuf[9:17], uint64(j))
+				p.Put(kbuf[:], val32)
+			}
+			var hash types.Hash
+			binary.BigEndian.PutUint64(hash[:8], h)
+			t0 := time.Now()
+			if err := store.Add(h, hash, p); err != nil {
+				stop.Store(true)
+				wg.Wait()
+				t.Fatalf("Add(h=%d): %v", h, err)
+			}
+			latencies[i] = time.Since(t0)
+		}
+		elapsed := time.Since(start)
+		midSnaps := db.Metrics().Snapshots.Count
+
+		// Intentionally call store.Close() WHILE all readers are still hammering
+		// AcquireView/Release to verify deterministic non-hanging close + zero leaks!
+		closeStart := time.Now()
+		if err := store.Close(); err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("store.Close: %v", err)
+		}
+		closeDur := time.Since(closeStart)
+		stop.Store(true)
+		wg.Wait()
+
+		slices.Sort(latencies)
+		p99 := latencies[(len(latencies)*99)/100]
+		cps := float64(commits) / elapsed.Seconds()
+		t.Logf("procs=%d readers=%d doGet=%v commits=%d rate=%.1f commits/s p99=%v midSnaps=%d close=%v acquires=%d",
+			runtime.GOMAXPROCS(0), readers, doGet, commits, cps, p99, midSnaps, closeDur, totalAcquires.Load())
+
+		if !raceDetectorEnabled {
+			if cps < minCommitsPerSec {
+				t.Fatalf("commit throughput stalled under %d readers: %.1f commits/s < %.1f (p99=%v)",
+					readers, cps, minCommitsPerSec, p99)
+			}
+			if p99 > 250*time.Millisecond {
+				t.Fatalf("commit p99 latency too high under %d readers: %v", readers, p99)
+			}
+		}
+		if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+			t.Fatalf("leaked Pebble snapshots after readers exited and store closed: %d", snaps)
+		}
+	}
+
+	commits64 := 300
+	commits16 := 400
+	if raceDetectorEnabled {
+		commits64 = 60
+		commits16 = 60
+	}
+	// Keep unit-test throughput floors resilient to 50-package parallel `go test ./...`
+	// CPU contention while still catching the 2-7 commits/s (p99 1.1-2.3s) P1-08
+	// busy-yield stall by >15-30x. Use BenchmarkOversubscribedWriterVs64Readers for
+	// isolated uncontended throughput measurements.
+	t.Run("DefaultProcs_64SpinReaders", func(t *testing.T) {
+		runCase(t, 0, 64, commits64, false, false, 100)
+	})
+	t.Run("Procs4_16SpinReaders_NoWAL", func(t *testing.T) {
+		runCase(t, 4, 16, commits16, false, true, 200)
+	})
+	t.Run("Procs4_16GetReaders", func(t *testing.T) {
+		runCase(t, 4, 16, commits16, true, false, 100)
+	})
+}
+
+// BenchmarkOversubscribedWriterVs64Readers measures Pebble 64-key commit
+// throughput and p99 tail latency under continuous oversubscribed AcquireView/Release
+// load (P1-08 regression benchmark).
+func BenchmarkOversubscribedWriterVs64Readers(b *testing.B) {
+	run := func(b *testing.B, procs, readers int, disableWAL bool) {
+		if procs > 0 {
+			prev := runtime.GOMAXPROCS(procs)
+			defer runtime.GOMAXPROCS(prev)
+		}
+
+		shared := NewSharedCache(32 << 20)
+		defer shared.Unref()
+		cfg := DefaultConfig(shared)
+		cfg.DisableWAL = disableWAL
+		db, err := Open(filepath.Join(b.TempDir(), "oversub-bench"), cfg)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer db.Close()
+
+		store, err := storage.NewVersionedStore(db.AsKVEngine(), storage.DefaultVersionedOptions())
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		var stop atomic.Bool
+		var started atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(readers)
+		for r := 0; r < readers; r++ {
+			go func() {
+				defer wg.Done()
+				started.Add(1)
+				for !stop.Load() {
+					v := store.AcquireView()
+					if v == nil {
+						return
+					}
+					v.Release()
+				}
+			}()
+		}
+		for started.Load() < int64(readers) {
+			runtime.Gosched()
+		}
+
+		val32 := bytes.Repeat([]byte{0xcd}, 32)
+		var kbuf [33]byte
+		kbuf[0] = 0x05
+		latencies := make([]time.Duration, 0, b.N)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		start := time.Now()
+		for i := 0; i < b.N; i++ {
+			h := uint64(i + 1)
+			p := storage.NewPatchWithCap(64)
+			for j := 0; j < 64; j++ {
+				binary.BigEndian.PutUint64(kbuf[1:9], h)
+				binary.BigEndian.PutUint64(kbuf[9:17], uint64(j))
+				p.Put(kbuf[:], val32)
+			}
+			var hash types.Hash
+			binary.BigEndian.PutUint64(hash[:8], h)
+			t0 := time.Now()
+			if err := store.Add(h, hash, p); err != nil {
+				stop.Store(true)
+				wg.Wait()
+				b.Fatal(err)
+			}
+			latencies = append(latencies, time.Since(t0))
+		}
+		elapsed := time.Since(start)
+		b.StopTimer()
+
+		stop.Store(true)
+		wg.Wait()
+		if err := store.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+			b.Fatalf("leaked snapshots: %d", snaps)
+		}
+
+		if len(latencies) > 0 {
+			slices.Sort(latencies)
+			p99 := latencies[(len(latencies)*99)/100]
+			b.ReportMetric(float64(b.N)/elapsed.Seconds(), "commits/s")
+			b.ReportMetric(float64(p99.Microseconds())/1000.0, "p99-ms")
+		}
+	}
+
+	b.Run("DefaultProcs_0Readers", func(b *testing.B) { run(b, 0, 0, false) })
+	b.Run("DefaultProcs_64Readers", func(b *testing.B) { run(b, 0, 64, false) })
+	b.Run("Procs4_16Readers_WAL", func(b *testing.B) { run(b, 4, 16, false) })
+	b.Run("Procs4_16Readers_NoWAL", func(b *testing.B) { run(b, 4, 16, true) })
 }

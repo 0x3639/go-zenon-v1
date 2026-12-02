@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,7 +29,9 @@ func TestSubcommandsVersionLicenseHelp(t *testing.T) {
 		{[]string{"license"}, 0, "MIT License"},
 		{[]string{"help"}, 0, "Usage: znnd"},
 		{[]string{"--help"}, 0, "Usage: znnd"},
-		{[]string{"bogus"}, 2, ""},
+		{[]string{"-h"}, 0, "Usage: znnd"},
+		{[]string{"bogus"}, 1, ""},
+		{[]string{"--unknown-flag"}, 1, ""},
 	} {
 		var out, errBuf bytes.Buffer
 		rc := run(context.Background(), tc.args, &out, &errBuf)
@@ -37,6 +40,15 @@ func TestSubcommandsVersionLicenseHelp(t *testing.T) {
 		}
 		if tc.wantSub != "" && !strings.Contains(out.String(), tc.wantSub) {
 			t.Fatalf("args=%v: stdout %q missing %q", tc.args, out.String(), tc.wantSub)
+		}
+		// Verify --help / -h prints usage ONCE to stdout and nothing to stderr (P7-21).
+		if len(tc.args) == 1 && (tc.args[0] == "--help" || tc.args[0] == "-h") {
+			if errBuf.Len() != 0 {
+				t.Fatalf("args=%v: expected empty stderr (no double usage print), got %q", tc.args, errBuf.String())
+			}
+			if count := strings.Count(out.String(), "Usage: znnd"); count != 1 {
+				t.Fatalf("args=%v: Usage printed %d times, want 1", tc.args, count)
+			}
 		}
 	}
 }
@@ -203,9 +215,10 @@ func TestPermissiveConfigPasswordWarning(t *testing.T) {
 	}
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
-	// Missing genesis so run exits quickly after config check, while still exercising the permission warning.
+	// Missing explicit GenesisFile so run exits quickly after config check, while still exercising the permission warning.
 	cfgRaw := fmt.Sprintf(`{
 		"DataPath": %q,
+		"GenesisFile": %q,
 		"LogLevel": "error",
 		"Producer": {
 			"Address": "z1qqjnwjjpnue8xmmpanz6csze6tcmtzzdtfsww7",
@@ -214,7 +227,7 @@ func TestPermissiveConfigPasswordWarning(t *testing.T) {
 			"Password": "secret-password"
 		},
 		"RPC": {"EnableHTTP": false, "EnableWS": false}
-	}`, dir, filepath.Join(dir, "missing-keyfile.json"))
+	}`, dir, filepath.Join(dir, "missing-genesis.json"), filepath.Join(dir, "missing-keyfile.json"))
 	if err := os.WriteFile(cfgPath, []byte(cfgRaw), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -249,6 +262,8 @@ func TestRunGracefulStartAndShutdownWithPprof(t *testing.T) {
 		"DataPath": %q,
 		"GenesisFile": %q,
 		"LogLevel": "error",
+		"SharedCacheBytes": 4194304,
+		"HotCacheBytes": 2097152,
 		"RPC": {"EnableHTTP": true, "HTTPHost": "127.0.0.1", "HTTPPort": 0, "EnableWS": false},
 		"Net": {"ListenHost": "127.0.0.1", "ListenPort": 0, "Seeders": [], "PeerstoreDir": ""}
 	}`, dir, genPath)
@@ -256,7 +271,7 @@ func TestRunGracefulStartAndShutdownWithPprof(t *testing.T) {
 		t.Fatalf("WriteFile config: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 	defer cancel()
 
 	var stdout, stderr bytes.Buffer
@@ -267,4 +282,61 @@ func TestRunGracefulStartAndShutdownWithPprof(t *testing.T) {
 	if !strings.Contains(stderr.String(), "pprof listening on") {
 		t.Fatalf("expected pprof startup line in stderr, got %q", stderr.String())
 	}
+}
+
+func TestSignalHandlerGracefulThenForceQuitOnSecondSignal(t *testing.T) {
+	// 1. Clean shutdown without signals exits cleanly with no forceExit call.
+	t.Run("cleanup_without_signal", func(t *testing.T) {
+		sigCh := make(chan os.Signal, 2)
+		forceCh := make(chan int, 1)
+		var stderr bytes.Buffer
+		ctx, cleanup := setupSignalHandler(context.Background(), sigCh, &stderr, func(code int) {
+			forceCh <- code
+		})
+		cleanup()
+		cleanup() // idempotent
+		if ctx.Err() == nil {
+			t.Fatalf("expected ctx cancelled after cleanup")
+		}
+		select {
+		case code := <-forceCh:
+			t.Fatalf("unexpected forceExit(%d) on normal cleanup", code)
+		default:
+		}
+	})
+
+	// 2. First signal cancels ctx for graceful shutdown; second signal force-quits with exit code 1 (P7-21).
+	t.Run("second_signal_forces_exit_1", func(t *testing.T) {
+		sigCh := make(chan os.Signal, 2)
+		forceCh := make(chan int, 1)
+		var stderr bytes.Buffer
+		ctx, cleanup := setupSignalHandler(context.Background(), sigCh, &stderr, func(code int) {
+			forceCh <- code
+		})
+		defer cleanup()
+
+		// Send first SIGINT -> must cancel ctx without calling forceExit.
+		sigCh <- syscall.SIGINT
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			t.Fatalf("first signal did not cancel context")
+		}
+		select {
+		case code := <-forceCh:
+			t.Fatalf("first signal must not forceExit, got %d", code)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		// Send second SIGTERM while graceful shutdown is still running -> must invoke forceExit(1)!
+		sigCh <- syscall.SIGTERM
+		select {
+		case code := <-forceCh:
+			if code != 1 {
+				t.Fatalf("second signal forceExit code = %d, want 1", code)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("second signal did not trigger immediate forceExit")
+		}
+	})
 }

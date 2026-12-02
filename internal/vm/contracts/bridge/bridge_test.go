@@ -524,7 +524,7 @@ func TestBridgeUnwrapRevokeAndRedeem(t *testing.T) {
 	}
 	wantMint, _ := abi_common.PackTokenMint(ownedZTS, amt1, recv1)
 	if len(emitted) != 1 || emitted[0].ToAddress != types.TokenContract ||
-		emitted[0].TokenStandard != types.ZnnTokenStandard || !bytes.Equal(emitted[0].Data, wantMint) {
+		emitted[0].TokenStandard != ownedZTS || !emitted[0].Amount.IsZero() || !bytes.Equal(emitted[0].Data, wantMint) {
 		t.Fatalf("Redeem(owned) emitted unexpected block: %+v", emitted)
 	}
 	// Second redeem -> ErrInvalidRedeemRequest
@@ -615,16 +615,32 @@ func TestBridgePR347DecompressedPubKeyAndNonAdminRotation(t *testing.T) {
 	oldSig := signTSS(t, oldPriv, msgH)
 	newSig := signTSS(t, leadingZeroPriv, msgH)
 	rotData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", newPubB64, oldSig, newSig)
-	if _, err := execMethod(t, c, ctxPre, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: makeAddr(800), Data: rotData}); err != nil {
-		t.Fatalf("ChangeTss(pre-DP non-admin): %v", err)
+	// P5-03: Pre-DP non-admin rotation to a leading-zero key (<65B minimal dPubKeyBytes)
+	// MUST fail strict 65-byte new-key verification with ErrInvalidECDSASignature!
+	if _, err := execMethod(t, c, ctxPre, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: makeAddr(800), Data: rotData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("ChangeTss(pre-DP non-admin leading-zero) err = %v, want ErrInvalidECDSASignature", err)
+	}
+	// Pre-DP admin rotation via SoftDelay TimeChallenge installs the <65B minimal DecompressedTssECDSAPubKey.
+	if _, err := execMethod(t, c, ctxPre, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: admin, Data: rotData}); err != nil {
+		t.Fatalf("ChangeTss(pre-DP admin start): %v", err)
+	}
+	ctxPre.frontier.Height += abi_common.DefaultSoftDelay + 1
+	if _, err := execMethod(t, c, ctxPre, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: admin, Data: rotData}); err != nil {
+		t.Fatalf("ChangeTss(pre-DP admin finalize): %v", err)
 	}
 	biAfterPre, _ := GetBridgeInfo(ctxPre)
 	decPre, _ := base64.StdEncoding.DecodeString(biAfterPre.DecompressedTssECDSAPubKey)
 	if len(decPre) >= 65 {
 		t.Fatalf("pre-DP DecompressedTssECDSAPubKey len = %d, want < 65 (minimal BE)", len(decPre))
 	}
-	if biAfterPre.AllowKeyGen || biAfterPre.TssNonce != 1 {
-		t.Fatalf("pre-DP post-rotation state wrong: allowKeyGen=%v nonce=%d", biAfterPre.AllowKeyGen, biAfterPre.TssNonce)
+	if biAfterPre.AllowKeyGen {
+		t.Fatalf("pre-DP admin rotation must clear AllowKeyGen")
+	}
+	// P5-03: Once a <65B minimal key is stored, TSS Halt verification MUST reject it with ErrInvalidECDSASignature!
+	haltHashPre, _ := HaltMessageHash(1, biAfterPre.TssNonce)
+	haltDataPre, _ := ABI().PackMethod("Halt", signTSS(t, leadingZeroPriv, haltHashPre))
+	if _, err := execMethod(t, c, ctxPre, SelectorHalt, &nom.AccountBlock{Address: makeAddr(802), Data: haltDataPre}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("Halt with 64-byte pre-DP stored key err = %v, want ErrInvalidECDSASignature", err)
 	}
 
 	// Case B: Post-DP padded encoding (exact 65B!)
@@ -982,22 +998,33 @@ func TestBridgeIsJSONFloatOverflowAndInitialOrEmergencyNonAdminChangeTss(t *test
 		t.Fatalf("initial ChangeTss with empty new sig = %v, want ErrInvalidECDSASignature", err)
 	}
 
-	// Valid NewPubKeySignature with empty OldPubKeySignature succeeds, increments TssNonce -> 1, clears AllowKeyGen!
-	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: initKeyGenData}); err != nil {
-		t.Fatalf("initial non-admin ChangeTss failed: %v", err)
+	// P5-03: Non-admin ChangeTssECDSAPubKey NEVER skips old-key verification even
+	// when AllowKeyGen == true and no TSS key is installed (fails ErrInvalidECDSASignature!).
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: initKeyGenData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("initial non-admin ChangeTss with empty stored key = %v, want ErrInvalidECDSASignature", err)
+	}
+
+	// Admin installs initial TSS key via SoftDelay TimeChallenge.
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: admin, Data: initKeyGenData}); err != nil {
+		t.Fatalf("initial admin ChangeTss start: %v", err)
+	}
+	ctx.frontier.Height += abi_common.DefaultSoftDelay + 1
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: admin, Data: initKeyGenData}); err != nil {
+		t.Fatalf("initial admin ChangeTss finalize: %v", err)
 	}
 	bi1, err := GetBridgeInfo(ctx)
 	if err != nil {
 		t.Fatalf("GetBridgeInfo: %v", err)
 	}
-	if bi1.CompressedTssECDSAPubKey != pub1B64 || bi1.TssNonce != 1 || bi1.AllowKeyGen {
-		t.Fatalf("post-initial BridgeInfo = %+v, want pub=%s nonce=1 allowKeyGen=false", bi1, pub1B64)
+	if bi1.CompressedTssECDSAPubKey != pub1B64 || bi1.AllowKeyGen {
+		t.Fatalf("post-initial BridgeInfo = %+v, want pub=%s allowKeyGen=false", bi1, pub1B64)
 	}
 	if _, err := CanPerformAction(ctx); err != nil {
-		t.Fatalf("CanPerformAction after initial non-admin keygen: %v", err)
+		t.Fatalf("CanPerformAction after initial admin keygen: %v", err)
 	}
 
-	// 3. Post-Emergency() recovery: CompressedTssECDSAPubKey is cleared to "", TssNonce stays 1.
+	// 3. Post-Emergency() recovery: Compressed/Decompressed TSS keys are cleared to "".
+	// Non-admin ChangeTss MUST still fail ErrInvalidECDSASignature when no key is installed!
 	emgData, _ := ABI().PackMethod("Emergency")
 	if _, err := execMethod(t, c, ctx, SelectorEmergency, &nom.AccountBlock{Address: admin, Data: emgData}); err != nil {
 		t.Fatalf("Emergency: %v", err)
@@ -1021,31 +1048,351 @@ func TestBridgeIsJSONFloatOverflowAndInitialOrEmergencyNonAdminChangeTss(t *test
 	}
 
 	tssPriv2, tssPub2, pub2B64 := makeTSSKey(t, 0x22)
-	msgH1, err := ChangeTssMessageHash(1, 1, tssPub2[:])
+	msgH0b, err := ChangeTssMessageHash(1, 0, tssPub2[:])
 	if err != nil {
-		t.Fatalf("ChangeTssMessageHash(1): %v", err)
+		t.Fatalf("ChangeTssMessageHash(0): %v", err)
 	}
-	recovKeyGenData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", pub2B64, "", signTSS(t, tssPriv2, msgH1))
-	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: recovKeyGenData}); err != nil {
-		t.Fatalf("post-Emergency non-admin ChangeTss failed: %v", err)
+	recovKeyGenData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", pub2B64, "", signTSS(t, tssPriv2, msgH0b))
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: recovKeyGenData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("post-Emergency non-admin ChangeTss with empty key = %v, want ErrInvalidECDSASignature", err)
+	}
+	// Admin reinstalls key via SoftDelay TimeChallenge.
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: newAdmin, Data: recovKeyGenData}); err != nil {
+		t.Fatalf("post-Emergency admin ChangeTss start: %v", err)
+	}
+	ctx.frontier.Height += abi_common.DefaultSoftDelay + 1
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: newAdmin, Data: recovKeyGenData}); err != nil {
+		t.Fatalf("post-Emergency admin ChangeTss finalize: %v", err)
 	}
 	bi2, _ := GetBridgeInfo(ctx)
-	if bi2.CompressedTssECDSAPubKey != pub2B64 || bi2.TssNonce != 2 || bi2.AllowKeyGen {
-		t.Fatalf("post-Emergency BridgeInfo = %+v, want pub=%s nonce=2 allowKeyGen=false", bi2, pub2B64)
+	if bi2.CompressedTssECDSAPubKey != pub2B64 || bi2.AllowKeyGen {
+		t.Fatalf("post-Emergency BridgeInfo = %+v, want pub=%s allowKeyGen=false", bi2, pub2B64)
 	}
 
-	// 4. Once CompressedTssECDSAPubKey != "", OldPubKeySignature IS strictly required again!
+	// 4. Once a 65-byte DecompressedTssECDSAPubKey is installed, non-admin rotation requires both old + new sigs!
 	if _, err := execMethod(t, c, ctx, SelectorSetAllowKeyGen, &nom.AccountBlock{Address: newAdmin, Data: akgTrue}); err != nil {
 		t.Fatalf("SetAllowKeyGen(true) rotation: %v", err)
 	}
 	tssPriv3, tssPub3, pub3B64 := makeTSSKey(t, 0x33)
-	msgH2, _ := ChangeTssMessageHash(1, 2, tssPub3[:])
-	missingOldSigData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", pub3B64, "", signTSS(t, tssPriv3, msgH2))
+	msgHRot, err := ChangeTssMessageHash(1, bi2.TssNonce, tssPub3[:])
+	if err != nil {
+		t.Fatalf("ChangeTssMessageHash: %v", err)
+	}
+	missingOldSigData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", pub3B64, "", signTSS(t, tssPriv3, msgHRot))
 	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: missingOldSigData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
 		t.Fatalf("rotation with missing OldPubKeySignature = %v, want ErrInvalidECDSASignature", err)
 	}
-	withOldSigData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", pub3B64, signTSS(t, tssPriv2, msgH2), signTSS(t, tssPriv3, msgH2))
+	withOldSigData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", pub3B64, signTSS(t, tssPriv2, msgHRot), signTSS(t, tssPriv3, msgHRot))
 	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: withOldSigData}); err != nil {
 		t.Fatalf("rotation with valid OldPubKeySignature + NewPubKeySignature failed: %v", err)
+	}
+}
+
+// TestP5_03_Strict65ByteDecompressedTSSKeyVerification verifies P5-03:
+// Halt, UpdateWrapRequest, UnwrapToken, and non-admin ChangeTssECDSAPubKey all
+// verify TSS signatures strictly against 65-byte uncompressed keys, rejecting
+// pre-DP 64-byte minimal encodings (and empty keys) with ErrInvalidECDSASignature.
+func TestP5_03_Strict65ByteDecompressedTSSKeyVerification(t *testing.T) {
+	t.Parallel()
+	c := NewContract(nil)
+	ctx := newTestVmCtx(100, 1_700_000_000, nil)
+	relayer := makeAddr(2)
+	user := makeAddr(3)
+	_, _, tssPriv, tssPub33 := bootstrapBridge(t, c, ctx, 0x41)
+	tssPubB64 := base64.StdEncoding.EncodeToString(tssPub33[:])
+
+	// Find a real secp256k1 keypair whose uncompressed X coordinate has a leading 0x00 byte
+	// so pre-DP crypto.DecompressPubkeyMinimal produces 64 bytes instead of 65 bytes.
+	var leadZeroPriv [32]byte
+	var leadZeroPub33 [33]byte
+	foundLeadZero := false
+	for k := uint64(1); k < 100_000; k++ {
+		var cand [32]byte
+		binary.BigEndian.PutUint64(cand[24:32], k)
+		p33, err := crypto.ScalarBaseMultCompressed(cand)
+		if err != nil {
+			continue
+		}
+		minBytes, err := crypto.DecompressPubkeyLegacyMinimal(p33[:])
+		if err != nil {
+			continue
+		}
+		if len(minBytes) == 64 {
+			leadZeroPriv = cand
+			leadZeroPub33 = p33
+			foundLeadZero = true
+			break
+		}
+	}
+	if !foundLeadZero {
+		t.Fatalf("failed to find secp256k1 key with 64-byte minimal uncompressed encoding")
+	}
+
+	// Verify 64-byte DecompressedTssECDSAPubKey fails ALL 4 methods!
+	u65, err := crypto.DecompressPubkey(tssPub33[:])
+	if err != nil {
+		t.Fatalf("DecompressPubkey: %v", err)
+	}
+	bi, _ := GetBridgeInfo(ctx)
+	bi.CompressedTssECDSAPubKey = tssPubB64
+	bi.DecompressedTssECDSAPubKey = base64.StdEncoding.EncodeToString(u65[1:]) // 64 bytes!
+	bi.AllowKeyGen = true
+	if err := SaveBridgeInfo(ctx, bi); err != nil {
+		t.Fatalf("SaveBridgeInfo: %v", err)
+	}
+
+	// Seed network + token pair + wrap request for UpdateWrapRequest & UnwrapToken checks.
+	zts := makeZTS(0x77)
+	net := &NetworkInfo{
+		NetworkClass: 1, Id: 1, Name: "ETH", ContractAddress: "0x0000000000000000000000000000000000000001",
+		TokenPairs: []TokenPair{
+			{
+				TokenStandard: zts, TokenAddress: "0x00000000000000000000000000000000000000aa",
+				Bridgeable: true, Redeemable: true, Owned: true, MinAmount: common.FromUint64(1),
+			},
+		},
+	}
+	if err := SaveNetworkInfo(ctx, net); err != nil {
+		t.Fatalf("SaveNetworkInfo: %v", err)
+	}
+	wrapID := makeHash(555)
+	if err := SaveWrapTokenRequest(ctx, &WrapTokenRequest{
+		NetworkClass: 1, ChainId: 1, Id: wrapID, ToAddress: "0x00000000000000000000000000000000000000bb",
+		TokenStandard: zts, TokenAddress: "0x00000000000000000000000000000000000000aa",
+		Amount: common.FromUint64(100), Fee: common.ZeroUint256(),
+	}); err != nil {
+		t.Fatalf("SaveWrapTokenRequest: %v", err)
+	}
+
+	// 1. Halt with 64B DecompressedTssECDSAPubKey -> ErrInvalidECDSASignature (even with valid sig!).
+	haltHash, _ := HaltMessageHash(1, bi.TssNonce)
+	haltData, _ := ABI().PackMethod("Halt", signTSS(t, tssPriv, haltHash))
+	if _, err := execMethod(t, c, ctx, SelectorHalt, &nom.AccountBlock{Address: relayer, Data: haltData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("Halt with 64B decompressed key: got %v, want ErrInvalidECDSASignature", err)
+	}
+
+	// 2. UpdateWrapRequest with 64B DecompressedTssECDSAPubKey -> ErrInvalidECDSASignature.
+	wrapReq, _ := GetWrapTokenRequestById(ctx, wrapID)
+	wrapHash, _ := WrapMessageHash(net, wrapReq)
+	uwrData, _ := ABI().PackMethod("UpdateWrapRequest", wrapID, signTSS(t, tssPriv, wrapHash))
+	if _, err := execMethod(t, c, ctx, SelectorUpdateWrapRequest, &nom.AccountBlock{Address: relayer, Data: uwrData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("UpdateWrapRequest with 64B decompressed key: got %v, want ErrInvalidECDSASignature", err)
+	}
+
+	// 3. UnwrapToken with 64B DecompressedTssECDSAPubKey -> ErrInvalidECDSASignature.
+	txH := makeHash(777)
+	unwrapHash, _ := UnwrapMessageHash(1, 1, txH, 0, user, "0x00000000000000000000000000000000000000aa", common.FromUint64(10))
+	unwrapData, _ := ABI().PackMethod("UnwrapToken", uint32(1), uint32(1), txH, uint32(0), user, "0x00000000000000000000000000000000000000aa", common.FromUint64(10), signTSS(t, tssPriv, unwrapHash))
+	if _, err := execMethod(t, c, ctx, SelectorUnwrapToken, &nom.AccountBlock{Address: relayer, Data: unwrapData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("UnwrapToken with 64B decompressed key: got %v, want ErrInvalidECDSASignature", err)
+	}
+
+	// 4. Non-admin ChangeTssECDSAPubKey with 64B stored old DecompressedTssECDSAPubKey -> ErrInvalidECDSASignature.
+	newPriv, newPub33, newPubB64 := makeTSSKey(t, 0x42)
+	rotHash, _ := ChangeTssMessageHash(1, bi.TssNonce, newPub33[:])
+	rotData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", newPubB64, signTSS(t, tssPriv, rotHash), signTSS(t, newPriv, rotHash))
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: rotData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("ChangeTss with 64B stored old key: got %v, want ErrInvalidECDSASignature", err)
+	}
+
+	// 5. With valid 65B stored old key, pre-DP leading-zero NewPubKey (DecompressPubkeyMinimal == 64B)
+	// MUST fail NewPubKeySignature verification with ErrInvalidECDSASignature (strictly 65B required)!
+	bi.DecompressedTssECDSAPubKey = base64.StdEncoding.EncodeToString(u65[:]) // valid 65 bytes
+	_ = SaveBridgeInfo(ctx, bi)
+	lzPubB64 := base64.StdEncoding.EncodeToString(leadZeroPub33[:])
+	lzRotHash, _ := ChangeTssMessageHash(1, bi.TssNonce, leadZeroPub33[:])
+	lzRotData, _ := ABI().PackMethod("ChangeTssECDSAPubKey", lzPubB64, signTSS(t, tssPriv, lzRotHash), signTSS(t, leadZeroPriv, lzRotHash))
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: lzRotData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("pre-DP ChangeTss to 64B minimal leading-zero NewPubKey: got %v, want ErrInvalidECDSASignature", err)
+	}
+	// Post-DP, crypto.DecompressPubkey returns full 65B (padded X), so the exact same rotation SUCCEEDS!
+	ctx.sporks[types.DynamicPlasmaSpork] = true
+	if _, err := execMethod(t, c, ctx, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{Address: relayer, Data: lzRotData}); err != nil {
+		t.Fatalf("post-DP ChangeTss to 65B padded leading-zero NewPubKey failed: %v", err)
+	}
+}
+
+// TestP5_04_RedeemOwnedMintUsesReqTokenStandard verifies P5-04: Bridge.Redeem on
+// an owned custom ZTS emits the Token.Mint descendant carrying req.TokenStandard
+// (not ZnnTokenStandard) with Amount == 0.
+func TestP5_04_RedeemOwnedMintUsesReqTokenStandard(t *testing.T) {
+	t.Parallel()
+	c := NewContract(nil)
+	ctx := newTestVmCtx(500, 1_700_000_000, nil)
+	user := makeAddr(2)
+	bootstrapBridge(t, c, ctx, 0x44)
+
+	customZTS := makeZTS(0x99)
+	_ = SaveNetworkInfo(ctx, &NetworkInfo{
+		NetworkClass: 1, Id: 1, Name: "ETH", ContractAddress: "0x0000000000000000000000000000000000000001",
+		TokenPairs: []TokenPair{
+			{
+				TokenStandard: customZTS, TokenAddress: "0x00000000000000000000000000000000000000aa",
+				Bridgeable: true, Redeemable: true, Owned: true, RedeemDelay: 10, MinAmount: common.FromUint64(1),
+			},
+		},
+	})
+	txH := makeHash(808)
+	_ = SaveUnwrapTokenRequest(ctx, &UnwrapTokenRequest{
+		RegistrationMomentumHeight: 100, NetworkClass: 1, ChainId: 1, TransactionHash: txH, LogIndex: 0,
+		ToAddress: user, TokenAddress: "0x00000000000000000000000000000000000000aa",
+		TokenStandard: customZTS, Amount: common.FromUint64(500),
+	})
+
+	redeemData, _ := ABI().PackMethod("Redeem", txH, uint32(0))
+	descs, err := execMethod(t, c, ctx, SelectorRedeem, &nom.AccountBlock{Address: user, Data: redeemData})
+	if err != nil {
+		t.Fatalf("Redeem(owned custom ZTS): %v", err)
+	}
+	if len(descs) != 1 {
+		t.Fatalf("expected 1 mint descendant, got %d", len(descs))
+	}
+	if descs[0].ToAddress != types.TokenContract || descs[0].TokenStandard != customZTS || !descs[0].Amount.IsZero() {
+		t.Fatalf("P5-04 mint descendant = (to=%s zts=%s amt=%s), want (TokenContract, %s, 0)",
+			descs[0].ToAddress, descs[0].TokenStandard, descs[0].Amount, customZTS)
+	}
+}
+
+// TestP5_05_SetTokenPairUnknownNetworkBeforeTimeChallenge verifies P5-05:
+// Bridge.SetTokenPair checks GetNetworkInfo BEFORE TimeChallenge so calling
+// SetTokenPair on an unknown network returns ErrUnknownNetwork without writing
+// a [0x87] TimeChallenge entry.
+func TestP5_05_SetTokenPairUnknownNetworkBeforeTimeChallenge(t *testing.T) {
+	t.Parallel()
+	c := NewContract(nil)
+	ctx := newTestVmCtx(100, 1_700_000_000, nil)
+	admin, _, _, _ := bootstrapBridge(t, c, ctx, 0x45)
+
+	data, _ := ABI().PackMethod("SetTokenPair",
+		uint32(1), uint32(999), makeZTS(0x11), "0x00000000000000000000000000000000000000aa",
+		true, true, true, common.FromUint64(1), uint32(100), uint32(10), "{}",
+	)
+	if _, err := execMethod(t, c, ctx, SelectorSetTokenPair, &nom.AccountBlock{Address: admin, Data: data}); !errors.Is(err, vmerr.ErrUnknownNetwork) {
+		t.Fatalf("SetTokenPair unknown network: got %v, want ErrUnknownNetwork", err)
+	}
+	tc, err := abi_common.GetTimeChallengeInfo(ctx, "SetTokenPair")
+	if err != nil {
+		t.Fatalf("GetTimeChallengeInfo: %v", err)
+	}
+	if tc != nil {
+		t.Fatalf("P5-05: SetTokenPair must NOT write [0x87] TimeChallenge on unknown network, got %+v", tc)
+	}
+}
+
+// TestP5_06_RevokeUnwrapRequestIdempotentOnRevokedAndRedeemed verifies P5-06:
+// Bridge.RevokeUnwrapRequest succeeds idempotently on already-revoked AND
+// already-redeemed unwrap requests.
+func TestP5_06_RevokeUnwrapRequestIdempotentOnRevokedAndRedeemed(t *testing.T) {
+	t.Parallel()
+	c := NewContract(nil)
+	ctx := newTestVmCtx(200, 1_700_000_000, nil)
+	user := makeAddr(2)
+	admin, _, _, _ := bootstrapBridge(t, c, ctx, 0x46)
+
+	txRevoked := makeHash(901)
+	_ = SaveUnwrapTokenRequest(ctx, &UnwrapTokenRequest{
+		RegistrationMomentumHeight: 100, NetworkClass: 1, ChainId: 1, TransactionHash: txRevoked, LogIndex: 0,
+		ToAddress: user, TokenStandard: makeZTS(0x22), Amount: common.FromUint64(10), Revoked: 1,
+	})
+	txRedeemed := makeHash(902)
+	_ = SaveUnwrapTokenRequest(ctx, &UnwrapTokenRequest{
+		RegistrationMomentumHeight: 100, NetworkClass: 1, ChainId: 1, TransactionHash: txRedeemed, LogIndex: 0,
+		ToAddress: user, TokenStandard: makeZTS(0x22), Amount: common.FromUint64(10), Redeemed: 1,
+	})
+
+	d1, _ := ABI().PackMethod("RevokeUnwrapRequest", txRevoked, uint32(0))
+	if _, err := execMethod(t, c, ctx, SelectorRevokeUnwrapRequest, &nom.AccountBlock{Address: admin, Data: d1}); err != nil {
+		t.Fatalf("RevokeUnwrapRequest on already-revoked request failed: %v", err)
+	}
+	d2, _ := ABI().PackMethod("RevokeUnwrapRequest", txRedeemed, uint32(0))
+	if _, err := execMethod(t, c, ctx, SelectorRevokeUnwrapRequest, &nom.AccountBlock{Address: admin, Data: d2}); err != nil {
+		t.Fatalf("RevokeUnwrapRequest on already-redeemed request failed: %v", err)
+	}
+	got2, _ := GetUnwrapTokenRequest(ctx, txRedeemed, 0)
+	if got2 == nil || got2.Revoked != 1 || got2.Redeemed != 1 {
+		t.Fatalf("post-revoke redeemed request = %+v, want Revoked=1 Redeemed=1", got2)
+	}
+}
+
+// TestP5_07_WrapTokenOwned100PctFeeEmitsZeroBurn verifies P5-07: Bridge.WrapToken
+// on an owned token with feePercentage == 10000 (netAmt == 0) unconditionally
+// emits the 0-amount Token.Burn descendant so VM Step 5 rolls back cleanly.
+func TestP5_07_WrapTokenOwned100PctFeeEmitsZeroBurn(t *testing.T) {
+	t.Parallel()
+	c := NewContract(nil)
+	ctx := newTestVmCtx(200, 1_700_000_000, nil)
+	user := makeAddr(2)
+	bootstrapBridge(t, c, ctx, 0x47)
+
+	zts := makeZTS(0x33)
+	_ = SaveNetworkInfo(ctx, &NetworkInfo{
+		NetworkClass: 1, Id: 1, Name: "ETH", ContractAddress: "0x0000000000000000000000000000000000000001",
+		TokenPairs: []TokenPair{
+			{
+				TokenStandard: zts, TokenAddress: "0x00000000000000000000000000000000000000aa",
+				Bridgeable: true, Redeemable: true, Owned: true, MinAmount: common.FromUint64(1), FeePercentage: 10_000,
+			},
+		},
+	})
+
+	data, _ := ABI().PackMethod("WrapToken", uint32(1), uint32(1), "0x00000000000000000000000000000000000000bb")
+	descs, err := execMethod(t, c, ctx, SelectorWrapToken, &nom.AccountBlock{
+		Hash: makeHash(903), Address: user, TokenStandard: zts, Amount: common.FromUint64(100), Data: data,
+	})
+	if err != nil {
+		t.Fatalf("WrapToken(owned, 100%% fee) should emit 0-amount burn for VM Step 5 rollback, got err: %v", err)
+	}
+	if len(descs) != 1 || descs[0].ToAddress != types.TokenContract || descs[0].TokenStandard != zts || !descs[0].Amount.IsZero() {
+		t.Fatalf("P5-07 expected 1 zero-amount Token.Burn descendant, got %+v", descs)
+	}
+}
+
+// TestP5_11_BridgeValidationPrecedence verifies P5-11 validation ordering in
+// ChangeTssECDSAPubKey, SetAllowKeyGen, and Halt.
+func TestP5_11_BridgeValidationPrecedence(t *testing.T) {
+	t.Parallel()
+	c := NewContract(nil)
+	nonAdmin := makeAddr(2)
+
+	// 1. SetAllowKeyGen: CheckSecurityInitialized + halt/unhalt checks run BEFORE Administrator check!
+	ctxFresh := newTestVmCtx(100, 1_700_000_000, nil)
+	akgData, _ := ABI().PackMethod("SetAllowKeyGen", true)
+	if _, err := execMethod(t, c, ctxFresh, SelectorSetAllowKeyGen, &nom.AccountBlock{Address: nonAdmin, Data: akgData}); !errors.Is(err, vmerr.ErrSecurityNotInitialized) {
+		t.Fatalf("SetAllowKeyGen non-admin before security init: got %v, want ErrSecurityNotInitialized", err)
+	}
+	admin, _, _, _ := bootstrapBridge(t, c, ctxFresh, 0x48)
+	bi, _ := GetBridgeInfo(ctxFresh)
+	bi.Halted = true
+	_ = SaveBridgeInfo(ctxFresh, bi)
+	if _, err := execMethod(t, c, ctxFresh, SelectorSetAllowKeyGen, &nom.AccountBlock{Address: nonAdmin, Data: akgData}); !errors.Is(err, vmerr.ErrBridgeHalted) {
+		t.Fatalf("SetAllowKeyGen non-admin while halted: got %v, want ErrBridgeHalted", err)
+	}
+	bi.Halted = false
+	_ = SaveBridgeInfo(ctxFresh, bi)
+	if _, err := execMethod(t, c, ctxFresh, SelectorSetAllowKeyGen, &nom.AccountBlock{Address: nonAdmin, Data: akgData}); !errors.Is(err, vmerr.ErrPermissionDenied) {
+		t.Fatalf("SetAllowKeyGen non-admin after unhalt: got %v, want ErrPermissionDenied", err)
+	}
+
+	// 2. Halt: non-admin with empty DecompressedTssECDSAPubKey returns ErrInvalidECDSASignature (not ErrBridgeNotInitialized).
+	bi.CompressedTssECDSAPubKey = ""
+	bi.DecompressedTssECDSAPubKey = ""
+	_ = SaveBridgeInfo(ctxFresh, bi)
+	haltData, _ := ABI().PackMethod("Halt", "")
+	if _, err := execMethod(t, c, ctxFresh, SelectorHalt, &nom.AccountBlock{Address: nonAdmin, Data: haltData}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("Halt non-admin with empty TSS key: got %v, want ErrInvalidECDSASignature", err)
+	}
+
+	// 3. ChangeTssECDSAPubKey: base64 & 33-byte length checks run BEFORE block.Amount == 0 check!
+	badB64, _ := ABI().PackMethod("ChangeTssECDSAPubKey", "!!!not-base64!!!", "", "")
+	if _, err := execMethod(t, c, ctxFresh, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{
+		Address: admin, Amount: common.FromUint64(5), TokenStandard: types.ZnnTokenStandard, Data: badB64,
+	}); !errors.Is(err, vmerr.ErrInvalidB64Decode) {
+		t.Fatalf("ChangeTss invalid b64 with Amount>0: got %v, want ErrInvalidB64Decode", err)
+	}
+	badLen, _ := ABI().PackMethod("ChangeTssECDSAPubKey", base64.StdEncoding.EncodeToString([]byte{1, 2, 3}), "", "")
+	if _, err := execMethod(t, c, ctxFresh, SelectorChangeTssECDSAPubKey, &nom.AccountBlock{
+		Address: admin, Amount: common.FromUint64(5), TokenStandard: types.ZnnTokenStandard, Data: badLen,
+	}); !errors.Is(err, vmerr.ErrInvalidCompressedECDSAPubKeyLength) {
+		t.Fatalf("ChangeTss bad key len with Amount>0: got %v, want ErrInvalidCompressedECDSAPubKeyLength", err)
 	}
 }

@@ -487,10 +487,10 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             file_rel="internal/vm/supervisor/vm.go",
             replacements=(
                 (
-                    "\tif ctx.IsSporkActive(types.EmbeddedRefundSpork) &&\n"
+                    "\tif refundActive &&\n"
                     "\t\ttypes.IsEmbeddedAddress(sendBlock.Address) &&\n"
                     "\t\tlen(sendBlock.Data) == 0 {",
-                    "\tif false && ctx.IsSporkActive(types.EmbeddedRefundSpork) &&\n"
+                    "\tif false && refundActive &&\n"
                     "\t\ttypes.IsEmbeddedAddress(sendBlock.Address) &&\n"
                     "\t\tlen(sendBlock.Data) == 0 {",
                 ),
@@ -698,10 +698,10 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             file_rel="internal/vm/contracts/stake/stake.go",
             replacements=(
                 (
-                    "\tif ctx.IsSporkActive(types.DynamicPlasmaSpork) && info.RevokeTime != 0 {\n"
+                    "\tif ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params)) && info.RevokeTime != 0 {\n"
                     "\t\treturn nil, vmerr.ErrStakeAlreadyRevoked\n"
                     "\t}",
-                    "\tif false && ctx.IsSporkActive(types.DynamicPlasmaSpork) && info.RevokeTime != 0 {\n"
+                    "\tif false && ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params)) && info.RevokeTime != 0 {\n"
                     "\t\treturn nil, vmerr.ErrStakeAlreadyRevoked\n"
                     "\t}",
                 ),
@@ -794,8 +794,8 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             file_rel="internal/vm/contracts/liquidity/methods.go",
             replacements=(
                 (
-                    "\tif ctx.IsSporkActive(types.DynamicPlasmaSpork) && len(tuples) > 0 {",
-                    "\tif false && ctx.IsSporkActive(types.DynamicPlasmaSpork) && len(tuples) > 0 {",
+                    "\tif ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, params)) && len(tuples) > 0 {",
+                    "\tif false && ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, params)) && len(tuples) > 0 {",
                 ),
             ),
             go_pkg="./test/bend/...",

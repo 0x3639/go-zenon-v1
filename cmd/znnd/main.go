@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -218,6 +219,7 @@ func buildConfigFromArgs(args []string, stderr io.Writer) (*node.Config, *cliOpt
 	var opts cliOptions
 	fs := flag.NewFlagSet("znnd", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 	bindFlags(fs, &opts)
 
 	if err := fs.Parse(args); err != nil {
@@ -269,6 +271,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var opts cliOptions
 	fs := flag.NewFlagSet("znnd", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 	bindFlags(fs, &opts)
 
 	if err := fs.Parse(args); err != nil {
@@ -276,7 +279,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			printUsage(stdout, fs)
 			return 0
 		}
-		return 2
+		printUsage(stderr, fs)
+		return 1
 	}
 
 	if fs.NArg() > 0 {
@@ -293,7 +297,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		default:
 			_, _ = fmt.Fprintf(stderr, "error: unknown subcommand %q\n", fs.Arg(0))
 			printUsage(stderr, fs)
-			return 2
+			return 1
 		}
 	}
 
@@ -360,8 +364,61 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// setupSignalHandler wires the first SIGINT/SIGTERM into graceful context
+// cancellation and a second signal received during graceful shutdown into an
+// immediate forceExit(1) call (P7-21).
+func setupSignalHandler(
+	parent context.Context,
+	sigCh <-chan os.Signal,
+	stderr io.Writer,
+	forceExit func(int),
+) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	var once sync.Once
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		select {
+		case <-done:
+			return
+		case sig := <-sigCh:
+			if stderr != nil {
+				_, _ = fmt.Fprintf(stderr, "received signal %v; shutting down gracefully (send again to force quit)\n", sig)
+			}
+			cancel()
+		}
+		select {
+		case <-done:
+			return
+		case sig := <-sigCh:
+			if stderr != nil {
+				_, _ = fmt.Fprintf(stderr, "received second signal %v; forcing immediate exit\n", sig)
+			}
+			if forceExit != nil {
+				forceExit(1)
+			}
+		}
+	}()
+
+	cleanup := func() {
+		once.Do(func() {
+			close(done)
+			cancel()
+			wg.Wait()
+		})
+	}
+	return ctx, cleanup
+}
+
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	ctx, cleanupSignals := setupSignalHandler(context.Background(), sigCh, os.Stderr, os.Exit)
+	rc := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	signal.Stop(sigCh)
+	cleanupSignals()
+	os.Exit(rc)
 }

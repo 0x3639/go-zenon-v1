@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -226,7 +227,71 @@ type rpcPillarEpochHistoryList struct {
 	List  []rpcPillarEpochHistory `json:"list"`
 }
 
-func loadAllPillarsRanked(b *Backend, ms *chain.MomentumStore) ([]rpcPillarInfo, error) {
+type pillarRankingFlight struct {
+	done chan struct{}
+	list []rpcPillarInfo
+	err  error
+}
+
+// pillarRankingCache deduplicates and caches ranked pillar info per canonical
+// frontier (height, hash) so concurrent embedded.pillar.{getAll,getByName,getByOwner}
+// calls share a single computation with O(1) steady-state latency and RSS (P7-05, P7-06).
+type pillarRankingCache struct {
+	mu       sync.Mutex
+	cachedHH types.HashHeight
+	cached   []rpcPillarInfo
+	inFlight map[types.HashHeight]*pillarRankingFlight
+}
+
+func newPillarRankingCache() *pillarRankingCache {
+	return &pillarRankingCache{
+		inFlight: make(map[types.HashHeight]*pillarRankingFlight, 4),
+	}
+}
+
+func (c *pillarRankingCache) get(b *Backend, ms *chain.MomentumStore) ([]rpcPillarInfo, error) {
+	if ms == nil {
+		return nil, &RPCError{Code: ErrCodeDefault, Message: "momentum store unavailable"}
+	}
+	hh, err := ms.Identifier()
+	if err != nil {
+		return nil, err
+	}
+	if hh.Height == 0 || hh.Hash == types.ZeroHash {
+		return computeAllPillarsRanked(b, ms)
+	}
+
+	c.mu.Lock()
+	if c.cachedHH == hh && c.cached != nil {
+		out := c.cached
+		c.mu.Unlock()
+		return out, nil
+	}
+	if fl, ok := c.inFlight[hh]; ok {
+		c.mu.Unlock()
+		<-fl.done
+		return fl.list, fl.err
+	}
+	fl := &pillarRankingFlight{done: make(chan struct{})}
+	c.inFlight[hh] = fl
+	c.mu.Unlock()
+
+	list, compErr := computeAllPillarsRanked(b, ms)
+
+	c.mu.Lock()
+	delete(c.inFlight, hh)
+	if compErr == nil {
+		c.cachedHH = hh
+		c.cached = list
+	}
+	fl.list = list
+	fl.err = compErr
+	close(fl.done)
+	c.mu.Unlock()
+	return list, compErr
+}
+
+func computeAllPillarsRanked(b *Backend, ms *chain.MomentumStore) ([]rpcPillarInfo, error) {
 	vctx, err := newRPCVmContext(ms, types.PillarContract, b.params(), b.Consensus)
 	if err != nil {
 		return nil, err
@@ -237,9 +302,15 @@ func loadAllPillarsRanked(b *Backend, ms *chain.MomentumStore) ([]rpcPillarInfo,
 		nowUnix = int64(f.TimestampUnix)
 	}
 
-	// Build weight map from DelegationIndex / ComputePillarDelegations.
+	// P7-05: route pillar weights through Consensus.GetPillarWeights() when
+	// consensus is attached (last completed election tick), falling back to
+	// ComputePillarDelegations only in standalone test backends without Consensus.
 	weights := make(map[string]common.Uint256)
-	if dels, dErr := ms.ComputePillarDelegations(); dErr == nil {
+	if b.Consensus != nil {
+		if wMap, wErr := b.Consensus.GetPillarWeights(ms); wErr == nil && wMap != nil {
+			weights = wMap
+		}
+	} else if dels, dErr := ms.ComputePillarDelegations(); dErr == nil {
 		for _, d := range dels {
 			weights[d.Name] = d.Weight
 		}
@@ -315,13 +386,14 @@ func loadAllPillarsRanked(b *Backend, ms *chain.MomentumStore) ([]rpcPillarInfo,
 
 func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 	d.RegisterModule("embedded.pillar")
+	rankCache := newPillarRankingCache()
 
 	d.RegisterMethod("embedded.pillar.getDepositedQsr", func(_ context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 1, 1)
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -333,7 +405,7 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -345,7 +417,7 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -390,7 +462,7 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 			return nil, err
 		}
 		defer rel()
-		all, err := loadAllPillarsRanked(b, ms)
+		all, err := rankCache.get(b, ms)
 		if err != nil {
 			return nil, err
 		}
@@ -406,7 +478,7 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		owner, err := decodeAddressParam(params[0])
+		owner, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -415,7 +487,7 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 			return nil, err
 		}
 		defer rel()
-		all, err := loadAllPillarsRanked(b, ms)
+		all, err := rankCache.get(b, ms)
 		if err != nil {
 			return nil, err
 		}
@@ -434,7 +506,7 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		name, err := decodeParam[string](params[0])
+		name, err := decodeArg[string](params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -443,13 +515,14 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 			return nil, err
 		}
 		defer rel()
-		all, err := loadAllPillarsRanked(b, ms)
+		all, err := rankCache.get(b, ms)
 		if err != nil {
 			return nil, err
 		}
 		for i := range all {
 			if all[i].Name == name {
-				return &all[i], nil
+				cp := all[i]
+				return &cp, nil
 			}
 		}
 		return nil, nil
@@ -460,12 +533,9 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		name, err := decodeParam[string](params[0])
+		name, err := decodeArg[string](params, 0)
 		if err != nil {
 			return nil, err
-		}
-		if err := pillar.CheckPillarName(name, b.params()); err != nil {
-			return false, nil
 		}
 		ms, rel, err := requireMomentumStore(b)
 		if err != nil {
@@ -491,7 +561,7 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -534,12 +604,12 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		name, err := decodeParam[string](params[0])
+		name, err := decodeArg[string](params, 0)
 		if err != nil {
 			return nil, err
 		}
 		if len(name) > MaxPillarNameLen {
-			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "pillar name exceeds 40 bytes"}
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "pillar name exceeds 40 bytes"}
 		}
 		pIdx, pSize, err := decodePageParams(params, 1, MaxPageSize)
 		if err != nil {
@@ -614,7 +684,7 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		epoch, err := decodeParam[uint64](params[0])
+		epoch, err := decodeArg[uint64](params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -810,7 +880,7 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -846,7 +916,7 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -900,6 +970,17 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		if err := it.Error(); err != nil {
 			return nil, err
 		}
+		// P7-11: sort by ascending expirationHeight (tie-break deterministically by id)
+		// BEFORE paginating.
+		slices.SortFunc(all, func(a, b rpcFusionEntry) int {
+			if a.ExpirationHeight < b.ExpirationHeight {
+				return -1
+			}
+			if a.ExpirationHeight > b.ExpirationHeight {
+				return 1
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
 		page, _ := paginateSlice(all, pIdx, pSize)
 		return rpcFusionEntryList{
 			QsrAmount: AmountJSON(totalQsr),
@@ -913,18 +994,20 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		req, err := decodeParam[rpcGetRequiredPoWParam](params[0])
+		req, err := decodeArg[rpcGetRequiredPoWParam](params, 0)
 		if err != nil {
 			return nil, err
 		}
-		addr, err := types.ParseAddress(req.Address)
-		if err != nil {
-			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid address: %v", err)}
+		var addr types.Address
+		if req.Address != "" {
+			if addr, err = types.ParseAddress(req.Address); err != nil {
+				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid address: %v", err)}
+			}
 		}
 		var toAddr types.Address
 		if req.ToAddress != "" {
 			if toAddr, err = types.ParseAddress(req.ToAddress); err != nil {
-				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid toAddress: %v", err)}
+				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid toAddress: %v", err)}
 			}
 		}
 
@@ -1065,7 +1148,7 @@ func registerEmbeddedSentinelAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		owner, err := decodeAddressParam(params[0])
+		owner, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1140,7 +1223,7 @@ func registerEmbeddedSentinelAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1152,7 +1235,7 @@ func registerEmbeddedSentinelAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1164,7 +1247,7 @@ func registerEmbeddedSentinelAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1204,7 +1287,7 @@ func registerEmbeddedStakeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1216,7 +1299,7 @@ func registerEmbeddedStakeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1232,7 +1315,7 @@ func registerEmbeddedStakeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		addr, err := decodeAddressParam(params[0])
+		addr, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1352,7 +1435,7 @@ func registerEmbeddedTokenAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		owner, err := decodeAddressParam(params[0])
+		owner, err := decodeAddressArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1385,7 +1468,7 @@ func registerEmbeddedTokenAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		zts, err := decodeZTSParam(params[0])
+		zts, err := decodeZTSArg(params, 0)
 		if err != nil {
 			return nil, err
 		}
