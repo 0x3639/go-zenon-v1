@@ -15,7 +15,6 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
-	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
 func indexedUserAddr(i uint32) types.Address {
@@ -1733,10 +1732,10 @@ func TestAccountPoolGlobalBoundsDynamicPlasmaPriceGateAndEmbeddedCanonicalize(t 
 	// 2. Dynamic Plasma fast-forward ValidPrice gate in AddAccountBlockTransaction Case 1.
 	apPrice := NewAccountPool(nil)
 	underpriced := makePricedSendBlock(u1, bob, 1, types.ZeroHash, ma, 21_000, 0, 21_000, 21_000, 77)
-	// At pF=2000, pW=1000, BasePlasma=21_000 requires FusedPlasma >= 42_000 -> 21_000 must fail with ErrMBlockPriceTooSmall!
+	// At pF=2000, pW=1000, BasePlasma=21_000 requires FusedPlasma >= 42_000 -> 21_000 must fail with ErrBlockPriceTooSmall!
 	err := apPrice.AddAccountBlockTransaction(&AccountBlockTransaction{Block: underpriced}, true, 2000, 1000)
-	if !errors.Is(err, vmerr.ErrMBlockPriceTooSmall) {
-		t.Fatalf("underpriced DP block err = %v, want vmerr.ErrMBlockPriceTooSmall", err)
+	if !errors.Is(err, pow.ErrBlockPriceTooSmall) {
+		t.Fatalf("underpriced DP block err = %v, want pow.ErrBlockPriceTooSmall", err)
 	}
 	if apPrice.UncommittedAccountCount() != 0 {
 		t.Fatal("rejected underpriced block polluted ap.managers")

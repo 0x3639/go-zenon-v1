@@ -9,6 +9,8 @@ package vmerr
 import (
 	"errors"
 	"fmt"
+
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 )
 
 // TokenBurnSelector is the 4-byte ABI selector for Token.Burn() (0x3395ab94),
@@ -188,7 +190,7 @@ var (
 	ErrMMinimumValueInvalid     = errors.New("momentum minimum value is invalid")
 	ErrMStaleAcknowledgement    = errors.New("momentum content has an account-block whose momentum-acknowledged predates a spork enforced at the parent momentum")
 	ErrMContractBlocksTooMany   = errors.New("exceeded maximum allowed contract account blocks in momentum")
-	ErrMBlockPriceTooSmall      = errors.New("block price is too small")
+	ErrMBlockPriceTooSmall      = pow.ErrBlockPriceTooSmall
 	ErrMFusionPriceMismatch     = errors.New("mismatch in momentum fusion price")
 	ErrMWorkPriceMismatch       = errors.New("mismatch in momentum work price")
 )

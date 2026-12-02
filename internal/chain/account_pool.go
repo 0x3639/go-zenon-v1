@@ -13,7 +13,6 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
-	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
 // AccountPool bounds (spec/04 §3.2, OWNERSHIP.tsv).
@@ -770,7 +769,7 @@ func (ap *AccountPool) AddAccountBlockTransaction(tx *AccountBlockTransaction, i
 				if !pow.ValidPrice(incoming.FusedPlasma, incoming.Difficulty, incoming.BasePlasma, pF, pW, true) {
 					ap.mu.Unlock()
 					ap.notifyEvents(addr, deleted, nil)
-					return vmerr.ErrMBlockPriceTooSmall
+					return pow.ErrBlockPriceTooSmall
 				}
 			}
 			if mgr != nil && len(mgr.entries) >= ap.maxUncommitted {

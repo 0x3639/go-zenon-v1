@@ -209,13 +209,13 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             file_rel="internal/chain/cache/cache.go",
             replacements=(
                 (
-                    "\treturn c.store.PruneFrontierKeys(keys[:len(keys)-1])",
-                    "\treturn c.store.PruneFrontierKeys(keys[:len(keys)])",
+                    "\tpruneCount := len(found) - 1",
+                    "\tpruneCount := len(found)",
                 ),
             ),
             go_pkg="./test/bend/...",
             test_regex="^TestBendStorageOverlay$",
-            description="Off-by-one keys[:len(keys)] in pruneAccountCache deletes newest baseline <= ackHeight",
+            description="Off-by-one pruneCount := len(found) in pruneAccountCache deletes newest baseline <= ackHeight",
         ),
         NodeFault(
             name="cache-extractor-delete-omits-zero-marker",

@@ -33,10 +33,11 @@ const (
 
 // Dynamic Plasma sentinel errors (spec/04 §1.2.2, spec/05 §2.1).
 var (
-	ErrForbiddenParam  = errors.New("forbidden parameter")
-	ErrUnpackError     = errors.New("invalid unpack method data")
-	ErrBlockPriceSame  = errors.New("block has the same price")
-	ErrBlockPriceWorse = errors.New("block has a worse price")
+	ErrForbiddenParam     = errors.New("forbidden parameter")
+	ErrUnpackError        = errors.New("invalid unpack method data")
+	ErrBlockPriceSame     = errors.New("block has the same price")
+	ErrBlockPriceWorse    = errors.New("block has a worse price")
+	ErrBlockPriceTooSmall = errors.New("block price is too small")
 )
 
 // PlasmaVariables holds the Dynamic Plasma controller parameters stored at [0x03]

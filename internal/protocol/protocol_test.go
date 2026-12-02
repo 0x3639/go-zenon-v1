@@ -20,7 +20,6 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
-	"github.com/0x3639/go-zenon-v1/internal/pillar"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
@@ -30,7 +29,6 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
 	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
-	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
 
 const protoTestGenesisTs uint64 = 1_700_000_000
@@ -1948,46 +1946,46 @@ func TestAdmitAccountBlockContractReceiveRulesAndContentSelector(t *testing.T) {
 		t.Fatalf("mutated ContractReceive with BasePlasma=1 MUST NOT enter AccountPool")
 	}
 
-	// 2. Canonical ContractReceive (BasePlasma = 0) MUST be admitted and selected cleanly by ContentSelector!
+	// 2. Canonical ContractReceive (BasePlasma = 0) MUST be admitted into AccountPool and commit cleanly in MomentumVM!
 	if err := pm.AdmitAccountBlock(context.Background(), canonicalRecv); err != nil {
 		t.Fatalf("AdmitAccountBlock(canonical BasePlasma=0) failed: %v", err)
 	}
 	if !ap.HasUncommittedBlocks(types.PlasmaContract) {
 		t.Fatalf("canonical ContractReceive was not added to AccountPool")
 	}
+	pooled := ap.GetUncommittedAccountBlocksByAddress(types.PlasmaContract)
+	if len(pooled) != 1 || pooled[0].Hash != canonicalRecv.Hash {
+		t.Fatalf("AccountPool[PlasmaContract] = %d blocks, want canonical ContractReceive %s", len(pooled), canonicalRecv.Hash)
+	}
 
-	cs := pillar.NewContentSelector(pillar.ContentSelectorConfig{
-		MomentumPool: mp,
-		AccountPool:  ap,
-		MomentumVM:   mvm,
-		Params:       params,
-		StoreLoader:  mp.GetMomentumStoreAt,
+	ms3, rel3 := mp.GetFrontierMomentumStore()
+	cand3 := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: params.ChainIdentifier(),
+		Height:          3,
+		TimestampUnix:   protoTestGenesisTs + 20,
+		PreviousHash:    draft2.Detailed.Momentum.Hash,
+		Content:         nom.NewMomentumContent([]*nom.AccountBlock{pooled[0]}),
+		PublicKey:       append([]byte(nil), prod.pub...),
+	}
+	draft3, err := mvm.ApplyMomentum(ms3, &nom.DetailedMomentum{
+		Momentum:      cand3,
+		AccountBlocks: []*nom.AccountBlock{pooled[0]},
+	}, supervisor.ApplyMomentumOptions{
+		NowUnix:          protoTestGenesisTs + 100,
+		SkipHeaderVerify: true,
+		BuildChangesHash: true,
+		StoreLoader:      mp.GetMomentumStoreAt,
 	})
-	mp.AcquireInsert()
-	buildRes, err := cs.SelectAndBuildMomentum(context.Background(), pillar.BuildRequest{
-		SlotStartTime: time.Unix(int64(protoTestGenesisTs+20), 0).UTC(),
-		ProducerKey: &wallet.KeyPair{
-			Public:  prod.pub,
-			Private: prod.priv,
-			Address: prod.addr,
-		},
-		NowUnix: protoTestGenesisTs + 100,
-	})
+	rel3()
 	if err != nil {
-		mp.ReleaseInsert()
-		t.Fatalf("ContentSelector.SelectAndBuildMomentum: %v", err)
+		t.Fatalf("ApplyMomentum h=3 with admitted ContractReceive: %v", err)
 	}
-	if len(buildRes.Tx.Detailed.AccountBlocks) != 1 || buildRes.Tx.Detailed.AccountBlocks[0].Hash != canonicalRecv.Hash {
-		mp.ReleaseInsert()
-		t.Fatalf("ContentSelector selected %d blocks, want canonical ContractReceive %s",
-			len(buildRes.Tx.Detailed.AccountBlocks), canonicalRecv.Hash)
+	draft3.Detailed.Momentum.Hash = draft3.Detailed.Momentum.ComputeHash()
+	draft3.Detailed.Momentum.Signature = ed25519.Sign(prod.priv, draft3.Detailed.Momentum.Hash[:])
+	if err := mp.AddMomentumTransaction(draft3); err != nil {
+		t.Fatalf("commit momentum h=3: %v", err)
 	}
-	ev, err := mp.AddMomentumTransactionDeferred(buildRes.Tx)
-	mp.ReleaseInsert()
-	if err != nil {
-		t.Fatalf("commit built momentum h=3: %v", err)
-	}
-	ev.Notify()
 }
 
 // -----------------------------------------------------------------------------

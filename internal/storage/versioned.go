@@ -905,6 +905,103 @@ func (s *VersionedStore) PruneFrontierKeys(keys [][]byte) error {
 	return nil
 }
 
+// PruneFrontierEntry describes an obsolete logical frontier key to delete along
+// with the superseding height whose rollback patch (if still within RollbackLimit)
+// must restore Key -> Value on Pop / PopTo.
+type PruneFrontierEntry struct {
+	Key          []byte
+	Value        []byte
+	SupersededAt uint64
+}
+
+// PruneFrontierKeysWithUndo atomically deletes obsolete logical keys from the
+// frontier AND augments the on-disk rollback patch at each entry's SupersededAt
+// height (if still retained within RollbackLimit) in the same KVEngine batch.
+// Thus Pop / PopTo (even after crash + reopen) restores pruned keys whenever
+// rolling back past SupersededAt while keeping height <= target < SupersededAt
+// bit-for-bit identical to an unpruned store.
+func (s *VersionedStore) PruneFrontierKeysWithUndo(entries []PruneFrontierEntry) error {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+
+	if s.closed {
+		return ErrClosed
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+
+	rollbackUpdates := make(map[uint64]*Patch)
+	for _, e := range entries {
+		if e.SupersededAt == 0 {
+			continue
+		}
+		rp, loaded := rollbackUpdates[e.SupersededAt]
+		if !loaded {
+			rk := makeHeightKey(PrefixRollback, e.SupersededAt)
+			rawRollback, closer, err := s.engine.Get(rk[:])
+			if err != nil {
+				if closer != nil {
+					_ = closer.Close()
+				}
+				if errors.Is(err, ErrNotFound) {
+					rollbackUpdates[e.SupersededAt] = nil
+					continue
+				}
+				return err
+			}
+			rollbackBytes := cloneBytes(rawRollback)
+			if closeErr := closer.Close(); closeErr != nil {
+				return closeErr
+			}
+			decoded, err := DecodePatch(rollbackBytes)
+			if err != nil {
+				return err
+			}
+			rp = decoded
+			rollbackUpdates[e.SupersededAt] = rp
+		}
+		if rp != nil {
+			rp.Put(e.Key, e.Value)
+		}
+	}
+
+	batch := s.engine.NewBatch()
+	defer batch.Close()
+
+	for supH, rp := range rollbackUpdates {
+		if rp == nil {
+			continue
+		}
+		rk := makeHeightKey(PrefixRollback, supH)
+		dumped := rp.Dump()
+		if dumped == nil {
+			dumped = []byte{}
+		}
+		if err := batch.Set(rk[:], dumped); err != nil {
+			return err
+		}
+	}
+	for _, e := range entries {
+		if err := s.writeFrontierEntry(batch, e.Key, nil, true); err != nil {
+			return err
+		}
+	}
+	if err := batch.Commit(s.opts.SyncWrites); err != nil {
+		return err
+	}
+
+	nextEpoch := s.beginHotMutation()
+	if s.opts.HotCache != nil {
+		for _, e := range entries {
+			s.opts.HotCache.Delete(e.Key)
+		}
+	}
+	s.publishViewLocked(s.height, s.hash, nextEpoch)
+	s.endHotMutation(nextEpoch)
+	return nil
+}
+
 // ResetAll wipes all frontier, forward-patch, rollback-patch, and internal
 // store metadata entries and resets the store to height 0 (used by ChainCache
 // startup Init when divergence exceeds RollbackLimit). Refuses with

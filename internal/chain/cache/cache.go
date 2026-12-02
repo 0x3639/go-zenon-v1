@@ -301,8 +301,10 @@ func (c *ChainCache) GetAllSporksRaw(height uint64) (map[types.Hash][]byte, erro
 }
 
 // pruneAccountCache deletes historical height entries <= ackHeight under prefix
-// strictly preserving the single newest baseline entry <= ackHeight (keys[:len(keys)-1])
+// strictly preserving the single newest baseline entry <= ackHeight (entries[:len-1])
 // and never touching entries > ackHeight or other prefixes (spec/04 §3.2, spec/09 §3.2).
+// Each pruned entry's value is atomically recorded in the rollback patch of its
+// superseding height so Pop / PopTo within RollbackCacheSize restores it cleanly.
 func (c *ChainCache) pruneAccountCache(prefix []byte, ackHeight uint64) error {
 	view := c.store.AcquireView()
 	if view == nil {
@@ -314,8 +316,13 @@ func (c *ChainCache) pruneAccountCache(prefix []byte, ackHeight uint64) error {
 		return err
 	}
 
+	type rawHeightEntry struct {
+		key    []byte
+		val    []byte
+		height uint64
+	}
 	wantLen := len(prefix) + 8
-	var keys [][]byte
+	var found []rawHeightEntry
 	for ok := it.First(); ok; ok = it.Next() {
 		k := it.Key()
 		if len(k) != wantLen {
@@ -325,9 +332,12 @@ func (c *ChainCache) pruneAccountCache(prefix []byte, ackHeight uint64) error {
 		if h > ackHeight {
 			break
 		}
-		cp := make([]byte, len(k))
-		copy(cp, k)
-		keys = append(keys, cp)
+		kc := make([]byte, len(k))
+		copy(kc, k)
+		v := it.Value()
+		vc := make([]byte, len(v))
+		copy(vc, v)
+		found = append(found, rawHeightEntry{key: kc, val: vc, height: h})
 	}
 	iterErr := it.Error()
 	closeErr := it.Close()
@@ -339,30 +349,36 @@ func (c *ChainCache) pruneAccountCache(prefix []byte, ackHeight uint64) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if len(keys) <= 1 {
+	pruneCount := len(found) - 1
+	if pruneCount <= 0 {
 		return nil
 	}
-	return c.store.PruneFrontierKeys(keys[:len(keys)-1])
+
+	pruneEntries := make([]storage.PruneFrontierEntry, pruneCount)
+	for i := 0; i < pruneCount; i++ {
+		var supH uint64
+		if i+1 < len(found) {
+			supH = found[i+1].height
+		}
+		pruneEntries[i] = storage.PruneFrontierEntry{
+			Key:          found[i].key,
+			Value:        found[i].val,
+			SupersededAt: supH,
+		}
+	}
+	return c.store.PruneFrontierKeysWithUndo(pruneEntries)
 }
 
 // PruneAccountCache prunes redundant historical entries <= ackHeight for addr
 // across both BeneficiaryFusedQsr ([0x03, 0x00]) and ChainPlasma ([0x03, 0x01])
-// while strictly preserving each prefix's newest baseline entry <= ackHeight.
-//
-// ackHeight is clamped to the rollback-safe horizon (curHeight - RollbackCacheSize,
-// and becomes a no-op while curHeight <= RollbackCacheSize) so unversioned
-// PruneFrontierKeys never deletes keys within the 100-block RollbackCacheSize
-// reorg window.
+// while strictly preserving each prefix's newest baseline entry <= ackHeight
+// and augmenting superseding rollback patches so Pop / PopTo within
+// RollbackCacheSize remains rollback-safe.
 func (c *ChainCache) PruneAccountCache(addr types.Address, ackHeight uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return storage.ErrClosed
-	}
-	if curH := c.Height(); curH <= RollbackCacheSize {
-		return nil
-	} else if safeMax := curH - RollbackCacheSize; ackHeight > safeMax {
-		ackHeight = safeMax
 	}
 
 	qsrPref := BeneficiaryQsrPrefix(addr)

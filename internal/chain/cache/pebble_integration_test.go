@@ -356,18 +356,14 @@ func TestChainCachePebbleDeleteMarkersPruneReopenPopAndDivergenceRebuild(t *test
 		}
 	}
 
-	// At curH=10 <= RollbackCacheSize (100), PruneAccountCache is a rollback-safe no-op.
+	// Prune alice with ackHeight=5: must drop QSR {1,3} while keeping baseline 5 (500)
+	// and >5 {7,9}, drop ChainPlasma {2} while keeping baseline 4 (40) and >5 {6,8},
+	// and leave bob untouched.
 	if err := cc.PruneAccountCache(alice, 5); err != nil {
-		t.Fatalf("PruneAccountCache(alice, 5) at curH=10: %v", err)
+		t.Fatalf("PruneAccountCache(alice, 5): %v", err)
 	}
-	gotPre, err := cc.GetBeneficiaryFusedQsr(alice, 3)
-	if err != nil {
-		t.Fatalf("alice QSR h=3 pre-horizon: %v", err)
-	}
-	assertUint256(t, "unpruned alice QSR h=3 while curH<=100", gotPre, 300)
 
-	// Advance both stores through empty heights 11..105 so safeMax = 105 - 100 = 5,
-	// while heights 6..105 remain within the 100-block RollbackCacheSize window.
+	// Advance both stores through empty heights 11..105 via AddCoalescedBatch.
 	emptySteps := make([]cache.CoalescedCacheStep, 0, 95)
 	for h := uint64(11); h <= 105; h++ {
 		hash := testHash('A', h)
@@ -379,13 +375,6 @@ func TestChainCachePebbleDeleteMarkersPruneReopenPopAndDivergenceRebuild(t *test
 	}
 	if err := cc.AddCoalescedBatch(emptySteps); err != nil {
 		t.Fatalf("cc.AddCoalescedBatch(11..105): %v", err)
-	}
-
-	// Prune alice with ackHeight=9 (clamped to safeMax = 5): must drop QSR {1,3}
-	// while keeping baseline 5 (500) and >5 {7,9}, drop ChainPlasma {2} while
-	// keeping baseline 4 (40) and >5 {6,8}, and leave bob untouched.
-	if err := cc.PruneAccountCache(alice, 9); err != nil {
-		t.Fatalf("PruneAccountCache(alice, 9): %v", err)
 	}
 
 	// Persist through Flush + Compact + full Close & Reopen on disk.

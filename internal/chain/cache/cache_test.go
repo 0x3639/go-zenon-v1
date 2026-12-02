@@ -320,29 +320,9 @@ func TestChainCachePruneAccountCachePreservesBaseline(t *testing.T) {
 		}
 	}
 
-	// While curH == 8 <= RollbackCacheSize (100), PruneAccountCache MUST be a safe no-op!
-	if err := cc.PruneAccountCache(alice, 6); err != nil {
-		t.Fatalf("PruneAccountCache(alice, 6) at curH=8: %v", err)
-	}
-	if q, err := cc.GetBeneficiaryFusedQsr(alice, 3); err != nil || q != common.FromUint64(20) {
-		t.Fatalf("PruneAccountCache pruned inside RollbackCacheSize window at curH=8: got (%s, %v), want 20", q.String(), err)
-	}
-
-	// Advance frontier to height 108 (safeMax = 108 - 100 = 8) via AddCoalescedBatch.
-	steps := make([]CoalescedCacheStep, 0, 100)
-	for h := uint64(9); h <= 108; h++ {
-		steps = append(steps, CoalescedCacheStep{
-			Height: h,
-			Hash:   makeHash(h),
-			Patch:  storage.NewPatch(),
-		})
-	}
-	if err := cc.AddCoalescedBatch(steps); err != nil {
-		t.Fatalf("AddCoalescedBatch(9..108): %v", err)
-	}
-
-	// Prune Alice at ackHeight=6 (<= safeMax=8):
-	//   keys <= 6 are {1, 3, 5} -> {1, 3} deleted, baseline {5} MUST BE PRESERVED, {8} untouched!
+	// Prune Alice at ackHeight=6:
+	//   keys <= 6 are {1, 3, 5} -> {1, 3} deleted immediately (even at curH=8 <= 100!),
+	//   baseline {5} MUST BE PRESERVED, {8} untouched!
 	//   Bob's keys {1, 2, 4} MUST BE COMPLETELY UNTOUCHED!
 	if err := cc.PruneAccountCache(alice, 6); err != nil {
 		t.Fatalf("PruneAccountCache(alice, 6): %v", err)
@@ -781,12 +761,12 @@ func TestChainCacheAddCoalescedBatchAndRollbackSafePrune(t *testing.T) {
 		t.Fatalf("PruneAccountCache(alice, 109) at curH=110: %v", err)
 	}
 
-	// Height 5 (< safeMax=10) was pruned; baseline height 10 (== safeMax) was preserved.
-	if q, err := ccPrune.GetBeneficiaryFusedQsr(alice, 5); err != nil || !q.IsZero() {
-		t.Fatalf("expected h=5 pruned below safeMax=10, got (%s, %v)", q.String(), err)
+	// Heights {5, 10, 60} were physically pruned from the frontier while baseline 109 was preserved.
+	if q, err := ccPrune.GetBeneficiaryFusedQsr(alice, 10); err != nil || !q.IsZero() {
+		t.Fatalf("expected h=10 physically pruned from frontier before Pop, got (%s, %v)", q.String(), err)
 	}
-	if q, err := ccPrune.GetBeneficiaryFusedQsr(alice, 10); err != nil || q != common.FromUint64(100) {
-		t.Fatalf("expected baseline h=10 preserved, got (%s, %v)", q.String(), err)
+	if q, err := ccPrune.GetBeneficiaryFusedQsr(alice, 109); err != nil || q != common.FromUint64(1090) {
+		t.Fatalf("expected baseline h=109 preserved, got (%s, %v)", q.String(), err)
 	}
 
 	// Pop 110 -> 109 -> 108: entry at h=60 inside RollbackCacheSize window MUST still exist!
