@@ -2,6 +2,7 @@ package legacy
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -16,50 +17,130 @@ import (
 
 // Default LegacyServer limits (spec/08 §1.1–§1.2, OWNERSHIP.tsv line 12).
 const (
-	DefaultLegacyMaxActiveDials = 16
-	peerWriteQueueSize          = 64
-	peerReadQueueSize           = 64
-	discWriteTimeout            = 200 * time.Millisecond
+	DefaultLegacyMaxActiveDials   = 16
+	DefaultLegacyMaxInboundPerIP  = 16
+	DefaultLegacyDialLoopInterval = 5 * time.Second
+	DefaultLegacySeedCooldownBase = 5 * time.Second
+	DefaultLegacySeedCooldownMax  = 60 * time.Second
+	maxTrackedLegacyDialStates    = 2048
+	peerWriteQueueSize            = 64
+	peerReadQueueSize             = 64
+	discWriteTimeout              = 200 * time.Millisecond
 )
+
+// MaxLegacyInbound returns the maximum number of inbound peers permitted while
+// reserving outbound capacity: max(1, maxPeers - min(minPeers, maxPeers/2)).
+func MaxLegacyInbound(minPeers, maxPeers int) int {
+	if maxPeers <= 0 {
+		return 1
+	}
+	if minPeers < 0 {
+		minPeers = 0
+	}
+	reserved := min(minPeers, maxPeers/2)
+	return max(1, maxPeers-reserved)
+}
+
+// LegacyDialBackoff computes the exponential per-node dial cooldown in [5s..60s].
+func LegacyDialBackoff(fails int) time.Duration {
+	if fails <= 0 {
+		return 0
+	}
+	d := DefaultLegacySeedCooldownBase
+	for i := 1; i < fails; i++ {
+		if d >= DefaultLegacySeedCooldownMax/2 {
+			return DefaultLegacySeedCooldownMax
+		}
+		d *= 2
+	}
+	if d > DefaultLegacySeedCooldownMax {
+		return DefaultLegacySeedCooldownMax
+	}
+	return d
+}
+
+func isLegacyExemptIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified()
+}
+
+func extractRemoteIP(addr net.Addr) net.IP {
+	if addr == nil {
+		return nil
+	}
+	var ip net.IP
+	if ta, ok := addr.(*net.TCPAddr); ok {
+		ip = ta.IP
+	} else if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+		ip = net.ParseIP(host)
+	}
+	if ip == nil {
+		return nil
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4
+	}
+	return ip
+}
+
+type legacyDialState struct {
+	fails     int
+	nextRetry time.Time
+}
 
 // ServerConfig configures a LegacyServer (DevP2P Discovery v4 + RLPx TCP).
 type ServerConfig struct {
-	Key             *p2p.PrivateKey
-	Name            string
-	ListenAddr      string
-	Protocols       []p2p.Protocol
-	Seeders         []string
-	MaxPeers        int
-	MaxPendingPeers int
-	MaxActiveDials  int
-	NodeDBEngine    storage.KVEngine
-	NoDiscovery     bool
-	Clock           common.Clock
-	Logger          common.Logger
+	Key                  *p2p.PrivateKey
+	Name                 string
+	ListenAddr           string
+	Protocols            []p2p.Protocol
+	Seeders              []string
+	MinPeers             int
+	MaxPeers             int
+	MaxInboundPerIP      int
+	EnforceLoopbackIPCap bool
+	MaxPendingPeers      int
+	MaxActiveDials       int
+	DialLoopInterval     time.Duration
+	NodeDBEngine         storage.KVEngine
+	NoDiscovery          bool
+	Clock                common.Clock
+	Logger               common.Logger
 }
 
 // LegacyServer implements p2p.Server over Pre-EIP-8 RLPx TCP + Discovery v4 UDP.
 type LegacyServer struct {
-	cfg    ServerConfig
-	selfID p2p.NodeID
-	caps   []p2p.Cap
-	clock  common.Clock
-	logger common.Logger
+	cfg        ServerConfig
+	selfID     p2p.NodeID
+	caps       []p2p.Cap
+	clock      common.Clock
+	logger     common.Logger
+	maxInbound int
 
 	pendingSem chan struct{}
 	dialSem    chan struct{}
 
-	mu          sync.RWMutex
-	listener    net.Listener
-	disc        *DiscoveryV4
-	nodeDB      *NodeDB
-	peers       map[p2p.NodeID]*legacyPeer
-	dialing     map[p2p.NodeID]struct{}
-	handshaking map[net.Conn]struct{}
-	started     bool
-	stopped     bool
-	tg          *common.TaskGroup
-	peerWG      sync.WaitGroup
+	mu              sync.RWMutex
+	listener        net.Listener
+	disc            *DiscoveryV4
+	nodeDB          *NodeDB
+	parsedSeeds     []*p2p.Enode
+	peers           map[p2p.NodeID]*legacyPeer
+	inboundCount    int
+	inboundIPCounts map[string]int
+	dialing         map[p2p.NodeID]struct{}
+	dialState       map[p2p.NodeID]legacyDialState
+	handshaking     map[net.Conn]struct{}
+	started         bool
+	stopped         bool
+	tg              *common.TaskGroup
+	peerWG          sync.WaitGroup
 }
 
 // NewServer constructs a LegacyServer ready to Start.
@@ -73,14 +154,23 @@ func NewServer(cfg ServerConfig) (*LegacyServer, error) {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = fmt.Sprintf("%s:%d", p2p.DefaultListenHost, p2p.DefaultListenPort)
 	}
+	if cfg.MinPeers <= 0 {
+		cfg.MinPeers = p2p.DefaultMinPeers
+	}
 	if cfg.MaxPeers <= 0 {
 		cfg.MaxPeers = p2p.DefaultMaxPeers
+	}
+	if cfg.MaxInboundPerIP <= 0 {
+		cfg.MaxInboundPerIP = DefaultLegacyMaxInboundPerIP
 	}
 	if cfg.MaxPendingPeers <= 0 {
 		cfg.MaxPendingPeers = p2p.DefaultMaxPendingPeers
 	}
 	if cfg.MaxActiveDials <= 0 {
 		cfg.MaxActiveDials = DefaultLegacyMaxActiveDials
+	}
+	if cfg.DialLoopInterval <= 0 {
+		cfg.DialLoopInterval = DefaultLegacyDialLoopInterval
 	}
 	clock := cfg.Clock
 	if clock == nil {
@@ -95,17 +185,22 @@ func NewServer(cfg ServerConfig) (*LegacyServer, error) {
 		caps = []p2p.Cap{{Name: "eth", Version: 61}}
 	}
 
+	maxIn := MaxLegacyInbound(cfg.MinPeers, cfg.MaxPeers)
+
 	return &LegacyServer{
-		cfg:         cfg,
-		selfID:      cfg.Key.NodeID(),
-		caps:        caps,
-		clock:       clock,
-		logger:      cfg.Logger,
-		pendingSem:  make(chan struct{}, cfg.MaxPendingPeers),
-		dialSem:     make(chan struct{}, cfg.MaxActiveDials),
-		peers:       make(map[p2p.NodeID]*legacyPeer),
-		dialing:     make(map[p2p.NodeID]struct{}),
-		handshaking: make(map[net.Conn]struct{}),
+		cfg:             cfg,
+		selfID:          cfg.Key.NodeID(),
+		caps:            caps,
+		clock:           clock,
+		logger:          cfg.Logger,
+		maxInbound:      maxIn,
+		pendingSem:      make(chan struct{}, cfg.MaxPendingPeers),
+		dialSem:         make(chan struct{}, cfg.MaxActiveDials),
+		peers:           make(map[p2p.NodeID]*legacyPeer),
+		inboundIPCounts: make(map[string]int),
+		dialing:         make(map[p2p.NodeID]struct{}),
+		dialState:       make(map[p2p.NodeID]legacyDialState),
+		handshaking:     make(map[net.Conn]struct{}),
 	}, nil
 }
 
@@ -188,6 +283,7 @@ func (s *LegacyServer) Start(ctx context.Context) error {
 	s.listener = ln
 	s.disc = disc
 	s.nodeDB = nodeDB
+	s.parsedSeeds = parsedSeeds
 	s.started = true
 	s.tg = common.NewTaskGroup(ctx)
 	s.mu.Unlock()
@@ -202,7 +298,10 @@ func (s *LegacyServer) Start(ctx context.Context) error {
 
 	for _, seed := range parsedSeeds {
 		seedCopy := seed
-		s.dialEnode(seedCopy)
+		s.dialEnodeWithPolicy(seedCopy, true)
+	}
+	if !s.cfg.NoDiscovery || len(parsedSeeds) > 0 {
+		s.tg.Go(s.maintainPeersLoop)
 	}
 	return nil
 }
@@ -338,30 +437,45 @@ func (s *LegacyServer) AddPeer(raw string) error {
 }
 
 func (s *LegacyServer) dialEnode(en *p2p.Enode) {
-	if en == nil || en.ID == s.selfID {
-		return
+	s.dialEnodeWithPolicy(en, false)
+}
+
+func (s *LegacyServer) dialEnodeWithPolicy(en *p2p.Enode, respectCooldown bool) bool {
+	if en == nil || en.ID == s.selfID || en.ID.IsZero() {
+		return false
 	}
+	now := s.clock.Now()
 	s.mu.Lock()
 	if !s.started || s.stopped {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	if _, connected := s.peers[en.ID]; connected {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	if _, busy := s.dialing[en.ID]; busy {
 		s.mu.Unlock()
-		return
+		return false
+	}
+	if respectCooldown {
+		if st, ok := s.dialState[en.ID]; ok && now.Before(st.nextRetry) {
+			s.mu.Unlock()
+			return false
+		}
 	}
 	s.dialing[en.ID] = struct{}{}
 	tg := s.tg
 	s.mu.Unlock()
 
 	spawned := tg.Go(func(ctx context.Context) {
+		admitted := false
 		defer func() {
 			s.mu.Lock()
 			delete(s.dialing, en.ID)
+			if !admitted && !s.stopped {
+				s.recordDialFailureLocked(en.ID, s.clock.Now())
+			}
 			s.mu.Unlock()
 		}()
 		select {
@@ -376,12 +490,164 @@ func (s *LegacyServer) dialEnode(en *p2p.Enode) {
 		if err != nil {
 			return
 		}
-		s.setupConn(ctx, conn, en.ID, false)
+		admitted = s.setupConn(ctx, conn, en.ID, false)
 	})
 	if !spawned {
 		s.mu.Lock()
 		delete(s.dialing, en.ID)
 		s.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (s *LegacyServer) recordDialFailureLocked(id p2p.NodeID, now time.Time) {
+	st := s.dialState[id]
+	if len(s.dialState) >= maxTrackedLegacyDialStates {
+		if _, exists := s.dialState[id]; !exists {
+			s.evictOneDialStateLocked(now)
+		}
+	}
+	st.fails++
+	st.nextRetry = now.Add(LegacyDialBackoff(st.fails))
+	s.dialState[id] = st
+}
+
+func isBadLegacyDiscReason(r p2p.DiscReason) bool {
+	switch r {
+	case p2p.DiscProtocolError,
+		p2p.DiscUselessPeer,
+		p2p.DiscTooManyPeers,
+		p2p.DiscIncompatibleVersion,
+		p2p.DiscInvalidIdentity,
+		p2p.DiscUnexpectedIdentity:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *LegacyServer) recordDialAdmittedLocked(id p2p.NodeID) {
+	delete(s.dialState, id)
+}
+
+func (s *LegacyServer) evictOneDialStateLocked(now time.Time) {
+	for k, st := range s.dialState {
+		if !now.Before(st.nextRetry) {
+			delete(s.dialState, k)
+			return
+		}
+	}
+	for k := range s.dialState {
+		delete(s.dialState, k)
+		return
+	}
+}
+
+func randomLookupTarget() p2p.NodeID {
+	if k, err := p2p.GeneratePrivateKey(); err == nil {
+		id := k.NodeID()
+		k.Zeroize()
+		return id
+	}
+	var id p2p.NodeID
+	_, _ = rand.Read(id[:])
+	return id
+}
+
+func (s *LegacyServer) maintainPeersLoop(ctx context.Context) {
+	s.maintainPeersOnce(ctx)
+
+	ticker := time.NewTicker(s.cfg.DialLoopInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.maintainPeersOnce(ctx)
+		}
+	}
+}
+
+func (s *LegacyServer) maintainPeersOnce(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	effectiveMin := min(s.cfg.MinPeers, s.cfg.MaxPeers)
+	if effectiveMin <= 0 {
+		return
+	}
+
+	s.mu.RLock()
+	if s.stopped {
+		s.mu.RUnlock()
+		return
+	}
+	activeCount := len(s.peers)
+	dialingCount := len(s.dialing)
+	seeds := append([]*p2p.Enode(nil), s.parsedSeeds...)
+	nodeDB := s.nodeDB
+	disc := s.disc
+	s.mu.RUnlock()
+
+	if activeCount >= effectiveMin || activeCount >= s.cfg.MaxPeers {
+		return
+	}
+
+	seen := make(map[p2p.NodeID]struct{}, len(seeds)+effectiveMin*2)
+	var candidates []*p2p.Enode
+	addCandidate := func(en *p2p.Enode) {
+		if en == nil || en.ID == s.selfID || en.ID.IsZero() {
+			return
+		}
+		if _, dup := seen[en.ID]; dup {
+			return
+		}
+		seen[en.ID] = struct{}{}
+		candidates = append(candidates, en)
+	}
+
+	for _, seed := range seeds {
+		addCandidate(seed)
+	}
+	if nodeDB != nil {
+		for _, n := range nodeDB.QuerySeeds(max(effectiveMin*2, 16), NodeDBExpiration) {
+			addCandidate(n)
+		}
+	}
+	if disc != nil {
+		target := randomLookupTarget()
+		for _, n := range disc.Closest(target.KeccakHash(), DiscV4BucketSize) {
+			addCandidate(n)
+		}
+	}
+
+	needed := effectiveMin - activeCount
+	dialed := 0
+	for _, c := range candidates {
+		if dialed >= needed {
+			break
+		}
+		if s.dialEnodeWithPolicy(c, true) {
+			dialed++
+		}
+	}
+
+	// When candidate seeds are scarce and we still haven't satisfied effectiveMin,
+	// trigger an iterative Discovery v4 lookup on a random NodeID target.
+	if disc != nil && ctx.Err() == nil && activeCount+dialingCount+dialed < effectiveMin {
+		found := disc.Lookup(ctx, randomLookupTarget())
+		for _, n := range found {
+			if dialed >= needed || ctx.Err() != nil {
+				break
+			}
+			addCandidate(n)
+			if s.dialEnodeWithPolicy(n, true) {
+				dialed++
+			}
+		}
 	}
 }
 
@@ -405,7 +671,7 @@ func (s *LegacyServer) acceptLoop(ctx context.Context) {
 			c := conn
 			if !s.tg.Go(func(hctx context.Context) {
 				defer func() { <-s.pendingSem }()
-				s.setupConn(hctx, c, p2p.NodeID{}, true)
+				_ = s.setupConn(hctx, c, p2p.NodeID{}, true)
 			}) {
 				<-s.pendingSem
 				_ = c.Close()
@@ -448,12 +714,12 @@ func (s *LegacyServer) matchProtocols(remoteCaps []p2p.Cap) []p2p.Protocol {
 	return matched
 }
 
-func (s *LegacyServer) setupConn(ctx context.Context, conn net.Conn, dialTarget p2p.NodeID, inbound bool) {
+func (s *LegacyServer) setupConn(ctx context.Context, conn net.Conn, dialTarget p2p.NodeID, inbound bool) bool {
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
 		_ = conn.Close()
-		return
+		return false
 	}
 	s.handshaking[conn] = struct{}{}
 	s.mu.Unlock()
@@ -475,7 +741,7 @@ func (s *LegacyServer) setupConn(ctx context.Context, conn net.Conn, dialTarget 
 	}
 	if err != nil {
 		_ = conn.Close()
-		return
+		return false
 	}
 
 	// Base P2P handshake (0x00) while pre-handshake frame cap (2,057B) is enforced.
@@ -488,78 +754,107 @@ func (s *LegacyServer) setupConn(ctx context.Context, conn net.Conn, dialTarget 
 		})
 	}) {
 		_ = rc.Close()
-		return
+		return false
 	}
 	firstMsg, readErr := rc.ReadMsg()
 	writeErr := <-hsErrCh
 	if readErr != nil || writeErr != nil {
 		_ = rc.Close()
-		return
+		return false
 	}
 	if firstMsg.Code == p2p.DiscMsgCode {
 		_ = rc.Close()
-		return
+		return false
 	}
 	if firstMsg.Code != p2p.HandshakeMsgCode {
 		_ = rc.WriteDisc(p2p.DiscProtocolError, discWriteTimeout)
 		_ = rc.Close()
-		return
+		return false
 	}
 	remoteHS, err := p2p.DecodeProtoHandshake(firstMsg.Payload)
 	if err != nil {
 		_ = rc.WriteDisc(p2p.DiscProtocolError, discWriteTimeout)
 		_ = rc.Close()
-		return
+		return false
 	}
 
 	// Check peer identity, version, caps, and limits before lifting pre-handshake cap.
 	if remoteHS.Version < p2p.BaseProtocolVersion {
 		_ = rc.WriteDisc(p2p.DiscIncompatibleVersion, discWriteTimeout)
 		_ = rc.Close()
-		return
+		return false
 	}
 	if remoteHS.ID != rc.RemoteID() {
 		_ = rc.WriteDisc(p2p.DiscUnexpectedIdentity, discWriteTimeout)
 		_ = rc.Close()
-		return
+		return false
 	}
 	if remoteHS.ID == s.selfID {
 		_ = rc.WriteDisc(p2p.DiscSelf, discWriteTimeout)
 		_ = rc.Close()
-		return
+		return false
 	}
 
 	matched := s.matchProtocols(remoteHS.Caps)
 	if len(s.cfg.Protocols) > 0 && len(matched) == 0 {
 		_ = rc.WriteDisc(p2p.DiscUselessPeer, discWriteTimeout)
 		_ = rc.Close()
-		return
+		return false
 	}
 
 	peer := newLegacyPeer(ctx, rc, remoteHS, conn.RemoteAddr().String(), inbound, matched)
+	remoteIP := extractRemoteIP(conn.RemoteAddr())
+	countedIP := inbound && remoteIP != nil && (s.cfg.EnforceLoopbackIPCap || !isLegacyExemptIP(remoteIP))
+	var ipKey string
+	if countedIP {
+		ipKey = remoteIP.String()
+	}
 
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
 		_ = rc.WriteDisc(p2p.DiscQuitting, discWriteTimeout)
 		_ = rc.Close()
-		return
+		return false
 	}
 	if _, exists := s.peers[remoteHS.ID]; exists {
 		s.mu.Unlock()
 		_ = rc.WriteDisc(p2p.DiscAlreadyConnected, discWriteTimeout)
 		_ = rc.Close()
-		return
+		return false
 	}
 	if len(s.peers) >= s.cfg.MaxPeers {
 		s.mu.Unlock()
 		_ = rc.WriteDisc(p2p.DiscTooManyPeers, discWriteTimeout)
 		_ = rc.Close()
-		return
+		return false
+	}
+	if inbound {
+		if s.inboundCount >= s.maxInbound {
+			s.mu.Unlock()
+			_ = rc.WriteDisc(p2p.DiscTooManyPeers, discWriteTimeout)
+			_ = rc.Close()
+			return false
+		}
+		if countedIP && s.inboundIPCounts[ipKey] >= s.cfg.MaxInboundPerIP {
+			s.mu.Unlock()
+			_ = rc.WriteDisc(p2p.DiscTooManyPeers, discWriteTimeout)
+			_ = rc.Close()
+			return false
+		}
+		s.inboundCount++
+		if countedIP {
+			s.inboundIPCounts[ipKey]++
+		}
 	}
 	// Handshake & checkPeer succeeded: lift 2,057B frame cap to 10,485,769B!
 	rc.SetHandshakeComplete()
 	delete(s.handshaking, conn)
+	delete(s.dialing, remoteHS.ID)
+	if !inbound && !dialTarget.IsZero() {
+		delete(s.dialing, dialTarget)
+	}
+	s.recordDialAdmittedLocked(remoteHS.ID)
 	s.peers[remoteHS.ID] = peer
 	s.peerWG.Add(1)
 	s.mu.Unlock()
@@ -568,12 +863,25 @@ func (s *LegacyServer) setupConn(ctx context.Context, conn net.Conn, dialTarget 
 		s.mu.Lock()
 		if cur, ok := s.peers[remoteHS.ID]; ok && cur == peer {
 			delete(s.peers, remoteHS.ID)
+			if inbound && s.inboundCount > 0 {
+				s.inboundCount--
+			}
+			if countedIP && s.inboundIPCounts[ipKey] > 0 {
+				s.inboundIPCounts[ipKey]--
+				if s.inboundIPCounts[ipKey] == 0 {
+					delete(s.inboundIPCounts, ipKey)
+				}
+			}
+		}
+		if !s.stopped && isBadLegacyDiscReason(p2p.DiscReason(peer.discReason.Load())) {
+			s.recordDialFailureLocked(remoteHS.ID, s.clock.Now())
 		}
 		s.mu.Unlock()
 		s.peerWG.Done()
 	}()
 
 	peer.run()
+	return true
 }
 
 type legacyPeer struct {
@@ -581,6 +889,7 @@ type legacyPeer struct {
 	id         p2p.NodeID
 	name       string
 	remoteAddr string
+	listenPort uint16
 	inbound    bool
 	caps       []p2p.Cap
 	protocols  []p2p.Protocol
@@ -600,11 +909,16 @@ func newLegacyPeer(
 	inbound bool,
 	protocols []p2p.Protocol,
 ) *legacyPeer {
+	var lp uint16
+	if hs.ListenPort <= 0xffff {
+		lp = uint16(hs.ListenPort)
+	}
 	p := &legacyPeer{
 		rc:         rc,
 		id:         hs.ID,
 		name:       hs.Name,
 		remoteAddr: remoteAddr,
+		listenPort: lp,
 		inbound:    inbound,
 		caps:       append([]p2p.Cap(nil), hs.Caps...),
 		protocols:  protocols,
@@ -626,6 +940,7 @@ func (p *legacyPeer) info() p2p.PeerInfo {
 		ID:         p.id,
 		Name:       p.name,
 		RemoteAddr: p.remoteAddr,
+		ListenPort: p.listenPort,
 		Inbound:    p.inbound,
 		Caps:       append([]p2p.Cap(nil), p.caps...),
 	}

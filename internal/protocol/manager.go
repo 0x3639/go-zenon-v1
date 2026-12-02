@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -18,10 +19,14 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
 	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
 // StatusHandshakeTimeout is the simultaneous StatusMsg exchange deadline (spec/08 §2.1).
 const StatusHandshakeTimeout = 5 * time.Second
+
+// PeerBudgetCacheCap bounds persistent per-NodeID RequestBudget entries across reconnects.
+const PeerBudgetCacheCap = 2048
 
 // ProtocolManager sentinel errors.
 var (
@@ -49,16 +54,31 @@ type ProtocolPeer struct {
 
 // NewProtocolPeer constructs a ProtocolPeer with fresh RequestBudget & BroadcastQueue.
 func NewProtocolPeer(peer p2p.Peer, rw p2p.MsgReadWriter, clk common.Clock) *ProtocolPeer {
+	return newProtocolPeerWithBudget(peer, rw, NewRequestBudget(BudgetConfig{Clock: clk}))
+}
+
+func newProtocolPeerWithBudget(peer p2p.Peer, rw p2p.MsgReadWriter, budget *RequestBudget) *ProtocolPeer {
+	if budget == nil {
+		budget = NewRequestBudget(BudgetConfig{})
+	}
 	return &ProtocolPeer{
 		peer:   peer,
 		rw:     rw,
-		budget: NewRequestBudget(BudgetConfig{Clock: clk}),
+		budget: budget,
 		queue:  NewBroadcastQueue(BroadcastQueueMaxMsgs, BroadcastQueueMaxBytes),
 	}
 }
 
 // ID returns the remote peer's NodeID.
 func (pp *ProtocolPeer) ID() p2p.NodeID { return pp.peer.ID() }
+
+// RemoteAddr returns the remote peer's network address string.
+func (pp *ProtocolPeer) RemoteAddr() string {
+	if pp == nil || pp.peer == nil {
+		return ""
+	}
+	return pp.peer.RemoteAddr()
+}
 
 // Head returns the peer's latest advertised (Hash, Height).
 func (pp *ProtocolPeer) Head() (types.Hash, uint64) {
@@ -180,6 +200,13 @@ type ManagerConfig struct {
 	StatusTimeout      time.Duration
 	Clock              common.Clock
 	OnMomentumImported func(m *nom.Momentum)
+	OnFatalError       func(error)
+}
+
+type peerBudgetEntry struct {
+	id         p2p.NodeID
+	budget     *RequestBudget
+	remoteAddr string
 }
 
 // ProtocolManager owns Zenon's "eth"/61 P2P subprotocol handler, peer set,
@@ -204,6 +231,10 @@ type ProtocolManager struct {
 
 	peerSetMu sync.RWMutex // lock rank L3
 	peers     map[p2p.NodeID]*ProtocolPeer
+
+	budgetMu sync.Mutex // leaf LRU lock for persistent per-NodeID RequestBudget
+	budgetLL *list.List
+	budgets  map[p2p.NodeID]*list.Element
 
 	tgMu sync.Mutex
 	tg   *common.TaskGroup
@@ -263,6 +294,7 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		return nil, err
 	}
 
+	var pm *ProtocolManager
 	reorg, err := NewReorgManager(ReorgConfig{
 		MomentumPool: cfg.MomentumPool,
 		NomStore:     cfg.NomStore,
@@ -270,14 +302,20 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		MomentumVM:   cfg.MomentumVM,
 		SealVerifier: cfg.SealVerifier,
 		Pipeline:     pipe,
-		Params:       params,
-		Clock:        clk,
+		PeerAddr: func(id p2p.NodeID) string {
+			if pm == nil {
+				return ""
+			}
+			return pm.peerRemoteAddr(id)
+		},
+		Params: params,
+		Clock:  clk,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	pm := &ProtocolManager{
+	pm = &ProtocolManager{
 		mp:            cfg.MomentumPool,
 		ap:            ap,
 		sup:           sup,
@@ -289,16 +327,19 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		pipe:          pipe,
 		reorg:         reorg,
 		peers:         make(map[p2p.NodeID]*ProtocolPeer, 16),
+		budgetLL:      list.New(),
+		budgets:       make(map[p2p.NodeID]*list.Element, 64),
 	}
 
 	pm.downloader = NewDownloader(DownloaderConfig{
-		CurrentHead: pm.currentHead,
-		HasMomentum: pm.hasMomentum,
-		ImportBatch: reorg.ApplyBatch,
-		Quarantine:  reorg.Quarantine(),
-		MinPeers:    cfg.MinPeers,
-		OnDropPeer:  pm.dropPeer,
-		Clock:       clk,
+		CurrentHead:  pm.currentHead,
+		HasMomentum:  pm.hasMomentum,
+		ImportBatch:  reorg.ApplyBatch,
+		Quarantine:   reorg.Quarantine(),
+		MinPeers:     cfg.MinPeers,
+		OnDropPeer:   pm.dropPeer,
+		OnFatalError: cfg.OnFatalError,
+		Clock:        clk,
 	})
 
 	pm.fetcher = NewFetcher(FetcherConfig{
@@ -325,7 +366,8 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		OnImported: func(dm *nom.DetailedMomentum) {
 			pm.BroadcastMomentum(dm, true)
 		},
-		Clock: clk,
+		OnFatalError: cfg.OnFatalError,
+		Clock:        clk,
 	})
 
 	pm.mempool = NewGossipMempoolV1(ap, pm.AdmitAccountBlock, pm.BroadcastTxs)
@@ -443,6 +485,66 @@ func (pm *ProtocolManager) dropPeer(id p2p.NodeID, reason p2p.DiscReason) {
 	}
 }
 
+func (pm *ProtocolManager) getOrCreateBudget(id p2p.NodeID, remoteAddr string) *RequestBudget {
+	if id.IsZero() {
+		return NewRequestBudget(BudgetConfig{Clock: pm.clock})
+	}
+	pm.budgetMu.Lock()
+	defer pm.budgetMu.Unlock()
+
+	if elem, ok := pm.budgets[id]; ok {
+		ent := elem.Value.(peerBudgetEntry)
+		if remoteAddr != "" {
+			ent.remoteAddr = remoteAddr
+			elem.Value = ent
+		}
+		pm.budgetLL.MoveToFront(elem)
+		return ent.budget
+	}
+
+	rb := NewRequestBudget(BudgetConfig{Clock: pm.clock})
+	elem := pm.budgetLL.PushFront(peerBudgetEntry{
+		id:         id,
+		budget:     rb,
+		remoteAddr: remoteAddr,
+	})
+	pm.budgets[id] = elem
+	if pm.budgetLL.Len() > PeerBudgetCacheCap {
+		if oldest := pm.budgetLL.Back(); oldest != nil {
+			pm.budgetLL.Remove(oldest)
+			delete(pm.budgets, oldest.Value.(peerBudgetEntry).id)
+		}
+	}
+	return rb
+}
+
+func (pm *ProtocolManager) peerRemoteAddr(id p2p.NodeID) string {
+	if id.IsZero() {
+		return ""
+	}
+	if p := pm.getPeer(id); p != nil {
+		if addr := p.RemoteAddr(); addr != "" {
+			return addr
+		}
+	}
+	pm.budgetMu.Lock()
+	defer pm.budgetMu.Unlock()
+	if elem, ok := pm.budgets[id]; ok {
+		return elem.Value.(peerBudgetEntry).remoteAddr
+	}
+	return ""
+}
+
+func (pm *ProtocolManager) quarantinePeer(id p2p.NodeID, remoteAddr string, reason string) {
+	if pm.reorg == nil || pm.reorg.Quarantine() == nil {
+		return
+	}
+	if remoteAddr == "" {
+		remoteAddr = pm.peerRemoteAddr(id)
+	}
+	pm.reorg.Quarantine().QuarantinePeer(id, remoteAddr, reason)
+}
+
 // PeerCount returns the number of active handshaked "eth"/61 peers.
 func (pm *ProtocolManager) PeerCount() int {
 	pm.peerSetMu.RLock()
@@ -466,12 +568,12 @@ func (pm *ProtocolManager) HandlePeer(peer p2p.Peer, rw p2p.MsgReadWriter) error
 	if peer == nil || rw == nil {
 		return p2p.DiscProtocolError
 	}
-	if pm.reorg.Quarantine().IsQuarantined(peer.ID()) {
+	if pm.reorg != nil && pm.reorg.Quarantine() != nil && pm.reorg.Quarantine().IsQuarantined(peer.ID()) {
 		peer.Disconnect(p2p.DiscUselessPeer)
 		return p2p.DiscUselessPeer
 	}
 
-	pp := NewProtocolPeer(peer, rw, pm.clock)
+	pp := newProtocolPeerWithBudget(peer, rw, pm.getOrCreateBudget(peer.ID(), peer.RemoteAddr()))
 
 	// Simultaneous StatusMsg (0x10) exchange with 5s timeout (spec/08 §2.1).
 	remoteStatus, err := pm.exchangeStatus(pp)
@@ -698,6 +800,9 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 			return err
 		}
 		if err := pp.budget.ChargeGetBlockHashes(amount, uint64(len(hashes))); err != nil {
+			if errors.Is(err, ErrRequestBudgetExceeded) {
+				pm.quarantinePeer(pp.ID(), pp.RemoteAddr(), err.Error())
+			}
 			return p2p.DiscUselessPeer
 		}
 		payload, err := EncodeHashListMsg(hashes)
@@ -729,6 +834,9 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 			return err
 		}
 		if err := pp.budget.ChargeGetBlocks(uniqueCount, missCount, uint64(len(payload))); err != nil {
+			if errors.Is(err, ErrRequestBudgetExceeded) {
+				pm.quarantinePeer(pp.ID(), pp.RemoteAddr(), err.Error())
+			}
 			return p2p.DiscUselessPeer
 		}
 		return pp.writeMsg(BlocksMsg, payload)
@@ -786,6 +894,9 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 			return err
 		}
 		if err := pp.budget.ChargeGetBlockHashes(amount, uint64(len(hashes))); err != nil {
+			if errors.Is(err, ErrRequestBudgetExceeded) {
+				pm.quarantinePeer(pp.ID(), pp.RemoteAddr(), err.Error())
+			}
 			return p2p.DiscUselessPeer
 		}
 		payload, err := EncodeHashListMsg(hashes)
@@ -840,23 +951,27 @@ func (pm *ProtocolManager) AdmitAccountBlock(_ context.Context, blk *nom.Account
 	}
 	defer release()
 
+	var (
+		nextHeight uint64 = 1
+		isDP       bool
+		pF, pW     uint64 = pow.MinResourcePrice, pow.MinResourcePrice
+	)
+	if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
+		nextHeight = frontier.Height + 1
+		isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
+		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
+	}
+
 	vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
 	tx, err := pm.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
-		StrictPoW:     true,
-		External:      true,
-		MomentumStore: ms,
-		StoreLoader:   pm.mp.GetMomentumStoreAt,
+		StrictPoW:            true,
+		ContractReceiveRules: vmerr.ContractReceiveRulesActiveWithParams(pm.params, nextHeight),
+		External:             true,
+		MomentumStore:        ms,
+		StoreLoader:          pm.mp.GetMomentumStoreAt,
 	})
 	if err != nil {
 		return err
-	}
-	var (
-		isDP   bool
-		pF, pW uint64 = pow.MinResourcePrice, pow.MinResourcePrice
-	)
-	if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
-		isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
-		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 	}
 	return pm.ap.AddAccountBlockTransaction(tx, isDP, pF, pW)
 }

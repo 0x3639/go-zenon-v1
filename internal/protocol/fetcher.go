@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
@@ -60,7 +61,9 @@ type FetcherConfig struct {
 	DropPeer func(peerID p2p.NodeID, reason p2p.DiscReason)
 	// OnImported is called outside locks when a tip momentum imports cleanly.
 	OnImported func(dm *nom.DetailedMomentum)
-	Clock      common.Clock
+	// OnFatalError is invoked when canonical state becomes uncertain or an unknown active spork halts tip import.
+	OnFatalError func(error)
+	Clock        common.Clock
 }
 
 // Fetcher handles gossiped NewBlockMsg (0x17) admission and NewBlockHashesMsg
@@ -301,6 +304,12 @@ func (f *Fetcher) loop(ctx context.Context) {
 			if f.cfg.ImportBlock != nil {
 				err := f.cfg.ImportBlock(ctx, item.origin, item.dm)
 				if err != nil {
+					if errors.Is(err, chain.ErrCanonicalStateUncertain) || errors.Is(err, chain.ErrUnknownActiveSpork) {
+						if f.cfg.OnFatalError != nil {
+							f.cfg.OnFatalError(err)
+						}
+						continue
+					}
 					if rej, ok := IsSideChainRejected(err); ok && f.cfg.DropPeer != nil {
 						f.cfg.DropPeer(rej.OriginPeer, p2p.DiscUselessPeer)
 					}

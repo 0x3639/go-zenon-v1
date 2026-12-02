@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"runtime"
 	"sync"
@@ -19,13 +20,17 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/pillar"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
 	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
+	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
 
 const protoTestGenesisTs uint64 = 1_700_000_000
@@ -1759,5 +1764,959 @@ func TestReorgUnlockBeforeCallbackAndZeroSpuriousCallbacksOnFailedReorg(t *testi
 		if gotIns[i] != wantIns[i] || gotCB[i] != wantIns[i] {
 			t.Fatalf("winning reorg index %d: ins=%d cb=%d, want %d", i, gotIns[i], gotCB[i], wantIns[i])
 		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 9. Gossip TxMsg ContractReceiveRules Enforcement & ContentSelector (manager.go)
+// -----------------------------------------------------------------------------
+
+func TestAdmitAccountBlockContractReceiveRulesAndContentSelector(t *testing.T) {
+	// Verify mainnet Alphanet gate matches vmerr.ContractReceiveRulesHeight exactly.
+	if vmerr.ContractReceiveRulesActiveWithParams(common.AlphanetParams(), vmerr.ContractReceiveRulesHeight-1) {
+		t.Fatalf("ContractReceiveRules must be inactive below ContractReceiveRulesHeight")
+	}
+	if !vmerr.ContractReceiveRulesActiveWithParams(common.AlphanetParams(), vmerr.ContractReceiveRulesHeight) {
+		t.Fatalf("ContractReceiveRules must be active at ContractReceiveRulesHeight")
+	}
+
+	alice := makePKey(91)
+	bob := makePKey(92)
+	prod := makePKey(93)
+	sporkK := makePKey(94)
+
+	// Configure ContractReceiveRulesEnforcementHeight = 3 so at frontier.Height == 2,
+	// nextHeight == 3 enforces post-ContractReceiveRulesHeight rules!
+	cfg := common.AlphanetParams().WithGenesis(int64(protoTestGenesisTs), sporkK.addr).Config()
+	cfg.ContractReceiveRulesEnforcementHeight = 3
+	params, err := common.NewProtocolParams(cfg)
+	if err != nil {
+		t.Fatalf("NewProtocolParams: %v", err)
+	}
+
+	nomEng := storage.NewMemEngine()
+	defer nomEng.Close()
+	nomStore, err := storage.NewVersionedStore(nomEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	ap := chain.NewAccountPool(nomStore)
+	mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
+		NomStore:    nomStore,
+		AccountPool: ap,
+		Params:      params,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	sup := supervisor.NewSupervisor(supervisor.SupervisorConfig{
+		Registry: supervisor.NewFullRegistry(params),
+		Params:   params,
+	})
+	mvm := supervisor.NewMomentumVM(sup)
+
+	// Commit Genesis at height 1 funding alice with QSR + fused QSR.
+	genPatch := storage.NewPatch()
+	alicePref := chain.AccountStorePrefix(alice.addr)
+	qsrKey := make([]byte, len(alicePref)+1+types.ZTSSize)
+	copy(qsrKey, alicePref[:])
+	qsrKey[len(alicePref)] = chain.PrefixAccountBalance
+	copy(qsrKey[len(alicePref)+1:], types.QsrTokenStandard[:])
+	qsrBal := common.FromUint64(100 * 100_000_000).ToBytes32()
+	genPatch.Put(qsrKey, qsrBal[:])
+
+	plasmaPref := chain.AccountStorePrefix(types.PlasmaContract)
+	fusedKey := make([]byte, len(plasmaPref)+2+types.AddressSize)
+	copy(fusedKey, plasmaPref[:])
+	fusedKey[len(plasmaPref)] = chain.PrefixAccountContractStorage
+	fusedKey[len(plasmaPref)+1] = 0x02
+	copy(fusedKey[len(plasmaPref)+2:], alice.addr[:])
+	fusedBal := common.FromUint64(1_000_000_000_000).ToBytes32()
+	genPatch.Put(fusedKey, fusedBal[:])
+
+	genMom := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: params.ChainIdentifier(),
+		Height:          1,
+		TimestampUnix:   protoTestGenesisTs,
+		ChangesHash:     genPatch.PatchHash(),
+		PublicKey:       append([]byte(nil), prod.pub...),
+	}
+	genMom.Hash = genMom.ComputeHash()
+	genMom.Signature = ed25519.Sign(prod.priv, genMom.Hash[:])
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: genMom},
+		Changes:  genPatch,
+	}); err != nil {
+		t.Fatalf("commit genesis: %v", err)
+	}
+
+	// Commit height 2 containing alice's Plasma.Fuse(bob) send so frontier.Height == 2
+	// (nextHeight == 3 >= ContractReceiveRulesEnforcementHeight!).
+	fuseData, err := plasma.ABI().PackMethod("Fuse", bob.addr)
+	if err != nil {
+		t.Fatalf("PackMethod Fuse: %v", err)
+	}
+	fuseSend := signPUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: genMom.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            types.PlasmaContract,
+		Amount:               common.FromUint64(10 * 100_000_000),
+		TokenStandard:        types.QsrTokenStandard,
+		Data:                 fuseData,
+		FusedPlasma:          105_000,
+	})
+	ms1, rel1 := mp.GetFrontierMomentumStore()
+	cand2 := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: params.ChainIdentifier(),
+		PreviousHash:    genMom.Hash,
+		Height:          2,
+		TimestampUnix:   protoTestGenesisTs + 10,
+		Content:         nom.NewMomentumContent([]*nom.AccountBlock{fuseSend}),
+		PublicKey:       append([]byte(nil), prod.pub...),
+	}
+	draft2, err := mvm.ApplyMomentum(ms1, &nom.DetailedMomentum{
+		Momentum:      cand2,
+		AccountBlocks: []*nom.AccountBlock{fuseSend},
+	}, supervisor.ApplyMomentumOptions{
+		NowUnix:          protoTestGenesisTs + 100,
+		SkipHeaderVerify: true,
+		BuildChangesHash: true,
+		StoreLoader:      mp.GetMomentumStoreAt,
+	})
+	rel1()
+	if err != nil {
+		t.Fatalf("ApplyMomentum h=2: %v", err)
+	}
+	draft2.Detailed.Momentum.Hash = draft2.Detailed.Momentum.ComputeHash()
+	draft2.Detailed.Momentum.Signature = ed25519.Sign(prod.priv, draft2.Detailed.Momentum.Hash[:])
+	if err := mp.AddMomentumTransaction(draft2); err != nil {
+		t.Fatalf("commit h=2: %v", err)
+	}
+
+	// Generate canonical ContractReceive (BasePlasma = 0, TotalPlasma = 0).
+	ms2, rel2 := mp.GetFrontierMomentumStore()
+	vctx2 := verifier.NewStoreContext(ms2, mp, ap, params).WithMomentumStoreLoader(mp.GetMomentumStoreAt)
+	genRecv, methodErr, gErr := sup.GenerateContractReceive(
+		vctx2,
+		types.PlasmaContract,
+		fuseSend.Hash,
+		draft2.Detailed.Momentum.Identifier(),
+		mp.GetMomentumStoreAt,
+	)
+	rel2()
+	if methodErr != nil || gErr != nil || genRecv == nil {
+		t.Fatalf("GenerateContractReceive: methodErr=%v err=%v", methodErr, gErr)
+	}
+	canonicalRecv := genRecv.Block
+	if canonicalRecv.BasePlasma != 0 || canonicalRecv.TotalPlasma != 0 {
+		t.Fatalf("expected canonical ContractReceive plasma=(0,0), got (%d,%d)", canonicalRecv.BasePlasma, canonicalRecv.TotalPlasma)
+	}
+
+	clk := common.NewMockClock(time.Unix(int64(protoTestGenesisTs+100), 0).UTC())
+	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
+		MomentumPool: mp,
+		NomStore:     nomStore,
+		AccountPool:  ap,
+		Supervisor:   sup,
+		MomentumVM:   mvm,
+		Params:       params,
+		Clock:        clk,
+	})
+	if err != nil {
+		t.Fatalf("NewProtocolManager: %v", err)
+	}
+
+	// 1. Mutated ContractReceive (BasePlasma = 1) MUST be rejected with ErrABPlasmaMustBeZero
+	//    and MUST NEVER enter AccountPool!
+	mutatedRecv := canonicalRecv.Copy()
+	mutatedRecv.BasePlasma = 1
+	mutatedRecv.Hash = mutatedRecv.ComputeHash()
+
+	err = pm.AdmitAccountBlock(context.Background(), mutatedRecv)
+	if !errors.Is(err, vmerr.ErrABPlasmaMustBeZero) {
+		t.Fatalf("AdmitAccountBlock(BasePlasma=1) err = %v, want ErrABPlasmaMustBeZero", err)
+	}
+	if ap.HasUncommittedBlocks(types.PlasmaContract) {
+		t.Fatalf("mutated ContractReceive with BasePlasma=1 MUST NOT enter AccountPool")
+	}
+
+	// 2. Canonical ContractReceive (BasePlasma = 0) MUST be admitted and selected cleanly by ContentSelector!
+	if err := pm.AdmitAccountBlock(context.Background(), canonicalRecv); err != nil {
+		t.Fatalf("AdmitAccountBlock(canonical BasePlasma=0) failed: %v", err)
+	}
+	if !ap.HasUncommittedBlocks(types.PlasmaContract) {
+		t.Fatalf("canonical ContractReceive was not added to AccountPool")
+	}
+
+	cs := pillar.NewContentSelector(pillar.ContentSelectorConfig{
+		MomentumPool: mp,
+		AccountPool:  ap,
+		MomentumVM:   mvm,
+		Params:       params,
+		StoreLoader:  mp.GetMomentumStoreAt,
+	})
+	mp.AcquireInsert()
+	buildRes, err := cs.SelectAndBuildMomentum(context.Background(), pillar.BuildRequest{
+		SlotStartTime: time.Unix(int64(protoTestGenesisTs+20), 0).UTC(),
+		ProducerKey: &wallet.KeyPair{
+			Public:  prod.pub,
+			Private: prod.priv,
+			Address: prod.addr,
+		},
+		NowUnix: protoTestGenesisTs + 100,
+	})
+	if err != nil {
+		mp.ReleaseInsert()
+		t.Fatalf("ContentSelector.SelectAndBuildMomentum: %v", err)
+	}
+	if len(buildRes.Tx.Detailed.AccountBlocks) != 1 || buildRes.Tx.Detailed.AccountBlocks[0].Hash != canonicalRecv.Hash {
+		mp.ReleaseInsert()
+		t.Fatalf("ContentSelector selected %d blocks, want canonical ContractReceive %s",
+			len(buildRes.Tx.Detailed.AccountBlocks), canonicalRecv.Hash)
+	}
+	ev, err := mp.AddMomentumTransactionDeferred(buildRes.Tx)
+	mp.ReleaseInsert()
+	if err != nil {
+		t.Fatalf("commit built momentum h=3: %v", err)
+	}
+	ev.Notify()
+}
+
+// -----------------------------------------------------------------------------
+// 10. Downloader [genesisHash] Stall Resistance & Unverified Fake-Hash Fanout Protection
+// -----------------------------------------------------------------------------
+
+type trackingSyncPeer struct {
+	id           p2p.NodeID
+	headHash     types.Hash
+	headHeight   uint64
+	onReqHashes  func(from, count uint64) error
+	onReqBlocks  func(hashes []types.Hash) error
+	mu           sync.Mutex
+	blockReqs    [][]types.Hash
+	disconnected bool
+	discReason   p2p.DiscReason
+}
+
+func (p *trackingSyncPeer) ID() p2p.NodeID               { return p.id }
+func (p *trackingSyncPeer) Head() (types.Hash, uint64)   { return p.headHash, p.headHeight }
+func (p *trackingSyncPeer) RequestHashes(types.Hash, uint64) error { return nil }
+func (p *trackingSyncPeer) RequestHashesFromNumber(from, count uint64) error {
+	if p.onReqHashes != nil {
+		return p.onReqHashes(from, count)
+	}
+	return nil
+}
+func (p *trackingSyncPeer) RequestBlocks(hashes []types.Hash) error {
+	p.mu.Lock()
+	cp := append([]types.Hash(nil), hashes...)
+	p.blockReqs = append(p.blockReqs, cp)
+	p.mu.Unlock()
+	if p.onReqBlocks != nil {
+		return p.onReqBlocks(cp)
+	}
+	return nil
+}
+func (p *trackingSyncPeer) Disconnect(reason p2p.DiscReason) {
+	p.mu.Lock()
+	p.disconnected = true
+	p.discReason = reason
+	p.mu.Unlock()
+}
+func (p *trackingSyncPeer) blockReqCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.blockReqs)
+}
+func (p *trackingSyncPeer) isDisconnected() (bool, p2p.DiscReason) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.disconnected, p.discReason
+}
+
+func TestDownloaderGenesisHashStallResistance(t *testing.T) {
+	env := newProtoTestEnv(t, nil)
+	defer env.close()
+
+	var droppedPeer p2p.NodeID
+	var droppedReason p2p.DiscReason
+	var dl *protocol.Downloader
+	dl = protocol.NewDownloader(protocol.DownloaderConfig{
+		CurrentHead: func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
+		HasMomentum: func(h types.Hash) bool { return h == env.genesis.Hash },
+		OnDropPeer: func(peerID p2p.NodeID, reason p2p.DiscReason) {
+			droppedPeer = peerID
+			droppedReason = reason
+		},
+		Clock: env.clock,
+	})
+
+	// Malicious peer advertises height 50 (above local height 1) and replies with
+	// [genesisHash] for heights >= 2: must NOT refresh sessionProgress and must
+	// immediately drop origin with DiscUselessPeer!
+	malicious := &trackingSyncPeer{
+		id:         makeNodeID(901),
+		headHash:   makeHash(50),
+		headHeight: 50,
+	}
+	malicious.onReqHashes = func(_, _ uint64) error {
+		dl.DeliverHashes(malicious.id, []types.Hash{env.genesis.Hash})
+		return nil
+	}
+	dl.RegisterPeer(malicious)
+
+	err := dl.SynchroniseWith(context.Background(), malicious)
+	if !errors.Is(err, protocol.ErrSyncOriginRejected) {
+		t.Fatalf("SynchroniseWith([genesisHash] attack) err = %v, want ErrSyncOriginRejected", err)
+	}
+	if disc, reason := malicious.isDisconnected(); !disc || reason != p2p.DiscUselessPeer {
+		t.Fatalf("malicious origin disconnect = (%v, %v), want (true, DiscUselessPeer)", disc, reason)
+	}
+	if droppedPeer != malicious.id || droppedReason != p2p.DiscUselessPeer {
+		t.Fatalf("OnDropPeer = (%s, %v), want (%s, DiscUselessPeer)", droppedPeer.ShortHex(), droppedReason, malicious.id.ShortHex())
+	}
+	if !dl.IsUnproductive(malicious.id) {
+		t.Fatalf("malicious origin must be marked unproductive")
+	}
+
+	// Verify matchedFrom <= localHeight ancestor-overlap lookback refreshes
+	// sessionProgress at most ONCE per sync session and never stalls infinitely!
+	t.Run("ancestor-overlap-refreshes-at-most-once", func(t *testing.T) {
+		clk := common.NewMockClock(time.Unix(int64(protoTestGenesisTs+5000), 0).UTC())
+		var localH atomic.Uint64
+		localH.Store(5)
+		genH := makeHash(1)
+
+		var dlOverlap *protocol.Downloader
+		dlOverlap = protocol.NewDownloader(protocol.DownloaderConfig{
+			CurrentHead: func() (types.Hash, uint64) { return genH, localH.Load() },
+			HasMomentum: func(h types.Hash) bool { return h == genH },
+			ImportBatch: func(_ context.Context, _ p2p.NodeID, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+				// Trigger single reorg rewind (nextHeaderH = 2 <= localHeight 5).
+				return protocol.ReorgOutcome{}, protocol.ErrBatchMisplaced
+			},
+			Clock: clk,
+		})
+
+		fork6 := &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: 6, PreviousHash: makeHash(55), Hash: makeHash(66)}}
+		var reqNum atomic.Int32
+		peer := &trackingSyncPeer{
+			id:         makeNodeID(902),
+			headHash:   fork6.Momentum.Hash,
+			headHeight: 6,
+		}
+		peer.onReqHashes = func(from, _ uint64) error {
+			call := reqNum.Add(1)
+			if call == 1 {
+				// Initial request for height 6 -> triggers ErrBatchMisplaced rewind to height 2!
+				dlOverlap.DeliverHashes(peer.id, []types.Hash{fork6.Momentum.Hash})
+				return nil
+			}
+			// Subsequent requests after rewind have matchedFrom = 2 <= localHeight (5):
+			// peer keeps stalling HashTTL / returning only [genH] (added=0, skippedKnown=1).
+			if from <= localH.Load() {
+				clk.Advance(20 * time.Second)
+				dlOverlap.DeliverHashes(peer.id, []types.Hash{genH})
+			}
+			return nil
+		}
+		peer.onReqBlocks = func(_ []types.Hash) error {
+			dlOverlap.DeliverBlocks(peer.id, []*nom.DetailedMomentum{fork6})
+			return nil
+		}
+		dlOverlap.RegisterPeer(peer)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- dlOverlap.SynchroniseWith(context.Background(), peer)
+		}()
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case sErr := <-errCh:
+				if !errors.Is(sErr, protocol.ErrSyncStalled) {
+					t.Fatalf("expected ErrSyncStalled after exhausting single ancestor-overlap refresh, got %v", sErr)
+				}
+				if disc, _ := peer.isDisconnected(); disc {
+					t.Fatalf("matchedFrom <= localHeight overlap should stall out cleanly rather than drop as >localHeight spam")
+				}
+				return
+			default:
+				clk.Advance(10 * time.Second)
+				time.Sleep(15 * time.Millisecond)
+			}
+		}
+		t.Fatalf("timed out waiting for ancestor-overlap session to hit StallTimeout")
+	})
+}
+
+func TestDownloaderUnverifiedFakeHashFanoutProtectionAndVerifiedParallelism(t *testing.T) {
+	t.Run("fake-hashes-never-fanout-to-innocent-peers", func(t *testing.T) {
+		clk := common.NewMockClock(time.Unix(int64(protoTestGenesisTs+1000), 0).UTC())
+		genHash := makeHash(1)
+
+		var dl *protocol.Downloader
+		dl = protocol.NewDownloader(protocol.DownloaderConfig{
+			CurrentHead: func() (types.Hash, uint64) { return genHash, 1 },
+			HasMomentum: func(h types.Hash) bool { return h == genHash },
+			ImportBatch: func(_ context.Context, _ p2p.NodeID, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+				return protocol.ReorgOutcome{}, nil
+			},
+			Clock: clk,
+		})
+
+		// Origin advertises 300 fake hashes [F2..F301] and never delivers real blocks.
+		fakeOrigin := &trackingSyncPeer{
+			id:         makeNodeID(910),
+			headHash:   makeHash(5301),
+			headHeight: 301,
+		}
+		fakeOrigin.onReqHashes = func(from, count uint64) error {
+			out := make([]types.Hash, 0, count)
+			for i := uint64(0); i < count; i++ {
+				out = append(out, makeHash(5000+from+i))
+			}
+			dl.DeliverHashes(fakeOrigin.id, out)
+			return nil
+		}
+		fakeOrigin.onReqBlocks = func(_ []types.Hash) error {
+			// Attacker withholds blocks (or sends empty reply), trying to trigger SoftTTL/HardTTL fanout to helpers!
+			dl.DeliverBlocks(fakeOrigin.id, nil)
+			return nil
+		}
+
+		helper1 := &trackingSyncPeer{id: makeNodeID(911), headHash: makeHash(400), headHeight: 400}
+		helper2 := &trackingSyncPeer{id: makeNodeID(912), headHash: makeHash(400), headHeight: 400}
+		dl.RegisterPeer(fakeOrigin)
+		dl.RegisterPeer(helper1)
+		dl.RegisterPeer(helper2)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- dl.SynchroniseWith(context.Background(), fakeOrigin)
+		}()
+
+		// Advance clock in steps past BlockSoftTTL (3s), BlockHardTTL (9s), and StallTimeout (36s).
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case syncErr := <-errCh:
+				if !errors.Is(syncErr, protocol.ErrSyncStalled) {
+					t.Fatalf("expected ErrSyncStalled, got %v", syncErr)
+				}
+				goto doneFake
+			default:
+				clk.Advance(5 * time.Second)
+				time.Sleep(15 * time.Millisecond)
+			}
+		}
+		t.Fatalf("timed out waiting for fake-hash session stall")
+
+	doneFake:
+		if fakeOrigin.blockReqCount() == 0 {
+			t.Fatalf("expected initial GetBlocksMsg chunk to be sent to fakeOrigin")
+		}
+		if helper1.blockReqCount() != 0 || helper2.blockReqCount() != 0 {
+			t.Fatalf("unverified fake hashes MUST NEVER fan out to innocent peers: helper1=%d helper2=%d",
+				helper1.blockReqCount(), helper2.blockReqCount())
+		}
+	})
+
+	t.Run("verified-origin-fans-out-across-healthy-peers", func(t *testing.T) {
+		env := newProtoTestEnv(t, nil)
+		defer env.close()
+
+		// Build 300 valid momentums (heights 2..301, spanning 3 x 128-block chunks).
+		validChain := buildForkChain(t, env.producer, env.params.ChainIdentifier(), env.genesis, 300, 10)
+		hashesByNum := make(map[uint64]types.Hash, len(validChain))
+		blocksByHash := make(map[types.Hash]*nom.DetailedMomentum, len(validChain))
+		for _, dm := range validChain {
+			hashesByNum[dm.Momentum.Height] = dm.Momentum.Hash
+			blocksByHash[dm.Momentum.Hash] = dm
+		}
+		tipHash := validChain[len(validChain)-1].Momentum.Hash
+
+		rm, err := protocol.NewReorgManager(protocol.ReorgConfig{
+			MomentumPool: env.mp,
+			NomStore:     env.nomStore,
+			MomentumVM:   env.mvm,
+			Params:       env.params,
+			Clock:        env.clock,
+		})
+		if err != nil {
+			t.Fatalf("NewReorgManager: %v", err)
+		}
+
+		var dl *protocol.Downloader
+		dl = protocol.NewDownloader(protocol.DownloaderConfig{
+			CurrentHead: func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
+			HasMomentum: func(h types.Hash) bool {
+				ms, rel := env.mp.GetFrontierMomentumStore()
+				if ms == nil {
+					return false
+				}
+				defer rel()
+				m, err := ms.ByHash(h)
+				return err == nil && m != nil
+			},
+			ImportBatch: rm.ApplyBatch,
+			Quarantine:  rm.Quarantine(),
+			Clock:       env.clock,
+		})
+
+		serveBlocks := func(peerID p2p.NodeID) func([]types.Hash) error {
+			return func(hs []types.Hash) error {
+				out := make([]*nom.DetailedMomentum, 0, len(hs))
+				for _, h := range hs {
+					if dm, ok := blocksByHash[h]; ok {
+						out = append(out, dm)
+					}
+				}
+				dl.DeliverBlocks(peerID, out)
+				return nil
+			}
+		}
+
+		origin := &trackingSyncPeer{id: makeNodeID(920), headHash: tipHash, headHeight: 301}
+		origin.onReqHashes = func(from, count uint64) error {
+			out := make([]types.Hash, 0, count)
+			for i := uint64(0); i < count; i++ {
+				if h, ok := hashesByNum[from+i]; ok {
+					out = append(out, h)
+				}
+			}
+			dl.DeliverHashes(origin.id, out)
+			return nil
+		}
+		origin.onReqBlocks = serveBlocks(origin.id)
+
+		helper1 := &trackingSyncPeer{id: makeNodeID(921), headHash: tipHash, headHeight: 301}
+		helper1.onReqBlocks = serveBlocks(helper1.id)
+		helper2 := &trackingSyncPeer{id: makeNodeID(922), headHash: tipHash, headHeight: 301}
+		helper2.onReqBlocks = serveBlocks(helper2.id)
+
+		dl.RegisterPeer(origin)
+		dl.RegisterPeer(helper1)
+		dl.RegisterPeer(helper2)
+
+		if err := dl.SynchroniseWith(context.Background(), origin); err != nil {
+			t.Fatalf("multi-peer SynchroniseWith failed: %v", err)
+		}
+		if env.mp.Height() != 301 {
+			t.Fatalf("synced height = %d, want 301", env.mp.Height())
+		}
+		if helper1.blockReqCount()+helper2.blockReqCount() == 0 {
+			t.Fatalf("expected parallel chunk fanout across helper peers after originVerified, got helper1=%d helper2=%d",
+				helper1.blockReqCount(), helper2.blockReqCount())
+		}
+	})
+}
+
+// -----------------------------------------------------------------------------
+// 11. Persistent RequestBudget Across Reconnects & Subnet-Bounded PeerQuarantine
+// -----------------------------------------------------------------------------
+
+func TestProtocolManagerPersistentRequestBudgetAndQuarantineOnReconnect(t *testing.T) {
+	env := newProtoTestEnv(t, nil)
+	defer env.close()
+
+	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
+		MomentumPool: env.mp,
+		NomStore:     env.nomStore,
+		HotCache:     env.hotCache,
+		AccountPool:  env.ap,
+		Supervisor:   env.sup,
+		MomentumVM:   env.mvm,
+		Params:       env.params,
+		Clock:        env.clock,
+	})
+	if err != nil {
+		t.Fatalf("NewProtocolManager: %v", err)
+	}
+	if err := pm.Start(context.Background()); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Stop()
+
+	attackerID := makeNodeID(950)
+	stPayload := protocol.EncodeStatusMsg(protocol.StatusData{
+		ProtocolVersion: 61,
+		NetworkID:       uint32(env.params.ChainIdentifier()),
+		TD:              1,
+		CurrentBlock:    env.genesis.Hash,
+		GenesisBlock:    env.genesis.Hash,
+	})
+
+	missHashes := make([]types.Hash, protocol.MaxBlockFetch)
+	for i := range missHashes {
+		missHashes[i] = makeHash(uint64(9000 + i))
+	}
+	getBlkPayload, err := protocol.EncodeHashListMsg(missHashes)
+	if err != nil {
+		t.Fatalf("EncodeHashListMsg: %v", err)
+	}
+
+	// Session 1: drain 30 GetBlocksMsg miss bursts (30 * 2,049 = 61,470 < 65,536 burst+maxDebt),
+	// then disconnect cleanly BEFORE hitting disconnect threshold!
+	{
+		_, rwServer, peerRemote, rwClient, closePipe := newMemPipe(makeNodeID(949), attackerID)
+		peerRemote.remote = "203.0.113.7:40001"
+		tg := common.NewTaskGroup(context.Background())
+		tg.Go(func(_ context.Context) { _ = pm.HandlePeer(peerRemote, rwServer) })
+
+		if err := rwClient.WriteMsg(p2p.Msg{Code: protocol.StatusMsg, Size: uint32(len(stPayload)), Payload: stPayload}); err != nil {
+			t.Fatalf("s1 write status: %v", err)
+		}
+		if _, err := rwClient.ReadMsg(); err != nil {
+			t.Fatalf("s1 read status: %v", err)
+		}
+		for i := 0; i < 30; i++ {
+			if err := rwClient.WriteMsg(p2p.Msg{Code: protocol.GetBlocksMsg, Size: uint32(len(getBlkPayload)), Payload: getBlkPayload}); err != nil {
+				t.Fatalf("s1 req %d write: %v", i, err)
+			}
+			if _, err := rwClient.ReadMsg(); err != nil {
+				t.Fatalf("s1 req %d read: %v", i, err)
+			}
+		}
+		closePipe()
+		tg.Stop()
+	}
+
+	if pm.ReorgManager().Quarantine().IsQuarantined(attackerID) {
+		t.Fatalf("attacker should not be quarantined yet before exceeding maxDebt")
+	}
+
+	// Session 2 (immediate reconnect at dt=0): inherits negative token debt (-28,702),
+	// so within <= 3 requests it MUST exceed maxDebt, disconnect with DiscUselessPeer,
+	// AND quarantine attackerID!
+	{
+		_, rwServer, peerRemote, rwClient, closePipe := newMemPipe(makeNodeID(949), attackerID)
+		peerRemote.remote = "203.0.113.7:40002"
+		defer closePipe()
+
+		tg := common.NewTaskGroup(context.Background())
+		errCh := make(chan error, 1)
+		tg.Go(func(_ context.Context) { errCh <- pm.HandlePeer(peerRemote, rwServer) })
+
+		if err := rwClient.WriteMsg(p2p.Msg{Code: protocol.StatusMsg, Size: uint32(len(stPayload)), Payload: stPayload}); err != nil {
+			t.Fatalf("s2 write status: %v", err)
+		}
+		if _, err := rwClient.ReadMsg(); err != nil {
+			t.Fatalf("s2 read status: %v", err)
+		}
+
+		reqsSucceeded := 0
+		for i := 0; i < 10; i++ {
+			if wErr := rwClient.WriteMsg(p2p.Msg{Code: protocol.GetBlocksMsg, Size: uint32(len(getBlkPayload)), Payload: getBlkPayload}); wErr != nil {
+				break
+			}
+			if _, rErr := rwClient.ReadMsg(); rErr != nil {
+				break
+			}
+			reqsSucceeded++
+		}
+		handleErr := <-errCh
+		tg.Stop()
+
+		if reqsSucceeded >= 5 {
+			t.Fatalf("reconnect was granted a fresh RequestBudget burst (%d requests succeeded, want <= 2)", reqsSucceeded)
+		}
+		if !errors.Is(handleErr, p2p.DiscUselessPeer) {
+			t.Fatalf("s2 HandlePeer err = %v, want DiscUselessPeer", handleErr)
+		}
+		if !pm.ReorgManager().Quarantine().IsQuarantined(attackerID) {
+			t.Fatalf("attackerID MUST be quarantined upon ErrRequestBudgetExceeded")
+		}
+	}
+
+	// Session 3: immediate reconnect flood is rejected at HandlePeer entry before StatusMsg!
+	{
+		_, rwServer, peerRemote, _, closePipe := newMemPipe(makeNodeID(949), attackerID)
+		defer closePipe()
+		if err := pm.HandlePeer(peerRemote, rwServer); !errors.Is(err, p2p.DiscUselessPeer) {
+			t.Fatalf("s3 quarantined reconnect err = %v, want DiscUselessPeer", err)
+		}
+	}
+}
+
+func TestPeerQuarantineSubnetBoundingIPv4AndIPv6(t *testing.T) {
+	clk := common.NewMockClock(time.Unix(int64(protoTestGenesisTs), 0).UTC())
+	pq := protocol.NewPeerQuarantine(time.Hour, protocol.PeerQuarantineCap, clk)
+
+	victimV4 := makeNodeID(10_001)
+	victimV6 := makeNodeID(10_002)
+	pq.QuarantinePeer(victimV4, "198.51.100.10:35995", "bad block")
+	pq.QuarantinePeer(victimV6, "[2001:db8:1111:2222::1]:35995", "bad block")
+
+	// Flood 200 Sybil NodeIDs from IPv4 /16 subnet 203.0.0.0/16 (including multiaddr & IPv4-mapped IPv6).
+	v4Sybils := make([]p2p.NodeID, 200)
+	for i := 0; i < 200; i++ {
+		v4Sybils[i] = makeNodeID(uint64(20_000 + i))
+		var addr string
+		switch {
+		case i == 198:
+			addr = "/ip4/203.0.250.1/tcp/35995"
+		case i == 199:
+			addr = "[::ffff:203.0.250.2]:35995"
+		default:
+			addr = fmt.Sprintf("203.0.%d.%d:35995", i/10, (i%10)+1)
+		}
+		pq.QuarantinePeer(v4Sybils[i], addr, "sybil v4")
+	}
+
+	// Flood 200 Sybil NodeIDs from IPv6 /48 subnet 2001:db8:9999::/48.
+	v6Sybils := make([]p2p.NodeID, 200)
+	for i := 0; i < 200; i++ {
+		v6Sybils[i] = makeNodeID(uint64(30_000 + i))
+		var addr string
+		if i == 199 {
+			addr = "/ip6/2001:db8:9999:ffff::1/tcp/35995"
+		} else {
+			addr = fmt.Sprintf("[2001:db8:9999:%x::1]:35995", i+1)
+		}
+		pq.QuarantinePeer(v6Sybils[i], addr, "sybil v6")
+	}
+
+	// Unrelated subnets MUST NOT be evicted!
+	if !pq.IsQuarantined(victimV4) {
+		t.Fatalf("unrelated IPv4 /16 victim entry was evicted by single-subnet flood")
+	}
+	if !pq.IsQuarantined(victimV6) {
+		t.Fatalf("unrelated IPv6 /48 victim entry was evicted by single-subnet flood")
+	}
+
+	// Each flooded subnet MUST retain at most 64 newest entries (oldest 136 evicted within same subnet).
+	v4Kept := 0
+	for i, id := range v4Sybils {
+		q := pq.IsQuarantined(id)
+		if q {
+			v4Kept++
+		}
+		if i < 200-protocol.PeerQuarantineMaxPerSubnet && q {
+			t.Fatalf("expected old v4 sybil[%d] to be evicted from its /16 bucket", i)
+		}
+		if i >= 200-protocol.PeerQuarantineMaxPerSubnet && !q {
+			t.Fatalf("expected recent v4 sybil[%d] to remain quarantined", i)
+		}
+	}
+	if v4Kept != protocol.PeerQuarantineMaxPerSubnet {
+		t.Fatalf("v4Kept = %d, want %d", v4Kept, protocol.PeerQuarantineMaxPerSubnet)
+	}
+
+	v6Kept := 0
+	for i, id := range v6Sybils {
+		q := pq.IsQuarantined(id)
+		if q {
+			v6Kept++
+		}
+		if i < 200-protocol.PeerQuarantineMaxPerSubnet && q {
+			t.Fatalf("expected old v6 sybil[%d] to be evicted from its /48 bucket", i)
+		}
+		if i >= 200-protocol.PeerQuarantineMaxPerSubnet && !q {
+			t.Fatalf("expected recent v6 sybil[%d] to remain quarantined", i)
+		}
+	}
+	if v6Kept != protocol.PeerQuarantineMaxPerSubnet {
+		t.Fatalf("v6Kept = %d, want %d", v6Kept, protocol.PeerQuarantineMaxPerSubnet)
+	}
+
+	if wantLen := 2 + 2*protocol.PeerQuarantineMaxPerSubnet; pq.Len() != wantLen {
+		t.Fatalf("pq.Len() = %d, want %d", pq.Len(), wantLen)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 12. OnFatalError Propagation (Downloader, Fetcher, ProtocolManager)
+// -----------------------------------------------------------------------------
+
+func TestProtocolOnFatalErrorPropagation(t *testing.T) {
+	fatalTargets := []error{
+		fmt.Errorf("wrapped: %w", chain.ErrCanonicalStateUncertain),
+		fmt.Errorf("wrapped: %w", chain.ErrUnknownActiveSpork),
+	}
+
+	for idx, targetErr := range fatalTargets {
+		// 1. Downloader: does NOT disconnect honest peer with DiscUselessPeer; invokes OnFatalError and returns err!
+		var dlFatal error
+		var dropped bool
+		clk := common.NewMockClock(time.Unix(int64(protoTestGenesisTs), 0).UTC())
+		genHash := makeHash(1)
+		h2 := makeHash(uint64(200 + idx))
+		dm2 := &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: 2, PreviousHash: genHash, Hash: h2}}
+
+		var dl *protocol.Downloader
+		dl = protocol.NewDownloader(protocol.DownloaderConfig{
+			CurrentHead: func() (types.Hash, uint64) { return genHash, 1 },
+			HasMomentum: func(h types.Hash) bool { return h == genHash },
+			ImportBatch: func(_ context.Context, _ p2p.NodeID, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+				return protocol.ReorgOutcome{}, targetErr
+			},
+			OnDropPeer: func(_ p2p.NodeID, _ p2p.DiscReason) {
+				dropped = true
+			},
+			OnFatalError: func(err error) {
+				dlFatal = err
+			},
+			Clock: clk,
+		})
+
+		honestOrigin := &trackingSyncPeer{
+			id:         makeNodeID(uint64(970 + idx)),
+			headHash:   h2,
+			headHeight: 2,
+		}
+		honestOrigin.onReqHashes = func(_, _ uint64) error {
+			dl.DeliverHashes(honestOrigin.id, []types.Hash{h2})
+			return nil
+		}
+		honestOrigin.onReqBlocks = func(_ []types.Hash) error {
+			dl.DeliverBlocks(honestOrigin.id, []*nom.DetailedMomentum{dm2})
+			return nil
+		}
+		dl.RegisterPeer(honestOrigin)
+
+		gotErr := dl.SynchroniseWith(context.Background(), honestOrigin)
+		if !errors.Is(gotErr, targetErr) || errors.Is(gotErr, protocol.ErrSyncOriginRejected) {
+			t.Fatalf("Downloader fatal err = %v, want %v (without ErrSyncOriginRejected)", gotErr, targetErr)
+		}
+		if !errors.Is(dlFatal, targetErr) {
+			t.Fatalf("Downloader OnFatalError got %v, want %v", dlFatal, targetErr)
+		}
+		if disc, _ := honestOrigin.isDisconnected(); disc || dropped || dl.IsUnproductive(honestOrigin.id) {
+			t.Fatalf("honest peer MUST NOT be dropped or marked unproductive on fatal local error (disc=%v dropped=%v)", disc, dropped)
+		}
+
+		// 2. Fetcher.loop: invokes OnFatalError instead of silently ignoring!
+		fFatalCh := make(chan error, 1)
+		fDropped := false
+		f := protocol.NewFetcher(protocol.FetcherConfig{
+			IsSynced:    func() bool { return true },
+			CurrentHead: func() (types.Hash, uint64) { return genHash, 1 },
+			ImportBlock: func(_ context.Context, _ p2p.NodeID, _ *nom.DetailedMomentum) error {
+				return targetErr
+			},
+			DropPeer: func(_ p2p.NodeID, _ p2p.DiscReason) {
+				fDropped = true
+			},
+			OnFatalError: func(err error) {
+				fFatalCh <- err
+			},
+			Clock: clk,
+		})
+		f.Start(context.Background())
+		if ok, err := f.Enqueue(makeNodeID(uint64(980+idx)), dm2); !ok || err != nil {
+			f.Stop()
+			t.Fatalf("Fetcher.Enqueue: (%v, %v)", ok, err)
+		}
+		select {
+		case gotF := <-fFatalCh:
+			if !errors.Is(gotF, targetErr) {
+				f.Stop()
+				t.Fatalf("Fetcher OnFatalError got %v, want %v", gotF, targetErr)
+			}
+		case <-time.After(2 * time.Second):
+			f.Stop()
+			t.Fatalf("timed out waiting for Fetcher OnFatalError")
+		}
+		f.Stop()
+		if fDropped {
+			t.Fatalf("Fetcher MUST NOT drop peer on fatal chain error")
+		}
+	}
+
+	// 3. ManagerConfig.OnFatalError propagates end-to-end on unknown active spork tip import!
+	env := newProtoTestEnv(t, nil)
+	defer env.close()
+
+	pmFatalCh := make(chan error, 2)
+	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
+		MomentumPool: env.mp,
+		NomStore:     env.nomStore,
+		AccountPool:  env.ap,
+		Supervisor:   env.sup,
+		MomentumVM:   env.mvm,
+		Params:       env.params,
+		Clock:        env.clock,
+		OnFatalError: func(err error) {
+			pmFatalCh <- err
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewProtocolManager: %v", err)
+	}
+	if err := pm.Start(context.Background()); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Stop()
+
+	// Craft a height-2 momentum whose state patch activates an unimplemented spork enforced at height 2!
+	var unknownSporkID types.Hash
+	unknownSporkID[0] = 0xde
+	unknownSporkID[31] = 0xad
+	sporkRec := chain.SporkRecord{
+		ID:                unknownSporkID,
+		Name:              "unknown-future-spork",
+		Description:       "unimplemented",
+		Activated:         true,
+		EnforcementHeight: 2,
+	}
+	encSpork, err := sporkRec.EncodeABI()
+	if err != nil {
+		t.Fatalf("SporkRecord.EncodeABI: %v", err)
+	}
+	// Commit unknown spork at height 2 with enforcementHeight=3 on a separate builder env so ChangesHash is valid!
+	sporkRec.EnforcementHeight = 3
+	encSpork, err = sporkRec.EncodeABI()
+	if err != nil {
+		t.Fatalf("SporkRecord.EncodeABI(3): %v", err)
+	}
+	// Inject spork record into env at height 2 (enforcementHeight=3, so height 2 commits cleanly!),
+	// then enqueue valid height 3 via pm.Fetcher() which triggers ErrUnknownActiveSpork -> pmFatalCh!
+	sporkPatch := storage.NewPatch()
+	sKey := make([]byte, 0, 55)
+	sKey = append(sKey, chain.PrefixMomentumAccountStore)
+	sKey = append(sKey, types.SporkContract[:]...)
+	sKey = append(sKey, chain.PrefixAccountContractStorage, 0x01)
+	sKey = append(sKey, unknownSporkID[:]...)
+	sporkPatch.Put(sKey, encSpork)
+
+	m2 := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: env.params.ChainIdentifier(),
+		PreviousHash:    env.genesis.Hash,
+		Height:          2,
+		TimestampUnix:   protoTestGenesisTs + 10,
+		ChangesHash:     sporkPatch.PatchHash(),
+		PublicKey:       append([]byte(nil), env.producer.pub...),
+	}
+	m2.Hash = m2.ComputeHash()
+	m2.Signature = ed25519.Sign(env.producer.priv, m2.Hash[:])
+	if err := env.mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2},
+		Changes:  sporkPatch,
+	}); err != nil {
+		t.Fatalf("commit m2 with future spork: %v", err)
+	}
+
+	m3 := buildForkChain(t, env.producer, env.params.ChainIdentifier(), m2, 1, 10)[0]
+	if ok, err := pm.Fetcher().Enqueue(makeNodeID(995), m3); !ok || err != nil {
+		t.Fatalf("pm.Fetcher().Enqueue(m3): (%v, %v)", ok, err)
+	}
+	select {
+	case gotPM := <-pmFatalCh:
+		if !errors.Is(gotPM, chain.ErrUnknownActiveSpork) {
+			t.Fatalf("ProtocolManager OnFatalError got %v, want ErrUnknownActiveSpork", gotPM)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for ProtocolManager OnFatalError")
 	}
 }

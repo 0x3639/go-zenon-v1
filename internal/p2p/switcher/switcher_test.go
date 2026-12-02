@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -331,5 +333,217 @@ func TestSwitcherModesAndStopDuringRetryBackoff(t *testing.T) {
 	}
 	if elapsed := time.Since(startStop); elapsed > 2*time.Second {
 		t.Fatalf("Stop() during 60s swap backoff took %v (expected immediate cancel)", elapsed)
+	}
+}
+
+func TestBuildCutoverBootstrapPeersInboundOutboundAndSeeders(t *testing.T) {
+	t.Parallel()
+	selfKey := mustKey(t)
+	outKey := mustKey(t)
+	inKey := mustKey(t)
+	seedKey := mustKey(t)
+
+	outPID, err := libp2p.PeerIDFromNodeID(outKey.NodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inPID, err := libp2p.PeerIDFromNodeID(inKey.NodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedPID, err := libp2p.PeerIDFromNodeID(seedKey.NodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peers := []p2p.PeerInfo{
+		// Outbound peer: RemoteAddr TCP port is the dialable listen port (35995)
+		{
+			ID:         outKey.NodeID(),
+			RemoteAddr: "198.51.100.10:35995",
+			ListenPort: 35995,
+			Inbound:    false,
+		},
+		// Inbound peer: RemoteAddr has client's ephemeral TCP port (59123), ListenPort has advertised 35996!
+		{
+			ID:         inKey.NodeID(),
+			RemoteAddr: "203.0.113.20:59123",
+			ListenPort: 35996,
+			Inbound:    true,
+		},
+		// Self ID must be skipped
+		{
+			ID:         selfKey.NodeID(),
+			RemoteAddr: "198.51.100.99:35995",
+			ListenPort: 35995,
+		},
+	}
+
+	seedEnode := fmt.Sprintf("enode://%s@192.0.2.33:35997", seedKey.NodeID().Hex())
+	dupEnode := fmt.Sprintf("enode://%s@198.51.100.10:35995", outKey.NodeID().Hex())
+
+	got := BuildCutoverBootstrapPeers(selfKey.NodeID(), peers, []string{seedEnode, dupEnode, "enode://bad"}, nil)
+	want := []string{
+		fmt.Sprintf("/ip4/198.51.100.10/tcp/35995/p2p/%s", outPID.String()),
+		fmt.Sprintf("/ip4/203.0.113.20/tcp/35996/p2p/%s", inPID.String()),
+		fmt.Sprintf("/ip4/192.0.2.33/tcp/35997/p2p/%s", seedPID.String()),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("BuildCutoverBootstrapPeers len = %d (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("BuildCutoverBootstrapPeers[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestSwitcherTwoNodeAutoReconnectAcrossSporkWithEmptyBootstrapPeers(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	keyA := mustKey(t)
+	keyB := mustKey(t)
+	addrA := freeLoopbackAddr(t)
+	addrB := freeLoopbackAddr(t)
+
+	var sporkActive atomic.Bool
+	postSporkMsgOnB := make(chan p2p.Msg, 4)
+
+	makeProto := func(isNodeA bool) p2p.Protocol {
+		return p2p.Protocol{
+			Name:    "eth",
+			Version: 61,
+			Length:  9,
+			Run: func(peer p2p.Peer, rw p2p.MsgReadWriter) error {
+				if isNodeA && sporkActive.Load() {
+					_ = p2p.Send(rw, 0x10, []byte{0xc1, 0x99})
+				}
+				for {
+					msg, err := rw.ReadMsg()
+					if err != nil {
+						return err
+					}
+					if !isNodeA && bytes.Equal(msg.Payload, []byte{0xc1, 0x99}) {
+						select {
+						case postSporkMsgOnB <- msg:
+						default:
+						}
+					}
+				}
+			},
+		}
+	}
+
+	// Neither swA nor swB has ANY Libp2p.BootstrapPeers configured!
+	swA, err := NewServer(Config{
+		Key:     keyA,
+		Backend: ModeAuto,
+		Legacy: legacy.ServerConfig{
+			Key:         keyA,
+			Name:        "sw-a",
+			ListenAddr:  addrA,
+			Protocols:   []p2p.Protocol{makeProto(true)},
+			NoDiscovery: true,
+		},
+		Libp2p: libp2p.ServerConfig{
+			Key:               keyA,
+			Name:              "sw-a",
+			ListenAddr:        addrA,
+			Protocols:         []p2p.Protocol{makeProto(true)},
+			MinConnectedPeers: 1,
+			DialLoopInterval:  30 * time.Millisecond,
+			DisableDHT:        true,
+		},
+		IsSporkActive: func(id types.SporkId) bool {
+			return id == types.Libp2pSpork && sporkActive.Load()
+		},
+		PollInterval:  25 * time.Millisecond,
+		SwapRetryBase: 20 * time.Millisecond,
+		SwapRetryMax:  80 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	swB, err := NewServer(Config{
+		Key:     keyB,
+		Backend: ModeAuto,
+		Legacy: legacy.ServerConfig{
+			Key:         keyB,
+			Name:        "sw-b",
+			ListenAddr:  addrB,
+			Protocols:   []p2p.Protocol{makeProto(false)},
+			NoDiscovery: true,
+		},
+		Libp2p: libp2p.ServerConfig{
+			Key:               keyB,
+			Name:              "sw-b",
+			ListenAddr:        addrB,
+			Protocols:         []p2p.Protocol{makeProto(false)},
+			MinConnectedPeers: 1,
+			DialLoopInterval:  30 * time.Millisecond,
+			DisableDHT:        true,
+		},
+		IsSporkActive: func(id types.SporkId) bool {
+			return id == types.Libp2pSpork && sporkActive.Load()
+		},
+		PollInterval:  25 * time.Millisecond,
+		SwapRetryBase: 20 * time.Millisecond,
+		SwapRetryMax:  80 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := swA.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer swA.Stop()
+	if err := swB.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer swB.Stop()
+
+	// Pre-spork: connect A -> B over Legacy DevP2P
+	enodeB := fmt.Sprintf("enode://%s@%s", keyB.NodeID().Hex(), addrB)
+	if err := swA.AddPeer(enodeB); err != nil {
+		t.Fatalf("swA.AddPeer(B): %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for (swA.PeerCount() < 1 || swB.PeerCount() < 1) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if swA.PeerCount() != 1 || swB.PeerCount() != 1 {
+		t.Fatalf("pre-spork peer counts = (%d, %d), want (1, 1)", swA.PeerCount(), swB.PeerCount())
+	}
+
+	// Activate Libp2pSpork WITHOUT any manual AddPeer call!
+	// Both nodes must migrate their connected Legacy peer hints into Libp2p.BootstrapPeers,
+	// swap to libp2p on the same ports, and automatically reconnect over /znn/eth/1!
+	sporkActive.Store(true)
+
+	select {
+	case m := <-postSporkMsgOnB:
+		if m.Code != 0x10 {
+			t.Fatalf("unexpected post-spork msg code 0x%x", m.Code)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatalf("timed out waiting for automatic post-spork libp2p reconnect & msg (A backend=%q peers=%d boot=%v; B backend=%q peers=%d boot=%v)",
+			swA.ActiveBackend(), swA.PeerCount(), swA.BootstrapPeers(),
+			swB.ActiveBackend(), swB.PeerCount(), swB.BootstrapPeers(),
+		)
+	}
+
+	if swA.ActiveBackend() != ModeLibp2p || swB.ActiveBackend() != ModeLibp2p {
+		t.Fatalf("backends = (%q, %q), want (%q, %q)", swA.ActiveBackend(), swB.ActiveBackend(), ModeLibp2p, ModeLibp2p)
+	}
+	pidB, _ := libp2p.PeerIDFromNodeID(keyB.NodeID())
+	pidA, _ := libp2p.PeerIDFromNodeID(keyA.NodeID())
+	if len(swA.BootstrapPeers()) == 0 || !strings.HasSuffix(swA.BootstrapPeers()[0], "/p2p/"+pidB.String()) {
+		t.Fatalf("swA migrated BootstrapPeers = %v, expected peer B %s", swA.BootstrapPeers(), pidB)
+	}
+	if len(swB.BootstrapPeers()) == 0 || !strings.HasSuffix(swB.BootstrapPeers()[0], "/p2p/"+pidA.String()) {
+		t.Fatalf("swB migrated BootstrapPeers = %v, expected inbound peer A's listen port & ID %s", swB.BootstrapPeers(), pidA)
 	}
 }

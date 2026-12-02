@@ -75,6 +75,7 @@ type ReorgConfig struct {
 	Quarantine           *PeerQuarantine
 	Rejected             *RejectedCandidates
 	EmbeddedReceiveCache *EmbeddedReceiveCache
+	PeerAddr             func(p2p.NodeID) string // optional: resolves remoteAddr for subnet-bounded PeerQuarantine
 	Params               *common.ProtocolParams
 	Clock                common.Clock
 }
@@ -102,6 +103,7 @@ type ReorgManager struct {
 	quarantine *PeerQuarantine
 	rejected   *RejectedCandidates
 	embCache   *EmbeddedReceiveCache
+	peerAddr   func(p2p.NodeID) string
 	params     *common.ProtocolParams
 	clock      common.Clock
 }
@@ -148,6 +150,7 @@ func NewReorgManager(cfg ReorgConfig) (*ReorgManager, error) {
 		quarantine: q,
 		rejected:   rej,
 		embCache:   emb,
+		peerAddr:   cfg.PeerAddr,
 		params:     params,
 		clock:      clk,
 	}, nil
@@ -197,7 +200,11 @@ func (rm *ReorgManager) rejectOrigin(origin p2p.NodeID, hash types.Hash, height 
 	if hash != types.ZeroHash {
 		rm.rejected.Add(hash)
 	}
-	rm.quarantine.Quarantine(origin, cause.Error())
+	var remoteAddr string
+	if rm.peerAddr != nil {
+		remoteAddr = rm.peerAddr(origin)
+	}
+	rm.quarantine.QuarantinePeer(origin, remoteAddr, cause.Error())
 	return &SideChainRejected{
 		OriginPeer:   origin,
 		MomentumHash: hash,

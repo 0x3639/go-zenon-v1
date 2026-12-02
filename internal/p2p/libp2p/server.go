@@ -22,6 +22,7 @@ import (
 	lp2pproto "github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/libp2p/go-libp2p/p2p/net/connmgr"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ma "github.com/multiformats/go-multiaddr"
@@ -42,10 +43,12 @@ const (
 	HandshakePayloadCap  uint32 = 2057
 	InitialStreamBufSize        = 64 * 1024
 
-	StreamReadTimeout  = 30 * time.Second
-	StreamWriteTimeout = 20 * time.Second
-	StreamPingInterval = 15 * time.Second
-	discWriteTimeout   = 200 * time.Millisecond
+	StreamReadTimeout             = 30 * time.Second
+	StreamWriteTimeout            = 20 * time.Second
+	StreamPingInterval            = 15 * time.Second
+	DefaultLibp2pDialLoopInterval = 5 * time.Second
+	discWriteTimeout              = 200 * time.Millisecond
+	maxTrackedPeerDialStates      = 2048
 
 	libp2pWriteQueueSize = 64
 	libp2pReadQueueSize  = 64
@@ -89,6 +92,24 @@ func NodeIDFromPeerID(pid peer.ID) (p2p.NodeID, error) {
 	}
 	copy(id[:], pub65[1:65])
 	return id, nil
+}
+
+// PeerIDFromNodeID derives the libp2p secp256k1 identity-multihash peer.ID
+// corresponding to a 64-byte uncompressed secp256k1 Zenon NodeID.
+func PeerIDFromNodeID(id p2p.NodeID) (peer.ID, error) {
+	comp33, err := id.Compressed33()
+	if err != nil {
+		return "", fmt.Errorf("libp2p: compressing node ID: %w", err)
+	}
+	pub, err := lp2pcrypto.UnmarshalSecp256k1PublicKey(comp33[:])
+	if err != nil {
+		return "", fmt.Errorf("libp2p: unmarshaling secp256k1 pubkey: %w", err)
+	}
+	pid, err := peer.IDFromPublicKey(pub)
+	if err != nil {
+		return "", fmt.Errorf("libp2p: deriving peer ID: %w", err)
+	}
+	return pid, nil
 }
 
 // WriteStreamFrame writes one /znn/eth/1 frame:
@@ -203,6 +224,11 @@ func listenAddrToMultiaddr(listenAddr string) (string, error) {
 	return fmt.Sprintf("/ip6/%s/tcp/%s", ip.String(), portStr), nil
 }
 
+type peerDialState struct {
+	failCount  int
+	nextDialAt time.Time
+}
+
 // ServerConfig configures a Modern Libp2pServer (spec/08 §1.3).
 type ServerConfig struct {
 	Key                      *p2p.PrivateKey
@@ -212,6 +238,7 @@ type ServerConfig struct {
 	BootstrapPeers           []string
 	MinConnectedPeers        int
 	MaxPeers                 int
+	DialLoopInterval         time.Duration
 	NATPortMap               bool
 	PeerDBEngine             storage.KVEngine
 	PeerDBMaxRecords         int
@@ -232,17 +259,22 @@ type Libp2pServer struct {
 	maxInboundPerOrigin int
 	inboundSem          chan struct{}
 
-	mu           sync.RWMutex
-	host         host.Host
-	kdht         *dht.IpfsDHT
-	peerDB       *PeerDB
-	bootstrapIDs map[peer.ID]struct{}
-	peers        map[p2p.NodeID]*libp2pPeer
-	originCounts map[string]int
-	started      bool
-	stopped      bool
-	tg           *common.TaskGroup
-	peerWG       sync.WaitGroup
+	mu                   sync.RWMutex
+	host                 host.Host
+	kdht                 *dht.IpfsDHT
+	peerDB               *PeerDB
+	bootstrapInfos       []peer.AddrInfo
+	bootstrapIDs         map[peer.ID]struct{}
+	peers                map[p2p.NodeID]*libp2pPeer
+	inFlightHandshakes   map[peer.ID]struct{}
+	inFlightOriginCounts map[string]int
+	originCounts         map[string]int
+	dialingPeers         map[peer.ID]struct{}
+	dialCooldowns        map[peer.ID]peerDialState
+	started              bool
+	stopped              bool
+	tg                   *common.TaskGroup
+	peerWG               sync.WaitGroup
 }
 
 // NewServer constructs a Libp2pServer ready to Start.
@@ -261,6 +293,9 @@ func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
 	}
 	if cfg.MinConnectedPeers <= 0 {
 		cfg.MinConnectedPeers = p2p.DefaultMinConnectedPeers
+	}
+	if cfg.DialLoopInterval <= 0 {
+		cfg.DialLoopInterval = DefaultLibp2pDialLoopInterval
 	}
 	clock := cfg.Clock
 	if clock == nil {
@@ -282,17 +317,21 @@ func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
 	maxPerOrigin := MaxInboundPerOrigin(maxIn)
 
 	return &Libp2pServer{
-		cfg:                 cfg,
-		selfID:              cfg.Key.NodeID(),
-		caps:                caps,
-		clock:               clock,
-		logger:              cfg.Logger,
-		maxInbound:          maxIn,
-		maxInboundPerOrigin: maxPerOrigin,
-		inboundSem:          make(chan struct{}, maxIn),
-		bootstrapIDs:        make(map[peer.ID]struct{}),
-		peers:               make(map[p2p.NodeID]*libp2pPeer),
-		originCounts:        make(map[string]int),
+		cfg:                  cfg,
+		selfID:               cfg.Key.NodeID(),
+		caps:                 caps,
+		clock:                clock,
+		logger:               cfg.Logger,
+		maxInbound:           maxIn,
+		maxInboundPerOrigin:  maxPerOrigin,
+		inboundSem:           make(chan struct{}, maxIn),
+		bootstrapIDs:         make(map[peer.ID]struct{}),
+		peers:                make(map[p2p.NodeID]*libp2pPeer),
+		inFlightHandshakes:   make(map[peer.ID]struct{}),
+		inFlightOriginCounts: make(map[string]int),
+		originCounts:         make(map[string]int),
+		dialingPeers:         make(map[peer.ID]struct{}),
+		dialCooldowns:        make(map[peer.ID]peerDialState),
 	}, nil
 }
 
@@ -410,6 +449,7 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 	s.host = h
 	s.kdht = kdht
 	s.peerDB = peerDB
+	s.bootstrapInfos = bootstrapInfos
 	s.started = true
 	s.tg = common.NewTaskGroup(ctx)
 	s.mu.Unlock()
@@ -423,27 +463,18 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 	}
 
 	for _, ai := range bootstrapInfos {
-		info := ai
-		s.tg.Go(func(dctx context.Context) {
-			_ = s.dialAddrInfo(dctx, info)
-		})
+		s.dialAddrInfoAuto(ai)
 	}
 
 	// Dial persisted PeerDB seeds round-robin across origin groups.
 	for _, seed := range peerDB.Seeds(s.cfg.MinConnectedPeers) {
-		seedEntry := seed
-		s.tg.Go(func(dctx context.Context) {
-			addrs := make([]ma.Multiaddr, 0, len(seedEntry.Record.Addrs))
-			for _, a := range seedEntry.Record.Addrs {
-				if parsed, err := ma.NewMultiaddr(a); err == nil {
-					addrs = append(addrs, parsed)
-				}
-			}
-			if len(addrs) > 0 {
-				_ = s.dialAddrInfo(dctx, peer.AddrInfo{ID: seedEntry.ID, Addrs: addrs})
-			}
-		})
+		addrs := parseMultiaddrSlice(seed.Record.Addrs)
+		if len(addrs) > 0 {
+			s.dialAddrInfoAuto(peer.AddrInfo{ID: seed.ID, Addrs: addrs})
+		}
 	}
+
+	s.tg.Go(s.maintainPeersLoop)
 
 	return nil
 }
@@ -598,10 +629,237 @@ func (s *Libp2pServer) AddPeer(raw string) error {
 	return nil
 }
 
+func parseMultiaddrSlice(rawAddrs []string) []ma.Multiaddr {
+	if len(rawAddrs) == 0 {
+		return nil
+	}
+	out := make([]ma.Multiaddr, 0, len(rawAddrs))
+	for _, a := range rawAddrs {
+		if parsed, err := ma.NewMultiaddr(a); err == nil {
+			out = append(out, parsed)
+		}
+	}
+	return out
+}
+
+func isBadPeerDiscReason(r p2p.DiscReason) bool {
+	switch r {
+	case p2p.DiscProtocolError,
+		p2p.DiscUselessPeer,
+		p2p.DiscTooManyPeers,
+		p2p.DiscIncompatibleVersion,
+		p2p.DiscInvalidIdentity,
+		p2p.DiscUnexpectedIdentity:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Libp2pServer) recordPeerDialFailure(pid peer.ID) {
+	if pid == "" {
+		return
+	}
+	s.mu.RLock()
+	peerDB := s.peerDB
+	stopped := s.stopped
+	s.mu.RUnlock()
+	if stopped {
+		return
+	}
+	dbFails := 0
+	if peerDB != nil {
+		if fc, err := peerDB.RecordDialFailure(pid); err == nil {
+			dbFails = fc
+		}
+	}
+
+	now := s.clock.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return
+	}
+	st := s.dialCooldowns[pid]
+	if len(s.dialCooldowns) >= maxTrackedPeerDialStates {
+		if _, exists := s.dialCooldowns[pid]; !exists {
+			for k, v := range s.dialCooldowns {
+				if !now.Before(v.nextDialAt) {
+					delete(s.dialCooldowns, k)
+					break
+				}
+			}
+			if len(s.dialCooldowns) >= maxTrackedPeerDialStates {
+				for k := range s.dialCooldowns {
+					delete(s.dialCooldowns, k)
+					break
+				}
+			}
+		}
+	}
+	st.failCount++
+	if dbFails > st.failCount {
+		st.failCount = dbFails
+	}
+	if st.failCount > PeerDBMaxFailCount {
+		st.failCount = PeerDBMaxFailCount
+	}
+	st.nextDialAt = now.Add(RandomDialBackoff(st.failCount))
+	s.dialCooldowns[pid] = st
+}
+
+func (s *Libp2pServer) dialAddrInfoAuto(ai peer.AddrInfo) bool {
+	if ai.ID == "" || len(ai.Addrs) == 0 {
+		return false
+	}
+	nodeID, err := NodeIDFromPeerID(ai.ID)
+	if err != nil || nodeID == s.selfID {
+		return false
+	}
+	now := s.clock.Now()
+
+	s.mu.Lock()
+	if !s.started || s.stopped || s.host == nil || ai.ID == s.host.ID() {
+		s.mu.Unlock()
+		return false
+	}
+	if _, connected := s.peers[nodeID]; connected {
+		s.mu.Unlock()
+		return false
+	}
+	if _, busy := s.dialingPeers[ai.ID]; busy {
+		s.mu.Unlock()
+		return false
+	}
+	if st, ok := s.dialCooldowns[ai.ID]; ok && now.Before(st.nextDialAt) {
+		s.mu.Unlock()
+		return false
+	}
+	s.dialingPeers[ai.ID] = struct{}{}
+	tg := s.tg
+	s.mu.Unlock()
+
+	infoCopy := peer.AddrInfo{
+		ID:    ai.ID,
+		Addrs: append([]ma.Multiaddr(nil), ai.Addrs...),
+	}
+	if !tg.Go(func(dctx context.Context) {
+		defer func() {
+			s.mu.Lock()
+			delete(s.dialingPeers, infoCopy.ID)
+			s.mu.Unlock()
+		}()
+		_ = s.dialAddrInfo(dctx, infoCopy)
+	}) {
+		s.mu.Lock()
+		delete(s.dialingPeers, infoCopy.ID)
+		s.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (s *Libp2pServer) maintainPeersLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.cfg.DialLoopInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.maintainPeersOnce(ctx)
+		}
+	}
+}
+
+func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	targetMin := min(s.cfg.MinConnectedPeers, s.cfg.MaxPeers)
+	if targetMin <= 0 {
+		return
+	}
+
+	s.mu.RLock()
+	if s.stopped || s.host == nil {
+		s.mu.RUnlock()
+		return
+	}
+	activeCount := len(s.peers)
+	dialingCount := len(s.dialingPeers)
+	h := s.host
+	kdht := s.kdht
+	peerDB := s.peerDB
+	bootInfos := append([]peer.AddrInfo(nil), s.bootstrapInfos...)
+	s.mu.RUnlock()
+
+	if activeCount >= targetMin || activeCount >= s.cfg.MaxPeers {
+		return
+	}
+
+	seen := make(map[peer.ID]struct{}, len(bootInfos)+targetMin*2)
+	var candidates []peer.AddrInfo
+	addCandidate := func(ai peer.AddrInfo) {
+		if ai.ID == "" || ai.ID == h.ID() || len(ai.Addrs) == 0 {
+			return
+		}
+		if _, dup := seen[ai.ID]; dup {
+			return
+		}
+		if _, err := NodeIDFromPeerID(ai.ID); err != nil {
+			return
+		}
+		seen[ai.ID] = struct{}{}
+		candidates = append(candidates, ai)
+	}
+
+	for _, bi := range bootInfos {
+		addCandidate(bi)
+	}
+	if peerDB != nil {
+		for _, seed := range peerDB.Seeds(max(targetMin*2, 16)) {
+			addrs := parseMultiaddrSlice(seed.Record.Addrs)
+			if len(addrs) > 0 {
+				addCandidate(peer.AddrInfo{ID: seed.ID, Addrs: addrs})
+			}
+		}
+	}
+	if kdht != nil {
+		for _, pid := range kdht.RoutingTable().ListPeers() {
+			addrs := h.Peerstore().Addrs(pid)
+			if len(addrs) > 0 {
+				addCandidate(peer.AddrInfo{ID: pid, Addrs: addrs})
+			}
+		}
+	}
+	for _, pid := range h.Peerstore().PeersWithAddrs() {
+		addrs := h.Peerstore().Addrs(pid)
+		if len(addrs) > 0 {
+			addCandidate(peer.AddrInfo{ID: pid, Addrs: addrs})
+		}
+	}
+
+	needed := targetMin - activeCount
+	dialed := 0
+	for _, c := range candidates {
+		if dialed >= needed {
+			break
+		}
+		if s.dialAddrInfoAuto(c) {
+			dialed++
+		}
+	}
+
+	if kdht != nil && activeCount+dialingCount+dialed < targetMin {
+		kdht.RefreshRoutingTable()
+	}
+}
+
 func (s *Libp2pServer) dialAddrInfo(ctx context.Context, ai peer.AddrInfo) error {
 	s.mu.RLock()
 	h := s.host
-	peerDB := s.peerDB
 	stopped := s.stopped
 	s.mu.RUnlock()
 	if stopped || h == nil {
@@ -610,20 +868,41 @@ func (s *Libp2pServer) dialAddrInfo(ctx context.Context, ai peer.AddrInfo) error
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
+	// Clear go-libp2p's internal wall-clock swarm backoff so our s.clock-driven
+	// RandomDialBackoff ([5s..5m] ±30%) and explicit AddPeer calls are authoritative.
+	if sw, ok := h.Network().(*swarm.Swarm); ok {
+		sw.Backoff().Clear(ai.ID)
+	}
 	if err := h.Connect(dialCtx, ai); err != nil {
-		if peerDB != nil {
-			_, _ = peerDB.RecordDialFailure(ai.ID)
-		}
+		s.recordPeerDialFailure(ai.ID)
 		return err
 	}
 	stream, err := h.NewStream(dialCtx, ai.ID, EthStreamProtocolID)
 	if err != nil {
-		if peerDB != nil {
-			_, _ = peerDB.RecordDialFailure(ai.ID)
-		}
+		s.recordPeerDialFailure(ai.ID)
 		return err
 	}
-	s.setupStream(stream, false)
+	remoteMA := stream.Conn().RemoteMultiaddr()
+	s.mu.RLock()
+	_, isBootstrap := s.bootstrapIDs[ai.ID]
+	s.mu.RUnlock()
+	origin, exempt := OriginGroupFromAddrs([]ma.Multiaddr{remoteMA}, isBootstrap)
+	if s.cfg.EnforceLoopbackOriginCap && !isBootstrap {
+		exempt = false
+	}
+	expectedNodeID, err := NodeIDFromPeerID(ai.ID)
+	if err != nil {
+		writeStreamDisc(stream, p2p.DiscInvalidIdentity, discWriteTimeout)
+		_ = stream.Reset()
+		if conn := stream.Conn(); conn != nil {
+			_ = conn.Close()
+		}
+		s.recordPeerDialFailure(ai.ID)
+		return err
+	}
+	if !s.setupStream(stream, ai.ID, expectedNodeID, remoteMA, origin, exempt, false) {
+		s.recordPeerDialFailure(ai.ID)
+	}
 	return nil
 }
 
@@ -635,20 +914,95 @@ func writeStreamDisc(stream network.Stream, reason p2p.DiscReason, timeout time.
 	}, HandshakePayloadCap)
 }
 
-func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
-	select {
-	case s.inboundSem <- struct{}{}:
-		// Accepted into inbound semaphore; released when setupStream returns.
-		s.setupStreamWithInboundRelease(stream)
-	default:
-		writeStreamDisc(stream, p2p.DiscTooManyPeers, discWriteTimeout)
-		_ = stream.Reset()
+func rejectStreamWithReason(stream network.Stream, reason p2p.DiscReason) {
+	writeStreamDisc(stream, reason, discWriteTimeout)
+	_ = stream.Close()
+}
+
+func (s *Libp2pServer) closeConnIfDisconnected(stream network.Stream, id p2p.NodeID) {
+	s.mu.RLock()
+	_, connected := s.peers[id]
+	s.mu.RUnlock()
+	if !connected {
+		if conn := stream.Conn(); conn != nil {
+			_ = conn.Close()
+		}
 	}
 }
 
-func (s *Libp2pServer) setupStreamWithInboundRelease(stream network.Stream) {
+func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
+	remotePeerID := stream.Conn().RemotePeer()
+	expectedNodeID, err := NodeIDFromPeerID(remotePeerID)
+	if err != nil {
+		rejectStreamWithReason(stream, p2p.DiscInvalidIdentity)
+		return
+	}
+	if expectedNodeID == s.selfID {
+		rejectStreamWithReason(stream, p2p.DiscSelf)
+		return
+	}
+
+	remoteMA := stream.Conn().RemoteMultiaddr()
+	s.mu.RLock()
+	_, isBootstrap := s.bootstrapIDs[remotePeerID]
+	s.mu.RUnlock()
+	origin, exempt := OriginGroupFromAddrs([]ma.Multiaddr{remoteMA}, isBootstrap)
+	if s.cfg.EnforceLoopbackOriginCap && !isBootstrap {
+		exempt = false
+	}
+
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		rejectStreamWithReason(stream, p2p.DiscQuitting)
+		return
+	}
+	if _, exists := s.peers[expectedNodeID]; exists {
+		s.mu.Unlock()
+		rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
+		return
+	}
+	if _, inflight := s.inFlightHandshakes[remotePeerID]; inflight {
+		s.mu.Unlock()
+		rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
+		return
+	}
+	if len(s.peers) >= s.cfg.MaxPeers {
+		s.mu.Unlock()
+		rejectStreamWithReason(stream, p2p.DiscTooManyPeers)
+		return
+	}
+	if !exempt && s.originCounts[origin]+s.inFlightOriginCounts[origin] >= s.maxInboundPerOrigin {
+		s.mu.Unlock()
+		rejectStreamWithReason(stream, p2p.DiscTooManyPeers)
+		return
+	}
+	select {
+	case s.inboundSem <- struct{}{}:
+	default:
+		s.mu.Unlock()
+		rejectStreamWithReason(stream, p2p.DiscTooManyPeers)
+		return
+	}
+	s.inFlightHandshakes[remotePeerID] = struct{}{}
+	if !exempt {
+		s.inFlightOriginCounts[origin]++
+	}
+	s.mu.Unlock()
+
+	s.setupStreamWithInboundRelease(stream, remotePeerID, expectedNodeID, remoteMA, origin, exempt)
+}
+
+func (s *Libp2pServer) setupStreamWithInboundRelease(
+	stream network.Stream,
+	remotePeerID peer.ID,
+	expectedNodeID p2p.NodeID,
+	remoteMA ma.Multiaddr,
+	origin string,
+	exempt bool,
+) {
 	defer func() { <-s.inboundSem }()
-	s.setupStream(stream, true)
+	_ = s.setupStream(stream, remotePeerID, expectedNodeID, remoteMA, origin, exempt, true)
 }
 
 func (s *Libp2pServer) localProtoHandshake() p2p.ProtoHandshake {
@@ -688,27 +1042,41 @@ func (s *Libp2pServer) matchProtocols(remoteCaps []p2p.Cap) []p2p.Protocol {
 	return matched
 }
 
-func (s *Libp2pServer) setupStream(stream network.Stream, inbound bool) {
-	remotePeerID := stream.Conn().RemotePeer()
-	expectedNodeID, err := NodeIDFromPeerID(remotePeerID)
-	if err != nil {
-		writeStreamDisc(stream, p2p.DiscInvalidIdentity, discWriteTimeout)
-		_ = stream.Reset()
-		return
+func (s *Libp2pServer) setupStream(
+	stream network.Stream,
+	remotePeerID peer.ID,
+	expectedNodeID p2p.NodeID,
+	remoteMA ma.Multiaddr,
+	origin string,
+	exempt bool,
+	inbound bool,
+) bool {
+	inFlightCleared := false
+	clearInFlightLocked := func() {
+		if !inbound || inFlightCleared {
+			return
+		}
+		inFlightCleared = true
+		delete(s.inFlightHandshakes, remotePeerID)
+		if !exempt && s.inFlightOriginCounts[origin] > 0 {
+			s.inFlightOriginCounts[origin]--
+			if s.inFlightOriginCounts[origin] == 0 {
+				delete(s.inFlightOriginCounts, origin)
+			}
+		}
 	}
+	defer func() {
+		if inbound {
+			s.mu.Lock()
+			clearInFlightLocked()
+			s.mu.Unlock()
+		}
+	}()
+
 	if expectedNodeID == s.selfID {
 		writeStreamDisc(stream, p2p.DiscSelf, discWriteTimeout)
 		_ = stream.Reset()
-		return
-	}
-
-	remoteMA := stream.Conn().RemoteMultiaddr()
-	s.mu.RLock()
-	_, isBootstrap := s.bootstrapIDs[remotePeerID]
-	s.mu.RUnlock()
-	origin, exempt := OriginGroupFromAddrs([]ma.Multiaddr{remoteMA}, isBootstrap)
-	if s.cfg.EnforceLoopbackOriginCap && !isBootstrap {
-		exempt = false
+		return false
 	}
 
 	// Simultaneous base P2P handshake (0x00) under pre-handshake cap (2,057B).
@@ -722,7 +1090,7 @@ func (s *Libp2pServer) setupStream(stream network.Stream, inbound bool) {
 	s.mu.RUnlock()
 	if stopped || tg == nil || h == nil {
 		_ = stream.Reset()
-		return
+		return false
 	}
 	if !tg.Go(func(context.Context) {
 		writeErrCh <- WriteStreamFrame(stream, p2p.Msg{
@@ -731,53 +1099,58 @@ func (s *Libp2pServer) setupStream(stream network.Stream, inbound bool) {
 		}, HandshakePayloadCap)
 	}) {
 		_ = stream.Reset()
-		return
+		return false
 	}
 	firstMsg, readErr := ReadStreamFrame(stream, HandshakePayloadCap)
 	writeErr := <-writeErrCh
 	_ = stream.SetDeadline(time.Time{})
 	if readErr != nil || writeErr != nil {
 		_ = stream.Reset()
-		return
+		return false
 	}
 	if firstMsg.Code == p2p.DiscMsgCode {
 		_ = stream.Reset()
-		return
+		return false
 	}
 	if firstMsg.Code != p2p.HandshakeMsgCode {
 		writeStreamDisc(stream, p2p.DiscProtocolError, discWriteTimeout)
 		_ = stream.Reset()
-		return
+		s.closeConnIfDisconnected(stream, expectedNodeID)
+		return false
 	}
 	remoteHS, err := p2p.DecodeProtoHandshake(firstMsg.Payload)
 	if err != nil {
 		writeStreamDisc(stream, p2p.DiscProtocolError, discWriteTimeout)
 		_ = stream.Reset()
-		return
+		s.closeConnIfDisconnected(stream, expectedNodeID)
+		return false
 	}
 
 	if remoteHS.Version < p2p.BaseProtocolVersion {
 		writeStreamDisc(stream, p2p.DiscIncompatibleVersion, discWriteTimeout)
 		_ = stream.Reset()
-		return
+		s.closeConnIfDisconnected(stream, expectedNodeID)
+		return false
 	}
 	// Mandatory spec/08 §1.3 check: phs.ID == nodeIDFromPeerID(remotePeer) != selfID
 	if remoteHS.ID != expectedNodeID {
 		writeStreamDisc(stream, p2p.DiscUnexpectedIdentity, discWriteTimeout)
 		_ = stream.Reset()
-		return
+		s.closeConnIfDisconnected(stream, expectedNodeID)
+		return false
 	}
 	if remoteHS.ID == s.selfID {
 		writeStreamDisc(stream, p2p.DiscSelf, discWriteTimeout)
 		_ = stream.Reset()
-		return
+		return false
 	}
 
 	matched := s.matchProtocols(remoteHS.Caps)
 	if len(s.cfg.Protocols) > 0 && len(matched) == 0 {
 		writeStreamDisc(stream, p2p.DiscUselessPeer, discWriteTimeout)
 		_ = stream.Reset()
-		return
+		s.closeConnIfDisconnected(stream, expectedNodeID)
+		return false
 	}
 
 	remoteAddrStr := ""
@@ -787,45 +1160,55 @@ func (s *Libp2pServer) setupStream(stream network.Stream, inbound bool) {
 
 	lp := newLibp2pPeer(tg.Context(), stream, remotePeerID, remoteHS, remoteAddrStr, inbound, origin, matched)
 
-	// Admission under mu (L3): check MaxPeers, duplicates, and inbound per-origin cap!
+	// Admission under mu (L3): atomically transition from inFlightHandshakes -> peers!
 	s.mu.Lock()
+	clearInFlightLocked()
 	if s.stopped {
 		s.mu.Unlock()
 		writeStreamDisc(stream, p2p.DiscQuitting, discWriteTimeout)
 		_ = stream.Reset()
-		return
+		return false
 	}
 	if _, exists := s.peers[remoteHS.ID]; exists {
 		s.mu.Unlock()
 		writeStreamDisc(stream, p2p.DiscAlreadyConnected, discWriteTimeout)
 		_ = stream.Reset()
-		return
+		return false
 	}
 	if len(s.peers) >= s.cfg.MaxPeers {
 		s.mu.Unlock()
 		writeStreamDisc(stream, p2p.DiscTooManyPeers, discWriteTimeout)
 		_ = stream.Reset()
-		return
+		return false
 	}
 	countedOrigin := inbound && !exempt
-	if countedOrigin && s.originCounts[origin] >= s.maxInboundPerOrigin {
+	if countedOrigin && s.originCounts[origin]+s.inFlightOriginCounts[origin] >= s.maxInboundPerOrigin {
 		s.mu.Unlock()
 		writeStreamDisc(stream, p2p.DiscTooManyPeers, discWriteTimeout)
 		_ = stream.Reset()
-		return
+		return false
 	}
 	if countedOrigin {
 		s.originCounts[origin]++
 	}
+	delete(s.dialCooldowns, remotePeerID)
+	delete(s.dialingPeers, remotePeerID)
 	s.peers[remoteHS.ID] = lp
 	s.peerWG.Add(1)
 	peerDB := s.peerDB
 	s.mu.Unlock()
 
-	// Protect peer connection under "zenon-peer" and record in PeerDB (OWNERSHIP.tsv line 13).
+	// Protect peer connection under "zenon-peer" and record in PeerDB without poisoning
+	// PeerDB with inbound ephemeral TCP client ports (OWNERSHIP.tsv line 13).
 	h.ConnManager().Protect(remotePeerID, PeerProtectionTag)
-	if peerDB != nil && remoteAddrStr != "" {
-		_, _, _ = peerDB.Upsert(remotePeerID, []string{remoteAddrStr}, origin)
+	if peerDB != nil {
+		if !inbound && remoteAddrStr != "" {
+			_, _, _ = peerDB.Upsert(remotePeerID, []string{remoteAddrStr}, origin)
+		} else if inbound {
+			if _, exists := peerDB.Get(remotePeerID); exists {
+				_, _, _ = peerDB.Upsert(remotePeerID, nil, origin)
+			}
+		}
 	}
 
 	defer func() {
@@ -842,10 +1225,15 @@ func (s *Libp2pServer) setupStream(stream network.Stream, inbound bool) {
 			}
 		}
 		s.mu.Unlock()
+		if isBadPeerDiscReason(p2p.DiscReason(lp.discReason.Load())) {
+			_ = h.Network().ClosePeer(remotePeerID)
+			s.recordPeerDialFailure(remotePeerID)
+		}
 		s.peerWG.Done()
 	}()
 
 	lp.run()
+	return true
 }
 
 type libp2pPeer struct {
@@ -854,6 +1242,7 @@ type libp2pPeer struct {
 	id         p2p.NodeID
 	name       string
 	remoteAddr string
+	listenPort uint16
 	inbound    bool
 	origin     string
 	caps       []p2p.Cap
@@ -877,12 +1266,17 @@ func newLibp2pPeer(
 	origin string,
 	protocols []p2p.Protocol,
 ) *libp2pPeer {
+	var listenPort uint16
+	if hs.ListenPort <= 0xffff {
+		listenPort = uint16(hs.ListenPort)
+	}
 	lp := &libp2pPeer{
 		stream:     stream,
 		peerID:     pid,
 		id:         hs.ID,
 		name:       hs.Name,
 		remoteAddr: remoteAddr,
+		listenPort: listenPort,
 		inbound:    inbound,
 		origin:     origin,
 		caps:       append([]p2p.Cap(nil), hs.Caps...),
@@ -905,6 +1299,7 @@ func (p *libp2pPeer) info() p2p.PeerInfo {
 		ID:         p.id,
 		Name:       p.name,
 		RemoteAddr: p.remoteAddr,
+		ListenPort: p.listenPort,
 		Inbound:    p.inbound,
 		Caps:       append([]p2p.Cap(nil), p.caps...),
 	}
@@ -932,6 +1327,9 @@ func (p *libp2pPeer) Disconnect(reason p2p.DiscReason) {
 			p.writeMu.Unlock()
 		}
 		_ = p.stream.Reset()
+		if conn := p.stream.Conn(); conn != nil {
+			_ = conn.Close()
+		}
 	})
 }
 

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
@@ -75,6 +76,8 @@ type DownloaderConfig struct {
 	MinPeers int
 	// OnDropPeer is called when a session origin peer is dropped on batch rejection.
 	OnDropPeer func(peerID p2p.NodeID, reason p2p.DiscReason)
+	// OnFatalError is invoked when canonical state becomes uncertain or an unknown active spork halts sync.
+	OnFatalError func(error)
 	// Clock supplies deterministic or wall-clock time.
 	Clock common.Clock
 }
@@ -118,19 +121,23 @@ type Downloader struct {
 	lastCanonicalHeight   uint64
 
 	// Active sync session state (guarded by mu).
-	sessionOrigin   p2p.NodeID
-	sessionStarted  time.Time
-	sessionProgress time.Time
-	nextHeaderH     uint64
-	headerSlots     map[uint64]*headerSlot // keyed by fromHeight
-	hashQueue       []types.Hash
-	hashQueueSet    map[types.Hash]struct{}
-	hashHeight      map[types.Hash]uint64
-	retryOnOrigin   map[types.Hash]struct{}
-	pendingBlocks   map[types.Hash]*blockReq
-	blockCache      map[types.Hash]*nom.DetailedMomentum
-	blockOrder      []types.Hash // ordered hashes awaiting import
-	deliverNotify   chan struct{}
+	sessionOrigin            p2p.NodeID
+	sessionOriginPeer        SyncPeer
+	sessionStarted           time.Time
+	sessionProgress          time.Time
+	ancestorOverlapRefreshed bool
+	originRejected           bool
+	nextHeaderH              uint64
+	headerSlots              map[uint64]*headerSlot // keyed by fromHeight
+	hashQueue                []types.Hash
+	hashQueueSet             map[types.Hash]struct{}
+	hashHeight               map[types.Hash]uint64
+	retryOnOrigin            map[types.Hash]struct{}
+	pendingBlocks            map[types.Hash]*blockReq
+	blockCache               map[types.Hash]*nom.DetailedMomentum
+	blockCacheOrigin         map[types.Hash]p2p.NodeID
+	blockOrder               []types.Hash // ordered hashes awaiting import
+	deliverNotify            chan struct{}
 
 	tgMu sync.Mutex
 	tg   *common.TaskGroup
@@ -159,6 +166,7 @@ func NewDownloader(cfg DownloaderConfig) *Downloader {
 		retryOnOrigin:         make(map[types.Hash]struct{}),
 		pendingBlocks:         make(map[types.Hash]*blockReq),
 		blockCache:            make(map[types.Hash]*nom.DetailedMomentum),
+		blockCacheOrigin:      make(map[types.Hash]p2p.NodeID),
 		deliverNotify:         make(chan struct{}, 1),
 	}
 }
@@ -329,6 +337,11 @@ func (d *Downloader) signalDeliver() {
 // DeliverHashes accepts a BlockHashesMsg (0x14) reply from peerID for the
 // active sync session, enqueueing up to MaxQueuedHashes (262,144) unique hashes.
 func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
+	var localHeight uint64
+	if d.cfg.CurrentHead != nil {
+		_, localHeight = d.cfg.CurrentHead()
+	}
+
 	d.mu.Lock()
 	if !d.syncing {
 		d.mu.Unlock()
@@ -379,11 +392,32 @@ func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
 		d.blockOrder = append(d.blockOrder, h)
 		added++
 	}
-	if added > 0 || skippedKnown > 0 {
+
+	var dropOrigin SyncPeer
+	if added > 0 {
+		d.sessionProgress = d.clock.Now()
+	} else if matchedFrom > localHeight {
+		// Peer replied with zero new hashes (e.g. [genesisHash], duplicate known
+		// hashes, or empty reply) for heights strictly above our canonical head:
+		// do NOT refresh sessionProgress and drop the session origin immediately!
+		d.originRejected = true
+		dropOrigin = d.sessionOriginPeer
+		if dropOrigin == nil {
+			if rec, ok := d.peers[d.sessionOrigin]; ok {
+				dropOrigin = rec.peer
+			}
+		}
+	} else if skippedKnown > 0 && !d.ancestorOverlapRefreshed {
+		// Allow initial ancestor-overlap header lookback (matchedFrom <= localHeight)
+		// to refresh sessionProgress at most once per sync session.
+		d.ancestorOverlapRefreshed = true
 		d.sessionProgress = d.clock.Now()
 	}
 	d.mu.Unlock()
 
+	if dropOrigin != nil {
+		d.dropSessionOrigin(dropOrigin, p2p.DiscUselessPeer)
+	}
 	d.signalDeliver()
 	return added
 }
@@ -433,6 +467,7 @@ func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMome
 			break
 		}
 		d.blockCache[h] = dm
+		d.blockCacheOrigin[h] = peerID
 		added++
 	}
 	if added > 0 {
@@ -531,6 +566,9 @@ func (d *Downloader) nextHealthyPeerLocked(exclude p2p.NodeID, minHeight uint64)
 func (d *Downloader) resetSessionLocked() {
 	d.syncing = false
 	d.sessionOrigin = p2p.NodeID{}
+	d.sessionOriginPeer = nil
+	d.ancestorOverlapRefreshed = false
+	d.originRejected = false
 	d.targetHeight = 0
 	clear(d.headerSlots)
 	d.hashQueue = nil
@@ -539,6 +577,7 @@ func (d *Downloader) resetSessionLocked() {
 	clear(d.retryOnOrigin)
 	clear(d.pendingBlocks)
 	clear(d.blockCache)
+	clear(d.blockCacheOrigin)
 	d.blockOrder = nil
 }
 
@@ -582,8 +621,11 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 	now := d.clock.Now()
 	d.syncing = true
 	d.sessionOrigin = origin.ID()
+	d.sessionOriginPeer = origin
 	d.sessionStarted = now
 	d.sessionProgress = now
+	d.ancestorOverlapRefreshed = false
+	d.originRejected = false
 	d.targetHeight = targetH
 	// Start fetching from max(1, curH+1); if a short side-chain reorg is needed,
 	// callers can deliver ancestor hashes or start from curH-MaxSideChainRollback.
@@ -598,6 +640,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 	clear(d.retryOnOrigin)
 	clear(d.pendingBlocks)
 	clear(d.blockCache)
+	clear(d.blockCacheOrigin)
 	d.blockOrder = nil
 	d.mu.Unlock()
 
@@ -608,6 +651,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 	}()
 
 	backedUpForReorg := false
+	originVerified := false
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -630,6 +674,10 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 		// 2. Check stall timeout (36s with zero progress) & request TTLs.
 		now = d.clock.Now()
 		d.mu.Lock()
+		if d.originRejected {
+			d.mu.Unlock()
+			return ErrSyncOriginRejected
+		}
 		if now.Sub(d.sessionProgress) >= StallTimeout {
 			d.mu.Unlock()
 			d.MarkUnproductive(origin.ID())
@@ -694,19 +742,37 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 		}
 
 		// 4. Dispatch block fetches across healthy peers unless blockCache >= throttle (2,048).
+		// While !originVerified, dispatch RequestBlocks for the initial chunk
+		// (blockOrder[0..]) exclusively to origin so unverified/fake hashes are
+		// never fanned out to innocent third-party peers!
+		if !originVerified && len(d.blockOrder) > 0 {
+			h0 := d.blockOrder[0]
+			if _, ok := d.blockCache[h0]; ok && d.blockCacheOrigin[h0] == origin.ID() {
+				originVerified = true
+			}
+		}
 		type blkDispatch struct {
 			peer   SyncPeer
 			hashes []types.Hash
 		}
 		var blkJobs []blkDispatch
 		for len(d.hashQueue) > 0 && len(d.blockCache) < BlockThrottleThreshold {
+			if !originVerified {
+				if len(d.blockOrder) == 0 {
+					break
+				}
+				h0 := d.blockOrder[0]
+				if _, inflight := d.pendingBlocks[h0]; inflight && !slices.Contains(d.hashQueue, h0) {
+					break
+				}
+			}
 			take := MaxBlocksResponse
 			if len(d.hashQueue) < take {
 				take = len(d.hashQueue)
 			}
 			chunk := make([]types.Hash, 0, take)
 			var maxH uint64
-			forceOrigin := false
+			forceOrigin := !originVerified
 			for _, h := range d.hashQueue[:take] {
 				if _, cached := d.blockCache[h]; cached {
 					continue
@@ -738,7 +804,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 				d.pendingBlocks[h] = req
 			}
 			blkJobs = append(blkJobs, blkDispatch{peer: p, hashes: chunk})
-			if len(blkJobs) >= HeaderWindowPipelines {
+			if !originVerified || len(blkJobs) >= HeaderWindowPipelines {
 				break
 			}
 		}
@@ -759,6 +825,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 			for i := 0; i < readyCount; i++ {
 				h := d.blockOrder[i]
 				delete(d.blockCache, h)
+				delete(d.blockCacheOrigin, h)
 				delete(d.hashQueueSet, h)
 				delete(d.hashHeight, h)
 				delete(d.retryOnOrigin, h)
@@ -780,6 +847,12 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 				return err
 			}
 		}
+		d.mu.Lock()
+		rejectedAfterHdr := d.originRejected
+		d.mu.Unlock()
+		if rejectedAfterHdr {
+			return ErrSyncOriginRejected
+		}
 		for _, job := range blkJobs {
 			if err := job.peer.RequestBlocks(job.hashes); err != nil {
 				d.mu.Lock()
@@ -796,12 +869,19 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 		if len(ready) > 0 && d.cfg.ImportBatch != nil {
 			outcome, err := d.cfg.ImportBatch(ctx, origin.ID(), ready)
 			if outcome.Imported > 0 {
+				originVerified = true
 				d.MarkCanonicalProgress(outcome.NewHeight)
 				d.mu.Lock()
 				d.sessionProgress = d.clock.Now()
 				d.mu.Unlock()
 			}
 			if err != nil {
+				if errors.Is(err, chain.ErrCanonicalStateUncertain) || errors.Is(err, chain.ErrUnknownActiveSpork) {
+					if d.cfg.OnFatalError != nil {
+						d.cfg.OnFatalError(err)
+					}
+					return err
+				}
 				// Transient deferrals / cancellations do NOT drop the session origin peer.
 				if IsImportDeferred(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return err
@@ -810,6 +890,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 				// once to discover the common ancestor via HasMomentum filtering.
 				if errors.Is(err, ErrBatchMisplaced) && !backedUpForReorg && curH > 1 {
 					backedUpForReorg = true
+					originVerified = false
 					rewind := uint64(2)
 					if curH > MaxSideChainRollback {
 						rewind = curH - MaxSideChainRollback + 1
@@ -822,6 +903,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 					clear(d.retryOnOrigin)
 					clear(d.pendingBlocks)
 					clear(d.blockCache)
+					clear(d.blockCacheOrigin)
 					d.blockOrder = nil
 					d.nextHeaderH = rewind
 					d.sessionProgress = d.clock.Now()

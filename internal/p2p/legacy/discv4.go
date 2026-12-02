@@ -28,9 +28,12 @@ const (
 	DiscV4MaxNeighbors               = 12
 	DiscV4BucketSize                 = 16
 	DiscV4Alpha                      = 3
-	DiscV4MaxInboundBonds            = 64
-	DiscV4MaxBondingPingPongs        = 16
-	DiscV4BondExpiration             = 24 * time.Hour
+	DiscV4MaxInboundBonds     = 64
+	DiscV4MaxBondingPingPongs = 16
+	DiscV4BondExpiration      = 24 * time.Hour
+	DiscV4FindNodeCooldown    = 1 * time.Second
+	DiscV4MaxPreBondPings     = 1024
+	DiscV4MaxFindNodeTrack    = 1024
 
 	PacketPing      byte = 0x01
 	PacketPong      byte = 0x02
@@ -357,39 +360,48 @@ type pendingReply struct {
 	err    error
 }
 
+type pongReply struct {
+	pkt    pongPacket
+	fromIP net.IP
+}
+
 // DiscoveryV4 implements Legacy DevP2P UDP peer discovery (spec/08 §1.2).
 type DiscoveryV4 struct {
-	key        *p2p.PrivateKey
-	selfID     p2p.NodeID
-	selfHash   [32]byte
-	selfTCP    uint16
-	conn       *net.UDPConn
-	db         *NodeDB
-	clock      common.Clock
-	logger     common.Logger
-	seedIDs    map[p2p.NodeID]struct{}
-	seeds      []*p2p.Enode
-	inboundSem chan struct{}
-	bondSem    chan struct{}
+	key              *p2p.PrivateKey
+	selfID           p2p.NodeID
+	selfHash         [32]byte
+	selfTCP          uint16
+	conn             *net.UDPConn
+	db               *NodeDB
+	clock            common.Clock
+	logger           common.Logger
+	seedIDs          map[p2p.NodeID]struct{}
+	seeds            []*p2p.Enode
+	inboundSem       chan struct{}
+	bondSem          chan struct{}
+	findNodeCooldown time.Duration
 
-	mu      sync.Mutex
-	buckets [257][]*p2p.Enode
-	pending []*pendingReply
-	started bool
-	stopped bool
+	mu           sync.Mutex
+	buckets      [257][]*p2p.Enode
+	pending      []*pendingReply
+	preBondPings map[p2p.NodeID]time.Time
+	lastFindNode map[p2p.NodeID]time.Time
+	started      bool
+	stopped      bool
 
 	tg *common.TaskGroup
 }
 
 // DiscoveryV4Config configures a DiscoveryV4 UDP table.
 type DiscoveryV4Config struct {
-	Key        *p2p.PrivateKey
-	ListenAddr string
-	TCPPort    uint16
-	NodeDB     *NodeDB
-	Seeds      []*p2p.Enode
-	Clock      common.Clock
-	Logger     common.Logger
+	Key              *p2p.PrivateKey
+	ListenAddr       string
+	TCPPort          uint16
+	NodeDB           *NodeDB
+	Seeds            []*p2p.Enode
+	FindNodeCooldown time.Duration
+	Clock            common.Clock
+	Logger           common.Logger
 }
 
 // NewDiscoveryV4 constructs a DiscoveryV4 instance ready to Start.
@@ -433,19 +445,27 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		_ = db.UpdateNode(s)
 	}
 
+	fnCooldown := cfg.FindNodeCooldown
+	if fnCooldown <= 0 {
+		fnCooldown = DiscV4FindNodeCooldown
+	}
+
 	d := &DiscoveryV4{
-		key:        cfg.Key,
-		selfID:     cfg.Key.NodeID(),
-		selfHash:   cfg.Key.NodeID().KeccakHash(),
-		selfTCP:    cfg.TCPPort,
-		conn:       conn,
-		db:         db,
-		clock:      clock,
-		logger:     cfg.Logger,
-		seedIDs:    seedIDs,
-		seeds:      seeds,
-		inboundSem: make(chan struct{}, DiscV4MaxInboundBonds),
-		bondSem:    make(chan struct{}, DiscV4MaxBondingPingPongs),
+		key:              cfg.Key,
+		selfID:           cfg.Key.NodeID(),
+		selfHash:         cfg.Key.NodeID().KeccakHash(),
+		selfTCP:          cfg.TCPPort,
+		conn:             conn,
+		db:               db,
+		clock:            clock,
+		logger:           cfg.Logger,
+		seedIDs:          seedIDs,
+		seeds:            seeds,
+		inboundSem:       make(chan struct{}, DiscV4MaxInboundBonds),
+		bondSem:          make(chan struct{}, DiscV4MaxBondingPingPongs),
+		findNodeCooldown: fnCooldown,
+		preBondPings:     make(map[p2p.NodeID]time.Time),
+		lastFindNode:     make(map[p2p.NodeID]time.Time),
 	}
 	if d.selfTCP == 0 {
 		if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok {
@@ -520,6 +540,7 @@ func (d *DiscoveryV4) Stop() error {
 }
 
 // AddNode inserts or refreshes a node in the Kademlia routing table (16/bucket).
+// When a bucket is full, unbonded candidate entries are evicted before any bonded entry.
 func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
 	if n == nil || n.ID == d.selfID || n.ID.IsZero() {
 		return
@@ -528,6 +549,7 @@ func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
 	if dist <= 0 || dist >= len(d.buckets) {
 		return
 	}
+
 	d.mu.Lock()
 	b := d.buckets[dist]
 	for i, existing := range b {
@@ -541,15 +563,85 @@ func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
 		}
 	}
 	if len(b) < DiscV4BucketSize {
+		d.buckets[dist] = append([]*p2p.Enode{n}, b...)
+		d.mu.Unlock()
+		_ = d.db.UpdateNode(n)
+		return
+	}
+	snap := append([]*p2p.Enode(nil), b...)
+	d.mu.Unlock()
+
+	// Prefer evicting an unbonded bucket entry (searching from tail toward head)
+	// before ever evicting a bonded entry.
+	var unbondedVictim p2p.NodeID
+	hasUnbondedVictim := false
+	for i := len(snap) - 1; i >= 0; i-- {
+		cand := snap[i]
+		if !d.db.HasBondWithIP(cand.ID, cand.IP, DiscV4BondExpiration) {
+			unbondedVictim = cand.ID
+			hasUnbondedVictim = true
+			break
+		}
+	}
+
+	d.mu.Lock()
+	b = d.buckets[dist]
+	for i, existing := range b {
+		if existing.ID == n.ID {
+			copy(b[1:i+1], b[0:i])
+			b[0] = n
+			d.buckets[dist] = b
+			d.mu.Unlock()
+			_ = d.db.UpdateNode(n)
+			return
+		}
+	}
+	if len(b) < DiscV4BucketSize {
 		b = append([]*p2p.Enode{n}, b...)
 	} else {
-		// Evict least-recently-seen tail entry
-		copy(b[1:], b[:len(b)-1])
+		evictIdx := len(b) - 1
+		if hasUnbondedVictim {
+			for i := len(b) - 1; i >= 0; i-- {
+				if b[i].ID == unbondedVictim {
+					evictIdx = i
+					break
+				}
+			}
+		}
+		copy(b[1:evictIdx+1], b[0:evictIdx])
 		b[0] = n
 	}
 	d.buckets[dist] = b
 	d.mu.Unlock()
 	_ = d.db.UpdateNode(n)
+}
+
+// addCandidateNode records a third-party Enode learned via PacketNeighbors ONLY if its
+// Kademlia bucket has free space, appending at the tail without evicting any existing
+// entry or writing unverified rumors into persistent NodeDB.
+func (d *DiscoveryV4) addCandidateNode(n *p2p.Enode) {
+	if n == nil || n.ID == d.selfID || n.ID.IsZero() {
+		return
+	}
+	if len(n.IP) == 0 || n.IP.IsUnspecified() || n.UDP == 0 {
+		return
+	}
+	dist := LogDist(d.selfHash, n.ID.KeccakHash())
+	if dist <= 0 || dist >= len(d.buckets) {
+		return
+	}
+	d.mu.Lock()
+	b := d.buckets[dist]
+	for _, existing := range b {
+		if existing.ID == n.ID {
+			d.mu.Unlock()
+			return
+		}
+	}
+	if len(b) < DiscV4BucketSize {
+		d.buckets[dist] = append(b, n)
+	}
+	d.mu.Unlock()
 }
 
 // Closest returns up to limit known nodes closest to targetHash by Keccak256(NodeID) XOR distance.
@@ -651,13 +743,88 @@ func (d *DiscoveryV4) dispatchReply(from p2p.NodeID, ptype byte, pkt any) {
 	}
 }
 
+func (d *DiscoveryV4) recordPreBondPing(id p2p.NodeID, now time.Time, dedupWindow time.Duration) (shouldProbe bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if prev, ok := d.preBondPings[id]; ok && dedupWindow > 0 {
+		if age := now.Sub(prev); age >= 0 && age < dedupWindow {
+			return false
+		}
+	}
+	if len(d.preBondPings) >= DiscV4MaxPreBondPings {
+		if _, exists := d.preBondPings[id]; !exists {
+			var oldestID p2p.NodeID
+			var oldestTime time.Time
+			first := true
+			for k, ts := range d.preBondPings {
+				if now.Sub(ts) >= DiscV4BondExpiration {
+					oldestID = k
+					first = false
+					break
+				}
+				if first || ts.Before(oldestTime) {
+					oldestID = k
+					oldestTime = ts
+					first = false
+				}
+			}
+			if !first {
+				delete(d.preBondPings, oldestID)
+			}
+		}
+	}
+	d.preBondPings[id] = now
+	return true
+}
+
+func (d *DiscoveryV4) clearPreBondPing(id p2p.NodeID) {
+	d.mu.Lock()
+	delete(d.preBondPings, id)
+	d.mu.Unlock()
+}
+
+func (d *DiscoveryV4) allowFindNodeReply(id p2p.NodeID, now time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if prev, ok := d.lastFindNode[id]; ok {
+		if age := now.Sub(prev); age >= 0 && age < d.findNodeCooldown {
+			return false
+		}
+	}
+	if len(d.lastFindNode) >= DiscV4MaxFindNodeTrack {
+		if _, exists := d.lastFindNode[id]; !exists {
+			var oldestID p2p.NodeID
+			var oldestTime time.Time
+			first := true
+			for k, ts := range d.lastFindNode {
+				if now.Sub(ts) >= d.findNodeCooldown {
+					oldestID = k
+					first = false
+					break
+				}
+				if first || ts.Before(oldestTime) {
+					oldestID = k
+					oldestTime = ts
+					first = false
+				}
+			}
+			if !first {
+				delete(d.lastFindNode, oldestID)
+			}
+		}
+	}
+	d.lastFindNode[id] = now
+	return true
+}
+
 // Ping sends a Discovery v4 ping to n and awaits the matching pong within 500ms.
-// On success, records LastPong in NodeDB and adds n to the routing table.
+// On success, records IP-bound LastPong in NodeDB and adds n to the routing table.
 func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 	if n == nil || n.ID == d.selfID {
 		return errors.New("discv4: invalid ping target")
 	}
-	exp := uint64(d.clock.Now().Add(DiscV4Expiration).Unix())
+	now := d.clock.Now()
+	exp := uint64(now.Add(DiscV4Expiration).Unix())
 	req := pingPacket{
 		Version:    DiscV4Version,
 		From:       d.selfEndpoint(),
@@ -670,16 +837,38 @@ func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 		return err
 	}
 
+	wantIP := canonicalNodeIP(n.IP)
+	var pongIPMu sync.Mutex
+	var matchedIP net.IP
+
 	pr := d.registerPending(n.ID, PacketPong, func(v any) bool {
-		pong, ok := v.(pongPacket)
-		return ok && bytes.Equal(pong.ReplyTok[:], mac[:])
+		rep, ok := v.(pongReply)
+		if !ok || !bytes.Equal(rep.pkt.ReplyTok[:], mac[:]) {
+			return false
+		}
+		if wantIP != nil && !wantIP.IsUnspecified() && rep.fromIP != nil && !wantIP.Equal(rep.fromIP) {
+			return false
+		}
+		pongIPMu.Lock()
+		if rep.fromIP != nil {
+			matchedIP = rep.fromIP
+		} else {
+			matchedIP = wantIP
+		}
+		pongIPMu.Unlock()
+		return true
 	})
 	defer d.cancelPending(pr)
 
 	if _, err := d.conn.WriteToUDP(pkt, n.UDPAddr()); err != nil {
 		return err
 	}
-	_ = d.db.UpdateLastPing(n.ID, d.clock.Now())
+	pingSentAt := d.clock.Now()
+	if _, known := d.db.Node(n.ID); known {
+		_ = d.db.UpdateLastPing(n.ID, pingSentAt)
+	} else {
+		d.recordPreBondPing(n.ID, pingSentAt, 0)
+	}
 
 	timer := time.NewTimer(DiscV4RespTimeout)
 	defer timer.Stop()
@@ -689,7 +878,15 @@ func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 		if pr.err != nil {
 			return pr.err
 		}
-		_ = d.db.UpdateLastPong(n.ID, d.clock.Now())
+		pongIPMu.Lock()
+		bondIP := matchedIP
+		pongIPMu.Unlock()
+		if bondIP == nil {
+			bondIP = wantIP
+		}
+		d.clearPreBondPing(n.ID)
+		_ = d.db.UpdateLastPing(n.ID, pingSentAt)
+		_ = d.db.UpdateLastPongFromIP(n.ID, bondIP, d.clock.Now())
 		d.AddNode(n)
 		return nil
 	case <-timer.C:
@@ -699,12 +896,12 @@ func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 	}
 }
 
-// Bond ensures a valid ping->pong bond exists with n, guarded by DiscV4MaxBondingPingPongs (16).
+// Bond ensures a valid IP-bound ping->pong bond exists with n, guarded by DiscV4MaxBondingPingPongs (16).
 func (d *DiscoveryV4) Bond(ctx context.Context, n *p2p.Enode) error {
 	if n == nil || n.ID == d.selfID {
 		return errors.New("discv4: invalid bond target")
 	}
-	if d.db.HasBond(n.ID, DiscV4BondExpiration) {
+	if d.db.HasBondWithIP(n.ID, n.IP, DiscV4BondExpiration) {
 		d.AddNode(n)
 		return nil
 	}
@@ -720,6 +917,10 @@ func (d *DiscoveryV4) Bond(ctx context.Context, n *p2p.Enode) error {
 // FindNode queries n for nodes closest to target, bonding first if needed.
 // Records findnode failures and evicts from NodeDB at >= 5 consecutive failures.
 func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.NodeID) ([]*p2p.Enode, error) {
+	if n == nil || n.ID == d.selfID {
+		return nil, errors.New("discv4: invalid bond target")
+	}
+	freshBond := !d.db.HasBondWithIP(n.ID, n.IP, DiscV4BondExpiration)
 	if err := d.Bond(ctx, n); err != nil {
 		return nil, err
 	}
@@ -734,11 +935,16 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		colMu     sync.Mutex
 		collected []*p2p.Enode
 		seen      = make(map[p2p.NodeID]struct{})
+		gotReply  = make(chan struct{}, 1)
 	)
 	pr := d.registerPending(n.ID, PacketNeighbors, func(v any) bool {
 		nb, ok := v.(neighborsPacket)
 		if !ok {
 			return false
+		}
+		select {
+		case gotReply <- struct{}{}:
+		default:
 		}
 		colMu.Lock()
 		for _, node := range nb.Nodes {
@@ -759,6 +965,24 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 	if _, err := d.sendPacket(n.UDPAddr(), PacketFindNode, req); err != nil {
 		_, _ = d.db.RecordFindFail(n.ID)
 		return nil, err
+	}
+
+	// If we just completed a fresh outbound Ping->Pong bond, n's asynchronous reciprocal
+	// Ping->Pong may still be settling when the first FindNode datagram arrives. Retry
+	// once after 40ms if no Neighbors reply has arrived yet.
+	if freshBond {
+		retryTimer := time.NewTimer(40 * time.Millisecond)
+		select {
+		case <-gotReply:
+			retryTimer.Stop()
+		case <-pr.doneCh:
+			retryTimer.Stop()
+		case <-ctx.Done():
+			retryTimer.Stop()
+			return nil, ctx.Err()
+		case <-retryTimer.C:
+			_, _ = d.sendPacket(n.UDPAddr(), PacketFindNode, req)
+		}
 	}
 
 	timer := time.NewTimer(DiscV4RespTimeout)
@@ -784,7 +1008,7 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		return nil, ErrDiscTimeout
 	}
 	for _, node := range out {
-		d.AddNode(node)
+		d.addCandidateNode(node)
 	}
 	return out, nil
 }
@@ -896,10 +1120,8 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 		if err != nil || req.Version < DiscV4Version || d.isExpired(req.Expiration) {
 			return
 		}
-		fromIP := fromAddr.IP
-		if ip4 := fromIP.To4(); ip4 != nil {
-			fromIP = ip4
-		}
+		fromIP := canonicalNodeIP(fromAddr.IP)
+		now := d.clock.Now()
 		pong := pongPacket{
 			To: rpcEndpoint{
 				IP:  fromIP,
@@ -907,10 +1129,9 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 				TCP: req.From.TCP,
 			},
 			ReplyTok:   mac,
-			Expiration: uint64(d.clock.Now().Add(DiscV4Expiration).Unix()),
+			Expiration: uint64(now.Add(DiscV4Expiration).Unix()),
 		}
 		_, _ = d.sendPacket(fromAddr, PacketPong, encodePongRLP(pong))
-		_ = d.db.UpdateLastPing(fromID, d.clock.Now())
 
 		senderNode := &p2p.Enode{
 			ID:  fromID,
@@ -922,8 +1143,12 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 			senderNode.TCP = senderNode.UDP
 		}
 
-		// Establish reciprocal bond if not yet bonded (bounded by maxInboundBonds = 64).
-		if !d.db.HasBond(fromID, DiscV4BondExpiration) {
+		// Require IP-bound 24h bond before persisting LastPing or refreshing routing table.
+		// Unbonded senders are tracked in bounded memory (preBondPings) prior to reciprocal Pong.
+		if !d.db.HasBondWithIP(fromID, fromIP, DiscV4BondExpiration) {
+			if !d.recordPreBondPing(fromID, now, DiscV4RespTimeout) {
+				return
+			}
 			select {
 			case d.inboundSem <- struct{}{}:
 				if !d.tg.Go(func(bctx context.Context) {
@@ -936,6 +1161,7 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 				// Inbound bond capacity full; drop reciprocal probe cleanly.
 			}
 		} else {
+			_ = d.db.UpdateLastPing(fromID, now)
 			d.AddNode(senderNode)
 		}
 
@@ -944,15 +1170,23 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 		if err != nil || d.isExpired(req.Expiration) {
 			return
 		}
-		d.dispatchReply(fromID, PacketPong, req)
+		d.dispatchReply(fromID, PacketPong, pongReply{
+			pkt:    req,
+			fromIP: canonicalNodeIP(fromAddr.IP),
+		})
 
 	case PacketFindNode:
 		req, err := decodeFindNodeRLP(payload)
 		if err != nil || d.isExpired(req.Expiration) {
 			return
 		}
-		// Mandatory spec/08 §1.2 rule: findnode REQUIRES prior ping->pong bond in nodeDB!
-		if !d.db.HasBond(fromID, DiscV4BondExpiration) {
+		// Mandatory spec/08 §1.2 + IP-bound bond rule: findnode REQUIRES a 24h ping->pong
+		// bond completed from the exact same UDP sender IP!
+		fromIP := canonicalNodeIP(fromAddr.IP)
+		if !d.db.HasBondWithIP(fromID, fromIP, DiscV4BondExpiration) {
+			return
+		}
+		if !d.allowFindNodeReply(fromID, d.clock.Now()) {
 			return
 		}
 		closest := d.Closest(req.Target.KeccakHash(), DiscV4BucketSize)

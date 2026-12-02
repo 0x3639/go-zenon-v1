@@ -102,6 +102,11 @@ type WorkerConfig struct {
 	// OnSlotComplete is optionally invoked after each background slot processed
 	// by Start's slot loop (outside all internal locks).
 	OnSlotComplete func(slot SlotEvent, res *ProduceResult, err error)
+
+	// OnFatalError is optionally invoked (outside all internal locks) whenever
+	// slot production encounters chain.ErrCanonicalStateUncertain or
+	// chain.ErrUnknownActiveSpork.
+	OnFatalError func(error)
 }
 
 // PillarWorker coordinates single-slot Pillar momentum production with:
@@ -126,6 +131,7 @@ type PillarWorker struct {
 	readyToProduce func() bool
 	clock          common.Clock
 	onSlotComplete func(slot SlotEvent, res *ProduceResult, err error)
+	onFatalError   func(error)
 
 	maxAutoReceives        int
 	deadlineMargin         time.Duration
@@ -261,6 +267,7 @@ func NewPillarWorker(cfg WorkerConfig) (*PillarWorker, error) {
 		readyToProduce:         cfg.ReadyToProduce,
 		clock:                  clk,
 		onSlotComplete:         cfg.OnSlotComplete,
+		onFatalError:           cfg.OnFatalError,
 		maxAutoReceives:        maxAuto,
 		deadlineMargin:         margin,
 		supervisorInterval:     supInterval,
@@ -370,7 +377,16 @@ func (w *PillarWorker) SubmitSlot(slot SlotEvent) bool {
 //  5. Strictly RELEASES L1 BEFORE invoking DeferredChainEvents.Notify() and
 //     BEFORE broadcasting via Broadcaster.BroadcastMomentum (and broadcasts ONLY
 //     if clock.Now() <= slot.StartTime + 3s).
-func (w *PillarWorker) ProduceSlot(parentCtx context.Context, slot SlotEvent) (*ProduceResult, error) {
+func isFatalChainError(err error) bool {
+	return errors.Is(err, chain.ErrCanonicalStateUncertain) || errors.Is(err, chain.ErrUnknownActiveSpork)
+}
+
+func (w *PillarWorker) ProduceSlot(parentCtx context.Context, slot SlotEvent) (res *ProduceResult, retErr error) {
+	defer func() {
+		if isFatalChainError(retErr) && w.onFatalError != nil {
+			w.onFatalError(retErr)
+		}
+	}()
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -438,15 +454,20 @@ func (w *PillarWorker) ProduceSlot(parentCtx context.Context, slot SlotEvent) (*
 		})
 	}
 
-	res := &ProduceResult{}
+	res = &ProduceResult{}
 
 	// Phase A (OUTSIDE L1): Auto-receive pending embedded mailbox sends round-robin,
 	// then schedule/replace due Dynamic Plasma coinbase Update() calls.
 	if w.autoReceiver != nil {
 		gen, err := w.autoReceiver.GenerateRoundRobin(slotCtx, w.maxAutoReceives)
 		res.AutoReceived = len(gen)
-		if err != nil && slotCtx.Err() != nil {
-			return res, slotErr(slotCtx)
+		if err != nil {
+			if isFatalChainError(err) {
+				return res, err
+			}
+			if slotCtx.Err() != nil {
+				return res, slotErr(slotCtx)
+			}
 		}
 	}
 	if slotCtx.Err() != nil {
@@ -459,8 +480,13 @@ func (w *PillarWorker) ProduceSlot(parentCtx context.Context, slot SlotEvent) (*
 			res.UpdatesQueued = len(updRes.Scheduled)
 			res.UpdateFixed = updRes.Replaced != nil
 		}
-		if err != nil && slotCtx.Err() != nil {
-			return res, slotErr(slotCtx)
+		if err != nil {
+			if isFatalChainError(err) {
+				return res, err
+			}
+			if slotCtx.Err() != nil {
+				return res, slotErr(slotCtx)
+			}
 		}
 	}
 	if slotCtx.Err() != nil {

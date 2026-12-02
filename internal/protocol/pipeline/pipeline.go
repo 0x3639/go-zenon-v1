@@ -1358,12 +1358,17 @@ func (p *Pipeline) executeCoalescedChunk(
 
 		// storeLoader resolves historical MomentumStores both at committed
 		// heights (<= baseHeight) AND at heights already staged in this chunk.
-		storeLoader := func(hh types.HashHeight) (*chain.MomentumStore, func(), error) {
+		var storeLoader func(types.HashHeight) (*chain.MomentumStore, func(), error)
+		storeLoader = func(hh types.HashHeight) (*chain.MomentumStore, func(), error) {
 			if hh.Height == 0 || hh.Hash == types.ZeroHash {
 				return nil, func() {}, chain.ErrMomentumNotFound
 			}
 			if hh.Height <= baseHeight {
-				return p.mp.GetMomentumStoreAt(hh)
+				ms, rel, err := p.mp.GetMomentumStoreAt(hh)
+				if err == nil && ms != nil {
+					ms.SetStoreLoader(storeLoader)
+				}
+				return ms, rel, err
 			}
 			offset := int(hh.Height - baseHeight - 1)
 			if offset < 0 || offset >= len(staged) || staged[offset].mom.Hash != hh.Hash {
@@ -1371,7 +1376,9 @@ func (p *Pipeline) executeCoalescedChunk(
 			}
 			// Fast path: requesting the immediate staged tip reuses stagingOv directly.
 			if offset == len(staged)-1 {
-				return chain.NewMomentumStoreReader(&overlayKVReader{ov: stagingOv}, nil, stagedSporkIdx, nil), func() {}, nil
+				ms := chain.NewMomentumStoreReader(&overlayKVReader{ov: stagingOv}, nil, stagedSporkIdx, nil)
+				ms.SetStoreLoader(storeLoader)
+				return ms, func() {}, nil
 			}
 			// Reconstruct exact intermediate staged height by applying staged[0..offset].
 			var baseR storage.KVReader = baseView
@@ -1382,7 +1389,9 @@ func (p *Pipeline) executeCoalescedChunk(
 			for j := 0; j <= offset; j++ {
 				applyPatchToOverlay(tmpOv, staged[j].fullPatch)
 			}
-			return chain.NewMomentumStoreReader(&overlayKVReader{ov: tmpOv}, nil, nil, nil), func() {}, nil
+			ms := chain.NewMomentumStoreReader(&overlayKVReader{ov: tmpOv}, nil, nil, nil)
+			ms.SetStoreLoader(storeLoader)
+			return ms, func() {}, nil
 		}
 
 		if err := openStage(); err != nil {
@@ -1403,6 +1412,7 @@ func (p *Pipeline) executeCoalescedChunk(
 
 			// Build read-only view of current staged frontier (overlay over baseView).
 			parentMS := chain.NewMomentumStoreReader(&overlayKVReader{ov: stagingOv}, nil, stagedSporkIdx, nil)
+			parentMS.SetStoreLoader(storeLoader)
 			applyOpts := supervisor.ApplyMomentumOptions{
 				NowUnix:      nowUnix,
 				SealVerifier: p.sealVerifier,

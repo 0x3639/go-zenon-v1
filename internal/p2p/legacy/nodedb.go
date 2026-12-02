@@ -28,8 +28,26 @@ var (
 	nodeDBDiscoverRoot   = []byte(":discover")
 	nodeDBLastPingSuffix = []byte(":lastping")
 	nodeDBLastPongSuffix = []byte(":lastpong")
+	nodeDBBondIPSuffix   = []byte(":bondip")
 	nodeDBFindFailSuffix = []byte(":findfail")
 )
+
+func canonicalNodeIP(ip net.IP) net.IP {
+	if len(ip) == 0 {
+		return nil
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		out := make(net.IP, net.IPv4len)
+		copy(out, ip4)
+		return out
+	}
+	if ip16 := ip.To16(); ip16 != nil {
+		out := make(net.IP, net.IPv6len)
+		copy(out, ip16)
+		return out
+	}
+	return nil
+}
 
 // NodeDB persists Discovery v4 peer endpoints, ping/pong bond timestamps, and
 // findnode failure counts over a storage.KVEngine (spec/08 §1.2).
@@ -312,6 +330,12 @@ func (db *NodeDB) LastPong(id p2p.NodeID) time.Time {
 
 // UpdateLastPong stores the last pong timestamp for id and resets findnode failure count.
 func (db *NodeDB) UpdateLastPong(id p2p.NodeID, t time.Time) error {
+	return db.UpdateLastPongFromIP(id, nil, t)
+}
+
+// UpdateLastPongFromIP stores the last pong timestamp, resets findnode failure count,
+// and records the UDP sender IP that completed the bond (when ip is non-nil).
+func (db *NodeDB) UpdateLastPongFromIP(id p2p.NodeID, ip net.IP, t time.Time) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.closed {
@@ -330,7 +354,28 @@ func (db *NodeDB) UpdateLastPong(id p2p.NodeID, t time.Time) error {
 	if err := batch.Set(makeNodeKey(id, nodeDBFindFailSuffix), zBuf[:zn]); err != nil {
 		return err
 	}
+	if cip := canonicalNodeIP(ip); cip != nil {
+		if err := batch.Set(makeNodeKey(id, nodeDBBondIPSuffix), cip); err != nil {
+			return err
+		}
+	}
 	return batch.Commit(false)
+}
+
+// BondedIP returns the canonical IP recorded when id last completed a Pong bond (nil if absent).
+func (db *NodeDB) BondedIP(id p2p.NodeID) net.IP {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed {
+		return nil
+	}
+	val, closer, err := db.engine.Get(makeNodeKey(id, nodeDBBondIPSuffix))
+	if err != nil {
+		return nil
+	}
+	cip := canonicalNodeIP(val)
+	_ = closer.Close()
+	return cip
 }
 
 // HasBond reports whether id completed a ping->pong bond within maxAge.
@@ -341,6 +386,34 @@ func (db *NodeDB) HasBond(id p2p.NodeID, maxAge time.Duration) bool {
 	}
 	age := db.clock.Now().Sub(lp)
 	return age >= 0 && age < maxAge
+}
+
+// HasBondWithIP reports whether id completed a ping->pong bond from ip within maxAge.
+func (db *NodeDB) HasBondWithIP(id p2p.NodeID, ip net.IP, maxAge time.Duration) bool {
+	wantIP := canonicalNodeIP(ip)
+	if wantIP == nil {
+		return false
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed {
+		return false
+	}
+	sec := db.fetchInt64Locked(makeNodeKey(id, nodeDBLastPongSuffix))
+	if sec <= 0 {
+		return false
+	}
+	age := db.clock.Now().Sub(time.Unix(sec, 0).UTC())
+	if age < 0 || age >= maxAge {
+		return false
+	}
+	val, closer, err := db.engine.Get(makeNodeKey(id, nodeDBBondIPSuffix))
+	if err != nil {
+		return false
+	}
+	gotIP := canonicalNodeIP(val)
+	_ = closer.Close()
+	return gotIP != nil && wantIP.Equal(gotIP)
 }
 
 // FindFails returns the recorded consecutive findnode failure count for id.
@@ -374,8 +447,9 @@ func (db *NodeDB) RecordFindFail(id p2p.NodeID) (evicted bool, err error) {
 	return false, nil
 }
 
-// ExpireNodes removes any node whose last pong is older than maxAge (24h),
-// preserving unbonded seeds (spec/08 §1.2).
+// ExpireNodes removes any node whose last pong (or unbonded orphan last ping) is
+// older than maxAge (24h), iterating all "n:<id>:*" keys including orphan entries
+// without ":discover", while preserving unbonded seeds (spec/08 §1.2).
 func (db *NodeDB) ExpireNodes(maxAge time.Duration, seedIDs map[p2p.NodeID]struct{}) (int, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -395,7 +469,7 @@ func (db *NodeDB) ExpireNodes(maxAge time.Duration, seedIDs map[p2p.NodeID]struc
 
 	for iter.First(); iter.Valid(); iter.Next() {
 		k := iter.Key()
-		if len(k) < len(nodeDBItemPrefix)+64 || !bytes.HasSuffix(k, nodeDBDiscoverRoot) {
+		if len(k) <= len(nodeDBItemPrefix)+64+1 || k[len(nodeDBItemPrefix)+64] != ':' {
 			continue
 		}
 		var id p2p.NodeID
@@ -411,7 +485,16 @@ func (db *NodeDB) ExpireNodes(maxAge time.Duration, seedIDs map[p2p.NodeID]struc
 				continue // Preserve unbonded seeds
 			}
 			lastPingSec := db.fetchInt64Locked(makeNodeKey(id, nodeDBLastPingSuffix))
-			if lastPingSec > 0 && now.Sub(time.Unix(lastPingSec, 0).UTC()) > maxAge {
+			if lastPingSec > 0 {
+				if now.Sub(time.Unix(lastPingSec, 0).UTC()) > maxAge {
+					toDelete = append(toDelete, id)
+				}
+				continue
+			}
+			// No :lastpong and no :lastping: if :discover is also absent, clean up orphan metadata.
+			if _, closer, getErr := db.engine.Get(makeNodeKey(id, nodeDBDiscoverRoot)); getErr == nil {
+				_ = closer.Close()
+			} else if errors.Is(getErr, storage.ErrNotFound) {
 				toDelete = append(toDelete, id)
 			}
 			continue

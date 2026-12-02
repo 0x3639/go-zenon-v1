@@ -249,6 +249,7 @@ type PeerInfo struct {
 	ID         NodeID
 	Name       string
 	RemoteAddr string
+	ListenPort uint16
 	Inbound    bool
 	Caps       []Cap
 }

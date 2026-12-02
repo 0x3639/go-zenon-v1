@@ -202,13 +202,14 @@ func (db *PeerDB) Upsert(id peer.ID, addrs []string, origin string) (evicted pee
 
 	now := db.clock.Now().UTC()
 	nowSec := now.Unix()
+	cleanedAddrs := dedupStrings(addrs)
 
 	if existing, ok := db.records[id]; ok {
 		existing.Version = PeerDBSchemaVersion
 		existing.LastSeen = nowSec
 		existing.FailCount = 0
-		if len(addrs) > 0 {
-			existing.Addrs = dedupStrings(addrs)
+		if len(cleanedAddrs) > 0 {
+			existing.Addrs = cleanedAddrs
 		}
 		if origin != OriginUnobserved || existing.Origin == "" {
 			existing.Origin = origin
@@ -235,7 +236,7 @@ func (db *PeerDB) Upsert(id peer.ID, addrs []string, origin string) (evicted pee
 
 	rec := PeerRecord{
 		Version:   PeerDBSchemaVersion,
-		Addrs:     dedupStrings(addrs),
+		Addrs:     cleanedAddrs,
 		LastSeen:  nowSec,
 		FailCount: 0,
 		FirstSeen: nowSec,
@@ -263,9 +264,14 @@ func (db *PeerDB) UpsertAt(id peer.ID, addrs []string, origin string, firstSeen,
 		return "", false, storage.ErrClosed
 	}
 
+	cleanedAddrs := dedupStrings(addrs)
 	var evicted peer.ID
 	var didEvict bool
-	if _, exists := db.records[id]; !exists && len(db.records) >= db.maxRecords {
+	if prev, exists := db.records[id]; exists {
+		if len(cleanedAddrs) == 0 {
+			cleanedAddrs = prev.Addrs
+		}
+	} else if len(db.records) >= db.maxRecords {
 		victim, ok := db.selectEvictionVictimLocked(db.clock.Now().UTC())
 		if ok {
 			if err := db.deleteRecordLocked(victim); err != nil {
@@ -279,7 +285,7 @@ func (db *PeerDB) UpsertAt(id peer.ID, addrs []string, origin string, firstSeen,
 
 	rec := PeerRecord{
 		Version:   PeerDBSchemaVersion,
-		Addrs:     dedupStrings(addrs),
+		Addrs:     cleanedAddrs,
 		LastSeen:  lastSeen.UTC().Unix(),
 		FailCount: 0,
 		FirstSeen: firstSeen.UTC().Unix(),
@@ -424,6 +430,9 @@ func (db *PeerDB) Seeds(n int) []PeerEntry {
 
 	byOrigin := make(map[string][]PeerEntry)
 	for id, rec := range db.records {
+		if len(rec.Addrs) == 0 {
+			continue
+		}
 		orig := rec.Origin
 		if orig == "" {
 			orig = OriginUnobserved

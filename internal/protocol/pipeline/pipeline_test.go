@@ -13,13 +13,18 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/points"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
@@ -1086,6 +1091,427 @@ func TestPipelineAtomicChunkRollsBackAcrossSporkBoundary(t *testing.T) {
 	defer listener.mu.Unlock()
 	if len(listener.inserted) != 0 || onCommittedCount != 0 {
 		t.Fatalf("AtomicChunk leaked callbacks on rollback: listener=%v onCommitted=%d", listener.inserted, onCommittedCount)
+	}
+}
+
+func TestPipelineCoalescedChunkRealDposMultiTickAndPillarUpdate(t *testing.T) {
+	type pillarSetup struct {
+		name   string
+		prod   testKey
+		backer testKey
+		weight uint64
+	}
+	pillars := []pillarSetup{
+		{name: "alpha", prod: makeKey(61), backer: makeKey(71), weight: 500_000_000_000},
+		{name: "beta", prod: makeKey(62), backer: makeKey(72), weight: 400_000_000_000},
+		{name: "gamma", prod: makeKey(63), backer: makeKey(73), weight: 300_000_000_000},
+	}
+	caller := makeKey(80)
+	sporkK := makeKey(81)
+
+	prodByAddr := make(map[types.Address]testKey, len(pillars))
+	for _, ps := range pillars {
+		prodByAddr[ps.prod.addr] = ps.prod
+	}
+
+	// Configure 2 election ticks (600s = 60 slots) per epoch and 30-momentum
+	// UpdateMinMomentumHeightDiff so a 95-momentum batch spans 4 election ticks
+	// (ticks 0, 1, 2, 3) AND settles epoch 0 via Pillar.Update() mid-batch!
+	baseCfg := common.AlphanetParams().WithGenesis(int64(testGenesisTs), sporkK.addr).Config()
+	baseCfg.EpochDurationSec = 600
+	baseCfg.TicksPerEpoch = 2
+	baseCfg.MomentumsPerEpoch = 60
+	baseCfg.UpdateMinMomentumHeightDiff = 30
+	baseCfg.EpochUpdateGracePeriodSec = 10
+	params, err := common.NewProtocolParams(baseCfg)
+	if err != nil {
+		t.Fatalf("NewProtocolParams: %v", err)
+	}
+	tk := election.NewTickerFromParams(params)
+
+	type dposEnv struct {
+		nomEng   storage.KVEngine
+		nomStore *storage.VersionedStore
+		hotCache *storage.HotStateCache
+		cacheEng storage.KVEngine
+		cc       *cache.ChainCache
+		consEng  storage.KVEngine
+		elStore  *election.ElectionStore
+		ptStore  *points.PointStore
+		dpos     *engine.LegacyDposV1
+		ap       *chain.AccountPool
+		mp       *chain.MomentumPool
+		sup      *supervisor.Supervisor
+		mvm      *supervisor.MomentumVM
+		clock    *common.MockClock
+	}
+
+	newDposEnv := func(t *testing.T) *dposEnv {
+		t.Helper()
+		nomEng := storage.NewMemEngine()
+		hot := storage.NewHotStateCache(4 << 20)
+		vOpts := storage.DefaultVersionedOptions()
+		vOpts.HotCache = hot
+		nomStore, err := storage.NewVersionedStore(nomEng, vOpts)
+		if err != nil {
+			t.Fatalf("NewVersionedStore: %v", err)
+		}
+		cacheEng := storage.NewMemEngine()
+		cc, err := cache.NewChainCache(cacheEng)
+		if err != nil {
+			t.Fatalf("NewChainCache: %v", err)
+		}
+		ap := chain.NewAccountPool(nomStore)
+		mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
+			NomStore:    nomStore,
+			ChainCache:  cc,
+			AccountPool: ap,
+			Params:      params,
+		})
+		if err != nil {
+			t.Fatalf("NewMomentumPool: %v", err)
+		}
+
+		consEng := storage.NewMemEngine()
+		elStore, err := election.NewElectionStore(consEng, 64)
+		if err != nil {
+			t.Fatalf("NewElectionStore: %v", err)
+		}
+		ptStore, err := points.NewPointStore(consEng, elStore, tk, mp.DelegationIndex(), mp, 64)
+		if err != nil {
+			t.Fatalf("NewPointStore: %v", err)
+		}
+		dpos, err := engine.NewLegacyDposV1(elStore, ptStore, tk, mp.DelegationIndex(), mp.DelegationIndex(), mp)
+		if err != nil {
+			t.Fatalf("NewLegacyDposV1: %v", err)
+		}
+
+		sup := supervisor.NewSupervisor(supervisor.SupervisorConfig{
+			Registry:   supervisor.NewFullRegistry(params),
+			Params:     params,
+			EpochStats: dpos,
+			ChainCache: cc,
+		})
+		mvm := supervisor.NewMomentumVM(sup)
+
+		// Commit identical Genesis at height 1 (TimestampUnix = testGenesisTs, tick 0 slot 0).
+		genPatch := storage.NewPatch()
+		plasmaPref := chain.AccountStorePrefix(types.PlasmaContract)
+		fundAcct := func(addr types.Address, znn uint64) {
+			pref := chain.AccountStorePrefix(addr)
+			balKey := make([]byte, len(pref)+1+types.ZTSSize)
+			copy(balKey, pref[:])
+			balKey[len(pref)] = chain.PrefixAccountBalance
+			copy(balKey[len(pref)+1:], types.ZnnTokenStandard[:])
+			bal32 := common.FromUint64(znn).ToBytes32()
+			genPatch.Put(balKey, bal32[:])
+
+			zKey := chain.NomZnnBalanceKey(addr)
+			genPatch.Put(zKey[:], bal32[:])
+
+			fusedKey := make([]byte, len(plasmaPref)+2+types.AddressSize)
+			copy(fusedKey, plasmaPref[:])
+			fusedKey[len(plasmaPref)] = chain.PrefixAccountContractStorage
+			fusedKey[len(plasmaPref)+1] = 0x02
+			copy(fusedKey[len(plasmaPref)+2:], addr[:])
+			fused32 := common.FromUint64(1_000_000_000_000).ToBytes32()
+			genPatch.Put(fusedKey, fused32[:])
+		}
+
+		for _, ps := range pillars {
+			rec := chain.PillarInfoRecord{
+				Name:                         ps.name,
+				BlockProducingAddress:        ps.prod.addr,
+				RewardWithdrawAddress:        ps.prod.addr,
+				StakeAddress:                 ps.prod.addr,
+				Amount:                       common.FromUint64(1_500_000_000_000),
+				RegistrationTime:             int64(testGenesisTs),
+				RevokeTime:                   0,
+				GiveBlockRewardPercentage:    10,
+				GiveDelegateRewardPercentage: 50,
+				PillarType:                   1,
+			}
+			encP, err := rec.EncodeABI()
+			if err != nil {
+				t.Fatalf("EncodeABI pillar %s: %v", ps.name, err)
+			}
+			nameHash := crypto.SHA3256([]byte(ps.name))
+			pKey := make([]byte, 0, 55)
+			pKey = append(pKey, chain.PrefixMomentumAccountStore)
+			pKey = append(pKey, types.PillarContract[:]...)
+			pKey = append(pKey, chain.PrefixAccountContractStorage, 0x01)
+			pKey = append(pKey, nameHash[:]...)
+			genPatch.Put(pKey, encP)
+
+			encD, err := chain.EncodeDelegationInfo(ps.name)
+			if err != nil {
+				t.Fatalf("EncodeDelegationInfo %s: %v", ps.name, err)
+			}
+			dKey := make([]byte, 0, 43)
+			dKey = append(dKey, chain.PrefixMomentumAccountStore)
+			dKey = append(dKey, types.PillarContract[:]...)
+			dKey = append(dKey, chain.PrefixAccountContractStorage, 0x04)
+			dKey = append(dKey, ps.backer.addr[:]...)
+			genPatch.Put(dKey, encD)
+
+			fundAcct(ps.backer.addr, ps.weight)
+		}
+		fundAcct(caller.addr, 100_000_000_000)
+
+		genMom := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: params.ChainIdentifier(),
+			Height:          1,
+			TimestampUnix:   testGenesisTs,
+			ChangesHash:     genPatch.PatchHash(),
+			PublicKey:       append([]byte(nil), pillars[0].prod.pub...),
+		}
+		genMom.Hash = genMom.ComputeHash()
+		genMom.Signature = ed25519.Sign(pillars[0].prod.priv, genMom.Hash[:])
+
+		if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: genMom},
+			Changes:  genPatch,
+		}); err != nil {
+			t.Fatalf("commit genesis: %v", err)
+		}
+
+		clk := common.NewMockClock(time.Unix(int64(testGenesisTs)+50_000, 0).UTC())
+		env := &dposEnv{
+			nomEng:   nomEng,
+			nomStore: nomStore,
+			hotCache: hot,
+			cacheEng: cacheEng,
+			cc:       cc,
+			consEng:  consEng,
+			elStore:  elStore,
+			ptStore:  ptStore,
+			dpos:     dpos,
+			ap:       ap,
+			mp:       mp,
+			sup:      sup,
+			mvm:      mvm,
+			clock:    clk,
+		}
+		t.Cleanup(func() {
+			_ = mp.Close()
+			_ = consEng.Close()
+			_ = cacheEng.Close()
+			_ = nomEng.Close()
+		})
+		return env
+	}
+
+	builder := newDposEnv(t)
+	nowUnix := uint64(builder.clock.Now().Unix())
+
+	// Build 95 contiguous momentums (heights 2..96, spanning election ticks 0, 1, 2, 3):
+	//   - Mutate delegating backer ZNN balances across ticks so proof-block weights
+	//     change at intermediate uncommitted heights.
+	//   - Execute Pillar.Update() send at height 70 and its ContractReceive at height 71
+	//     (settling finished epoch 0 across ticks 0..1).
+	const batchCount = 95
+	batch := make([]*nom.DetailedMomentum, 0, batchCount)
+	var pendingBackerSend types.Hash
+	var pendingUpdateSend types.Hash
+
+	for step := 0; step < batchCount; step++ {
+		ms, release := builder.mp.GetFrontierMomentumStore()
+		prevM, err := ms.Frontier()
+		if err != nil {
+			release()
+			t.Fatalf("builder frontier: %v", err)
+		}
+
+		nextHeight := prevM.Height + 1
+		slotTs := testGenesisTs + (nextHeight-1)*tk.BlockTime
+		tick, err := tk.ToTick(slotTs)
+		if err != nil {
+			release()
+			t.Fatalf("ToTick(%d): %v", slotTs, err)
+		}
+		ed, proofBlk, err := builder.ptStore.ResolveElection(ms, tick)
+		if err != nil || ed == nil || proofBlk == nil {
+			release()
+			t.Fatalf("ResolveElection(tick=%d) at h=%d: ed=%v proof=%v err=%v", tick, nextHeight, ed, proofBlk, err)
+		}
+		slotIdx := int((slotTs - tk.TickStart(tick)) / tk.BlockTime)
+		electedAddr := ed.Producers[slotIdx]
+		electedKey, ok := prodByAddr[electedAddr]
+		if !ok {
+			release()
+			t.Fatalf("unknown elected producer %s at h=%d", electedAddr, nextHeight)
+		}
+
+		var blocks []*nom.AccountBlock
+		// Periodically shift ZNN between backerA and backerB so intermediate
+		// proof-block heights carry distinct active pillar weights.
+		switch nextHeight {
+		case 10, 40:
+			bA := pillars[0].backer
+			bB := pillars[1].backer
+			aHH, err := ms.GetAccountStore(bA.addr).Identifier()
+			if err != nil {
+				release()
+				t.Fatalf("backerA frontier: %v", err)
+			}
+			sendBlk := signUserBlock(t, bA, &nom.AccountBlock{
+				Version:              1,
+				ChainIdentifier:      params.ChainIdentifier(),
+				BlockType:            nom.BlockTypeUserSend,
+				PreviousHash:         aHH.Hash,
+				Height:               aHH.Height + 1,
+				MomentumAcknowledged: prevM.Identifier(),
+				Address:              bA.addr,
+				ToAddress:            bB.addr,
+				Amount:               common.FromUint64(25_000_000_000),
+				TokenStandard:        types.ZnnTokenStandard,
+				FusedPlasma:          21_000,
+			})
+			blocks = append(blocks, sendBlk)
+			pendingBackerSend = sendBlk.Hash
+
+		case 11, 41:
+			bB := pillars[1].backer
+			bHH, err := ms.GetAccountStore(bB.addr).Identifier()
+			if err != nil {
+				release()
+				t.Fatalf("backerB frontier: %v", err)
+			}
+			recvBlk := signUserBlock(t, bB, &nom.AccountBlock{
+				Version:              1,
+				ChainIdentifier:      params.ChainIdentifier(),
+				BlockType:            nom.BlockTypeUserReceive,
+				PreviousHash:         bHH.Hash,
+				Height:               bHH.Height + 1,
+				MomentumAcknowledged: prevM.Identifier(),
+				Address:              bB.addr,
+				FromBlockHash:        pendingBackerSend,
+				FusedPlasma:          21_000,
+			})
+			blocks = append(blocks, recvBlk)
+			pendingBackerSend = types.ZeroHash
+
+		case 70:
+			cHH, err := ms.GetAccountStore(caller.addr).Identifier()
+			if err != nil {
+				release()
+				t.Fatalf("caller frontier: %v", err)
+			}
+			updSend := signUserBlock(t, caller, &nom.AccountBlock{
+				Version:              1,
+				ChainIdentifier:      params.ChainIdentifier(),
+				BlockType:            nom.BlockTypeUserSend,
+				PreviousHash:         cHH.Hash,
+				Height:               cHH.Height + 1,
+				MomentumAcknowledged: prevM.Identifier(),
+				Address:              caller.addr,
+				ToAddress:            types.PillarContract,
+				Amount:               common.Uint256{},
+				TokenStandard:        types.ZenonTokenStandard{},
+				Data:                 abi_common.PackUpdate(),
+				FusedPlasma:          105_000,
+			})
+			blocks = append(blocks, updSend)
+			pendingUpdateSend = updSend.Hash
+
+		case 71:
+			vctx := verifier.NewStoreContext(ms, builder.mp, nil, params).
+				WithMomentumStoreLoader(builder.mp.GetMomentumStoreAt)
+			genTx, methodErr, gErr := builder.sup.GenerateContractReceive(
+				vctx,
+				types.PillarContract,
+				pendingUpdateSend,
+				prevM.Identifier(),
+				builder.mp.GetMomentumStoreAt,
+			)
+			if methodErr != nil || gErr != nil || genTx == nil {
+				release()
+				t.Fatalf("GenerateContractReceive(Pillar.Update) at h=71: methodErr=%v err=%v", methodErr, gErr)
+			}
+			blocks = append(blocks, genTx.Block)
+			pendingUpdateSend = types.ZeroHash
+		}
+
+		candM := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: params.ChainIdentifier(),
+			PreviousHash:    prevM.Hash,
+			Height:          nextHeight,
+			TimestampUnix:   slotTs,
+			Content:         nom.NewMomentumContent(blocks),
+			PublicKey:       append([]byte(nil), electedKey.pub...),
+		}
+		// Compute ChangesHash first, then sign and verify full seal via LegacyDposV1.
+		draftTx, err := builder.mvm.ApplyMomentum(ms, &nom.DetailedMomentum{
+			Momentum:      candM,
+			AccountBlocks: blocks,
+		}, supervisor.ApplyMomentumOptions{
+			NowUnix:          nowUnix,
+			SkipHeaderVerify: true,
+			BuildChangesHash: true,
+			StoreLoader:      builder.mp.GetMomentumStoreAt,
+		})
+		if err != nil {
+			release()
+			t.Fatalf("draft ApplyMomentum h=%d: %v", nextHeight, err)
+		}
+		signedM := draftTx.Detailed.Momentum
+		signedM.Hash = signedM.ComputeHash()
+		signedM.Signature = ed25519.Sign(electedKey.priv, signedM.Hash[:])
+
+		verifiedTx, err := builder.mvm.ApplyMomentum(ms, &nom.DetailedMomentum{
+			Momentum:      signedM,
+			AccountBlocks: draftTx.Detailed.AccountBlocks,
+		}, supervisor.ApplyMomentumOptions{
+			NowUnix:      nowUnix,
+			SealVerifier: builder.dpos,
+			StoreLoader:  builder.mp.GetMomentumStoreAt,
+		})
+		release()
+		if err != nil {
+			t.Fatalf("verified ApplyMomentum h=%d: %v", nextHeight, err)
+		}
+		if err := builder.mp.AddMomentumTransaction(verifiedTx); err != nil {
+			t.Fatalf("builder commit h=%d: %v", nextHeight, err)
+		}
+		batch = append(batch, verifiedTx.Detailed)
+	}
+
+	// Fresh syncer node at height 1: import all 95 momentums in a SINGLE Stage-4
+	// coalesced chunk (MaxBatchSize = 256) with real LegacyDposV1 + PointStore!
+	syncer := newDposEnv(t)
+	pipe, err := pipeline.New(pipeline.Config{
+		MomentumPool:     syncer.mp,
+		NomStore:         syncer.nomStore,
+		HotCache:         syncer.hotCache,
+		MomentumVM:       syncer.mvm,
+		SealVerifier:     syncer.dpos,
+		Params:           params,
+		Clock:            syncer.clock,
+		MaxBatchSize:     256,
+		PreverifyWorkers: 4,
+		PrefetchWorkers:  4,
+	})
+	if err != nil {
+		t.Fatalf("pipeline.New: %v", err)
+	}
+
+	res, err := pipe.ImportBatch(context.Background(), batch, pipeline.ImportOptions{
+		NowUnix: nowUnix,
+	})
+	if err != nil {
+		t.Fatalf("ImportBatch 95 momentums with real LegacyDposV1 failed: %v", err)
+	}
+	if res.Imported != batchCount {
+		t.Fatalf("Imported = %d, want %d", res.Imported, batchCount)
+	}
+	if res.CoalescedCommits != 1 {
+		t.Fatalf("CoalescedCommits = %d, want 1 single coalesced commit", res.CoalescedCommits)
+	}
+	if syncer.mp.Height() != 96 || syncer.mp.Hash() != builder.mp.Hash() {
+		t.Fatalf("syncer frontier = (%d, %s), want (%d, %s)",
+			syncer.mp.Height(), syncer.mp.Hash(), builder.mp.Height(), builder.mp.Hash())
 	}
 }
 

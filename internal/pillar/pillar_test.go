@@ -989,19 +989,20 @@ func TestContentSelector_SelectAndBuildMomentum_V1AndV2PricesAndSigning(t *testi
 	}
 	ev1.Notify()
 
-	// Activate DynamicPlasmaSpork enforced at height 4 with active prices (2000, 1000).
+	// Activate DynamicPlasmaSpork enforced at height 4 (still at min price pF=1000),
+	// pool user2's 21,000-plasma block while pF=1000, then advance to v2 height 5
+	// raising NextFusionPrice=2000 so user2's pooled block becomes underpriced!
 	m4 := tl.commitStatePatch(genesisTs+30, false, 0, 0, func(p *storage.Patch) {
 		tl.putActiveSpork(p, types.DynamicPlasmaSpork, "dynamic-plasma", 4)
 	})
+	_ = tl.signAndPoolUserSend(user2, recv, types.ZnnTokenStandard, common.FromUint64(8), nil, 21_000, m4.Identifier())
+
 	// Advance to v2 height 5 with NextFusionPrice=2000, NextWorkPrice=1000.
 	m5 := tl.commitStatePatch(genesisTs+40, true, 2_000, 1_000, nil)
-	_ = m4
 
-	// Queue 2 user blocks at height 5:
-	//   - user1 bids 60,000 fused plasma (VALID at pF=2000 where floor=42,000)
-	//   - user2 bids 21,000 fused plasma (UNDERPRICED at pF=2000 -> MUST be skipped!)
+	// Queue user1 block at height 5 bidding 60,000 fused plasma (VALID at pF=2000 where floor=42,000);
+	// user2's 21,000-plasma block from m4 is now UNDERPRICED at pF=2000 -> MUST be skipped!
 	bValid := tl.signAndPoolUserSend(user1, recv, types.ZnnTokenStandard, common.FromUint64(7), nil, 60_000, m5.Identifier())
-	_ = tl.signAndPoolUserSend(user2, recv, types.ZnnTokenStandard, common.FromUint64(8), nil, 21_000, m5.Identifier())
 
 	tl.mp.AcquireInsert()
 	v2Res, err := cs.SelectAndBuildMomentum(context.Background(), BuildRequest{
@@ -1682,5 +1683,117 @@ func TestPillarWorker_UnlockL1BeforeBroadcast_ReadyGate_AndLifecycle(t *testing.
 	afterG := runtime.NumGoroutine()
 	if afterG > beforeG+2 {
 		t.Fatalf("potential goroutine leak after Stop: before=%d after=%d", beforeG, afterG)
+	}
+}
+
+type stubFatalBuilder struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (b *stubFatalBuilder) setErr(err error) {
+	b.mu.Lock()
+	b.err = err
+	b.mu.Unlock()
+}
+
+func (b *stubFatalBuilder) SelectAndBuildMomentum(_ context.Context, _ BuildRequest) (*BuildResult, error) {
+	b.mu.Lock()
+	err := b.err
+	b.mu.Unlock()
+	return nil, err
+}
+
+func TestPillarWorker_OnFatalErrorPropagation(t *testing.T) {
+	const genesisTs = uint64(1_700_000_000)
+	tl := newTestLedger(t, nil, genesisTs)
+	clk := common.NewMockClock(time.Unix(int64(genesisTs+10), 0).UTC())
+
+	builder := &stubFatalBuilder{}
+	var (
+		fatalMu   sync.Mutex
+		fatalErrs []error
+	)
+	fatalCh := make(chan error, 4)
+
+	w, err := NewPillarWorker(WorkerConfig{
+		MomentumPool:   tl.mp,
+		AccountPool:    tl.ap,
+		MomentumVM:     tl.mvm,
+		ProducerKey:    tl.producer,
+		Builder:        builder,
+		ReadyToProduce: func() bool { return true },
+		Clock:          clk,
+		OnFatalError: func(err error) {
+			// Verify L1 AcquireInsert() is NOT held when OnFatalError fires!
+			tl.mp.AcquireInsert()
+			tl.mp.ReleaseInsert()
+			fatalMu.Lock()
+			fatalErrs = append(fatalErrs, err)
+			fatalMu.Unlock()
+			fatalCh <- err
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPillarWorker: %v", err)
+	}
+
+	slot := SlotEvent{
+		Producer:  tl.producer.Address,
+		StartTime: time.Unix(int64(genesisTs+10), 0).UTC(),
+		EndTime:   time.Unix(int64(genesisTs+20), 0).UTC(),
+	}
+
+	// 1. Non-fatal error does NOT invoke OnFatalError.
+	builder.setErr(ErrStaleSlotTimestamp)
+	if _, err := w.ProduceSlot(context.Background(), slot); !errors.Is(err, ErrStaleSlotTimestamp) {
+		t.Fatalf("ProduceSlot non-fatal err = %v, want ErrStaleSlotTimestamp", err)
+	}
+	fatalMu.Lock()
+	if len(fatalErrs) != 0 {
+		t.Fatalf("OnFatalError must NOT fire on non-fatal error, got %v", fatalErrs)
+	}
+	fatalMu.Unlock()
+
+	// 2. Direct ProduceSlot wrapping ErrCanonicalStateUncertain invokes OnFatalError once.
+	uncertainErr := errors.Join(chain.ErrCanonicalStateUncertain, errors.New("rollback i/o fault"))
+	builder.setErr(uncertainErr)
+	if _, err := w.ProduceSlot(context.Background(), slot); !errors.Is(err, chain.ErrCanonicalStateUncertain) {
+		t.Fatalf("ProduceSlot uncertain err = %v", err)
+	}
+	select {
+	case got := <-fatalCh:
+		if !errors.Is(got, chain.ErrCanonicalStateUncertain) {
+			t.Fatalf("OnFatalError got %v, want ErrCanonicalStateUncertain", got)
+		}
+	default:
+		t.Fatalf("OnFatalError was not invoked for ErrCanonicalStateUncertain")
+	}
+
+	// 3. Background Start slot loop wrapping ErrUnknownActiveSpork invokes OnFatalError once (not ignored, not duplicated!).
+	sporkErr := errors.Join(chain.ErrUnknownActiveSpork, errors.New("spork 0xdeadbeef"))
+	builder.setErr(sporkErr)
+	if err := w.Start(context.Background(), nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Stop()
+
+	if !w.SubmitSlot(slot) {
+		t.Fatalf("SubmitSlot returned false")
+	}
+	select {
+	case got := <-fatalCh:
+		if !errors.Is(got, chain.ErrUnknownActiveSpork) {
+			t.Fatalf("background OnFatalError got %v, want ErrUnknownActiveSpork", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for background OnFatalError")
+	}
+
+	time.Sleep(30 * time.Millisecond)
+	fatalMu.Lock()
+	defer fatalMu.Unlock()
+	if len(fatalErrs) != 2 {
+		t.Fatalf("OnFatalError count = %d, want exact 2 (1 direct + 1 background)", len(fatalErrs))
 	}
 }

@@ -4,6 +4,9 @@ import (
 	"container/list"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 const (
 	PeerQuarantineTTL            = time.Hour
 	PeerQuarantineCap            = 1024
+	PeerQuarantineMaxPerSubnet   = 64
 	RejectedCandidatesTTL        = time.Hour
 	RejectedCandidatesCap        = 4096
 	EmbeddedReceiveCacheCap      = 128
@@ -65,19 +69,66 @@ func IsImportDeferred(err error) bool {
 
 type quarantineEntry struct {
 	id        p2p.NodeID
+	subnet    string
+	subElem   *list.Element
 	expiresAt time.Time
 	reason    string
 }
 
-// PeerQuarantine tracks peers quarantined for serving invalid momentums or
-// side-chains (1h TTL, cap 1,024, spec/08 §2.2).
+// extractQuarantineSubnet derives the canonical IPv4 /16 or IPv6 /48 subnet
+// bucket key for remoteAddr (supporting host:port, bare IP, and multiaddr
+// /ip4/... or /ip6/... strings). Returns "" when remoteAddr cannot be parsed.
+func extractQuarantineSubnet(remoteAddr string) string {
+	s := strings.TrimSpace(remoteAddr)
+	if s == "" {
+		return ""
+	}
+	var host string
+	if strings.HasPrefix(s, "/") {
+		parts := strings.Split(s, "/")
+		for i := 1; i+1 < len(parts); i++ {
+			if parts[i] == "ip4" || parts[i] == "ip6" {
+				host = parts[i+1]
+				break
+			}
+		}
+		if host == "" {
+			return ""
+		}
+	} else if h, _, err := net.SplitHostPort(s); err == nil {
+		host = h
+	} else {
+		host = strings.TrimPrefix(strings.TrimSuffix(s, "]"), "[")
+	}
+	if idx := strings.IndexByte(host, '%'); idx >= 0 {
+		host = host[:idx]
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return ""
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return netip.PrefixFrom(addr, 16).Masked().String()
+	}
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 48).Masked().String()
+	}
+	return ""
+}
+
+// PeerQuarantine tracks peers quarantined for serving invalid momentums,
+// side-chains, or exceeding request budgets (1h TTL, cap 1,024, max 64 per
+// /16 IPv4 or /48 IPv6 subnet; spec/08 §2.2).
 type PeerQuarantine struct {
-	mu    sync.Mutex
-	ttl   time.Duration
-	cap   int
-	clock common.Clock
-	ll    *list.List
-	items map[p2p.NodeID]*list.Element
+	mu           sync.Mutex
+	ttl          time.Duration
+	cap          int
+	maxPerSubnet int
+	clock        common.Clock
+	ll           *list.List
+	items        map[p2p.NodeID]*list.Element
+	subnets      map[string]*list.List
 }
 
 // NewPeerQuarantine constructs a PeerQuarantine with spec/08 §2.2 defaults.
@@ -92,11 +143,30 @@ func NewPeerQuarantine(ttl time.Duration, capacity int, clk common.Clock) *PeerQ
 		clk = common.RealClock{}
 	}
 	return &PeerQuarantine{
-		ttl:   ttl,
-		cap:   capacity,
-		clock: clk,
-		ll:    list.New(),
-		items: make(map[p2p.NodeID]*list.Element, min(capacity, 64)),
+		ttl:          ttl,
+		cap:          capacity,
+		maxPerSubnet: PeerQuarantineMaxPerSubnet,
+		clock:        clk,
+		ll:           list.New(),
+		items:        make(map[p2p.NodeID]*list.Element, min(capacity, 64)),
+		subnets:      make(map[string]*list.List),
+	}
+}
+
+func (q *PeerQuarantine) removeElemLocked(elem *list.Element) {
+	if elem == nil {
+		return
+	}
+	ent := elem.Value.(quarantineEntry)
+	q.ll.Remove(elem)
+	delete(q.items, ent.id)
+	if ent.subnet != "" && ent.subElem != nil {
+		if subLL := q.subnets[ent.subnet]; subLL != nil {
+			subLL.Remove(ent.subElem)
+			if subLL.Len() == 0 {
+				delete(q.subnets, ent.subnet)
+			}
+		}
 	}
 }
 
@@ -105,8 +175,7 @@ func (q *PeerQuarantine) pruneExpiredLocked(now time.Time) {
 		prev := elem.Prev()
 		ent := elem.Value.(quarantineEntry)
 		if !now.Before(ent.expiresAt) {
-			q.ll.Remove(elem)
-			delete(q.items, ent.id)
+			q.removeElemLocked(elem)
 		}
 		elem = prev
 	}
@@ -115,32 +184,69 @@ func (q *PeerQuarantine) pruneExpiredLocked(now time.Time) {
 // Quarantine adds or refreshes peerID in quarantine for the configured TTL.
 // Zero NodeID is ignored so local/synthetic imports never poison the table.
 func (q *PeerQuarantine) Quarantine(peerID p2p.NodeID, reason string) {
+	q.QuarantinePeer(peerID, "", reason)
+}
+
+// QuarantinePeer adds or refreshes peerID in quarantine for the configured TTL,
+// bounding any non-empty IPv4 /16 or IPv6 /48 subnet bucket to at most
+// PeerQuarantineMaxPerSubnet (64) entries so single-subnet Sybil floods evict
+// only their own oldest subnet entry rather than unrelated subnets.
+func (q *PeerQuarantine) QuarantinePeer(peerID p2p.NodeID, remoteAddr string, reason string) {
 	if peerID.IsZero() {
 		return
 	}
+	subnet := extractQuarantineSubnet(remoteAddr)
+
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	now := q.clock.Now()
 	q.pruneExpiredLocked(now)
 
+	if existing, ok := q.items[peerID]; ok {
+		oldEnt := existing.Value.(quarantineEntry)
+		if subnet == "" && oldEnt.subnet != "" {
+			subnet = oldEnt.subnet
+		}
+		q.removeElemLocked(existing)
+	}
+
+	var subElem *list.Element
+	if subnet != "" {
+		subLL := q.subnets[subnet]
+		if subLL == nil {
+			subLL = list.New()
+			q.subnets[subnet] = subLL
+		}
+		subElem = subLL.PushFront(peerID)
+	}
+
 	ent := quarantineEntry{
 		id:        peerID,
+		subnet:    subnet,
+		subElem:   subElem,
 		expiresAt: now.Add(q.ttl),
 		reason:    reason,
 	}
-	if elem, ok := q.items[peerID]; ok {
-		elem.Value = ent
-		q.ll.MoveToFront(elem)
-		return
-	}
 	elem := q.ll.PushFront(ent)
 	q.items[peerID] = elem
+
+	if subnet != "" {
+		if subLL := q.subnets[subnet]; subLL != nil && subLL.Len() > q.maxPerSubnet {
+			if oldestSub := subLL.Back(); oldestSub != nil {
+				oldestID := oldestSub.Value.(p2p.NodeID)
+				if victim, ok := q.items[oldestID]; ok {
+					q.removeElemLocked(victim)
+				} else {
+					subLL.Remove(oldestSub)
+				}
+			}
+		}
+	}
+
 	if q.ll.Len() > q.cap {
-		oldest := q.ll.Back()
-		if oldest != nil {
-			q.ll.Remove(oldest)
-			delete(q.items, oldest.Value.(quarantineEntry).id)
+		if oldest := q.ll.Back(); oldest != nil {
+			q.removeElemLocked(oldest)
 		}
 	}
 }
@@ -159,8 +265,7 @@ func (q *PeerQuarantine) IsQuarantined(peerID p2p.NodeID) bool {
 	}
 	ent := elem.Value.(quarantineEntry)
 	if !q.clock.Now().Before(ent.expiresAt) {
-		q.ll.Remove(elem)
-		delete(q.items, peerID)
+		q.removeElemLocked(elem)
 		return false
 	}
 	return true

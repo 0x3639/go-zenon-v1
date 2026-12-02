@@ -3,12 +3,22 @@ package libp2p
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
+	golibp2p "github.com/libp2p/go-libp2p"
+	lp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -583,5 +593,522 @@ func TestLibp2pServerStopDoesNotStallBehindBlockedYamuxWrite(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("srvB.Stop stalled %v behind blocked Yamux write (want < 2s)", elapsed)
+	}
+}
+
+func newRawSecp256k1Host(t *testing.T, k *p2p.PrivateKey) host.Host {
+	t.Helper()
+	lpKey, err := Secp256k1PrivKeyToLibp2p(k)
+	if err != nil {
+		t.Fatalf("Secp256k1PrivKeyToLibp2p: %v", err)
+	}
+	h, err := golibp2p.New(
+		golibp2p.Identity(lpKey),
+		golibp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+		golibp2p.NoTransports,
+		golibp2p.Transport(tcp.NewTCPTransport),
+		golibp2p.Security(noise.ID, noise.New),
+		golibp2p.Muxer("/yamux/1.0.0", yamux.DefaultTransport),
+		golibp2p.DisableRelay(),
+	)
+	if err != nil {
+		t.Fatalf("golibp2p.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	return h
+}
+
+func readDiscOrNextFromStream(t *testing.T, st network.Stream) p2p.DiscReason {
+	t.Helper()
+	_ = st.SetReadDeadline(time.Now().Add(2 * time.Second))
+	msg, err := ReadStreamFrame(st, HandshakePayloadCap)
+	if err != nil {
+		t.Fatalf("ReadStreamFrame: %v", err)
+	}
+	if msg.Code == p2p.HandshakeMsgCode {
+		msg, err = ReadStreamFrame(st, HandshakePayloadCap)
+		if err != nil {
+			t.Fatalf("ReadStreamFrame after HS: %v", err)
+		}
+	}
+	if msg.Code != p2p.DiscMsgCode {
+		t.Fatalf("expected DiscMsgCode (0x01), got 0x%x", msg.Code)
+	}
+	r, err := p2p.DecodeDiscReason(msg.Payload)
+	if err != nil {
+		t.Fatalf("DecodeDiscReason: %v", err)
+	}
+	return r
+}
+
+func TestLibp2pPreHandshakeInboundSemSingleSlotAndOriginGuard(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Verify PeerIDFromNodeID <-> NodeIDFromPeerID round-trip
+	rk := mustKey(t)
+	pid, err := PeerIDFromNodeID(rk.NodeID())
+	if err != nil {
+		t.Fatalf("PeerIDFromNodeID: %v", err)
+	}
+	recovered, err := NodeIDFromPeerID(pid)
+	if err != nil || recovered != rk.NodeID() {
+		t.Fatalf("PeerIDFromNodeID round-trip mismatch: err=%v got=%v", err, recovered)
+	}
+
+	holdProto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  9,
+		Run: func(peer p2p.Peer, rw p2p.MsgReadWriter) error {
+			_, err := rw.ReadMsg()
+			return err
+		},
+	}
+
+	// MaxPeers=6, MinConnectedPeers=2 => maxInbound=4, maxInboundPerOrigin=2
+	srvB, err := NewServer(ServerConfig{
+		Key:                      mustKey(t),
+		Name:                     "guard-target",
+		ListenAddr:               "127.0.0.1:0",
+		Protocols:                []p2p.Protocol{holdProto},
+		MaxPeers:                 6,
+		MinConnectedPeers:        2,
+		EnforceLoopbackOriginCap: true,
+		DisableDHT:               true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvB.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvB.Stop()
+
+	targetAI, err := peer.AddrInfoFromString(srvB.ListenAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Ed25519 (invalid identity) peer is rejected BEFORE acquiring inboundSem with DiscInvalidIdentity!
+	edPriv, _, err := lp2pcrypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edHost, err := golibp2p.New(
+		golibp2p.Identity(edPriv),
+		golibp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+		golibp2p.NoTransports,
+		golibp2p.Transport(tcp.NewTCPTransport),
+		golibp2p.Security(noise.ID, noise.New),
+		golibp2p.Muxer("/yamux/1.0.0", yamux.DefaultTransport),
+		golibp2p.DisableRelay(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer edHost.Close()
+	if err := edHost.Connect(ctx, *targetAI); err != nil {
+		t.Fatal(err)
+	}
+	edStream, err := edHost.NewStream(ctx, targetAI.ID, EthStreamProtocolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readDiscOrNextFromStream(t, edStream); got != p2p.DiscInvalidIdentity {
+		t.Fatalf("Ed25519 stream DiscReason = %v, want %v", got, p2p.DiscInvalidIdentity)
+	}
+	_ = edStream.Reset()
+
+	// 2. Single TCP+Noise peer opens 10 Yamux streams and stalls without sending ProtoHandshake:
+	//    Stream 1 enters inFlightHandshakes (holding 1 inboundSem slot); streams 2..10 MUST be
+	//    rejected immediately with DiscAlreadyConnected without consuming any extra inboundSem slots!
+	attacker1 := newRawSecp256k1Host(t, mustKey(t))
+	if err := attacker1.Connect(ctx, *targetAI); err != nil {
+		t.Fatal(err)
+	}
+	stalled1, err := attacker1.NewStream(ctx, targetAI.ID, EthStreamProtocolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled1.Reset()
+	// Read server's outbound ProtoHandshake so go-libp2p lazy multistream flushes /znn/eth/1,
+	// while never sending attacker1's own ProtoHandshake (stalling setupStream!).
+	_ = stalled1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if hsMsg, err := ReadStreamFrame(stalled1, HandshakePayloadCap); err != nil || hsMsg.Code != p2p.HandshakeMsgCode {
+		t.Fatalf("stalled1 read server HS: msg=%+v err=%v", hsMsg, err)
+	}
+
+	for i := 0; i < 9; i++ {
+		dupStream, err := attacker1.NewStream(ctx, targetAI.ID, EthStreamProtocolID)
+		if err != nil {
+			t.Fatalf("NewStream dup %d: %v", i, err)
+		}
+		if got := readDiscOrNextFromStream(t, dupStream); got != p2p.DiscAlreadyConnected {
+			t.Fatalf("dup Yamux stream %d DiscReason = %v, want %v", i, got, p2p.DiscAlreadyConnected)
+		}
+		_ = dupStream.Reset()
+	}
+	if gotSlots := len(srvB.inboundSem); gotSlots != 1 {
+		t.Fatalf("attacker holding %d inboundSem slots via 10 Yamux streams, want 1", gotSlots)
+	}
+
+	// 3. Second peer from 127.0.0.0/16 stalls its handshake (fills maxInboundPerOrigin == 2),
+	//    and a 3rd peer from 127.0.0.0/16 MUST be rejected BEFORE inboundSem with DiscTooManyPeers!
+	attacker2 := newRawSecp256k1Host(t, mustKey(t))
+	if err := attacker2.Connect(ctx, *targetAI); err != nil {
+		t.Fatal(err)
+	}
+	stalled2, err := attacker2.NewStream(ctx, targetAI.ID, EthStreamProtocolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled2.Reset()
+	_ = stalled2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if hsMsg, err := ReadStreamFrame(stalled2, HandshakePayloadCap); err != nil || hsMsg.Code != p2p.HandshakeMsgCode {
+		t.Fatalf("stalled2 read server HS: msg=%+v err=%v", hsMsg, err)
+	}
+
+	peer3 := newRawSecp256k1Host(t, mustKey(t))
+	if err := peer3.Connect(ctx, *targetAI); err != nil {
+		t.Fatal(err)
+	}
+	s3, err := peer3.NewStream(ctx, targetAI.ID, EthStreamProtocolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s3.Reset()
+	if got := readDiscOrNextFromStream(t, s3); got != p2p.DiscTooManyPeers {
+		t.Fatalf("3rd peer from capped origin DiscReason = %v, want %v", got, p2p.DiscTooManyPeers)
+	}
+	if gotSlots := len(srvB.inboundSem); gotSlots != 2 {
+		t.Fatalf("inboundSem len = %d, want 2 (3rd origin-capped stream must NOT acquire inboundSem)", gotSlots)
+	}
+}
+
+func TestLibp2pPeerDBPreservesListenAddrsAgainstInboundEphemeralPort(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Direct PeerDB.Upsert check: nil or empty addrs on existing record preserves existing.Addrs
+	clk := common.NewMockClock(time.Unix(1_700_300_000, 0).UTC())
+	db, err := NewPeerDB(PeerDBConfig{Clock: clk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	pid := mustPeerID(t)
+	wantAddr := "/ip4/198.51.100.42/tcp/35995"
+	if _, _, err := db.Upsert(pid, []string{wantAddr}, "ipv4:198.51.0.0/16"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.RecordDialFailure(pid)
+	clk.Advance(time.Minute)
+	if _, _, err := db.Upsert(pid, nil, "ipv4:198.51.0.0/16"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.Upsert(pid, []string{""}, "ipv4:198.51.0.0/16"); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := db.Get(pid)
+	if !ok || len(rec.Addrs) != 1 || rec.Addrs[0] != wantAddr || rec.FailCount != 0 {
+		t.Fatalf("PeerDB.Upsert with empty addrs corrupted record: ok=%v rec=%+v", ok, rec)
+	}
+
+	// 2. End-to-end server check: inbound peer does NOT poison PeerDB with ephemeral TCP client port!
+	holdProto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  9,
+		Run: func(peer p2p.Peer, rw p2p.MsgReadWriter) error {
+			_, err := rw.ReadMsg()
+			return err
+		},
+	}
+
+	srvA, err := NewServer(ServerConfig{
+		Key:        mustKey(t),
+		ListenAddr: "127.0.0.1:0",
+		Protocols:  []p2p.Protocol{holdProto},
+		DisableDHT: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvB, err := NewServer(ServerConfig{
+		Key:        mustKey(t),
+		ListenAddr: "127.0.0.1:0",
+		Protocols:  []p2p.Protocol{holdProto},
+		DisableDHT: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvC, err := NewServer(ServerConfig{
+		Key:        mustKey(t),
+		ListenAddr: "127.0.0.1:0",
+		Protocols:  []p2p.Protocol{holdProto},
+		DisableDHT: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := srvA.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvA.Stop()
+	if err := srvB.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvB.Stop()
+	if err := srvC.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvC.Stop()
+
+	// Pre-seed srvB's PeerDB with srvC's TRUE listen multiaddr (without /p2p/... suffix) + FailCount > 0
+	cListenRaw := strings.Split(srvC.ListenAddr(), "/p2p/")[0]
+	if _, _, err := srvB.PeerDB().Upsert(srvC.PeerID(), []string{cListenRaw}, "ipv4:127.0.0.0/16"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = srvB.PeerDB().RecordDialFailure(srvC.PeerID())
+
+	// Unknown peer A dials B (inbound on B):
+	// - A (outbound) MUST store B's real listen multiaddr in A's PeerDB
+	// - B (inbound) MUST NOT insert A's ephemeral source port into B's PeerDB!
+	if err := srvA.AddPeer(srvB.ListenAddr()); err != nil {
+		t.Fatal(err)
+	}
+	// Known peer C dials B (inbound on B):
+	// - B (inbound) updates C's LastSeen & resets FailCount=0 while PRESERVING C's real listen addr!
+	if err := srvC.AddPeer(srvB.ListenAddr()); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for srvB.PeerCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srvB.PeerCount() != 2 {
+		t.Fatalf("expected 2 peers on srvB, got %d", srvB.PeerCount())
+	}
+
+	bListenRaw := strings.Split(srvB.ListenAddr(), "/p2p/")[0]
+	recBOnA, ok := srvA.PeerDB().Get(srvB.PeerID())
+	if !ok || len(recBOnA.Addrs) != 1 || recBOnA.Addrs[0] != bListenRaw {
+		t.Fatalf("outbound peer A failed to store B's listen addr %q: ok=%v rec=%+v", bListenRaw, ok, recBOnA)
+	}
+
+	if _, existsAOnB := srvB.PeerDB().Get(srvA.PeerID()); existsAOnB {
+		t.Fatal("inbound unknown peer A must NOT create an ephemeral-port or empty record in B's PeerDB")
+	}
+
+	recCOnB, ok := srvB.PeerDB().Get(srvC.PeerID())
+	if !ok || recCOnB.FailCount != 0 || len(recCOnB.Addrs) != 1 || recCOnB.Addrs[0] != cListenRaw {
+		t.Fatalf("inbound known peer C record poisoned or not refreshed: ok=%v rec=%+v (want %q)", ok, recCOnB, cListenRaw)
+	}
+}
+
+func TestLibp2pDisconnectClosesUnderlyingNoiseConnection(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Subprotocol immediately disconnects the peer with DiscUselessPeer
+	uselessProto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  9,
+		Run: func(peer p2p.Peer, rw p2p.MsgReadWriter) error {
+			return p2p.DiscUselessPeer
+		},
+	}
+
+	srvB, err := NewServer(ServerConfig{
+		Key:        mustKey(t),
+		ListenAddr: "127.0.0.1:0",
+		Protocols:  []p2p.Protocol{uselessProto},
+		DisableDHT: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvB.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvB.Stop()
+
+	cliKey := mustKey(t)
+	cliHost := newRawSecp256k1Host(t, cliKey)
+	targetAI, err := peer.AddrInfoFromString(srvB.ListenAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cliHost.Connect(ctx, *targetAI); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := cliHost.NewStream(ctx, targetAI.ID, EthStreamProtocolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := p2p.ProtoHandshake{
+		Version:    p2p.BaseProtocolVersion,
+		Name:       "bad-genesis-peer",
+		Caps:       []p2p.Cap{{Name: "eth", Version: 61}},
+		ListenPort: 35995,
+		ID:         cliKey.NodeID(),
+	}
+	if err := WriteStreamFrame(st, p2p.Msg{
+		Code:    p2p.HandshakeMsgCode,
+		Payload: p2p.EncodeProtoHandshake(hs),
+	}, HandshakePayloadCap); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = ReadStreamFrame(st, HandshakePayloadCap)
+	// Drain any best-effort DiscMsgCode frame and reset client stream handle
+	_, _ = ReadStreamFrame(st, HandshakePayloadCap)
+	_ = st.Reset()
+
+	// Verify srvB closed the underlying Noise+Yamux connection (ConnsToPeer == 0) AND
+	// cliHost cannot reopen and handshake a /znn/eth/1 stream without re-dialing TCP+Noise!
+	deadline := time.Now().Add(3 * time.Second)
+	for (len(srvB.Host().Network().ConnsToPeer(cliHost.ID())) > 0 || srvB.PeerCount() > 0) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := len(srvB.Host().Network().ConnsToPeer(cliHost.ID())); got != 0 {
+		t.Fatalf("expected srvB ConnsToPeer(cliHost) == 0 after Disconnect, got %d", got)
+	}
+	noDialCtx := network.WithNoDial(ctx, "verify-existing-conn-closed")
+	if s2, err := cliHost.NewStream(noDialCtx, targetAI.ID, EthStreamProtocolID); err == nil {
+		_ = s2.SetDeadline(time.Now().Add(time.Second))
+		_ = WriteStreamFrame(s2, p2p.Msg{
+			Code:    p2p.HandshakeMsgCode,
+			Payload: p2p.EncodeProtoHandshake(hs),
+		}, HandshakePayloadCap)
+		_, readErr := ReadStreamFrame(s2, HandshakePayloadCap)
+		_ = s2.Reset()
+		if readErr == nil {
+			t.Fatal("expected /znn/eth/1 reopen over closed Noise connection to fail")
+		}
+	}
+}
+
+func TestLibp2pMaintainPeersLoopBootstrapPeerDBAndDHT(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	holdProto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  9,
+		Run: func(peer p2p.Peer, rw p2p.MsgReadWriter) error {
+			_, err := rw.ReadMsg()
+			return err
+		},
+	}
+
+	clk := common.NewMockClock(time.Unix(1_700_400_000, 0).UTC())
+
+	// Reserve a deterministic port for srvBoot BEFORE starting srvBoot so srvClient's
+	// initial dial fails and enters RandomDialBackoff(1) ([3.5s..6.5s]).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootTCPPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	keyBoot := mustKey(t)
+	pidBoot, err := PeerIDFromNodeID(keyBoot.NodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootMultiaddr := fmt.Sprintf("/ip4/127.0.0.1/tcp/%d/p2p/%s", bootTCPPort, pidBoot.String())
+
+	// Also start a 2nd peer srvSeed and pre-populate it in srvClient's PeerDB Engine!
+	srvSeed, err := NewServer(ServerConfig{
+		Key:        mustKey(t),
+		ListenAddr: "127.0.0.1:0",
+		Protocols:  []p2p.Protocol{holdProto},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvSeed.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvSeed.Stop()
+
+	srvClient, err := NewServer(ServerConfig{
+		Key:               mustKey(t),
+		ListenAddr:        "127.0.0.1:0",
+		Protocols:         []p2p.Protocol{holdProto},
+		BootstrapPeers:    []string{bootMultiaddr},
+		MinConnectedPeers: 2,
+		MaxPeers:          10,
+		DialLoopInterval:  25 * time.Millisecond,
+		Clock:             clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvClient.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvClient.Stop()
+
+	// Wait for initial dial to offline bootMultiaddr to fail and populate dialCooldowns[pidBoot]
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srvClient.mu.RLock()
+		_, hasCD := srvClient.dialCooldowns[pidBoot]
+		_, busy := srvClient.dialingPeers[pidBoot]
+		srvClient.mu.RUnlock()
+		if hasCD && !busy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Bring srvBoot online on bootTCPPort WITHOUT advancing MockClock -> must respect RandomDialBackoff(1)!
+	srvBoot, err := NewServer(ServerConfig{
+		Key:        keyBoot,
+		ListenAddr: fmt.Sprintf("127.0.0.1:%d", bootTCPPort),
+		Protocols:  []p2p.Protocol{holdProto},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvBoot.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvBoot.Stop()
+
+	time.Sleep(90 * time.Millisecond)
+	if srvClient.PeerCount() != 0 {
+		t.Fatalf("expected RandomDialBackoff cooldown to prevent immediate redial, got PeerCount=%d", srvClient.PeerCount())
+	}
+
+	// Insert srvSeed into srvClient.PeerDB() and advance MockClock 10s past RandomDialBackoff(1) (<= 6.5s):
+	// maintainPeersLoop must dial BOTH srvBoot (bootstrapInfos) AND srvSeed (PeerDB.Seeds) to hit MinConnectedPeers=2!
+	seedListenRaw := strings.Split(srvSeed.ListenAddr(), "/p2p/")[0]
+	if _, _, err := srvClient.PeerDB().Upsert(srvSeed.PeerID(), []string{seedListenRaw}, "ipv4:127.0.0.0/16"); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(10 * time.Second)
+
+	deadline = time.Now().Add(5 * time.Second)
+	for srvClient.PeerCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if srvClient.PeerCount() != 2 {
+		t.Fatalf("expected maintainPeersLoop to reach MinConnectedPeers=2, got PeerCount=%d", srvClient.PeerCount())
 	}
 }

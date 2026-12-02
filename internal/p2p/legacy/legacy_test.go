@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -548,5 +549,599 @@ func TestLegacyPeerDisconnectDoesNotStallBehindBlockedWrite(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("stalled peer Disconnect took %v, want < 1s", elapsed)
+	}
+}
+
+func freeTCPAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func dialRawRLPxExpectDisc(t *testing.T, addr string, targetID p2p.NodeID) p2p.DiscReason {
+	t.Helper()
+	cliKey := mustKey(t)
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial %s: %v", addr, err)
+	}
+	defer conn.Close()
+
+	rc, err := DoEncHandshakeClient(conn, cliKey, targetID)
+	if err != nil {
+		t.Fatalf("DoEncHandshakeClient: %v", err)
+	}
+	defer rc.Close()
+
+	hs := p2p.ProtoHandshake{
+		Version:    p2p.BaseProtocolVersion,
+		Name:       "raw-probe",
+		Caps:       []p2p.Cap{{Name: "eth", Version: 61}},
+		ListenPort: 35995,
+		ID:         cliKey.NodeID(),
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- rc.WriteMsg(p2p.Msg{
+			Code:    p2p.HandshakeMsgCode,
+			Payload: p2p.EncodeProtoHandshake(hs),
+		})
+	}()
+	first, err := rc.ReadMsg()
+	<-writeDone
+	if err != nil {
+		t.Fatalf("ReadMsg first: %v", err)
+	}
+	if first.Code == p2p.DiscMsgCode {
+		r, decErr := p2p.DecodeDiscReason(first.Payload)
+		if decErr != nil {
+			t.Fatalf("DecodeDiscReason: %v", decErr)
+		}
+		return r
+	}
+	second, err := rc.ReadMsg()
+	if err != nil {
+		t.Fatalf("ReadMsg disc: %v", err)
+	}
+	if second.Code != p2p.DiscMsgCode {
+		t.Fatalf("expected DiscMsgCode (0x01), got code=0x%x", second.Code)
+	}
+	r, err := p2p.DecodeDiscReason(second.Payload)
+	if err != nil {
+		t.Fatalf("DecodeDiscReason: %v", err)
+	}
+	return r
+}
+
+func TestLegacyServerOutboundSlotReservationAndPerIPCap(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Slot & backoff math checks
+	if got := MaxLegacyInbound(8, 60); got != 52 {
+		t.Fatalf("MaxLegacyInbound(8, 60) = %d, want 52", got)
+	}
+	if got := MaxLegacyInbound(8, 1); got != 1 {
+		t.Fatalf("MaxLegacyInbound(8, 1) = %d, want 1", got)
+	}
+	if got := MaxLegacyInbound(8, 2); got != 1 {
+		t.Fatalf("MaxLegacyInbound(8, 2) = %d, want 1", got)
+	}
+	if got := MaxLegacyInbound(2, 4); got != 2 {
+		t.Fatalf("MaxLegacyInbound(2, 4) = %d, want 2", got)
+	}
+	wantBackoffs := []time.Duration{
+		5 * time.Second,
+		10 * time.Second,
+		20 * time.Second,
+		40 * time.Second,
+		60 * time.Second,
+		60 * time.Second,
+	}
+	for i, want := range wantBackoffs {
+		if got := LegacyDialBackoff(i + 1); got != want {
+			t.Fatalf("LegacyDialBackoff(%d) = %v, want %v", i+1, got, want)
+		}
+	}
+
+	holdProto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  9,
+		Run: func(peer p2p.Peer, rw p2p.MsgReadWriter) error {
+			_, err := rw.ReadMsg()
+			return err
+		},
+	}
+
+	// 1. Outbound slot reservation: MaxPeers=4, MinPeers=2 => maxInbound=2, 2 reserved outbound slots!
+	srvTarget, err := NewServer(ServerConfig{
+		Key:         mustKey(t),
+		ListenAddr:  "127.0.0.1:0",
+		Protocols:   []p2p.Protocol{holdProto},
+		MinPeers:    2,
+		MaxPeers:    4,
+		NoDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvTarget.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvTarget.Stop()
+
+	newHelper := func() *LegacyServer {
+		s, err := NewServer(ServerConfig{
+			Key:         mustKey(t),
+			ListenAddr:  "127.0.0.1:0",
+			Protocols:   []p2p.Protocol{holdProto},
+			NoDiscovery: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Stop() })
+		return s
+	}
+
+	in1 := newHelper()
+	in2 := newHelper()
+	if err := in1.AddPeer(srvTarget.SelfEnode()); err != nil {
+		t.Fatal(err)
+	}
+	if err := in2.AddPeer(srvTarget.SelfEnode()); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for srvTarget.PeerCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srvTarget.PeerCount() != 2 {
+		t.Fatalf("expected 2 inbound peers on srvTarget, got %d", srvTarget.PeerCount())
+	}
+
+	// 3rd inbound connection must be rejected with DiscTooManyPeers because 2 slots are reserved for outbound!
+	discReason := dialRawRLPxExpectDisc(t, srvTarget.ListenAddr(), srvTarget.SelfID())
+	if discReason != p2p.DiscTooManyPeers {
+		t.Fatalf("3rd inbound peer DiscReason = %v, want %v", discReason, p2p.DiscTooManyPeers)
+	}
+
+	// Outbound dial from srvTarget into reserved slot MUST succeed!
+	outPeer := newHelper()
+	if err := srvTarget.AddPeer(outPeer.SelfEnode()); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for srvTarget.PeerCount() < 3 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srvTarget.PeerCount() != 3 {
+		t.Fatalf("expected outbound peer to fill reserved slot (PeerCount=3), got %d", srvTarget.PeerCount())
+	}
+
+	// 2. Small MaxPeers=1 (without explicit MinPeers) still accepts 1 inbound peer!
+	srvMax1, err := NewServer(ServerConfig{
+		Key:         mustKey(t),
+		ListenAddr:  "127.0.0.1:0",
+		Protocols:   []p2p.Protocol{holdProto},
+		MaxPeers:    1,
+		NoDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvMax1.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvMax1.Stop()
+
+	inMax1 := newHelper()
+	if err := inMax1.AddPeer(srvMax1.SelfEnode()); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for srvMax1.PeerCount() < 1 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srvMax1.PeerCount() != 1 {
+		t.Fatalf("MaxPeers=1 rejected first inbound peer (PeerCount=%d)", srvMax1.PeerCount())
+	}
+
+	// 3. Per-IP inbound cap (MaxInboundPerIP = 2 with EnforceLoopbackIPCap = true)
+	srvIPCap, err := NewServer(ServerConfig{
+		Key:                  mustKey(t),
+		ListenAddr:           "127.0.0.1:0",
+		Protocols:            []p2p.Protocol{holdProto},
+		MinPeers:             2,
+		MaxPeers:             10, // maxInbound = 8, so per-IP cap (2) triggers well before global maxInbound!
+		MaxInboundPerIP:      2,
+		EnforceLoopbackIPCap: true,
+		NoDiscovery:          true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvIPCap.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvIPCap.Stop()
+
+	ipPeer1 := newHelper()
+	ipPeer2 := newHelper()
+	if err := ipPeer1.AddPeer(srvIPCap.SelfEnode()); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipPeer2.AddPeer(srvIPCap.SelfEnode()); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for srvIPCap.PeerCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srvIPCap.PeerCount() != 2 {
+		t.Fatalf("expected 2 inbound peers before MaxInboundPerIP cap, got %d", srvIPCap.PeerCount())
+	}
+	if got := dialRawRLPxExpectDisc(t, srvIPCap.ListenAddr(), srvIPCap.SelfID()); got != p2p.DiscTooManyPeers {
+		t.Fatalf("3rd inbound from same IP DiscReason = %v, want %v", got, p2p.DiscTooManyPeers)
+	}
+}
+
+func TestLegacyServerMaintainPeersLoopSeedCooldownAndDiscoveryLookup(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	holdProto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  9,
+		Run: func(peer p2p.Peer, rw p2p.MsgReadWriter) error {
+			_, err := rw.ReadMsg()
+			return err
+		},
+	}
+
+	// Part A: Disconnected seed re-dial with 5s..60s per-node cooldown backoff
+	clk := common.NewMockClock(time.Unix(1_700_000_000, 0).UTC())
+	seedKey := mustKey(t)
+	seedAddr := freeTCPAddr(t)
+	seedEnode := fmt.Sprintf("enode://%s@%s", seedKey.NodeID().Hex(), seedAddr)
+
+	srvClient, err := NewServer(ServerConfig{
+		Key:              mustKey(t),
+		ListenAddr:       "127.0.0.1:0",
+		Protocols:        []p2p.Protocol{holdProto},
+		Seeders:          []string{seedEnode},
+		MinPeers:         2,
+		MaxPeers:         10,
+		DialLoopInterval: 25 * time.Millisecond,
+		NoDiscovery:      true,
+		Clock:            clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvClient.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvClient.Stop()
+
+	// Wait for initial dial to fail against offline seedAddr and record 5s cooldown
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srvClient.mu.RLock()
+		_, hasBackoff := srvClient.dialState[seedKey.NodeID()]
+		_, busy := srvClient.dialing[seedKey.NodeID()]
+		srvClient.mu.RUnlock()
+		if hasBackoff && !busy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Start seedSrv on seedAddr WITHOUT advancing MockClock -> must stay in 5s cooldown!
+	seedSrv, err := NewServer(ServerConfig{
+		Key:         seedKey,
+		ListenAddr:  seedAddr,
+		Protocols:   []p2p.Protocol{holdProto},
+		NoDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedSrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer seedSrv.Stop()
+
+	time.Sleep(90 * time.Millisecond)
+	if srvClient.PeerCount() != 0 {
+		t.Fatalf("expected seed dial to respect 5s cooldown before MockClock advance, got PeerCount=%d", srvClient.PeerCount())
+	}
+
+	// Advance MockClock past 5s cooldown -> maintainPeersLoop re-dials seedSrv automatically!
+	clk.Advance(6 * time.Second)
+	deadline = time.Now().Add(5 * time.Second)
+	for srvClient.PeerCount() < 1 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srvClient.PeerCount() != 1 {
+		t.Fatalf("expected maintainPeersLoop to reconnect seed after cooldown, got PeerCount=%d", srvClient.PeerCount())
+	}
+
+	// Part B: Discovery Lookup + NodeDB QuerySeeds when candidate seeds are scarce (< MinPeers)
+	bootSrv, err := NewServer(ServerConfig{
+		Key:        mustKey(t),
+		ListenAddr: "127.0.0.1:0",
+		Protocols:  []p2p.Protocol{holdProto},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bootSrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer bootSrv.Stop()
+
+	thirdSrv, err := NewServer(ServerConfig{
+		Key:        mustKey(t),
+		ListenAddr: "127.0.0.1:0",
+		Protocols:  []p2p.Protocol{holdProto},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := thirdSrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer thirdSrv.Stop()
+
+	// Bond thirdSrv with bootSrv's DiscoveryV4 table so bootSrv advertises thirdSrv in Neighbors
+	bootEn, err := p2p.ParseEnode(bootSrv.SelfEnode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := thirdSrv.Discovery().Ping(ctx, bootEn); err != nil {
+		t.Fatalf("thirdSrv.Discovery.Ping(bootSrv): %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for bootSrv.Discovery().TableSize() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// seekerSrv only knows bootSrv in Seeders, has MinPeers=2 -> must Lookup thirdSrv via DiscoveryV4 and dial it!
+	seekerSrv, err := NewServer(ServerConfig{
+		Key:              mustKey(t),
+		ListenAddr:       "127.0.0.1:0",
+		Protocols:        []p2p.Protocol{holdProto},
+		Seeders:          []string{bootSrv.SelfEnode()},
+		MinPeers:         2,
+		MaxPeers:         10,
+		DialLoopInterval: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seekerSrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer seekerSrv.Stop()
+
+	deadline = time.Now().Add(5 * time.Second)
+	for seekerSrv.PeerCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if seekerSrv.PeerCount() < 2 {
+		t.Fatalf("expected seekerSrv to discover & dial 2nd peer via maintainPeersLoop Lookup, got PeerCount=%d", seekerSrv.PeerCount())
+	}
+}
+
+func TestDiscoveryV4IPBoundBondCooldownBucketGuardAndOrphanExpiry(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clk := common.NewMockClock(time.Unix(1_700_100_000, 0).UTC())
+	engB := storage.NewMemEngine()
+	defer engB.Close()
+	dbB, err := NewNodeDB(engB, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbB.Close()
+
+	keyA := mustKey(t)
+	keyB := mustKey(t)
+
+	discA, err := NewDiscoveryV4(DiscoveryV4Config{
+		Key:        keyA,
+		ListenAddr: "127.0.0.1:0",
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discA.Stop()
+
+	discB, err := NewDiscoveryV4(DiscoveryV4Config{
+		Key:              keyB,
+		ListenAddr:       "127.0.0.1:0",
+		NodeDB:           dbB,
+		FindNodeCooldown: 10 * time.Second,
+		Clock:            clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discB.Stop()
+
+	// Populate a target node in B
+	knownKey := mustKey(t)
+	discB.AddNode(&p2p.Enode{ID: knownKey.NodeID(), IP: net.IPv4(10, 1, 1, 1), TCP: 35995, UDP: 35995})
+
+	if err := discA.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := discB.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unbonded PacketPing from unknown sender MUST NOT persist :lastping to disk before reciprocal Pong!
+	unbondedKey := mustKey(t)
+	unbondedPing := encodePingRLP(pingPacket{
+		Version:    DiscV4Version,
+		From:       rpcEndpoint{IP: net.IPv4(198, 51, 100, 77), UDP: 35995, TCP: 35995},
+		To:         discB.selfEndpoint(),
+		Expiration: uint64(clk.Now().Add(DiscV4Expiration).Unix()),
+	})
+	unbondedPkt, _, err := EncodeDiscV4Packet(unbondedKey, PacketPing, unbondedPing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discB.handlePacket(ctx, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 77), Port: 35995}, unbondedPkt)
+	if lp := dbB.LastPing(unbondedKey.NodeID()); !lp.IsZero() {
+		t.Fatalf("unbonded PacketPing must NOT persist :lastping to NodeDB before Pong, got %v", lp)
+	}
+
+	// 2. Orphan :lastping entry in NodeDB (without :discover) MUST expire in ExpireNodes!
+	orphanKey := mustKey(t)
+	if err := dbB.UpdateLastPing(orphanKey.NodeID(), clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if dbB.LastPing(orphanKey.NodeID()).IsZero() {
+		t.Fatal("expected orphan :lastping to exist before expiry")
+	}
+	clk.Advance(25 * time.Hour)
+	expired, err := dbB.ExpireNodes(NodeDBExpiration, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expired < 1 {
+		t.Fatalf("expected ExpireNodes to delete orphan :lastping entry, got expired=%d", expired)
+	}
+	if !dbB.LastPing(orphanKey.NodeID()).IsZero() {
+		t.Fatal("orphan :lastping still present after ExpireNodes")
+	}
+
+	// 3. Complete IP-bound Ping->Pong bond between A (127.0.0.1) and B
+	if err := discA.Ping(ctx, discB.SelfEnode()); err != nil {
+		t.Fatalf("discA.Ping(B): %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !dbB.HasBondWithIP(keyA.NodeID(), net.IPv4(127, 0, 0, 1), DiscV4BondExpiration) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !dbB.HasBondWithIP(keyA.NodeID(), net.IPv4(127, 0, 0, 1), DiscV4BondExpiration) {
+		t.Fatal("expected IP-bound bond for keyA at 127.0.0.1")
+	}
+	// Spoofed/different IP MUST NOT satisfy HasBondWithIP!
+	if dbB.HasBondWithIP(keyA.NodeID(), net.IPv4(203, 0, 113, 9), DiscV4BondExpiration) {
+		t.Fatal("HasBondWithIP unexpectedly accepted mismatched IP 203.0.113.9")
+	}
+
+	// Verify PacketPing signed by keyA from spoofed IP 203.0.113.9 does NOT poison keyA's IP in B's table!
+	spoofPing := encodePingRLP(pingPacket{
+		Version:    DiscV4Version,
+		From:       rpcEndpoint{IP: net.IPv4(203, 0, 113, 9), UDP: 44444, TCP: 44444},
+		To:         discB.selfEndpoint(),
+		Expiration: uint64(clk.Now().Add(DiscV4Expiration).Unix()),
+	})
+	spoofPingPkt, _, err := EncodeDiscV4Packet(keyA, PacketPing, spoofPing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discB.handlePacket(ctx, &net.UDPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 44444}, spoofPingPkt)
+	if storedA, ok := dbB.Node(keyA.NodeID()); !ok || !storedA.IP.Equal(net.IPv4(127, 0, 0, 1)) {
+		t.Fatalf("spoofed-IP PacketPing poisoned bonded node IP: ok=%v node=%+v", ok, storedA)
+	}
+
+	// 4. Per-sender PacketFindNode cooldown on B (10s):
+	// First FindNode succeeds; immediate second FindNode is rate-limited; advancing MockClock >10s succeeds again!
+	if _, err := discA.FindNode(ctx, discB.SelfEnode(), knownKey.NodeID()); err != nil {
+		t.Fatalf("first FindNode failed: %v", err)
+	}
+	if _, err := discA.FindNode(ctx, discB.SelfEnode(), knownKey.NodeID()); !errors.Is(err, ErrDiscTimeout) {
+		t.Fatalf("immediate second FindNode within cooldown = %v, want ErrDiscTimeout", err)
+	}
+	clk.Advance(11 * time.Second)
+	if _, err := discA.FindNode(ctx, discB.SelfEnode(), knownKey.NodeID()); err != nil {
+		t.Fatalf("FindNode after cooldown advance failed: %v", err)
+	}
+
+	// 5. Unbonded PacketNeighbors bucket-poisoning guard:
+	// Fill one specific bucket in discA (distinct from discB's own bucket!) with 16 IP-bonded nodes,
+	// then have discB return 16 unbonded nodes in that EXACT bucket -> NONE of discA's 16 bonded
+	// bucket entries may be evicted!
+	targetDist := 256
+	if LogDist(discA.selfHash, keyB.NodeID().KeccakHash()) == targetDist {
+		targetDist = 255
+	}
+	var bondedInBucket []p2p.NodeID
+	for len(bondedInBucket) < DiscV4BucketSize {
+		k := mustKey(t)
+		if LogDist(discA.selfHash, k.NodeID().KeccakHash()) != targetDist {
+			continue
+		}
+		ip := net.IPv4(10, 20, 0, byte(len(bondedInBucket)+1))
+		en := &p2p.Enode{ID: k.NodeID(), IP: ip, TCP: 35995, UDP: 35995}
+		_ = discA.db.UpdateNode(en)
+		_ = discA.db.UpdateLastPongFromIP(en.ID, ip, clk.Now())
+		discA.AddNode(en)
+		bondedInBucket = append(bondedInBucket, en.ID)
+	}
+
+	// Replace discB's table with 16 unbonded sybils that ALL map to targetDist on discA!
+	discB.mu.Lock()
+	discB.buckets = [257][]*p2p.Enode{}
+	discB.mu.Unlock()
+	var sybils []p2p.NodeID
+	for len(sybils) < DiscV4BucketSize {
+		k := mustKey(t)
+		if LogDist(discA.selfHash, k.NodeID().KeccakHash()) != targetDist {
+			continue
+		}
+		en := &p2p.Enode{ID: k.NodeID(), IP: net.IPv4(192, 0, 2, byte(len(sybils)+1)), TCP: 35995, UDP: 35995}
+		discB.AddNode(en)
+		sybils = append(sybils, en.ID)
+	}
+
+	clk.Advance(11 * time.Second)
+	returned, err := discA.FindNode(ctx, discB.SelfEnode(), sybils[0])
+	if err != nil {
+		t.Fatalf("FindNode for sybils: %v", err)
+	}
+	if len(returned) == 0 {
+		t.Fatal("expected FindNode to return candidate neighbors")
+	}
+
+	discA.mu.Lock()
+	bucketAfter := append([]*p2p.Enode(nil), discA.buckets[targetDist]...)
+	discA.mu.Unlock()
+	if len(bucketAfter) != DiscV4BucketSize {
+		t.Fatalf("bucket len = %d, want %d", len(bucketAfter), DiscV4BucketSize)
+	}
+	presentAfter := make(map[p2p.NodeID]bool, len(bucketAfter))
+	for _, n := range bucketAfter {
+		presentAfter[n.ID] = true
+	}
+	for _, bid := range bondedInBucket {
+		if !presentAfter[bid] {
+			t.Fatalf("bonded bucket entry %s was evicted by unbonded PacketNeighbors!", bid.ShortHex())
+		}
+	}
+	for _, sid := range sybils {
+		if _, persisted := discA.db.Node(sid); persisted {
+			t.Fatalf("unbonded third-party neighbor %s should NOT be persisted to NodeDB", sid.ShortHex())
+		}
 	}
 }

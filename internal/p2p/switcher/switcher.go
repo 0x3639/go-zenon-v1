@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -111,12 +113,6 @@ func NewServer(cfg Config) (*SwitcherServer, error) {
 			return legacy.NewServer(legacyCfg)
 		}
 	}
-	if cfg.NewLibp2p == nil {
-		libp2pCfg := cfg.Libp2p
-		cfg.NewLibp2p = func() (p2p.Server, error) {
-			return libp2p.NewServer(libp2pCfg)
-		}
-	}
 
 	return &SwitcherServer{
 		cfg:    cfg,
@@ -124,6 +120,147 @@ func NewServer(cfg Config) (*SwitcherServer, error) {
 		selfID: cfg.Key.NodeID(),
 		logger: cfg.Logger,
 	}, nil
+}
+
+// LegacyEndpointToMultiaddr converts a (secp256k1 NodeID, literal IP, TCP listen port)
+// tuple into a dialable libp2p /ip4/<ip>/tcp/<port>/p2p/<peerID> (or /ip6/...) multiaddr.
+func LegacyEndpointToMultiaddr(id p2p.NodeID, ip net.IP, port uint16) (string, error) {
+	if id.IsZero() {
+		return "", p2p.ErrInvalidNodeID
+	}
+	if port == 0 {
+		return "", errors.New("p2p switcher: zero listen port")
+	}
+	if len(ip) == 0 || ip.IsUnspecified() {
+		return "", errors.New("p2p switcher: unspecified peer IP")
+	}
+	pid, err := libp2p.PeerIDFromNodeID(id)
+	if err != nil {
+		return "", err
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return fmt.Sprintf("/ip4/%s/tcp/%d/p2p/%s", ip4.String(), port, pid.String()), nil
+	}
+	if ip16 := ip.To16(); ip16 != nil {
+		return fmt.Sprintf("/ip6/%s/tcp/%d/p2p/%s", ip16.String(), port, pid.String()), nil
+	}
+	return "", errors.New("p2p switcher: invalid peer IP")
+}
+
+// BuildCutoverBootstrapPeers converts connected LegacyPeer snapshots, configured
+// legacy enode:// Seeders, and optional Discovery v4 routing-table entries into
+// deduplicated fallback libp2p bootstrap multiaddrs.
+func BuildCutoverBootstrapPeers(
+	selfID p2p.NodeID,
+	peers []p2p.PeerInfo,
+	seeders []string,
+	discNodes []*p2p.Enode,
+) []string {
+	seen := make(map[string]struct{}, len(peers)+len(seeders)+len(discNodes))
+	var out []string
+	add := func(id p2p.NodeID, ip net.IP, port uint16) {
+		if id.IsZero() || id == selfID {
+			return
+		}
+		maddr, err := LegacyEndpointToMultiaddr(id, ip, port)
+		if err != nil {
+			return
+		}
+		if _, dup := seen[maddr]; dup {
+			return
+		}
+		seen[maddr] = struct{}{}
+		out = append(out, maddr)
+	}
+
+	for _, pi := range peers {
+		if pi.ID.IsZero() || pi.ID == selfID {
+			continue
+		}
+		hostStr, portStr, err := net.SplitHostPort(pi.RemoteAddr)
+		if err != nil {
+			continue
+		}
+		ip := net.ParseIP(hostStr)
+		if ip == nil {
+			continue
+		}
+		parsedPort, _ := strconv.ParseUint(portStr, 10, 16)
+		var listenPort uint16
+		if pi.Inbound {
+			if pi.ListenPort > 0 {
+				listenPort = pi.ListenPort
+			} else if parsedPort > 0 {
+				listenPort = uint16(parsedPort)
+			}
+		} else {
+			if parsedPort > 0 {
+				listenPort = uint16(parsedPort)
+			} else {
+				listenPort = pi.ListenPort
+			}
+		}
+		add(pi.ID, ip, listenPort)
+	}
+
+	for _, raw := range seeders {
+		en, err := p2p.ParseEnode(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		add(en.ID, en.IP, en.TCP)
+	}
+
+	for _, en := range discNodes {
+		if en == nil {
+			continue
+		}
+		add(en.ID, en.IP, en.TCP)
+	}
+
+	return out
+}
+
+func mergeUniqueStrings(existing, extra []string) []string {
+	if len(extra) == 0 {
+		return existing
+	}
+	seen := make(map[string]struct{}, len(existing)+len(extra))
+	out := make([]string, 0, len(existing)+len(extra))
+	for _, s := range existing {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, s)
+	}
+	for _, s := range extra {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func (s *SwitcherServer) buildLibp2pServer() (p2p.Server, error) {
+	if s.cfg.NewLibp2p != nil {
+		return s.cfg.NewLibp2p()
+	}
+	s.mu.RLock()
+	lpCfg := s.cfg.Libp2p
+	lpCfg.BootstrapPeers = append([]string(nil), s.cfg.Libp2p.BootstrapPeers...)
+	s.mu.RUnlock()
+	return libp2p.NewServer(lpCfg)
 }
 
 func (s *SwitcherServer) isLibp2pSporkActive() bool {
@@ -160,8 +297,16 @@ func (s *SwitcherServer) Start(ctx context.Context) error {
 		err         error
 	)
 	if startLibp2p {
+		if s.mode == ModeAuto && len(s.cfg.Legacy.Seeders) > 0 {
+			migrated := BuildCutoverBootstrapPeers(s.selfID, nil, s.cfg.Legacy.Seeders, nil)
+			if len(migrated) > 0 {
+				s.mu.Lock()
+				s.cfg.Libp2p.BootstrapPeers = mergeUniqueStrings(s.cfg.Libp2p.BootstrapPeers, migrated)
+				s.mu.Unlock()
+			}
+		}
 		backendName = ModeLibp2p
-		srv, err = s.cfg.NewLibp2p()
+		srv, err = s.buildLibp2pServer()
 	} else {
 		backendName = ModeLegacy
 		srv, err = s.cfg.NewLegacy()
@@ -206,8 +351,9 @@ func (s *SwitcherServer) watchSporkLoop(ctx context.Context) {
 	}
 }
 
-// swap stops legacy.Server OUTSIDE mu before binding & starting libp2p.Server
-// with exponential retry backoff (1s..60s) (OWNERSHIP.tsv line 11, spec/08 §1.3).
+// swap snapshots connected LegacyServer peers (and configured Seeders) into fallback
+// Libp2pServer BootstrapPeers, stops legacy.Server OUTSIDE mu, and binds & starts
+// libp2p.Server with exponential retry backoff (1s..60s) (OWNERSHIP.tsv line 11, spec/08 §1.3).
 func (s *SwitcherServer) swap(ctx context.Context) {
 	s.stopMu.Lock()
 	defer s.stopMu.Unlock()
@@ -219,13 +365,32 @@ func (s *SwitcherServer) swap(ctx context.Context) {
 	}
 	oldSrv := s.active
 	s.active = nil
+	seedersSnap := append([]string(nil), s.cfg.Legacy.Seeders...)
 	s.mu.Unlock()
 
+	var migratedHints []string
 	if oldSrv != nil {
+		peerSnap := oldSrv.Peers()
+		var discNodes []*p2p.Enode
+		if legSrv, ok := oldSrv.(*legacy.LegacyServer); ok {
+			if disc := legSrv.Discovery(); disc != nil {
+				discNodes = disc.Closest(s.selfID.KeccakHash(), legacy.DiscV4BucketSize)
+			}
+		}
+		migratedHints = BuildCutoverBootstrapPeers(s.selfID, peerSnap, seedersSnap, discNodes)
 		if s.logger != nil {
-			s.logger.Info("p2p switcher: Libp2pSpork active; stopping legacy server before libp2p cutover")
+			s.logger.Info("p2p switcher: Libp2pSpork active; stopping legacy server before libp2p cutover",
+				"migratedPeers", len(migratedHints))
 		}
 		_ = oldSrv.Stop()
+	} else {
+		migratedHints = BuildCutoverBootstrapPeers(s.selfID, nil, seedersSnap, nil)
+	}
+
+	if len(migratedHints) > 0 {
+		s.mu.Lock()
+		s.cfg.Libp2p.BootstrapPeers = mergeUniqueStrings(s.cfg.Libp2p.BootstrapPeers, migratedHints)
+		s.mu.Unlock()
 	}
 
 	backoff := s.cfg.SwapRetryBase
@@ -240,7 +405,7 @@ func (s *SwitcherServer) swap(ctx context.Context) {
 			return
 		}
 
-		newSrv, err := s.cfg.NewLibp2p()
+		newSrv, err := s.buildLibp2pServer()
 		if err == nil {
 			err = newSrv.Start(ctx)
 		}
@@ -368,4 +533,12 @@ func (s *SwitcherServer) AddPeer(raw string) error {
 		return ErrBackendSwapping
 	}
 	return active.AddPeer(raw)
+}
+
+// BootstrapPeers returns a snapshot of the Libp2pServer bootstrap peer multiaddrs
+// (including any legacy peers and seeders migrated during spork cutover).
+func (s *SwitcherServer) BootstrapPeers() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]string(nil), s.cfg.Libp2p.BootstrapPeers...)
 }
