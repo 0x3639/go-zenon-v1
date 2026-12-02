@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
@@ -996,5 +997,328 @@ func TestP5_12_P5_13_DonateAnyNonZeroZTSAndUnlockZeroZTS(t *testing.T) {
 		Address: admin, TokenStandard: types.ZnnTokenStandard, Amount: common.FromUint64(1), Data: unlockData,
 	}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
 		t.Fatalf("UnlockLiquidityStakeEntries(Amount>0): got %v, want ErrInvalidTokenOrAmount", err)
+	}
+}
+
+// TestP5_19_UpdateWritesZeroRewardRecordsWhenTupleWeightNonZero verifies P5-19:
+// When a configured token tuple has total weight > 0 in an epoch, Liquidity.Update
+// MUST unconditionally invoke abi_common.AddReward for every stake entry in that
+// tuple — writing both [0x80] and [0x84] even when both zShare and qShare floor to 0
+// (whale-diluted tiny staker, post-epoch zero-weight staker, 0%-pool tuple staker,
+// and preserving any prior [0x80] deposit). When a tuple's total weight is 0,
+// Update MUST still skip AddReward for its entries.
+func TestP5_19_UpdateWritesZeroRewardRecordsWhenTupleWeightNonZero(t *testing.T) {
+	t.Parallel()
+	const t0 uint64 = 1_700_000_000
+	full := NewFullContract(nil)
+	epochEnd := int64(t0 + abi_common.SecsInDay)
+	ctx := newLiqVmCtx(10_000, t0+abi_common.SecsInDay+uint64(abi_common.EpochUpdateGracePeriodSec), nil)
+	ctx.sporks[types.DynamicPlasmaSpork] = true
+	admin := types.InitialBridgeAdministrator
+
+	lpActive := liqZTS(0x91)
+	lpZeroPct := liqZTS(0x92)
+	lpZeroWeight := liqZTS(0x93)
+	if err := SaveLiquidityInfo(ctx, &LiquidityInfo{
+		Administrator: admin,
+		TokenTuples: []TokenTuple{
+			{TokenStandard: lpActive.String(), ZnnPercentage: 5_000, QsrPercentage: 5_000, MinAmount: common.FromUint64(1)},
+			{TokenStandard: lpZeroPct.String(), ZnnPercentage: 0, QsrPercentage: 0, MinAmount: common.FromUint64(1)},
+			{TokenStandard: lpZeroWeight.String(), ZnnPercentage: 5_000, QsrPercentage: 5_000, MinAmount: common.FromUint64(1)},
+		},
+	}); err != nil {
+		t.Fatalf("SaveLiquidityInfo: %v", err)
+	}
+
+	whale := liqAddr(101)
+	tiny := liqAddr(102)
+	postEpoch := liqAddr(103)
+	priorHolder := liqAddr(104)
+	zeroPctStaker := liqAddr(105)
+	unweightedStaker := liqAddr(106)
+
+	// Pre-seed priorHolder with an existing [0x80] deposit (42, 7) to ensure AddReward(0, 0) preserves it.
+	if err := abi_common.SaveRewardDeposit(ctx, &abi_common.RewardDeposit{
+		Address: priorHolder,
+		Znn:     common.FromUint64(42),
+		Qsr:     common.FromUint64(7),
+	}); err != nil {
+		t.Fatalf("SaveRewardDeposit(priorHolder): %v", err)
+	}
+
+	// Tuple 1 (lpActive, 50%/50%, sumW > 0): whale + tiny (floors to 0) + postEpoch (w=0) + priorHolder (w=0).
+	entries := []*LiquidityStakeEntry{
+		{
+			StakeAddress: whale, Id: liqHash(101), Amount: common.FromUint64(1_000_000_000_000_000_000),
+			TokenStandard: lpActive, WeightedAmount: common.FromUint64(1_000_000_000_000_000_000),
+			StartTime: int64(t0), ExpirationTime: epochEnd + 86400,
+		},
+		{
+			StakeAddress: tiny, Id: liqHash(102), Amount: common.FromUint64(1),
+			TokenStandard: lpActive, WeightedAmount: common.FromUint64(1),
+			StartTime: epochEnd - 1, ExpirationTime: epochEnd + 86400,
+		},
+		{
+			StakeAddress: postEpoch, Id: liqHash(103), Amount: common.FromUint64(100),
+			TokenStandard: lpActive, WeightedAmount: common.FromUint64(100),
+			StartTime: epochEnd + 10, ExpirationTime: epochEnd + 86400,
+		},
+		{
+			StakeAddress: priorHolder, Id: liqHash(104), Amount: common.FromUint64(100),
+			TokenStandard: lpActive, WeightedAmount: common.FromUint64(100),
+			StartTime: epochEnd + 10, ExpirationTime: epochEnd + 86400,
+		},
+		// Tuple 2 (lpZeroPct, 0%/0%, sumW > 0): positive weight, zero pool -> shares (0, 0).
+		{
+			StakeAddress: zeroPctStaker, Id: liqHash(105), Amount: common.FromUint64(100),
+			TokenStandard: lpZeroPct, WeightedAmount: common.FromUint64(100),
+			StartTime: int64(t0), ExpirationTime: epochEnd + 86400,
+		},
+		// Tuple 3 (lpZeroWeight, 50%/50%, sumW == 0): only post-epoch staker -> skipped!
+		{
+			StakeAddress: unweightedStaker, Id: liqHash(106), Amount: common.FromUint64(100),
+			TokenStandard: lpZeroWeight, WeightedAmount: common.FromUint64(100),
+			StartTime: epochEnd + 10, ExpirationTime: epochEnd + 86400,
+		},
+	}
+	for _, e := range entries {
+		if err := SaveLiquidityStakeEntry(ctx, e); err != nil {
+			t.Fatalf("SaveLiquidityStakeEntry(%s): %v", e.StakeAddress, err)
+		}
+	}
+
+	if _, err := execLiq(t, full, ctx, SelectorUpdate, &nom.AccountBlock{
+		Address: admin, Data: abi_common.PackUpdate(),
+	}); err != nil {
+		t.Fatalf("Liquidity.Update: %v", err)
+	}
+
+	zero64 := make([]byte, 64)
+	assertZeroWritten := func(label string, addr types.Address) {
+		t.Helper()
+		dk := abi_common.RewardDepositKey(addr)
+		rawDep, okDep, err := ctx.as.GetStorage(dk[:])
+		if err != nil || !okDep || !bytes.Equal(rawDep, zero64) {
+			t.Fatalf("%s [0x80] = (ok=%v len=%d raw=%x err=%v), want 64 zero bytes written", label, okDep, len(rawDep), rawDep, err)
+		}
+		hk := abi_common.RewardDepositHistoryKey(addr, 0)
+		rawHist, okHist, err := ctx.as.GetStorage(hk[:])
+		if err != nil || !okHist || !bytes.Equal(rawHist, zero64) {
+			t.Fatalf("%s [0x84] = (ok=%v len=%d raw=%x err=%v), want 64 zero bytes written", label, okHist, len(rawHist), rawHist, err)
+		}
+	}
+
+	// tiny, postEpoch, and zeroPctStaker MUST all have 64 zero bytes written at [0x80] & [0x84]!
+	assertZeroWritten("tiny", tiny)
+	assertZeroWritten("postEpoch", postEpoch)
+	assertZeroWritten("zeroPctStaker", zeroPctStaker)
+
+	// priorHolder MUST preserve (42, 7) in [0x80] AND write 64 zero bytes to [0x84] epoch 0!
+	depPrior, err := abi_common.GetRewardDeposit(ctx, priorHolder)
+	if err != nil || depPrior.Znn != common.FromUint64(42) || depPrior.Qsr != common.FromUint64(7) {
+		t.Fatalf("priorHolder [0x80] = (%+v, %v), want (42, 7)", depPrior, err)
+	}
+	hkPrior := abi_common.RewardDepositHistoryKey(priorHolder, 0)
+	if rawHist, okHist, err := ctx.as.GetStorage(hkPrior[:]); err != nil || !okHist || !bytes.Equal(rawHist, zero64) {
+		t.Fatalf("priorHolder [0x84] = (ok=%v raw=%x err=%v), want 64 zero bytes written", okHist, rawHist, err)
+	}
+
+	// whale MUST have received the non-zero tuple pool rewards!
+	depWhale, err := abi_common.GetRewardDeposit(ctx, whale)
+	if err != nil || depWhale.Znn.IsZero() || depWhale.Qsr.IsZero() {
+		t.Fatalf("whale [0x80] = (%+v, %v), want non-zero rewards", depWhale, err)
+	}
+
+	// unweightedStaker (tuple sumW == 0) MUST have NEITHER [0x80] NOR [0x84] written!
+	dkUnw := abi_common.RewardDepositKey(unweightedStaker)
+	if _, okDep, err := ctx.as.GetStorage(dkUnw[:]); err != nil || okDep {
+		t.Fatalf("unweightedStaker [0x80] = (ok=%v err=%v), want absent (ok=false)", okDep, err)
+	}
+	hkUnw := abi_common.RewardDepositHistoryKey(unweightedStaker, 0)
+	if _, okHist, err := ctx.as.GetStorage(hkUnw[:]); err != nil || okHist {
+		t.Fatalf("unweightedStaker [0x84] = (ok=%v err=%v), want absent (ok=false)", okHist, err)
+	}
+}
+
+// TestP5_20_SetTokenTuplePreservesRawZTSAndUpdateExactStringMatch verifies P5-20:
+//   - SetTokenTuple validates via types.ParseZTS and rejects ZeroTokenStandard and
+//     duplicates by parsed ZenonTokenStandard value, while preserving the exact
+//     as-sent tokenStandard string in repacked Data, TimeChallenge ParamsHash, and
+//     persisted LiquidityInfo.TokenTuples.
+//   - LiquidityStake and Liquidity.Update match configured tuples strictly by exact
+//     byte-for-byte string equality against entry.TokenStandard.String(), so a
+//     non-canonically cased tuple matches zero canonical stake entries (routing 100%
+//     of epoch rewards to remainder mints and treating expired revoked entries like
+//     unconfigured/removed tuples: kept pre-DP, pruned post-DP).
+func TestP5_20_SetTokenTuplePreservesRawZTSAndUpdateExactStringMatch(t *testing.T) {
+	t.Parallel()
+	const t0 uint64 = 1_700_000_000
+	full := NewFullContract(nil)
+	ctx := newLiqVmCtx(100, t0, nil)
+	seedGuardians(t, ctx)
+	admin := types.InitialBridgeAdministrator
+
+	lowerZNN := types.ZnnTokenStandard.String()
+	upperZNN := strings.ToUpper(lowerZNN)
+	if upperZNN == lowerZNN {
+		t.Fatalf("expected uppercase ZTS %q to differ from canonical %q", upperZNN, lowerZNN)
+	}
+	parsedUpper, err := types.ParseZTS(upperZNN)
+	if err != nil || parsedUpper != types.ZnnTokenStandard {
+		t.Fatalf("types.ParseZTS(%q) = (%s, %v), want ZnnTokenStandard", upperZNN, parsedUpper, err)
+	}
+
+	setM, _ := full.GetMethod(SelectorSetTokenTuple)
+
+	// 1. Duplicate check still compares parsed ZenonTokenStandard values: [upperZNN, lowerZNN] -> ErrForbiddenParam.
+	dupMixedData, _ := ABI().PackMethod(
+		"SetTokenTuple",
+		[]string{upperZNN, lowerZNN},
+		[]uint32{5_000, 5_000},
+		[]uint32{5_000, 5_000},
+		[]common.Uint256{common.FromUint64(1), common.FromUint64(1)},
+	)
+	dupBlk := &nom.AccountBlock{Address: admin, Data: dupMixedData}
+	if err := setM.ValidateSendBlock(dupBlk); !errors.Is(err, vmerr.ErrForbiddenParam) {
+		t.Fatalf("SetTokenTuple([upper, lower]) ValidateSendBlock = %v, want ErrForbiddenParam", err)
+	}
+	if _, err := setM.ReceiveBlock(ctx, dupBlk); !errors.Is(err, vmerr.ErrForbiddenParam) {
+		t.Fatalf("SetTokenTuple([upper, lower]) ReceiveBlock = %v, want ErrForbiddenParam", err)
+	}
+
+	// 2. SetTokenTuple([upperZNN]) preserves exact raw string in ValidateSendBlock repack and TimeChallenge ParamsHash!
+	upperData, _ := ABI().PackMethod(
+		"SetTokenTuple",
+		[]string{upperZNN},
+		[]uint32{10_000},
+		[]uint32{10_000},
+		[]common.Uint256{common.FromUint64(1)},
+	)
+	startBlk := &nom.AccountBlock{Address: admin, Data: append([]byte(nil), upperData...)}
+	if err := setM.ValidateSendBlock(startBlk); err != nil {
+		t.Fatalf("SetTokenTuple([upperZNN]) ValidateSendBlock: %v", err)
+	}
+	var repacked SetTokenTupleParam
+	if err := ABI().UnpackMethod(&repacked, "SetTokenTuple", startBlk.Data); err != nil || len(repacked.TokenStandards) != 1 || repacked.TokenStandards[0] != upperZNN {
+		t.Fatalf("repacked SetTokenTuple = (%+v, %v), want raw %q", repacked, err, upperZNN)
+	}
+
+	if _, err := setM.ReceiveBlock(ctx, startBlk); err != nil {
+		t.Fatalf("SetTokenTuple([upperZNN]) start challenge: %v", err)
+	}
+	tc, err := abi_common.GetTimeChallengeInfo(ctx, "SetTokenTuple")
+	if err != nil || tc == nil {
+		t.Fatalf("GetTimeChallengeInfo: (%+v, %v)", tc, err)
+	}
+	rawEnc, _ := EncodeTokenTuple(TokenTuple{
+		TokenStandard: upperZNN, ZnnPercentage: 10_000, QsrPercentage: 10_000, MinAmount: common.FromUint64(1),
+	})
+	lowerEnc, _ := EncodeTokenTuple(TokenTuple{
+		TokenStandard: lowerZNN, ZnnPercentage: 10_000, QsrPercentage: 10_000, MinAmount: common.FromUint64(1),
+	})
+	wantRawHash := types.Hash(crypto.SHA3256(rawEnc))
+	lowerHash := types.Hash(crypto.SHA3256(lowerEnc))
+	if tc.ParamsHash != wantRawHash || tc.ParamsHash == lowerHash {
+		t.Fatalf("TimeChallenge ParamsHash = %s, want raw %s (must differ from canonical %s)", tc.ParamsHash, wantRawHash, lowerHash)
+	}
+
+	// 3. Finalize after SoftDelay: stored LiquidityInfo preserves exact upperZNN!
+	ctx.frontier.Height += abi_common.DefaultSoftDelay + 1
+	if _, err := setM.ReceiveBlock(ctx, startBlk); err != nil {
+		t.Fatalf("SetTokenTuple([upperZNN]) finalize: %v", err)
+	}
+	li, err := GetLiquidityInfo(ctx)
+	if err != nil || len(li.TokenTuples) != 1 || li.TokenTuples[0].TokenStandard != upperZNN {
+		t.Fatalf("stored TokenTuples = (%+v, %v), want exact %q", li, err, upperZNN)
+	}
+
+	// 4. LiquidityStake with canonical types.ZnnTokenStandard fails ErrInvalidToken (exact string comparison).
+	stakeData, _ := ABI().PackMethod("LiquidityStake", ctx.Params().Config().StakeTimeMinSec)
+	if _, err := execLiq(t, full, ctx, SelectorLiquidityStake, &nom.AccountBlock{
+		Address: liqAddr(200), TokenStandard: types.ZnnTokenStandard, Amount: common.FromUint64(10), Data: stakeData,
+	}); !errors.Is(err, vmerr.ErrInvalidToken) {
+		t.Fatalf("LiquidityStake against uppercase tuple = %v, want ErrInvalidToken", err)
+	}
+
+	// 5. Seed canonical ZNN stake entries (one active, one expired revoked) and run Liquidity.Update:
+	//    Pre-DP: active earns NO rewards, 100% remainder minted to LiquidityContract, expired revoked KEPT!
+	activeAddr := liqAddr(201)
+	revokedAddr := liqAddr(202)
+	revokedID := liqHash(202)
+	if err := SaveLiquidityStakeEntry(ctx, &LiquidityStakeEntry{
+		StakeAddress: activeAddr, Id: liqHash(201), Amount: common.FromUint64(1_000),
+		TokenStandard: types.ZnnTokenStandard, WeightedAmount: common.FromUint64(1_000),
+		StartTime: int64(t0), ExpirationTime: int64(t0 + 2_592_000),
+	}); err != nil {
+		t.Fatalf("SaveLiquidityStakeEntry(active): %v", err)
+	}
+	if err := SaveLiquidityStakeEntry(ctx, &LiquidityStakeEntry{
+		StakeAddress: revokedAddr, Id: revokedID, Amount: common.ZeroUint256(),
+		TokenStandard: types.ZnnTokenStandard, WeightedAmount: common.FromUint64(1_000),
+		StartTime: int64(t0), RevokeTime: int64(t0 + 10), ExpirationTime: int64(t0),
+	}); err != nil {
+		t.Fatalf("SaveLiquidityStakeEntry(revoked): %v", err)
+	}
+
+	ctx.frontier.Height += 300
+	ctx.frontier.TimestampUnix = t0 + abi_common.SecsInDay + uint64(abi_common.EpochUpdateGracePeriodSec)
+	emittedPre, err := execLiq(t, full, ctx, SelectorUpdate, &nom.AccountBlock{
+		Address: admin, Data: abi_common.PackUpdate(),
+	})
+	if err != nil {
+		t.Fatalf("Liquidity.Update(pre-DP): %v", err)
+	}
+	// Active staker received NO reward records (neither [0x80] nor [0x84]).
+	dkAct := abi_common.RewardDepositKey(activeAddr)
+	if _, ok, err := ctx.as.GetStorage(dkAct[:]); err != nil || ok {
+		t.Fatalf("pre-DP activeAddr [0x80] = (ok=%v err=%v), want absent", ok, err)
+	}
+	hkAct0 := abi_common.RewardDepositHistoryKey(activeAddr, 0)
+	if _, ok, err := ctx.as.GetStorage(hkAct0[:]); err != nil || ok {
+		t.Fatalf("pre-DP activeAddr [0x84] = (ok=%v err=%v), want absent", ok, err)
+	}
+	// 100% of Epoch 0 rewards emitted as remainder mints to LiquidityContract.
+	if len(emittedPre) != 2 {
+		t.Fatalf("pre-DP emitted = %d blocks, want 2 remainder mints", len(emittedPre))
+	}
+	e0Z, e0Q := ctx.params.LiquidityRewardForEpoch(0)
+	var mintZ0, mintQ0 token.MintParam
+	if err := token.ABI().UnpackMethod(&mintZ0, "Mint", emittedPre[0].Data); err != nil || mintZ0.Amount != e0Z || mintZ0.ReceiveAddress != types.LiquidityContract {
+		t.Fatalf("pre-DP ZNN remainder mint = (%+v, %v), want %s to LiquidityContract", mintZ0, err, e0Z)
+	}
+	if err := token.ABI().UnpackMethod(&mintQ0, "Mint", emittedPre[1].Data); err != nil || mintQ0.Amount != e0Q || mintQ0.ReceiveAddress != types.LiquidityContract {
+		t.Fatalf("pre-DP QSR remainder mint = (%+v, %v), want %s to LiquidityContract", mintQ0, err, e0Q)
+	}
+	// Expired revoked entry is KEPT pre-DP because upperZNN != lowerZNN (behaves as unconfigured tuple).
+	if _, err := GetLiquidityStakeEntry(ctx, revokedAddr, revokedID); err != nil {
+		t.Fatalf("pre-DP revoked entry should be kept, got err=%v", err)
+	}
+
+	// 6. Post-DP Epoch 1: active still unmatched (0 rewards, 100% remainder minted), expired revoked IS PRUNED!
+	ctx.sporks[types.DynamicPlasmaSpork] = true
+	ctx.frontier.Height += 300
+	ctx.frontier.TimestampUnix += abi_common.SecsInDay
+	emittedPost, err := execLiq(t, full, ctx, SelectorUpdate, &nom.AccountBlock{
+		Address: admin, Data: abi_common.PackUpdate(),
+	})
+	if err != nil {
+		t.Fatalf("Liquidity.Update(post-DP): %v", err)
+	}
+	if _, ok, err := ctx.as.GetStorage(dkAct[:]); err != nil || ok {
+		t.Fatalf("post-DP activeAddr [0x80] = (ok=%v err=%v), want absent", ok, err)
+	}
+	if len(emittedPost) != 2 {
+		t.Fatalf("post-DP emitted = %d blocks, want 2 remainder mints", len(emittedPost))
+	}
+	e1Z, e1Q := ctx.params.LiquidityRewardForEpoch(1)
+	var mintZ1, mintQ1 token.MintParam
+	if err := token.ABI().UnpackMethod(&mintZ1, "Mint", emittedPost[0].Data); err != nil || mintZ1.Amount != e1Z || mintZ1.ReceiveAddress != types.LiquidityContract {
+		t.Fatalf("post-DP ZNN remainder mint = (%+v, %v), want %s to LiquidityContract", mintZ1, err, e1Z)
+	}
+	if err := token.ABI().UnpackMethod(&mintQ1, "Mint", emittedPost[1].Data); err != nil || mintQ1.Amount != e1Q || mintQ1.ReceiveAddress != types.LiquidityContract {
+		t.Fatalf("post-DP QSR remainder mint = (%+v, %v), want %s to LiquidityContract", mintQ1, err, e1Q)
+	}
+	if _, err := GetLiquidityStakeEntry(ctx, revokedAddr, revokedID); !errors.Is(err, vmerr.ErrDataNonExistent) {
+		t.Fatalf("post-DP revoked entry on mismatched-case tuple should be pruned, got err=%v", err)
 	}
 }

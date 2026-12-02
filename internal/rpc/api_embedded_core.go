@@ -778,7 +778,7 @@ type rpcFusionEntryList struct {
 type rpcGetRequiredPoWParam struct {
 	Address   string   `json:"address"`
 	BlockType uint64   `json:"blockType"`
-	ToAddress string   `json:"toAddress"`
+	ToAddress *string  `json:"toAddress"`
 	Data      B64Bytes `json:"data"`
 }
 
@@ -1010,16 +1010,21 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid address: %v", err)}
 			}
 		}
-		// P7-32: reject missing/empty or zero toAddress.
-		if req.ToAddress == "" {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: "missing toAddress"}
-		}
-		toAddr, err := types.ParseAddress(req.ToAddress)
-		if err != nil {
-			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid toAddress: %v", err)}
-		}
-		if toAddr == types.ZeroAddress {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: "toAddress cannot be zero address"}
+		// P7-34: distinguish absent/null toAddress (*string == nil) from empty/invalid strings.
+		//   - absent or null -> -32000 "toAddress is nil" ONLY for BlockTypeUserSend (2);
+		//     every other blockType succeeds with ZeroAddress.
+		//   - "" or invalid Bech32 -> -32602 for EVERY blockType.
+		//   - valid Bech32 (including ZeroAddress) -> succeeds for EVERY blockType.
+		var toAddr types.Address
+		if req.ToAddress == nil {
+			if req.BlockType == nom.BlockTypeUserSend {
+				return nil, &RPCError{Code: ErrCodeDefault, Message: "toAddress is nil"}
+			}
+		} else {
+			toAddr, err = types.ParseAddress(*req.ToAddress)
+			if err != nil {
+				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid toAddress: %v", err)}
+			}
 		}
 
 		ms, rel, err := requireMomentumStore(b)

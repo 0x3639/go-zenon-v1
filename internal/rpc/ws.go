@@ -630,6 +630,24 @@ func (c *wsConn) closeWithCode(code uint16) {
 	})
 }
 
+// writeErrorAndClose writes a final JSON-RPC text frame (e.g. -32700 parse
+// error) followed immediately by an RFC 6455 close frame under writeMu before
+// closing the underlying connection (P7-39).
+func (c *wsConn) writeErrorAndClose(errPayload []byte, code uint16) {
+	c.closeOnce.Do(func() {
+		c.writeMu.Lock()
+		_ = c.conn.SetWriteDeadline(time.Now().Add(wsCloseWriteBudget))
+		_ = writeWSFrame(c.conn, wsOpText, errPayload, false)
+		var buf [2]byte
+		binary.BigEndian.PutUint16(buf[:], code)
+		_ = c.conn.SetWriteDeadline(time.Now().Add(wsCloseWriteBudget))
+		_ = writeWSFrame(c.conn, wsOpClose, buf[:], false)
+		c.writeMu.Unlock()
+		close(c.closedCh)
+		_ = c.conn.Close()
+	})
+}
+
 func (c *wsConn) closeNow() {
 	c.closeOnce.Do(func() {
 		close(c.closedCh)
@@ -753,14 +771,22 @@ func (s *WSServer) stopNoWait() error {
 
 	var err error
 	if srv != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), ShutdownTimeout)
+		shutCtx, cancel := context.WithTimeout(context.Background(), httpGracefulShutdownTimeout)
 		err = srv.Shutdown(shutCtx)
 		cancel()
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			_ = srv.Close()
-		}
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
+		if err != nil {
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			} else if errors.Is(err, context.DeadlineExceeded) {
+				closeErr := srv.Close()
+				if closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) && !errors.Is(closeErr, net.ErrClosed) {
+					err = closeErr
+				} else {
+					err = nil
+				}
+			} else {
+				_ = srv.Close()
+			}
 		}
 	}
 	for _, c := range active {
@@ -832,89 +858,132 @@ func isValidPort(portStr string) bool {
 	return err == nil && p >= 1 && p <= 65535
 }
 
-func canonicalOriginHost(scheme, hostport string) (host, port string, ok bool) {
-	hp := strings.TrimSpace(hostport)
-	if hp == "" {
+// splitExactHostPort splits host[:port] preserving explicit ports (without
+// stripping default :80 or :443) and rejecting whitespace or URL delimiters.
+func splitExactHostPort(hostport string) (host, port string, ok bool) {
+	if hostport == "" || strings.TrimSpace(hostport) != hostport {
 		return "", "", false
 	}
-	if strings.HasPrefix(hp, "[") {
-		if strings.HasSuffix(hp, "]") {
-			host = hp[1 : len(hp)-1]
+	if strings.ContainsAny(hostport, " \t\r\n/?#@") {
+		return "", "", false
+	}
+	if strings.HasPrefix(hostport, "[") {
+		if strings.HasSuffix(hostport, "]") {
+			host = hostport[1 : len(hostport)-1]
 		} else {
-			h, p, err := net.SplitHostPort(hp)
+			h, p, err := net.SplitHostPort(hostport)
 			if err != nil || !isValidPort(p) {
 				return "", "", false
 			}
 			host = h
 			port = p
 		}
-	} else if strings.Contains(hp, ":") {
-		h, p, err := net.SplitHostPort(hp)
+	} else if strings.Contains(hostport, ":") {
+		h, p, err := net.SplitHostPort(hostport)
 		if err != nil || !isValidPort(p) {
 			return "", "", false
 		}
 		host = h
 		port = p
 	} else {
-		host = hp
+		host = hostport
 	}
 	if host == "" {
 		return "", "", false
 	}
-	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		port = ""
-	}
 	return strings.ToLower(host), port, true
 }
 
-// normalizeWSOrigin normalizes http/https origins by lowercasing scheme & host
-// and stripping default ports (:80 for http, :443 for https) (P7-26).
-func normalizeWSOrigin(origin string) (string, bool) {
-	u, err := url.Parse(strings.TrimSpace(origin))
-	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Host == "" {
-		return "", false
+// parseIncomingWSOrigin parses a strict Origin header (scheme://host[:port]),
+// lowercasing scheme and host while preserving whether an explicit port was set.
+func parseIncomingWSOrigin(origin string) (scheme, host, port string, ok bool) {
+	if origin == "" || strings.TrimSpace(origin) != origin {
+		return "", "", "", false
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", false
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", "", false
 	}
-	host, port, ok := canonicalOriginHost(scheme, u.Host)
+	host, port, ok = splitExactHostPort(u.Host)
 	if !ok {
-		return "", false
+		return "", "", "", false
 	}
-	if strings.Contains(host, ":") {
-		host = "[" + host + "]"
+	return strings.ToLower(u.Scheme), host, port, true
+}
+
+// matchExplicitWSOriginRule matches a parsed incoming Origin against one
+// explicit WSOrigins rule (P7-38):
+//   - Whitespace around rules is NOT trimmed (padded rules never match).
+//   - Trailing '/' on rule is stripped.
+//   - Scheme-less rules ("app.example.com", "localhost:3000") match any scheme.
+//   - Case-insensitive scheme and host comparison.
+//   - Port-less rules match ANY port on that host (:8443, :443, or omitted).
+//   - Rules with an explicit port require Origin to carry that exact explicit port.
+func matchExplicitWSOriginRule(rule, origScheme, origHost, origPort string) bool {
+	if rule == "" || strings.TrimSpace(rule) != rule || strings.EqualFold(rule, "none") {
+		return false
 	}
-	if port != "" {
-		return scheme + "://" + host + ":" + port, true
+	rule = strings.TrimSuffix(rule, "/")
+	if rule == "" {
+		return false
 	}
-	return scheme + "://" + host, true
+	if strings.Contains(rule, "://") {
+		u, err := url.Parse(rule)
+		if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return false
+		}
+		ruleHost, rulePort, ok := splitExactHostPort(u.Host)
+		if !ok {
+			return false
+		}
+		if !strings.EqualFold(u.Scheme, origScheme) || ruleHost != origHost {
+			return false
+		}
+		if rulePort != "" {
+			return origPort == rulePort
+		}
+		return true
+	}
+	ruleHost, rulePort, ok := splitExactHostPort(rule)
+	if !ok {
+		return false
+	}
+	if ruleHost != origHost {
+		return false
+	}
+	if rulePort != "" {
+		return origPort == rulePort
+	}
+	return true
 }
 
 func (s *WSServer) isAllowedOrigin(origin string) bool {
-	if origin == "" {
-		return true
-	}
-	trimmedOrigin := strings.TrimSpace(origin)
-	if trimmedOrigin == "" {
-		return false
-	}
+	// Default (empty) WSOrigins policy (P7-26): allow ONLY "", http://localhost[:port],
+	// and http://<os.Hostname()>[:port]; reject all DNS-rebinding vectors.
 	if len(s.cfg.WSOrigins) == 0 {
-		return isDefaultAllowedWSOrigin(trimmedOrigin)
-	}
-	normIncoming, hasNormIncoming := normalizeWSOrigin(trimmedOrigin)
-	for _, allowed := range s.cfg.WSOrigins {
-		a := strings.TrimSpace(allowed)
-		if a == "" || strings.EqualFold(a, "none") {
-			continue
-		}
-		if a == "*" || strings.EqualFold(a, trimmedOrigin) {
+		if origin == "" {
 			return true
 		}
-		if hasNormIncoming {
-			if normAllowed, ok := normalizeWSOrigin(a); ok && normAllowed == normIncoming {
-				return true
-			}
+		trimmedOrigin := strings.TrimSpace(origin)
+		if trimmedOrigin == "" {
+			return false
+		}
+		return isDefaultAllowedWSOrigin(trimmedOrigin)
+	}
+	// Explicit non-empty WSOrigins (P7-38): exact "*" allows every origin (including "").
+	for _, allowed := range s.cfg.WSOrigins {
+		if allowed == "*" {
+			return true
+		}
+	}
+	// Without "*", empty Origin MUST be rejected.
+	origScheme, origHost, origPort, ok := parseIncomingWSOrigin(origin)
+	if !ok {
+		return false
+	}
+	for _, allowed := range s.cfg.WSOrigins {
+		if matchExplicitWSOriginRule(allowed, origScheme, origHost, origPort) {
+			return true
 		}
 	}
 	return false
@@ -1141,14 +1210,17 @@ func (s *WSServer) serveConn(srvCtx context.Context, wc *wsConn) {
 			continue
 		}
 
-		// P7-33: invalid JSON frame on WS closes the connection immediately.
+		// P7-33 & P7-39: empty/EOF frame closes cleanly; syntactically invalid
+		// non-EOF JSON frames (e.g. BOM, trailing comma, garbage) send a -32700
+		// parse-error response frame and then close the WS connection cleanly.
 		trimmed := bytes.TrimSpace(payload)
 		if len(trimmed) == 0 {
 			wc.closeWithCode(wsCloseNormal)
 			return
 		}
 		if _, err := extractFirstJSONValue(trimmed, jsonx.MaxDescendantDepth); err != nil {
-			wc.closeWithCode(wsCloseNormal)
+			parseErr := MarshalErrorResponse(nil, ErrCodeParseError, fmt.Sprintf("parse error: %v", err))
+			wc.writeErrorAndClose(parseErr, wsCloseNormal)
 			return
 		}
 

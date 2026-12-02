@@ -540,6 +540,117 @@ func BenchmarkOversubscribedWriterVs64Readers(b *testing.B) {
 	b.Run("Procs4_16Readers_NoWAL", func(b *testing.B) { run(b, 4, 16, true) })
 }
 
+// BenchmarkOversubscribedWriterVs64GetReaders verifies P1-11: with WAL enabled,
+// 64-key commits, and 64 concurrent readers each performing 8 point Get lookups
+// per AcquireView/Release, the idle-debounced closer stays silent during active
+// commits so it never contends with Pebble's DB mutex.
+func BenchmarkOversubscribedWriterVs64GetReaders(b *testing.B) {
+	shared := NewSharedCache(32 << 20)
+	defer shared.Unref()
+	cfg := DefaultConfig(shared)
+	db, err := Open(filepath.Join(b.TempDir(), "oversub-64get"), cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+
+	store, err := storage.NewVersionedStore(db.AsKVEngine(), storage.DefaultVersionedOptions())
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	// Seed 64 keys at height 1 and flush so readers hit SSTs + block cache.
+	readKeys := make([][]byte, 64)
+	seed := storage.NewPatchWithCap(64)
+	val32 := bytes.Repeat([]byte{0xef}, 32)
+	for j := 0; j < 64; j++ {
+		k := make([]byte, 33)
+		k[0] = 0x05
+		binary.BigEndian.PutUint64(k[1:9], 1)
+		binary.BigEndian.PutUint64(k[9:17], uint64(j))
+		readKeys[j] = k
+		seed.Put(k, val32)
+	}
+	if err := store.Add(1, makeIntegrationHash('G', 1), seed); err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		b.Fatal(err)
+	}
+
+	const readers = 64
+	var stop atomic.Bool
+	var started atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(readers)
+	for r := 0; r < readers; r++ {
+		baseIdx := r % 64
+		go func() {
+			defer wg.Done()
+			started.Add(1)
+			for !stop.Load() {
+				v := store.AcquireView()
+				if v == nil {
+					return
+				}
+				for k := 0; k < 8; k++ {
+					if _, closer, err := v.Get(readKeys[(baseIdx+k)&63]); err == nil && closer != nil {
+						_ = closer.Close()
+					}
+				}
+				v.Release()
+			}
+		}()
+	}
+	for started.Load() < readers {
+		runtime.Gosched()
+	}
+
+	var kbuf [33]byte
+	kbuf[0] = 0x05
+	latencies := make([]time.Duration, 0, b.N)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	start := time.Now()
+	for i := 0; i < b.N; i++ {
+		h := uint64(i + 2)
+		p := storage.NewPatchWithCap(64)
+		for j := 0; j < 64; j++ {
+			binary.BigEndian.PutUint64(kbuf[1:9], h)
+			binary.BigEndian.PutUint64(kbuf[9:17], uint64(j))
+			p.Put(kbuf[:], val32)
+		}
+		var hash types.Hash
+		binary.BigEndian.PutUint64(hash[:8], h)
+		t0 := time.Now()
+		if err := store.Add(h, hash, p); err != nil {
+			stop.Store(true)
+			wg.Wait()
+			b.Fatal(err)
+		}
+		latencies = append(latencies, time.Since(t0))
+	}
+	elapsed := time.Since(start)
+	b.StopTimer()
+
+	stop.Store(true)
+	wg.Wait()
+	if err := store.Close(); err != nil {
+		b.Fatal(err)
+	}
+	if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+		b.Fatalf("leaked snapshots: %d", snaps)
+	}
+
+	if len(latencies) > 0 {
+		slices.Sort(latencies)
+		p99 := latencies[(len(latencies)*99)/100]
+		b.ReportMetric(float64(b.N)/elapsed.Seconds(), "commits/s")
+		b.ReportMetric(float64(p99.Microseconds())/1000.0, "p99-ms")
+	}
+}
+
 // TestP109_BatchCommitterSnapshotLifecycleImmediate verifies P1-09 Repro A:
 // Snapshots.Count MUST return to 1 immediately (zero sleep, zero extra commit)
 // after BatchCommitter.Commit(), ErrHeightMismatch Commit(), and explicit Abort()
@@ -726,10 +837,118 @@ func TestP109_200PinnedViewsDrainOnIdleStore(t *testing.T) {
 	}
 }
 
+// TestP109_IdlePendingResidualWithOverlappingReaders verifies P1-09's pending
+// residual fix: when 16 readers doing AcquireView+Get+Release overlap commits
+// (leaving superseded views queued in QSBR pending[0..1]) and then both readers
+// and writer go idle, the idle-debounced TaskGroup closer steps pending and
+// drains Snapshots.Count all the way back to 1 with NO extra commit or Close().
+func TestP109_IdlePendingResidualWithOverlappingReaders(t *testing.T) {
+	shared := NewSharedCache(8 << 20)
+	defer shared.Unref()
+	cfg := DefaultConfig(shared)
+	cfg.MemTableSize = 4 << 20
+	db, err := Open(filepath.Join(t.TempDir(), "p109-pending-idle"), cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+			t.Errorf("leaked Pebble snapshots after Close: %d", snaps)
+		}
+		if err := db.Close(); err != nil {
+			t.Errorf("db.Close: %v", err)
+		}
+	}()
+
+	store, err := storage.NewVersionedStore(db.AsKVEngine(), storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer store.Close()
+
+	seedKey := []byte{0x02, 0, 0, 0, 0, 0, 0, 0, 1}
+	seed := storage.NewPatch()
+	seed.Put(seedKey, bytes.Repeat([]byte{0x5a}, 32))
+	if err := store.Add(1, makeIntegrationHash('P', 1), seed); err != nil {
+		t.Fatalf("seed Add: %v", err)
+	}
+
+	var h uint64 = 1
+	// Run multiple burst-then-idle cycles to guarantee overlapping AcquireView
+	// windows leave views in pending[0..1] when the burst stops.
+	for burst := 0; burst < 5; burst++ {
+		var stop atomic.Bool
+		var started atomic.Int64
+		var wg sync.WaitGroup
+		const readers = 16
+		wg.Add(readers)
+		for r := 0; r < readers; r++ {
+			go func() {
+				defer wg.Done()
+				started.Add(1)
+				for !stop.Load() {
+					v := store.AcquireView()
+					if v == nil {
+						return
+					}
+					if _, closer, err := v.Get(seedKey); err == nil && closer != nil {
+						_ = closer.Close()
+					}
+					v.Release()
+				}
+			}()
+		}
+		for started.Load() < readers {
+			runtime.Gosched()
+		}
+
+		for i := 0; i < 20; i++ {
+			h++
+			p := storage.NewPatch()
+			var k [9]byte
+			k[0] = 0x02
+			binary.BigEndian.PutUint64(k[1:9], h)
+			p.Put(k[:], k[:])
+			if err := store.Add(h, makeIntegrationHash('P', h), p); err != nil {
+				stop.Store(true)
+				wg.Wait()
+				t.Fatalf("Add(%d): %v", h, err)
+			}
+		}
+
+		stop.Store(true)
+		wg.Wait()
+
+		// Store is now completely idle: idle closer must drain BOTH pending and
+		// readyClose back to Snapshots.Count == 1 without any extra commit or Close().
+		deadline := time.Now().Add(2 * time.Second)
+		for db.Metrics().Snapshots.Count != 1 {
+			if time.Now().After(deadline) {
+				t.Fatalf("burst %d: idle store Snapshots.Count = %d (lingering pending/readyClose views), want 1",
+					burst, db.Metrics().Snapshots.Count)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+	if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+		t.Fatalf("Snapshots.Count after Close = %d, want 0", snaps)
+	}
+}
+
 // TestP109_CloseUnderConcurrentCommitPopRetainAndReaders verifies deterministic
 // Snapshots.Count == 0 and zero races/goroutine leaks when Close() races against
 // concurrent Add, Pop, BatchCommitter, and AcquireView/Retain/Release hammers.
 func TestP109_CloseUnderConcurrentCommitPopRetainAndReaders(t *testing.T) {
+	// Capture settled baseline goroutine count before creating any VersionedStores
+	// so any leaked closerTG goroutine across rounds is caught cleanly.
+	runtime.GC()
+	time.Sleep(10 * time.Millisecond)
+	baseGoroutines := runtime.NumGoroutine()
+
 	rounds := 16
 	if raceDetectorEnabled {
 		rounds = 8
@@ -832,5 +1051,19 @@ func TestP109_CloseUnderConcurrentCommitPopRetainAndReaders(t *testing.T) {
 			t.Fatalf("round %d db.Close: %v", round, err)
 		}
 		shared.Unref()
+	}
+
+	// Verify all closerTG and worker goroutines exited cleanly (no goroutine leaks).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		runtime.GC()
+		cur := runtime.NumGoroutine()
+		if cur <= baseGoroutines+2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutine leak after %d rounds of Close(): cur=%d, base=%d", rounds, cur, baseGoroutines)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

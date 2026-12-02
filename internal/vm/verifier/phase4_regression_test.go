@@ -596,3 +596,118 @@ func TestPhase2_Finding3_VerifierSporkAtAcknowledgedHeight(t *testing.T) {
 		t.Fatalf("UserReceive with Data acknowledging h=5 (after DP landed at 5): got %v, want ErrABDataMustBeEmpty", err)
 	}
 }
+
+// TestP4_Finding3_PostDPMaxContentBytesMarkedBodyDeliveryError verifies Phase 4
+// Finding 3 (anti-poisoning): post-DynamicPlasmaSpork encoded AccountBlock
+// content-size overflow (and ErrMaxDescendantDepth during SerializeProto) is
+// wrapped with vmerr.UncommittedBodyError so peers bloating uncommitted wire
+// body fields (e.g. Signature / DescendantBlocks) cannot blacklist a canonical
+// momentum hash, while header-committed Content-length overflow remains unmarked.
+func TestP4_Finding3_PostDPMaxContentBytesMarkedBodyDeliveryError(t *testing.T) {
+	t.Parallel()
+	alice := makeKeypair(0xf1)
+	bob := makeKeypair(0xf2)
+
+	// Measure the exact protobuf size of an honest signed user block.
+	probeH := newHarness(t, nil)
+	probeH.commitNextMomentum(1_700_000_010, 1, 0, 0, nil, func(ms *chain.MomentumStore) {
+		writeSpork(t, ms, types.DynamicPlasmaSpork, "DynamicPlasma", true, 0)
+	})
+	probeM3 := probeH.commitNextMomentum(1_700_000_020, 2, pow.MinResourcePrice, pow.MinResourcePrice, nil, nil)
+	probeBlk := makeUserSend(alice, bob.addr, 1, types.ZeroHash, probeM3.Identifier(), 10, types.ZnnTokenStandard, nil)
+	probeBlk.FusedPlasma = pow.AccountBlockBasePlasma
+	signAccountBlock(probeBlk, alice)
+	rawProbe, err := probeBlk.SerializeProto()
+	if err != nil {
+		t.Fatalf("SerializeProto(honest): %v", err)
+	}
+
+	// Configure a tight MaxMomentumContentBytes equal to len(rawProbe).
+	cfg := common.AlphanetParams().WithGenesis(1_700_000_000, types.DefaultSporkAddress).Config()
+	cfg.MaxMomentumContentBytes = len(rawProbe)
+	params, err := common.NewProtocolParams(cfg)
+	if err != nil {
+		t.Fatalf("NewProtocolParams: %v", err)
+	}
+
+	h := newHarness(t, params)
+	h.commitNextMomentum(1_700_000_010, 1, 0, 0, nil, func(ms *chain.MomentumStore) {
+		writeSpork(t, ms, types.DynamicPlasmaSpork, "DynamicPlasma", true, 0)
+	})
+	m3 := h.commitNextMomentum(1_700_000_020, 2, pow.MinResourcePrice, pow.MinResourcePrice, nil, nil)
+
+	blk := makeUserSend(alice, bob.addr, 1, types.ZeroHash, m3.Identifier(), 10, types.ZnnTokenStandard, nil)
+	blk.FusedPlasma = pow.AccountBlockBasePlasma
+	signAccountBlock(blk, alice)
+
+	vars := pow.DefaultPlasmaVariables()
+	wantF := pow.NextResourcePrice(pow.MinResourcePrice, pow.AccountBlockBasePlasma, vars.FusedPlasmaTarget, vars)
+	wantW := pow.NextResourcePrice(pow.MinResourcePrice, 0, vars.PowPlasmaTarget, vars)
+
+	m4 := &nom.Momentum{
+		Version:         2,
+		ChainIdentifier: 1,
+		PreviousHash:    m3.Hash,
+		Height:          4,
+		TimestampUnix:   1_700_000_030,
+		Content:         nom.NewMomentumContent([]*nom.AccountBlock{blk}),
+		ChangesHash:     storage.NewPatch().PatchHash(),
+		NextFusionPrice: wantF,
+		NextWorkPrice:   wantW,
+	}
+	signMomentum(m4, h.producer)
+
+	// 1. Honest block fits exactly within MaxMomentumContentBytes and passes.
+	if err := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: m4, AccountBlocks: []*nom.AccountBlock{blk}}, 1_700_000_035); err != nil {
+		t.Fatalf("honest block at exact MaxMomentumContentBytes failed: %v", err)
+	}
+
+	// 2. Bloated uncommitted Signature (same Hash/Header!) exceeds MaxMomentumContentBytes ->
+	//    ErrMContentTooBig + IsValidationError + IsBodyDeliveryError!
+	bloatedSig := blk.Copy()
+	bloatedSig.Signature = make([]byte, 512)
+	errBloated := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: m4, AccountBlocks: []*nom.AccountBlock{bloatedSig}}, 1_700_000_035)
+	if !errors.Is(errBloated, vmerr.ErrMContentTooBig) || !vmerr.IsValidationError(errBloated) || !vmerr.IsBodyDeliveryError(errBloated) {
+		t.Fatalf("bloated wire Signature: err=%v validation=%v body=%v, want ErrMContentTooBig + validation=true + body=true",
+			errBloated, vmerr.IsValidationError(errBloated), vmerr.IsBodyDeliveryError(errBloated))
+	}
+
+	// 3. Descendant chain exceeding nom.MaxDescendantDepth (same Hash/Header!) ->
+	//    ErrMContentTooBig + IsValidationError + IsBodyDeliveryError!
+	deep := &nom.AccountBlock{Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeContractSend}
+	for i := 0; i < nom.MaxDescendantDepth; i++ {
+		deep = &nom.AccountBlock{
+			Version:          1,
+			ChainIdentifier:  1,
+			BlockType:        nom.BlockTypeContractSend,
+			DescendantBlocks: []*nom.AccountBlock{deep},
+		}
+	}
+	tooDeep := blk.Copy()
+	tooDeep.DescendantBlocks = []*nom.AccountBlock{deep}
+	errDeep := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: m4, AccountBlocks: []*nom.AccountBlock{tooDeep}}, 1_700_000_035)
+	if !errors.Is(errDeep, vmerr.ErrMContentTooBig) || !vmerr.IsValidationError(errDeep) || !vmerr.IsBodyDeliveryError(errDeep) {
+		t.Fatalf("over-deep wire DescendantBlocks: err=%v validation=%v body=%v, want ErrMContentTooBig + validation=true + body=true",
+			errDeep, vmerr.IsValidationError(errDeep), vmerr.IsBodyDeliveryError(errDeep))
+	}
+
+	// 4. Contrast: header-committed Content length exceeding maxContentLen (281) stays unmarked (IsBodyDeliveryError == false).
+	oversizedContent := make(nom.MomentumContent, 281)
+	for i := range oversizedContent {
+		oversizedContent[i] = types.AccountHeader{
+			Address: types.PlasmaContract,
+			HashHeight: types.HashHeight{
+				Height: uint64(i + 1),
+				Hash:   types.Hash{0xaa, byte(i >> 8), byte(i)},
+			},
+		}
+	}
+	m281 := m4.Copy()
+	m281.Content = oversizedContent
+	signMomentum(m281, h.producer)
+	errHdr := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: m281}, 1_700_000_035)
+	if !errors.Is(errHdr, vmerr.ErrMContentTooBig) || vmerr.IsBodyDeliveryError(errHdr) {
+		t.Fatalf("header-committed 281-entry Content: err=%v body=%v, want ErrMContentTooBig + body=false",
+			errHdr, vmerr.IsBodyDeliveryError(errHdr))
+	}
+}

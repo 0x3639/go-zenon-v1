@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -46,6 +47,7 @@ type MomentumStore struct {
 	anchorTip   types.HashHeight
 	canonStore  *storage.VersionedStore
 	pinnedView  *storage.FrontierView
+	rollbackSeq *atomic.Uint64
 }
 
 // NewMomentumStoreReader constructs a read-only MomentumStore over reader
@@ -178,6 +180,17 @@ func (ms *MomentumStore) SetPinnedView(v *storage.FrontierView) {
 	ms.pinnedView = v
 }
 
+// SetRollbackSeq attaches the owning MomentumPool's monotonic rollback seqlock
+// counter (odd while a rollback is in flight, even at rest) so ChainCache spork
+// reads can detect any concurrent rollback (including identical-branch ABA) and
+// fall back cleanly to the pinned FrontierView.
+func (ms *MomentumStore) SetRollbackSeq(seq *atomic.Uint64) {
+	if ms == nil {
+		return
+	}
+	ms.rollbackSeq = seq
+}
+
 func (ms *MomentumStore) resolvePinnedView() *storage.FrontierView {
 	if ms == nil {
 		return nil
@@ -193,7 +206,7 @@ func (ms *MomentumStore) resolvePinnedView() *storage.FrontierView {
 
 // WithReader returns a read-only MomentumStore over reader that inherits ms's
 // metadata accelerators (SporkIndex, TimestampIndex, DelegationIndex,
-// ChainCache, storeLoader, anchorTip, canonStore, pinnedView) without
+// ChainCache, storeLoader, anchorTip, canonStore, pinnedView, rollbackSeq) without
 // inheriting ms's HotStateCache or FlatOverlay. Used when layering per-account
 // block overrides over an immutable parent MomentumStore.
 func (ms *MomentumStore) WithReader(reader storage.KVReader) *MomentumStore {
@@ -210,6 +223,7 @@ func (ms *MomentumStore) WithReader(reader storage.KVReader) *MomentumStore {
 		anchorTip:   ms.anchorTip,
 		canonStore:  ms.canonStore,
 		pinnedView:  ms.resolvePinnedView(),
+		rollbackSeq: ms.rollbackSeq,
 	}
 }
 
@@ -1065,73 +1079,123 @@ func (ms *MomentumStore) evalSporksAtHistoricalHeight(
 		// unlocking O(1) SporkIndex landing heights and O(log H) ChainCache even for views
 		// pinned >512 heights behind tip (P2-01/P2-16 Case B).
 		if ms.canonStore != nil && anchor.Height > 0 && anchor.Hash != types.ZeroHash {
-			if liveView := ms.canonStore.AcquireView(); liveView != nil {
+			for attempt := 0; attempt < 2; attempt++ {
+				var seqBefore uint64
+				if ms.rollbackSeq != nil {
+					seqBefore = ms.rollbackSeq.Load()
+					if seqBefore&1 != 0 {
+						// Concurrent rollback in flight: skip shared caches and
+						// read directly from ms's immutable pinned view (Path 4).
+						break
+					}
+				}
+				liveView := ms.canonStore.AcquireView()
+				if liveView == nil {
+					break
+				}
 				canon, cErr := isCanonicalInView(liveView, anchor)
 				if cErr != nil {
 					liveView.Release()
 					return nil, true, cErr
 				}
-				if canon {
-					liveTip := types.HashHeight{Hash: liveView.Hash, Height: liveView.Height}
-					if ms.sporkIdx != nil {
-						out := make([]bool, len(ids))
-						allMatched := true
-						for i, id := range ids {
-							active, matched := ms.sporkIdx.IsSporkActiveAtHistoricalHeight(liveTip, targetHeight, id)
-							if !matched {
-								allMatched = false
-								break
-							}
-							out[i] = active
-						}
-						if allMatched {
-							liveView.Release()
-							return out, true, nil
-						}
-					}
-					if ms.chainCache != nil {
-						ccTip := types.HashHeight{Hash: ms.chainCache.Hash(), Height: ms.chainCache.Height()}
-						ccCanon := false
-						if ccTip.Height >= anchor.Height && ccTip.Hash != types.ZeroHash {
-							if ccTip == liveTip {
-								ccCanon = true
-							} else if ok, err := isCanonicalInView(liveView, ccTip); err == nil && ok {
-								ccCanon = true
-							}
-						}
-						liveView.Release()
-						if ccCanon {
-							return evalSporksFromChainCache(ms.chainCache, targetHeight, ids)
-						}
-					} else {
-						liveView.Release()
-					}
-				} else {
+				if !canon {
+					// Anchor is NOT on the live canonical chain (abandoned branch);
+					// never consult lagging ChainCache — jump straight to Path 4.
 					liveView.Release()
+					break
+				}
+				liveTip := types.HashHeight{Hash: liveView.Hash, Height: liveView.Height}
+				if ms.sporkIdx != nil {
+					out := make([]bool, len(ids))
+					allMatched := true
+					for i, id := range ids {
+						active, matched := ms.sporkIdx.IsSporkActiveAtHistoricalHeight(liveTip, targetHeight, id)
+						if !matched {
+							allMatched = false
+							break
+						}
+						out[i] = active
+					}
+					if allMatched {
+						liveView.Release()
+						return out, true, nil
+					}
+				}
+				if ms.chainCache == nil {
+					liveView.Release()
+					break
+				}
+				ccTip, tipOK := readChainCacheTipStable(ms.chainCache)
+				ccCanon := false
+				if tipOK && ccTip.Height >= anchor.Height {
+					if ccTip == liveTip {
+						ccCanon = true
+					} else if ok, err := isCanonicalInView(liveView, ccTip); err == nil && ok {
+						ccCanon = true
+					}
+				}
+				liveView.Release()
+				if !ccCanon {
+					break
+				}
+				out, valid, ccErr := ms.evalSporksFromChainCacheValidated(anchor, targetHeight, ids, ccTip, seqBefore)
+				if ccErr != nil {
+					return nil, true, ccErr
+				}
+				if valid {
+					return out, true, nil
+				}
+				// If a rollback occurred (not just a pure forward commit), stop
+				// retrying and fall straight through to Path 4.
+				if ms.rollbackSeq != nil && ms.rollbackSeq.Load() != seqBefore {
+					break
 				}
 			}
-		}
-
-		// Path 3b: Direct ChainCache canonical match (exact tip or within HashAt window).
-		if ms.chainCache != nil && anchor.Height > 0 && anchor.Hash != types.ZeroHash {
-			ccH := ms.chainCache.Height()
-			ccHash := ms.chainCache.Hash()
-			ccMatch := ccH == anchor.Height && ccHash == anchor.Hash
-			if !ccMatch && anchor.Height < ccH {
-				if h, hErr := ms.chainCache.HashAt(anchor.Height); hErr == nil && h == anchor.Hash {
-					ccMatch = true
+		} else if ms.canonStore == nil && ms.chainCache != nil && anchor.Height > 0 && anchor.Hash != types.ZeroHash {
+			// Path 3b: Direct ChainCache canonical match strictly when canonStore is
+			// unset (standalone store with ChainCache attached). Re-validates tip
+			// stability before and after reads so concurrent pops never return torn
+			// results.
+			for attempt := 0; attempt < 2; attempt++ {
+				var seqBefore uint64
+				if ms.rollbackSeq != nil {
+					seqBefore = ms.rollbackSeq.Load()
+					if seqBefore&1 != 0 {
+						break
+					}
 				}
-			}
-			if ccMatch {
-				return evalSporksFromChainCache(ms.chainCache, targetHeight, ids)
+				ccTip, tipOK := readChainCacheTipStable(ms.chainCache)
+				if !tipOK {
+					break
+				}
+				ccMatch := ccTip == anchor
+				if !ccMatch && anchor.Height < ccTip.Height {
+					if h, hErr := ms.chainCache.HashAt(anchor.Height); hErr == nil && h == anchor.Hash {
+						ccMatch = true
+					}
+				}
+				if !ccMatch {
+					break
+				}
+				out, valid, ccErr := ms.evalSporksFromChainCacheValidated(anchor, targetHeight, ids, ccTip, seqBefore)
+				if ccErr != nil {
+					return nil, true, ccErr
+				}
+				if valid {
+					return out, true, nil
+				}
+				if ms.rollbackSeq != nil && ms.rollbackSeq.Load() != seqBefore {
+					break
+				}
 			}
 		}
 
 		// Path 4 (P2-01/P2-16 Case C): Non-bare pinned FrontierView rollback fallback.
-		// Handles abandoned reorged branches (not canonical on live tip) and manually
-		// constructed index/cache-backed views >512 behind tip without canonStore.
-		// Strictly gated on (sporkIdx != nil || chainCache != nil || canonStore != nil)
-		// so bare NewMomentumStoreReader(kv, nil, nil, nil) always fails closed.
+		// Handles abandoned reorged branches (not canonical on live tip), concurrent
+		// rollbacks racing ChainCache, and manually constructed index/cache-backed
+		// views >512 behind tip without canonStore. Strictly gated on
+		// (sporkIdx != nil || chainCache != nil || canonStore != nil) so bare
+		// NewMomentumStoreReader(kv, nil, nil, nil) always fails closed.
 		if ms.sporkIdx != nil || ms.chainCache != nil || ms.canonStore != nil {
 			if view := ms.resolvePinnedView(); view != nil && targetHeight < frontierHH.Height && frontierHH.Height <= view.Height {
 				return ms.evalSporksFromPinnedRollback(view, frontierHH.Height, targetHeight, ids)
@@ -1148,12 +1212,59 @@ func (ms *MomentumStore) evalSporksAtHistoricalHeight(
 	return nil, true, ErrHistoricalSporkStateUnavailable
 }
 
-func evalSporksFromChainCache(cc *cache.ChainCache, targetHeight uint64, ids []types.Hash) ([]bool, bool, error) {
+func readChainCacheTipStable(cc *cache.ChainCache) (types.HashHeight, bool) {
+	if cc == nil {
+		return types.ZeroHashHeight, false
+	}
+	h1 := cc.Height()
+	hash := cc.Hash()
+	h2 := cc.Height()
+	if h1 != h2 || h1 == 0 || hash == types.ZeroHash {
+		return types.ZeroHashHeight, false
+	}
+	return types.HashHeight{Hash: hash, Height: h1}, true
+}
+
+func (ms *MomentumStore) isAnchorCanonicalNow(anchor types.HashHeight) (bool, error) {
+	if ms.canonStore == nil {
+		return true, nil
+	}
+	liveView := ms.canonStore.AcquireView()
+	if liveView == nil {
+		return false, nil
+	}
+	defer liveView.Release()
+	return isCanonicalInView(liveView, anchor)
+}
+
+// evalSporksFromChainCacheValidated reads spork records at targetHeight from
+// ms.chainCache using seqlock-style pre/post validation against rollbackSeq,
+// ChainCache's tip (Height, Hash), and canonStore canonicality. Whenever a
+// concurrent rollback or tip move invalidates the read window, returns
+// (nil, false, nil) so callers discard the read and fall through cleanly to
+// evalSporksFromPinnedRollback.
+func (ms *MomentumStore) evalSporksFromChainCacheValidated(
+	anchor types.HashHeight,
+	targetHeight uint64,
+	ids []types.Hash,
+	expectedTip types.HashHeight,
+	seqBefore uint64,
+) ([]bool, bool, error) {
+	cc := ms.chainCache
+	if cc == nil {
+		return nil, false, nil
+	}
+	if ms.rollbackSeq != nil {
+		if seqBefore&1 != 0 || ms.rollbackSeq.Load() != seqBefore {
+			return nil, false, nil
+		}
+	}
+
 	out := make([]bool, len(ids))
 	for i, id := range ids {
 		raw, found, cacheErr := cc.GetSporkRaw(id, targetHeight)
 		if cacheErr != nil {
-			return nil, true, cacheErr
+			return nil, false, cacheErr
 		}
 		if !found {
 			out[i] = false
@@ -1161,9 +1272,26 @@ func evalSporksFromChainCache(cc *cache.ChainCache, targetHeight uint64, ids []t
 		}
 		rec, decErr := DecodeSporkRecord(raw)
 		if decErr != nil {
-			return nil, true, decErr
+			return nil, false, decErr
 		}
 		out[i] = IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, targetHeight)
+	}
+
+	if ms.rollbackSeq != nil && ms.rollbackSeq.Load() != seqBefore {
+		return nil, false, nil
+	}
+	tipAfter, ok := readChainCacheTipStable(cc)
+	if !ok || tipAfter != expectedTip {
+		return nil, false, nil
+	}
+	if ms.canonStore != nil {
+		canon, cErr := ms.isAnchorCanonicalNow(anchor)
+		if cErr != nil {
+			return nil, false, cErr
+		}
+		if !canon {
+			return nil, false, nil
+		}
 	}
 	return out, true, nil
 }

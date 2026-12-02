@@ -8,9 +8,11 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -20,8 +22,24 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
+func resolveExpectedChainID(b *Backend) uint64 {
+	if b == nil {
+		return 0
+	}
+	expected := b.params().ChainIdentifier()
+	if b.MomentumPool != nil {
+		if ms, rel := b.MomentumPool.GetFrontierMomentumStore(); ms != nil {
+			if frontier, err := ms.Frontier(); err == nil && frontier != nil && frontier.ChainIdentifier != 0 {
+				expected = frontier.ChainIdentifier
+			}
+			rel()
+		}
+	}
+	return expected
+}
+
 // formatPublishTxError converts a publishRawTransaction admission error into
-// an *RPCError, aligning canonical refusal messages (P7-23) and enriching
+// an *RPCError, aligning canonical refusal messages (P7-23, P7-35) and enriching
 // stale-acknowledgement refusals with the offending enforced spork ID (P7-22).
 func formatPublishTxError(b *Backend, blk *nom.AccountBlock, err error) *RPCError {
 	rpcErr := toRPCError(err)
@@ -29,6 +47,14 @@ func formatPublishTxError(b *Backend, blk *nom.AccountBlock, err error) *RPCErro
 		return nil
 	}
 	if errors.Is(err, vmerr.ErrMChainIdentifierMismatch) || errors.Is(err, vmerr.ErrABChainIdentifierMismatch) {
+		if blk != nil {
+			if expected := resolveExpectedChainID(b); expected != 0 {
+				return &RPCError{
+					Code:    ErrCodeDefault,
+					Message: fmt.Sprintf("the block has a different network Id (%d) from the node (%d)", blk.ChainIdentifier, expected),
+				}
+			}
+		}
 		return &RPCError{Code: ErrCodeDefault, Message: fmt.Sprintf("the block has a different network Id (%v)", err)}
 	}
 	if errors.Is(err, vmerr.ErrABTypeInvalidExternal) {
@@ -143,8 +169,78 @@ type rpcDetailedMomentumListRaw struct {
 	More  bool                     `json:"more,omitempty"`
 }
 
+const maxOversizedMomentumCacheEntries = 64
+
+type oversizedMomentumEntry struct {
+	height uint64
+	hash   types.Hash
+}
+
+// oversizedMomentumCache is a small bounded LRU cache of confirmed momentums
+// whose individual JSON encoding exceeded MaxDetailedMomentumResponseBytes
+// (10,000,000 B). Every lookup validates against the live canonical m.Hash at
+// m.Height and evicts stale entries on hash mismatch (reorg safety) (P7-40).
+type oversizedMomentumCache struct {
+	mu      sync.Mutex
+	maxCap  int
+	entries []oversizedMomentumEntry
+}
+
+func newOversizedMomentumCache(maxCap int) *oversizedMomentumCache {
+	if maxCap <= 0 {
+		maxCap = maxOversizedMomentumCacheEntries
+	}
+	return &oversizedMomentumCache{
+		maxCap:  maxCap,
+		entries: make([]oversizedMomentumEntry, 0, maxCap),
+	}
+}
+
+func (c *oversizedMomentumCache) Contains(height uint64, hash types.Hash) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, e := range c.entries {
+		if e.height != height {
+			continue
+		}
+		if e.hash == hash {
+			if i > 0 {
+				copy(c.entries[1:i+1], c.entries[0:i])
+				c.entries[0] = e
+			}
+			return true
+		}
+		// Canonical hash changed at height (reorg): invalidate stale entry.
+		copy(c.entries[i:], c.entries[i+1:])
+		c.entries = c.entries[:len(c.entries)-1]
+		return false
+	}
+	return false
+}
+
+func (c *oversizedMomentumCache) Record(height uint64, hash types.Hash) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, e := range c.entries {
+		if e.height == height {
+			e.hash = hash
+			if i > 0 {
+				copy(c.entries[1:i+1], c.entries[0:i])
+			}
+			c.entries[0] = e
+			return
+		}
+	}
+	if len(c.entries) < c.maxCap {
+		c.entries = append(c.entries, oversizedMomentumEntry{})
+	}
+	copy(c.entries[1:], c.entries[:len(c.entries)-1])
+	c.entries[0] = oversizedMomentumEntry{height: height, hash: hash}
+}
+
 func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 	d.RegisterModule("ledger")
+	oversizedMomCache := newOversizedMomentumCache(maxOversizedMomentumCacheEntries)
 
 	// 1. ledger.string([]) -> "LedgerApi"
 	d.RegisterMethod("ledger.string", func(_ context.Context, raw json.RawMessage) (any, error) {
@@ -166,59 +262,80 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 			// P7-32: ledger.publishRawTransaction([]) returns -32000.
 			return nil, &RPCError{Code: ErrCodeDefault, Message: "account block must not be null"}
 		}
-		blk, err := ParseIncomingAccountBlockJSON(params[0])
+		blk, negativeAmount, err := parseIncomingAccountBlockJSON(params[0])
 		if err != nil {
 			return nil, err
 		}
+
+		// Resolve expectedChainID and token existence under a short-lived MomentumStore
+		// snapshot before running refusal precedence checks and admission.
+		expectedChainID := b.params().ChainIdentifier()
+		var unknownToken bool
+		if b != nil && b.MomentumPool != nil {
+			ms, rel, err := requireMomentumStore(b)
+			if err != nil {
+				return nil, err
+			}
+			if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil && frontier.ChainIdentifier != 0 {
+				expectedChainID = frontier.ChainIdentifier
+			}
+			if blk.TokenStandard != types.ZeroTokenStandard {
+				vctx, vErr := newRPCVmContext(ms, types.TokenContract, b.params(), b.Consensus)
+				var known bool
+				if vErr == nil {
+					if ti, tErr := token.GetTokenInfo(vctx, blk.TokenStandard); tErr == nil && ti != nil {
+						known = true
+					}
+				}
+				unknownToken = !known
+			}
+			rel()
+		} else if blk.TokenStandard != types.ZeroTokenStandard {
+			unknownToken = true
+		}
+
+		// P7-35 & P7-36 canonical refusal precedence order:
+		//   1. Non-zero wrong chainIdentifier (chainIdentifier == 0 flows to verifier -> "momentum chain-identifier is missing")
+		if blk.ChainIdentifier != 0 && expectedChainID != 0 && blk.ChainIdentifier != expectedChainID {
+			return nil, &RPCError{
+				Code:    ErrCodeDefault,
+				Message: fmt.Sprintf("the block has a different network Id (%d) from the node (%d)", blk.ChainIdentifier, expectedChainID),
+			}
+		}
+		//   2. Embedded contract address
 		if types.IsEmbeddedAddress(blk.Address) {
 			return nil, &RPCError{Code: ErrCodeDefault, Message: "cannot publish a block for an embedded contract address"}
 		}
-		// P7-23 (B-14): reject non-empty descendantBlocks BEFORE contiguity / previousHash checks.
-		if len(blk.DescendantBlocks) > 0 {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABDescendantMustBeZero.Error()}
+		//   3. Unknown token standard
+		if unknownToken {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrDataNonExistent.Error()}
 		}
-		// P7-23 (B-5k): reject externally submitted contract block types with canonical message.
+		//   4. BlockTypeContractSend only (BlockTypeContractReceive flows to verifier -> "account-block type is not suitable for user-blocks")
 		if blk.BlockType == nom.BlockTypeContractSend {
 			return nil, &RPCError{Code: ErrCodeDefault, Message: "can't apply BlockTypeContractSend"}
 		}
-		if blk.BlockType == nom.BlockTypeContractReceive {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: "can't apply BlockTypeContractReceive"}
-		}
-
-		// Require known ZTS (P7-23 B-5h) and verify ChainIdentifier (P7-23 B-5f).
-		expectedChainID := b.params().ChainIdentifier()
-		if blk.TokenStandard != types.ZeroTokenStandard || (b != nil && b.MomentumPool != nil) {
+		//   5. Verifier stage: handle deferred negative amount (P7-36 B-10) after
+		//      earlier verifier checks (height/previous, MA!=0, version, chainId==0,
+		//      blockType, descendants) run in canonical verifier order.
+		if negativeAmount {
 			if b != nil && b.MomentumPool != nil {
-				ms, rel, err := requireMomentumStore(b)
-				if err != nil {
-					return nil, err
-				}
-				if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil && frontier.ChainIdentifier != 0 {
-					expectedChainID = frontier.ChainIdentifier
-				}
-				if blk.TokenStandard != types.ZeroTokenStandard {
-					vctx, vErr := newRPCVmContext(ms, types.TokenContract, b.params(), b.Consensus)
-					var known bool
-					if vErr == nil {
-						if ti, tErr := token.GetTokenInfo(vctx, blk.TokenStandard); tErr == nil && ti != nil {
-							known = true
+				probe := blk.Copy()
+				probe.Amount = common.Uint256{0, 0, 0, uint64(1) << 63}
+				vctx := verifier.NewPoolContext(b.MomentumPool, b.AccountPool, b.params())
+				if err := verifier.VerifyAccountBlock(vctx, probe, true); err != nil {
+					if errors.Is(err, vmerr.ErrABAmountTooBig) {
+						if probe.BlockType != nom.BlockTypeContractReceive && len(probe.DescendantBlocks) > 0 {
+							return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABDescendantMustBeZero.Error()}
 						}
+						return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABAmountNegative.Error()}
 					}
-					if !known {
-						rel()
-						return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrDataNonExistent.Error()}
-					}
+					return nil, formatPublishTxError(b, blk, err)
 				}
-				rel()
-			} else if blk.TokenStandard != types.ZeroTokenStandard {
-				return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrDataNonExistent.Error()}
 			}
-		}
-		if expectedChainID != 0 && blk.ChainIdentifier != expectedChainID {
-			return nil, &RPCError{
-				Code:    ErrCodeDefault,
-				Message: fmt.Sprintf("the block has a different network Id: expected %d, got %d", expectedChainID, blk.ChainIdentifier),
+			if blk.BlockType != nom.BlockTypeContractReceive && len(blk.DescendantBlocks) > 0 {
+				return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABDescendantMustBeZero.Error()}
 			}
+			return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABAmountNegative.Error()}
 		}
 
 		if b.SubmitTx != nil {
@@ -944,6 +1061,18 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 			if m == nil {
 				break
 			}
+			// P7-40: fast-reject confirmed momentums previously confirmed to exceed
+			// 10,000,000 B on their own (validated against live canonical m.Hash).
+			if oversizedMomCache.Contains(m.Height, m.Hash) {
+				if len(encodedItems) == 0 {
+					return nil, &RPCError{
+						Code:    ErrCodeDefault,
+						Message: "detailed momentum exceeds the response size limit",
+					}
+				}
+				more = true
+				break
+			}
 			momJSON, err := json.Marshal(ToRPCMomentum(m))
 			if err != nil {
 				return nil, err
@@ -957,6 +1086,7 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 			itemOverhead := len(dmPrefix) + len(dmMid) + len(momJSON) + len(dmSuffix)
 			if usedBytes+listComma+itemOverhead > MaxDetailedMomentumResponseBytes {
 				if len(encodedItems) == 0 {
+					oversizedMomCache.Record(m.Height, m.Hash)
 					return nil, &RPCError{
 						Code:    ErrCodeDefault,
 						Message: "detailed momentum exceeds the response size limit",
@@ -1002,6 +1132,7 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 
 			if exceeded {
 				if len(encodedItems) == 0 {
+					oversizedMomCache.Record(m.Height, m.Hash)
 					return nil, &RPCError{
 						Code:    ErrCodeDefault,
 						Message: "detailed momentum exceeds the response size limit",

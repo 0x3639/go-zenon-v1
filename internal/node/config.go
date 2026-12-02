@@ -446,12 +446,17 @@ func (c *Config) Normalize() {
 
 // parseNodeLogLevel parses a node config LogLevel string, accepting all
 // common.ParseLogLevel levels plus "trace" (case-insensitive, mapped to
-// common.LevelDebug; P7-33).
+// common.LevelDebug; P7-33) and gracefully defaulting unknown names (e.g.
+// "verbose", "nonsense") to common.LevelInfo instead of failing startup (P7-39).
 func parseNodeLogLevel(s string) (common.LogLevel, error) {
 	if strings.EqualFold(strings.TrimSpace(s), "trace") {
 		return common.LevelDebug, nil
 	}
-	return common.ParseLogLevel(s)
+	lvl, err := common.ParseLogLevel(s)
+	if err != nil {
+		return common.LevelInfo, nil
+	}
+	return lvl, nil
 }
 
 // Validate checks configuration bounds and enum values.

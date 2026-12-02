@@ -215,20 +215,18 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	}
 
 	// Compute per-tuple ZNN and QSR reward pools.
+	// Match stake entries to configured tuples by exact byte-for-byte string
+	// equality against the stored as-sent TokenStandard string (P5-20).
 	type tuplePool struct {
-		zts     types.ZenonTokenStandard
+		ztsStr  string
 		znnPool common.Uint256
 		qsrPool common.Uint256
 	}
 	pools := make([]tuplePool, 0, len(li.TokenTuples))
-	configuredZTS := make(map[types.ZenonTokenStandard]struct{}, len(li.TokenTuples))
+	configuredZTS := make(map[string]struct{}, len(li.TokenTuples))
 	denom256 := common.FromUint64(bpsDenom)
 
 	for _, t := range li.TokenTuples {
-		zts, err := types.ParseZTS(t.TokenStandard)
-		if err != nil {
-			return nil, err
-		}
 		zp, err := totalZnn.MulDiv(common.FromUint64(uint64(t.ZnnPercentage)), denom256)
 		if err != nil {
 			return nil, err
@@ -237,8 +235,8 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 		if err != nil {
 			return nil, err
 		}
-		pools = append(pools, tuplePool{zts: zts, znnPool: zp, qsrPool: qp})
-		configuredZTS[zts] = struct{}{}
+		pools = append(pools, tuplePool{ztsStr: t.TokenStandard, znnPool: zp, qsrPool: qp})
+		configuredZTS[t.TokenStandard] = struct{}{}
 	}
 
 	entries, err := ListLiquidityStakeEntries(ctx)
@@ -250,8 +248,8 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 		entry  *LiquidityStakeEntry
 		weight *big.Int
 	}
-	byZTS := make(map[types.ZenonTokenStandard][]weightedEntry)
-	sumWByZTS := make(map[types.ZenonTokenStandard]*big.Int)
+	byZTS := make(map[string][]weightedEntry)
+	sumWByZTS := make(map[string]*big.Int)
 
 	for _, e := range entries {
 		s := epochStart
@@ -267,11 +265,12 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 			dur := new(big.Int).SetUint64(uint64(end - s))
 			w.Mul(dur, e.WeightedAmount.ToBigInt())
 		}
-		byZTS[e.TokenStandard] = append(byZTS[e.TokenStandard], weightedEntry{entry: e, weight: w})
-		if sumWByZTS[e.TokenStandard] == nil {
-			sumWByZTS[e.TokenStandard] = new(big.Int)
+		ztsKey := e.TokenStandard.String()
+		byZTS[ztsKey] = append(byZTS[ztsKey], weightedEntry{entry: e, weight: w})
+		if sumWByZTS[ztsKey] == nil {
+			sumWByZTS[ztsKey] = new(big.Int)
 		}
-		sumWByZTS[e.TokenStandard].Add(sumWByZTS[e.TokenStandard], w)
+		sumWByZTS[ztsKey].Add(sumWByZTS[ztsKey], w)
 	}
 
 	isDP := ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params))
@@ -279,8 +278,8 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	distributedQsr := new(big.Int)
 
 	for _, tp := range pools {
-		list := byZTS[tp.zts]
-		sumW := sumWByZTS[tp.zts]
+		list := byZTS[tp.ztsStr]
+		sumW := sumWByZTS[tp.ztsStr]
 		if sumW == nil || sumW.Sign() == 0 {
 			if isDP {
 				for _, we := range list {
@@ -313,10 +312,10 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 			if err != nil {
 				return nil, err
 			}
-			if !zShare.IsZero() || !qShare.IsZero() {
-				if err := abi_common.AddReward(ctx, epoch, we.entry.StakeAddress, zShare, qShare); err != nil {
-					return nil, err
-				}
+			// Always invoke AddReward for every entry of a non-zero-weight tuple,
+			// even when both shares floor to 0 (P5-19).
+			if err := abi_common.AddReward(ctx, epoch, we.entry.StakeAddress, zShare, qShare); err != nil {
+				return nil, err
 			}
 			if we.entry.RevokeTime != 0 && we.entry.RevokeTime < epochEnd {
 				if err := DeleteLiquidityStakeEntry(ctx, we.entry.StakeAddress, we.entry.Id); err != nil {
@@ -329,7 +328,7 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	// Post-DP: also prune expired revoked entries belonging to removed token tuples.
 	if isDP {
 		for _, e := range entries {
-			if _, ok := configuredZTS[e.TokenStandard]; ok {
+			if _, ok := configuredZTS[e.TokenStandard.String()]; ok {
 				continue
 			}
 			if e.RevokeTime != 0 && e.RevokeTime < epochEnd {

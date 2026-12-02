@@ -93,6 +93,11 @@ type MomentumPool struct {
 	// no spork enforcement changed (P2-07).
 	accountPoolNeedsPrune atomic.Bool
 
+	// rollbackSeq is a monotonic seqlock counter (odd while a rollback/pop is in
+	// flight across NomStore/SporkIndex/ChainCache, even at rest) preventing
+	// torn or ABA ChainCache spork reads on concurrent pinned views.
+	rollbackSeq atomic.Uint64
+
 	listenersMu          sync.RWMutex
 	listeners            []ChainEventListener
 	hasListeners         atomic.Bool
@@ -420,6 +425,7 @@ func (mp *MomentumPool) GetFrontierMomentumStore() (*MomentumStore, func()) {
 	ms := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 	ms.SetChainCache(mp.chainCache)
 	ms.SetCanonicalStore(mp.nomStore)
+	ms.SetRollbackSeq(&mp.rollbackSeq)
 	return ms, view.Release
 }
 
@@ -445,6 +451,7 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 		ms := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 		ms.SetChainCache(mp.chainCache)
 		ms.SetCanonicalStore(mp.nomStore)
+		ms.SetRollbackSeq(&mp.rollbackSeq)
 		return ms, view.Release, nil
 	}
 
@@ -474,6 +481,7 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 	histMS.SetAnchorTip(types.HashHeight{Hash: view.Hash, Height: view.Height})
 	histMS.SetCanonicalStore(mp.nomStore)
 	histMS.SetPinnedView(view)
+	histMS.SetRollbackSeq(&mp.rollbackSeq)
 	histID, err := histMS.Identifier()
 	if err != nil {
 		view.Release()
@@ -544,6 +552,7 @@ func (mp *MomentumPool) OpenHistoricalStepper(ms *MomentumStore) (*HistoricalSte
 	liveMS := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 	liveMS.SetChainCache(mp.chainCache)
 	liveMS.SetCanonicalStore(mp.nomStore)
+	liveMS.SetRollbackSeq(&mp.rollbackSeq)
 	return &HistoricalStepper{
 		mp:        mp,
 		originMS:  ms,
@@ -661,6 +670,7 @@ func (s *HistoricalStepper) StepTo(hh types.HashHeight) (*MomentumStore, error) 
 	histMS.SetAnchorTip(types.HashHeight{Hash: s.view.Hash, Height: s.view.Height})
 	histMS.SetCanonicalStore(s.mp.nomStore)
 	histMS.SetPinnedView(s.view)
+	histMS.SetRollbackSeq(&s.mp.rollbackSeq)
 	histID, err := histMS.Identifier()
 	if err != nil {
 		return nil, err
@@ -1234,6 +1244,8 @@ func joinRollbackErr(origErr, rbErr error) error {
 }
 
 func (mp *MomentumPool) rollbackNomAndIndexesLocked(prevHeight uint64) error {
+	mp.rollbackSeq.Add(1)
+	defer mp.rollbackSeq.Add(1)
 	if err := mp.nomStore.Pop(); err != nil {
 		return err
 	}
@@ -1246,6 +1258,25 @@ func (mp *MomentumPool) rollbackNomAndIndexesLocked(prevHeight uint64) error {
 	view.Release()
 	mp.timeIdx.TruncateTo(prevHeight)
 	return errors.Join(sporkErr, delegErr)
+}
+
+func (mp *MomentumPool) popAndSyncLocked(targetHeight uint64, singlePop bool) error {
+	mp.rollbackSeq.Add(1)
+	defer mp.rollbackSeq.Add(1)
+	if singlePop {
+		if err := mp.nomStore.Pop(); err != nil {
+			return err
+		}
+	} else {
+		if err := mp.nomStore.PopTo(targetHeight); err != nil {
+			return err
+		}
+	}
+	if err := mp.syncIndexesAfterPopLocked(targetHeight); err != nil {
+		return errors.Join(ErrCanonicalStateUncertain, err)
+	}
+	mp.accountPoolNeedsPrune.Store(true)
+	return nil
 }
 
 // Pop reverts the frontier momentum by 1 height, enforcing FinalityWatermark
@@ -1274,17 +1305,11 @@ func (mp *MomentumPool) Pop() error {
 		return err
 	}
 
-	if err := mp.nomStore.Pop(); err != nil {
+	targetH := curH - 1
+	if err := mp.popAndSyncLocked(targetH, true); err != nil {
 		mp.opMu.Unlock()
 		return err
 	}
-
-	targetH := curH - 1
-	if err := mp.syncIndexesAfterPopLocked(targetH); err != nil {
-		mp.opMu.Unlock()
-		return errors.Join(ErrCanonicalStateUncertain, err)
-	}
-	mp.accountPoolNeedsPrune.Store(true)
 	mp.opMu.Unlock()
 
 	mp.notifyDelete(popped)
@@ -1335,16 +1360,10 @@ func (mp *MomentumPool) RollbackToDeferred(targetHeight uint64) (*DeferredChainE
 		popped = append(popped, m)
 	}
 
-	if err := mp.nomStore.PopTo(targetHeight); err != nil {
+	if err := mp.popAndSyncLocked(targetHeight, false); err != nil {
 		mp.opMu.Unlock()
 		return nil, err
 	}
-
-	if err := mp.syncIndexesAfterPopLocked(targetHeight); err != nil {
-		mp.opMu.Unlock()
-		return nil, errors.Join(ErrCanonicalStateUncertain, err)
-	}
-	mp.accountPoolNeedsPrune.Store(true)
 	mp.opMu.Unlock()
 
 	return &DeferredChainEvents{

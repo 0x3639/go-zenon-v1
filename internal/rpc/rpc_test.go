@@ -2256,7 +2256,7 @@ func TestWebSocketOriginHardeningAndReadPongDeadlines(t *testing.T) {
 	}
 	cStar.close()
 
-	// 3. WSOrigins: ["none"]: rejects even loopback browser origins while allowing empty Origin!
+	// 3. WSOrigins: ["none"]: explicit non-empty WSOrigins without "*" rejects ALL origins including empty Origin (P7-38)!
 	cfgNone := rpc.DefaultConfig()
 	cfgNone.EnableHTTP = false
 	cfgNone.WSPort = 0
@@ -2266,15 +2266,10 @@ func TestWebSocketOriginHardeningAndReadPongDeadlines(t *testing.T) {
 		t.Fatalf("srvNone.Start: %v", err)
 	}
 	defer func() { _ = srvNone.Stop() }()
-	cCLI, status, err := dialTestWS(srvNone.WSServer().Addr(), "")
-	if err != nil || status != http.StatusSwitchingProtocols {
-		t.Fatalf("WSOrigins=[\"none\"] rejected non-browser empty Origin: status=%d err=%v", status, err)
-	}
-	cCLI.close()
-	for _, blocked := range []string{"http://localhost:3000", "http://127.0.0.1", "none"} {
+	for _, blocked := range []string{"", "http://localhost:3000", "http://127.0.0.1", "none"} {
 		_, status, err := dialTestWS(srvNone.WSServer().Addr(), blocked)
 		if err != nil || status != http.StatusForbidden {
-			t.Fatalf("WSOrigins=[\"none\"] allowed browser origin %q: status=%d err=%v", blocked, status, err)
+			t.Fatalf("WSOrigins=[\"none\"] allowed origin %q: status=%d err=%v", blocked, status, err)
 		}
 	}
 

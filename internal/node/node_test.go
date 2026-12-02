@@ -1523,11 +1523,20 @@ func TestConfigValidateAcceptsTraceLogLevel(t *testing.T) {
 		t.Fatalf("Stop(trace): %v", err)
 	}
 
-	// Control: invalid log levels must still fail validation.
-	bad := DefaultConfig()
-	bad.LogLevel = "verbose"
-	if err := bad.Validate(); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("Validate(verbose) = %v, want ErrInvalidConfig", err)
+	// P7-39: Unknown LogLevel names gracefully default to LevelInfo instead of failing startup.
+	for _, unknown := range []string{"verbose", "nonsense"} {
+		lvl, err := parseNodeLogLevel(unknown)
+		if err != nil {
+			t.Fatalf("parseNodeLogLevel(%q): %v", unknown, err)
+		}
+		if lvl != common.LevelInfo {
+			t.Fatalf("parseNodeLogLevel(%q) = %v, want %v", unknown, lvl, common.LevelInfo)
+		}
+		cfgUnknown := DefaultConfig()
+		cfgUnknown.LogLevel = unknown
+		if err := cfgUnknown.Validate(); err != nil {
+			t.Fatalf("Validate(%q) = %v, want nil (graceful info default)", unknown, err)
+		}
 	}
 }
 

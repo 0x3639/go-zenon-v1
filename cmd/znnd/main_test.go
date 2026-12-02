@@ -26,16 +26,23 @@ func TestSubcommandsVersionLicenseHelp(t *testing.T) {
 		wantSub string
 	}{
 		{[]string{"version"}, 0, "znnd version"},
+		{[]string{"--version"}, 0, "znnd version"},
+		{[]string{"-v"}, 0, "znnd version"},
+		{[]string{"version", "extra"}, 0, "znnd version"},
+		{[]string{"version", "version"}, 0, "znnd version"},
+		{[]string{"version", "-h"}, 0, "Usage: znnd version"},
 		{[]string{"license"}, 0, "MIT License"},
+		{[]string{"license", "extra"}, 0, "MIT License"},
 		{[]string{"help"}, 0, "Usage: znnd"},
+		{[]string{"help", "version"}, 0, "Usage: znnd version"},
 		{[]string{"--help"}, 0, "Usage: znnd"},
 		{[]string{"-h"}, 0, "Usage: znnd"},
 		{[]string{"bogus"}, 1, ""},
 		{[]string{"--unknown-flag"}, 1, ""},
 		{[]string{"version", "--nope"}, 1, ""},
-		{[]string{"version", "extra"}, 1, ""},
 		{[]string{"license", "--bad"}, 1, ""},
 		{[]string{"help", "--bad"}, 1, ""},
+		{[]string{"help", "extra"}, 3, ""},
 	} {
 		var out, errBuf bytes.Buffer
 		rc := run(context.Background(), tc.args, &out, &errBuf)
@@ -45,20 +52,17 @@ func TestSubcommandsVersionLicenseHelp(t *testing.T) {
 		if tc.wantSub != "" && !strings.Contains(out.String(), tc.wantSub) {
 			t.Fatalf("args=%v: stdout %q missing %q", tc.args, out.String(), tc.wantSub)
 		}
-		if tc.wantRC == 1 && errBuf.Len() == 0 {
-			t.Fatalf("args=%v: expected error message on stderr for exit 1", tc.args)
+		if (tc.wantRC == 1 || tc.wantRC == 3) && errBuf.Len() == 0 {
+			t.Fatalf("args=%v: expected error message on stderr for exit %d", tc.args, tc.wantRC)
 		}
-		// Reject extra arguments/flags after subcommands in buildConfigFromArgs as well (P7-33).
-		if len(tc.args) > 1 && (tc.args[0] == "version" || tc.args[0] == "license" || tc.args[0] == "help") {
+		// Reject unknown flags on subcommands and unknown help topics in buildConfigFromArgs as well (P7-39).
+		if tc.wantRC != 0 && len(tc.args) > 1 && (tc.args[0] == "version" || tc.args[0] == "license" || tc.args[0] == "help") {
 			if out.Len() != 0 {
 				t.Fatalf("args=%v: expected empty stdout on rejected subcommand args, got %q", tc.args, out.String())
 			}
-			if !strings.Contains(errBuf.String(), "unexpected argument") {
-				t.Fatalf("args=%v: expected 'unexpected argument' in stderr, got %q", tc.args, errBuf.String())
-			}
 			var buildErr bytes.Buffer
 			if _, _, _, err := buildConfigFromArgs(tc.args, &buildErr); err == nil {
-				t.Fatalf("buildConfigFromArgs(%v): expected error for unexpected subcommand arg", tc.args)
+				t.Fatalf("buildConfigFromArgs(%v): expected error for rejected subcommand args", tc.args)
 			}
 		}
 		// Verify --help / -h prints usage ONCE to stdout and nothing to stderr (P7-21).

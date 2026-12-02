@@ -12,9 +12,15 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
 )
+
+// httpGracefulShutdownTimeout bounds the graceful HTTP shutdown window before
+// forcefully closing stalled connections (e.g. half-sent POST bodies) so
+// Stop() unblocks io.ReadAll(r.Body), drains rpcLifecycle.wg, and exits cleanly (P7-37).
+const httpGracefulShutdownTimeout = 1 * time.Second
 
 // limitListener wraps a net.Listener with a strict concurrent TCP connection
 // semaphore (e.g. 1,024 TCP conns for HTTP and WS, spec/08 §3.1).
@@ -244,14 +250,25 @@ func (s *HTTPServer) stopNoWait() error {
 
 	var err error
 	if srv != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), ShutdownTimeout)
+		shutCtx, cancel := context.WithTimeout(context.Background(), httpGracefulShutdownTimeout)
 		err = srv.Shutdown(shutCtx)
 		cancel()
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			_ = srv.Close()
-		}
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
+		if err != nil {
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			} else if errors.Is(err, context.DeadlineExceeded) {
+				// P7-37: a client stalled mid-body (blocked in io.ReadAll(r.Body)) will
+				// not unblock on BaseContext cancel. Force-close active connections so
+				// handlers exit cleanly and release all snapshots via s.lc.wait().
+				closeErr := srv.Close()
+				if closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) && !errors.Is(closeErr, net.ErrClosed) {
+					err = closeErr
+				} else {
+					err = nil
+				}
+			} else {
+				_ = srv.Close()
+			}
 		}
 	}
 	if tg != nil {

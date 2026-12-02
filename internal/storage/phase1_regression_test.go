@@ -391,6 +391,78 @@ func TestZeroAllocHotReadPaths(t *testing.T) {
 	})
 }
 
+// TestP110_PendingBacklogSoftHardDrainAndSliceCompaction directly exercises the
+// P1-10 pending soft/hard drain limits (>256 / >512) and backing-slice compaction
+// (cap > 1024 -> nil) in VersionedStore.publishViewLocked and stepDrainPendingLocked.
+func TestP110_PendingBacklogSoftHardDrainAndSliceCompaction(t *testing.T) {
+	eng := NewMemEngine()
+	defer eng.Close()
+
+	store, err := NewVersionedStore(eng, DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer store.Close()
+
+	// Pin both phases transiently by holding phase `p` open across >1024 commits
+	// so pending[other] grows past pendingDrainSoftLimit (256), pendingDrainHardLimit (512),
+	// and pendingDrainHardLimit*2 (1024). Bounded pendingMaxYieldAttempt ensures
+	// Add() never hangs while the slot stays pinned.
+	pinnedPhase := store.curPhase.Load() & 1
+	store.slots[0].active[pinnedPhase].Add(1)
+
+	const totalCommits = pendingDrainHardLimit*2 + 64
+	var key [9]byte
+	key[0] = 0x02
+	for h := uint64(1); h <= totalCommits; h++ {
+		p := NewPatch()
+		binary.BigEndian.PutUint64(key[1:9], h)
+		p.Put(key[:], key[:])
+		if err := store.Add(h, testHash(h), p); err != nil {
+			store.slots[0].active[pinnedPhase].Add(-1)
+			t.Fatalf("Add(%d): %v", h, err)
+		}
+	}
+
+	// Verify backlog accumulated past hard limit and slice capacity exceeded 2*hardLimit.
+	store.commitMu.Lock()
+	totalPending := len(store.pending[0]) + len(store.pending[1])
+	maxCap := max(cap(store.pending[0]), cap(store.pending[1]))
+	store.commitMu.Unlock()
+	if totalPending <= pendingDrainHardLimit {
+		store.slots[0].active[pinnedPhase].Add(-1)
+		t.Fatalf("expected pending backlog > %d while slot pinned, got %d", pendingDrainHardLimit, totalPending)
+	}
+	if maxCap <= pendingDrainHardLimit*2 {
+		store.slots[0].active[pinnedPhase].Add(-1)
+		t.Fatalf("expected pending backing cap > %d, got %d", pendingDrainHardLimit*2, maxCap)
+	}
+
+	// Release the pinned acquire slot and commit 2 more heights to trigger drain +
+	// backing-slice compaction across both phases.
+	store.slots[0].active[pinnedPhase].Add(-1)
+	for h := uint64(totalCommits + 1); h <= totalCommits+2; h++ {
+		p := NewPatch()
+		binary.BigEndian.PutUint64(key[1:9], h)
+		p.Put(key[:], key[:])
+		if err := store.Add(h, testHash(h), p); err != nil {
+			t.Fatalf("Add(%d): %v", h, err)
+		}
+	}
+
+	store.commitMu.Lock()
+	rem0, cap0 := len(store.pending[0]), cap(store.pending[0])
+	rem1, cap1 := len(store.pending[1]), cap(store.pending[1])
+	store.commitMu.Unlock()
+	if rem0 != 0 || rem1 != 0 {
+		t.Fatalf("expected drained pending queues after slot release, got len=(%d, %d)", rem0, rem1)
+	}
+	if cap0 > pendingDrainHardLimit*2 || cap1 > pendingDrainHardLimit*2 {
+		t.Fatalf("expected backing-slice compaction (cap <= %d), got cap=(%d, %d)",
+			pendingDrainHardLimit*2, cap0, cap1)
+	}
+}
+
 func BenchmarkFlatOverlayNewIterPrefix50k(b *testing.B) {
 	ov := NewFlatOverlay(nil, nil, nil)
 	var k [16]byte

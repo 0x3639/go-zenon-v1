@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -9,7 +10,9 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
@@ -28,6 +31,9 @@ const (
 	pendingDrainSoftLimit  = 256
 	pendingDrainHardLimit  = 512
 	pendingMaxYieldAttempt = 4
+
+	idleCloserQuietPeriod = 100 * time.Millisecond
+	idleCloserRetryPeriod = 25 * time.Millisecond
 )
 
 // Internal metadata keys live under [PrefixMetadata, 0x00, ...] so they never
@@ -571,14 +577,16 @@ type VersionedStore struct {
 	_               [24]byte
 
 	// Intrusive lock-free Treiber stack of retired views whose refcount reached 0
-	// on a reader goroutine; drained both by a dedicated background closer
-	// goroutine (for idle stores) and on the writer goroutine (and Close) so
-	// readers never contend on Pebble's DB mutex during oversubscribed commits.
-	readyClose  atomic.Pointer[FrontierView]
-	closeNotify chan struct{} // buffered(1), non-blocking wakeup for readyCloseLoop
-	closeStop   chan struct{} // closed once in Close()
-	closeDone   chan struct{} // closed by readyCloseLoop() before exit
-	_           [32]byte
+	// on a reader goroutine, paired with an idle-debounced TaskGroup closer so
+	// active commits never contend with the closer on Pebble's DB mutex while
+	// idle stores drain both pending QSBR views and readyClose promptly.
+	readyClose      atomic.Pointer[FrontierView]
+	lastPublishNano atomic.Int64 // monotonic ns since startTime (0 = no publish yet)
+	hasPending      atomic.Bool  // true iff pending[0] or pending[1] non-empty
+	startTime       time.Time
+	closerTG        *common.TaskGroup
+	closeNotify     chan struct{} // buffered(1), non-blocking wakeup for idleCloserLoop
+	_               [16]byte
 
 	// Per-P cache-line-padded two-phase reader acquire-section counters.
 	slots [viewStripeCount]viewAcquireSlot
@@ -628,10 +636,10 @@ func NewVersionedStore(engine KVEngine, opts VersionedOptions) (*VersionedStore,
 	view := newFrontierView(s, s.height, s.hash, 0, engine.NewSnapshot(), opts.PreserveEmptyValues, opts.FullDelete)
 	s.current = view
 	s.frontierPtr.Store(view)
+	s.startTime = time.Now()
 	s.closeNotify = make(chan struct{}, 1)
-	s.closeStop = make(chan struct{})
-	s.closeDone = make(chan struct{})
-	go s.readyCloseLoop()
+	s.closerTG = common.NewTaskGroup(context.Background())
+	s.closerTG.Go(s.idleCloserLoop)
 	return s, nil
 }
 
@@ -769,18 +777,128 @@ func (s *VersionedStore) stepDrainPendingLocked(dst []*FrontierView) []*Frontier
 			}
 		}
 	}
+	s.hasPending.Store(len(s.pending[0]) > 0 || len(s.pending[1]) > 0)
 	return dst
 }
 
-func (s *VersionedStore) readyCloseLoop() {
-	defer close(s.closeDone)
+func (s *VersionedStore) signalCloser() {
+	if s.closeNotify != nil {
+		select {
+		case s.closeNotify <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (s *VersionedStore) quietRemaining() time.Duration {
+	last := s.lastPublishNano.Load()
+	if last == 0 {
+		return 0
+	}
+	elapsed := time.Duration(int64(time.Since(s.startTime)) - last)
+	if elapsed >= idleCloserQuietPeriod {
+		return 0
+	}
+	return idleCloserQuietPeriod - elapsed
+}
+
+// drainIdleOnce performs one non-blocking idle reclamation pass: proves no
+// writer is actively committing via commitMu.TryLock() + quietRemaining(),
+// steps quiescent QSBR pending views under commitMu (retiring them outside
+// commitMu), and drains readyClose. Returns true if more deferred work remains
+// and another idle tick should be scheduled.
+func (s *VersionedStore) drainIdleOnce() bool {
+	if s.closedFlag.Load() {
+		return false
+	}
+	if !s.commitMu.TryLock() {
+		return true
+	}
+	if s.closed {
+		s.commitMu.Unlock()
+		return false
+	}
+	if s.quietRemaining() > 0 {
+		s.commitMu.Unlock()
+		return true
+	}
+
+	var buf [8]*FrontierView
+	var toRetire []*FrontierView
+	if s.hasPending.Load() {
+		toRetire = s.stepDrainPendingLocked(buf[:0])
+		if len(s.pending[0]) > 0 || len(s.pending[1]) > 0 {
+			toRetire = s.stepDrainPendingLocked(toRetire)
+		}
+	}
+	stillPending := len(s.pending[0]) > 0 || len(s.pending[1]) > 0
+	s.commitMu.Unlock()
+
+	for _, v := range toRetire {
+		v.retire()
+	}
+	s.drainReadyClose()
+	return stillPending || s.hasPending.Load() || s.readyClose.Load() != nil
+}
+
+// idleCloserLoop runs under s.closerTG (common.TaskGroup) and reclaims deferred
+// readyClose/pending snapshots ONLY after the store has been quiet for at least
+// idleCloserQuietPeriod, avoiding Pebble DB mutex contention during active commits.
+func (s *VersionedStore) idleCloserLoop(ctx context.Context) {
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerC = nil
+		}
+	}
+	armTimer := func(d time.Duration) {
+		if timer == nil {
+			timer = time.NewTimer(d)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(d)
+		}
+		timerC = timer.C
+	}
+	defer stopTimer()
+
 	for {
 		select {
-		case <-s.closeNotify:
-			s.drainReadyClose()
-		case <-s.closeStop:
-			s.drainReadyClose()
+		case <-ctx.Done():
 			return
+		case <-s.closeNotify:
+			if timerC == nil {
+				rem := s.quietRemaining()
+				if rem <= 0 {
+					if s.drainIdleOnce() {
+						armTimer(idleCloserRetryPeriod)
+					}
+				} else {
+					armTimer(rem)
+				}
+			}
+		case <-timerC:
+			timerC = nil
+			rem := s.quietRemaining()
+			if rem > 0 {
+				armTimer(rem)
+				continue
+			}
+			if s.drainIdleOnce() {
+				armTimer(idleCloserRetryPeriod)
+			}
 		}
 	}
 }
@@ -793,12 +911,7 @@ func (s *VersionedStore) pushReadyClose(v *FrontierView) {
 			break
 		}
 	}
-	if s.closeNotify != nil {
-		select {
-		case s.closeNotify <- struct{}{}:
-		default:
-		}
-	}
+	s.signalCloser()
 }
 
 func (s *VersionedStore) drainReadyClose() {
@@ -814,6 +927,12 @@ func (s *VersionedStore) drainReadyClose() {
 }
 
 func (s *VersionedStore) publishViewLocked(height uint64, hash types.Hash, epoch uint64) {
+	now := int64(time.Since(s.startTime))
+	if now <= 0 {
+		now = 1
+	}
+	s.lastPublishNano.Store(now)
+
 	s.drainReadyClose()
 	newView := newFrontierView(s, height, hash, epoch, s.engine.NewSnapshot(), s.opts.PreserveEmptyValues, s.opts.FullDelete)
 
@@ -826,6 +945,7 @@ func (s *VersionedStore) publishViewLocked(height uint64, hash types.Hash, epoch
 		var buf [4]*FrontierView
 		p := s.curPhase.Load() & 1
 		s.pending[p] = append(s.pending[p], old)
+		s.hasPending.Store(true)
 		toRetire := s.stepDrainPendingLocked(buf[:0])
 		for _, v := range toRetire {
 			v.retire()
@@ -845,6 +965,9 @@ func (s *VersionedStore) publishViewLocked(height uint64, hash types.Hash, epoch
 					v.retire()
 				}
 			}
+		}
+		if len(s.pending[0]) > 0 || len(s.pending[1]) > 0 {
+			s.signalCloser()
 		}
 	}
 	s.drainReadyClose()
@@ -1566,12 +1689,11 @@ func (s *VersionedStore) Close() error {
 	s.current = nil
 	s.commitMu.Unlock()
 
-	// Deterministically stop and join the background closer goroutine before
-	// Close()'s final synchronous drain so zero goroutines remain active when
-	// Close() returns.
-	if s.closeStop != nil {
-		close(s.closeStop)
-		<-s.closeDone
+	// Deterministically stop and join the TaskGroup-managed idle closer goroutine
+	// before Close()'s final synchronous drain so zero goroutines remain active
+	// when Close() returns.
+	if s.closerTG != nil {
+		s.closerTG.Stop()
 	}
 
 	// After closed=true under commitMu, no writer can mutate s.pending and

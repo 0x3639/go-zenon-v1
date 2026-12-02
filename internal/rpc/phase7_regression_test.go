@@ -1366,10 +1366,15 @@ func TestPhase7_P722_CleanArgumentErrorsAndStaleSporkID(t *testing.T) {
 	}
 
 	// Malformed top-level JSON-RPC request field must not leak RPCRequest!
-	rawBadReq, _ := d.HandlePayload(context.Background(), []byte(`{"jsonrpc":123,"id":1,"method":"rpc.modules"}`))
-	for _, leak := range forbiddenLeaks {
-		if strings.Contains(string(rawBadReq), leak) {
-			t.Fatalf("bad top-level request leaked %q in %s", leak, rawBadReq)
+	for _, rawPayload := range []string{
+		`{"jsonrpc":123,"id":1,"method":"rpc.modules"}`,
+		`{"jsonrpc":"2.0","id":1,"method":123}`,
+	} {
+		rawBadReq, _ := d.HandlePayload(context.Background(), []byte(rawPayload))
+		for _, leak := range forbiddenLeaks {
+			if strings.Contains(string(rawBadReq), leak) {
+				t.Fatalf("bad top-level request %s leaked %q in %s", rawPayload, leak, rawBadReq)
+			}
 		}
 	}
 
@@ -1407,8 +1412,9 @@ func TestPhase7_P723_PublishRawTransactionRefusalMessages(t *testing.T) {
 
 	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
 
-	// 1. B-10: Negative amount ("-1" and -1) -> -32000 containing "amount can't be negative".
-	for _, negAmt := range []any{"-1", -1, "-999999999999"} {
+	// 1. B-10: Negative string amount ("-1", "-999999999999") -> -32000 containing "amount can't be negative";
+	//    bare JSON numbers (-1, 5) -> -32602 (P7-36: only JSON strings allowed for amount!).
+	for _, negAmt := range []string{"-1", "-999999999999"} {
 		_, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
 			"version":              1,
 			"chainIdentifier":      env.params.ChainIdentifier(),
@@ -1424,6 +1430,22 @@ func TestPhase7_P723_PublishRawTransactionRefusalMessages(t *testing.T) {
 			t.Fatalf("B-10 negative amount (%v) = %v, want -32000 containing \"amount can't be negative\"", negAmt, rpcErr)
 		}
 	}
+	for _, numAmt := range []any{-1, 5} {
+		_, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+			"version":              1,
+			"chainIdentifier":      env.params.ChainIdentifier(),
+			"blockType":            nom.BlockTypeUserSend,
+			"height":               1,
+			"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+			"address":              alice.addr.String(),
+			"toAddress":            bob.addr.String(),
+			"amount":               numAmt,
+			"tokenStandard":        types.ZnnTokenStandard.String(),
+		}})
+		if rpcErr == nil || rpcErr.Code != rpc.ErrCodeInvalidParams {
+			t.Fatalf("B-10 numeric amount (%v) = %v, want -32602", numAmt, rpcErr)
+		}
+	}
 	// >77 digits negative amount still rejects at param parse with -32602.
 	if _, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
 		"address": alice.addr.String(),
@@ -1432,8 +1454,8 @@ func TestPhase7_P723_PublishRawTransactionRefusalMessages(t *testing.T) {
 		t.Fatalf(">77-digit negative amount = %v, want -32602", rpcErr)
 	}
 
-	// 2. B-14: User send carrying non-empty DescendantBlocks (even with non-contiguous height/prevHash!)
-	//    MUST be checked BEFORE contiguity/previousHash and return "descendant blocks must be empty".
+	// 2. B-14 (P7-36): missing previousHash returns "account-block previous block is missing",
+	//    while a valid-previous signed UserSend carrying DescendantBlocks returns "descendant blocks must be empty".
 	_, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
 		"version":              1,
 		"chainIdentifier":      env.params.ChainIdentifier(),
@@ -1453,8 +1475,31 @@ func TestPhase7_P723_PublishRawTransactionRefusalMessages(t *testing.T) {
 			},
 		},
 	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || !strings.Contains(rpcErr.Message, "previous block is missing") {
+		t.Fatalf("B-14 missing previous with descendants = %v, want -32000 containing \"previous block is missing\"", rpcErr)
+	}
+	validPrevDesc := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: env.genesis.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(10),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+		DescendantBlocks: []*nom.AccountBlock{
+			{
+				Version:   1,
+				BlockType: nom.BlockTypeContractSend,
+				Address:   alice.addr,
+			},
+		},
+	})
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{rpc.ToRPCAccountBlock(validPrevDesc, nil, env.params, false)})
 	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || !strings.Contains(rpcErr.Message, "descendant blocks must be empty") {
-		t.Fatalf("B-14 user send with descendants = %v, want -32000 containing \"descendant blocks must be empty\"", rpcErr)
+		t.Fatalf("B-14 valid-previous user send with descendants = %v, want -32000 containing \"descendant blocks must be empty\"", rpcErr)
 	}
 
 	// 3. B-5f: Wrong chain id -> error containing "the block has a different network Id".
@@ -1872,7 +1917,8 @@ func TestPhase7_P726_WSOriginsDNSRebindingAndDefaultPortNormalization(t *testing
 		}
 	}
 
-	// 2. Explicit WSOrigins default-port normalization (:443 for https, :80 for http) in BOTH directions!
+	// 2. Explicit WSOrigins port & scheme matching (P7-38):
+	//    port-less rules match ANY port; rules with explicit port require exact explicit port!
 	cfgExp := rpc.DefaultConfig()
 	cfgExp.EnableHTTP = false
 	cfgExp.WSPort = 0
@@ -1892,20 +1938,24 @@ func TestPhase7_P726_WSOriginsDNSRebindingAndDefaultPortNormalization(t *testing
 		"https://app.example.com",
 		"https://app.example.com:443",
 		"https://APP.EXAMPLE.COM:443",
+		"https://app.example.com:8443",
 		"http://plain.example.com",
 		"http://plain.example.com:80",
-		"https://explicit443.example.com",
-		"http://explicit80.example.com",
+		"http://plain.example.com:8080",
+		"https://explicit443.example.com:443",
+		"http://explicit80.example.com:80",
 	} {
 		if code := dialHostOrigin(wsExp.Addr(), wsExp.Addr(), okOrig); code != http.StatusSwitchingProtocols {
-			t.Fatalf("explicit WSOrigins rejected normalized origin %q: status=%d, want 101", okOrig, code)
+			t.Fatalf("explicit WSOrigins rejected matching origin %q: status=%d, want 101", okOrig, code)
 		}
 	}
 	for _, badOrig := range []string{
-		"https://app.example.com:8443",
+		"",
 		"http://app.example.com:80",
 		"https://plain.example.com:443",
-		"http://plain.example.com:8080",
+		"https://explicit443.example.com",
+		"http://explicit80.example.com",
+		"http://explicit80.example.com:8080",
 	} {
 		if code := dialHostOrigin(wsExp.Addr(), wsExp.Addr(), badOrig); code != http.StatusForbidden {
 			t.Fatalf("explicit WSOrigins allowed mismatched origin %q: status=%d, want 403", badOrig, code)
@@ -2357,19 +2407,30 @@ func TestPhase7_P732_ErrorCodeAndArgResiduals(t *testing.T) {
 		t.Fatalf("ledger.publishRawTransaction([]) = %v, want -32000", rpcErr)
 	}
 
-	// 3. embedded.plasma.getRequiredPoWForAccountBlock without toAddress (omitted / "" / null / ZeroAddress) -> error!
+	// 3. embedded.plasma.getRequiredPoWForAccountBlock toAddress handling (refined in P7-34):
+	//    - omitted/null on BlockTypeUserSend -> -32000 "toAddress is nil"
+	//    - empty string "" -> -32602
+	//    - ZeroAddress -> succeeds!
 	for _, tc := range []struct {
-		name string
-		arg  map[string]any
+		name     string
+		arg      map[string]any
+		wantCode int
+		wantMsg  string
 	}{
-		{"omitted toAddress", map[string]any{"address": alice.addr.String(), "blockType": nom.BlockTypeUserSend}},
-		{"empty toAddress", map[string]any{"address": alice.addr.String(), "blockType": nom.BlockTypeUserSend, "toAddress": ""}},
-		{"null toAddress", map[string]any{"address": alice.addr.String(), "blockType": nom.BlockTypeUserSend, "toAddress": nil}},
-		{"zero toAddress", map[string]any{"address": alice.addr.String(), "blockType": nom.BlockTypeUserSend, "toAddress": types.ZeroAddress.String()}},
+		{"omitted toAddress", map[string]any{"address": alice.addr.String(), "blockType": nom.BlockTypeUserSend}, rpc.ErrCodeDefault, "toAddress is nil"},
+		{"null toAddress", map[string]any{"address": alice.addr.String(), "blockType": nom.BlockTypeUserSend, "toAddress": nil}, rpc.ErrCodeDefault, "toAddress is nil"},
+		{"empty toAddress", map[string]any{"address": alice.addr.String(), "blockType": nom.BlockTypeUserSend, "toAddress": ""}, rpc.ErrCodeInvalidParams, ""},
 	} {
-		if _, rpcErr := callRPC(t, d, "embedded.plasma.getRequiredPoWForAccountBlock", []any{tc.arg}); rpcErr == nil {
-			t.Fatalf("getRequiredPoWForAccountBlock(%s) succeeded, want error", tc.name)
+		if _, rpcErr := callRPC(t, d, "embedded.plasma.getRequiredPoWForAccountBlock", []any{tc.arg}); rpcErr == nil || rpcErr.Code != tc.wantCode || (tc.wantMsg != "" && rpcErr.Message != tc.wantMsg) {
+			t.Fatalf("getRequiredPoWForAccountBlock(%s) = %v, want code=%d msg=%q", tc.name, rpcErr, tc.wantCode, tc.wantMsg)
 		}
+	}
+	if _, rpcErr := callRPC(t, d, "embedded.plasma.getRequiredPoWForAccountBlock", []any{map[string]any{
+		"address":   alice.addr.String(),
+		"blockType": nom.BlockTypeUserSend,
+		"toAddress": types.ZeroAddress.String(),
+	}}); rpcErr != nil {
+		t.Fatalf("getRequiredPoWForAccountBlock(zero toAddress) failed: %v, want success", rpcErr)
 	}
 
 	// 4. embedded.bridge.getAllUnwrapTokenRequestsByToAddress with non-address string ("", "nonsense") -> {"count":0,"list":[]}!
@@ -2442,10 +2503,9 @@ func TestPhase7_P733_TransportAndJSONRPCNits(t *testing.T) {
 		t.Fatalf("numeric jsonrpc:2 = (%d, %q), want 200 with pong", rec.Code, rec.Body.String())
 	}
 
-	// 5. Response-shaped JSON-RPC objects -> empty 200 OK (no error body)!
+	// 5. Genuine response-shaped JSON-RPC objects (valid non-null id + non-null result/error, no method) -> empty 200 OK (P7-39)!
 	for _, respBody := range []string{
 		`{"jsonrpc":"2.0","id":1,"result":"already-a-response"}`,
-		`{"jsonrpc":"2.0","id":2,"result":null}`,
 		`{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"err"}}`,
 	} {
 		rec = httptest.NewRecorder()
@@ -2479,7 +2539,7 @@ func TestPhase7_P733_TransportAndJSONRPCNits(t *testing.T) {
 		t.Fatalf("WS upgrade on /foo created active connection: %d", wsSrv.ActiveConnections())
 	}
 
-	// 7. Invalid JSON frame on WS -> closes connection!
+	// 7. Invalid JSON frame on WS -> sends -32700 parse-error frame AND THEN closes connection (P7-39)!
 	ws, status, err := dialTestWS(wsSrv.Addr(), "")
 	if err != nil || status != http.StatusSwitchingProtocols {
 		t.Fatalf("dialTestWS: status=%d err=%v", status, err)
@@ -2488,10 +2548,13 @@ func TestPhase7_P733_TransportAndJSONRPCNits(t *testing.T) {
 	if err := ws.writeMaskedFrame(0x1, true, []byte(`{invalid json frame`)); err != nil {
 		t.Fatalf("write invalid json frame: %v", err)
 	}
-	// Server MUST close the connection (reading next frame returns close opcode 0x8 or EOF, never a text response!).
 	op, payload, rErr := ws.readServerFrame(2 * time.Second)
-	if rErr == nil && op != 0x8 {
-		t.Fatalf("invalid JSON WS frame returned non-close frame op=0x%x payload=%q, want close/EOF", op, payload)
+	if rErr != nil || op != 0x1 || !strings.Contains(string(payload), "-32700") {
+		t.Fatalf("invalid JSON WS frame first frame = (op=0x%x payload=%q err=%v), want text -32700", op, payload, rErr)
+	}
+	op2, payload2, rErr2 := ws.readServerFrame(2 * time.Second)
+	if rErr2 == nil && op2 != 0x8 {
+		t.Fatalf("invalid JSON WS frame second frame = (op=0x%x payload=%q), want close/EOF", op2, payload2)
 	}
 	// Wait briefly for server cleanup and confirm ActiveConnections() drops to 0.
 	deadline := time.Now().Add(2 * time.Second)
@@ -2522,5 +2585,870 @@ func TestPhase7_P733_TransportAndJSONRPCNits(t *testing.T) {
 		if info.MemoryTotal == 0 || info.MemoryFree == 0 || info.MemoryFree > info.MemoryTotal {
 			t.Fatalf("darwin stats.osInfo memoryFree out of range: total=%d free=%d", info.MemoryTotal, info.MemoryFree)
 		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-34: embedded.plasma.getRequiredPoWForAccountBlock exact toAddress matrix
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P734_PlasmaGetRequiredPoWToAddressMatrix(t *testing.T) {
+	alice := makeKey(103)
+	bob := makeKey(104)
+	env := newRPCTestEnv(t, []testKey{alice, bob}, nil)
+	defer env.close()
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+
+	blockTypes := []uint64{
+		0,
+		nom.BlockTypeGenesisReceive,
+		nom.BlockTypeUserSend,
+		nom.BlockTypeUserReceive,
+		nom.BlockTypeContractSend,
+		nom.BlockTypeContractReceive,
+		99,
+	}
+
+	for _, bt := range blockTypes {
+		// 1. toAddress absent: -32000 "toAddress is nil" ONLY for blockType == 2 (UserSend);
+		//    every other blockType succeeds and returns a valid PoW/plasma quote.
+		res, rpcErr := callRPC(t, d, "embedded.plasma.getRequiredPoWForAccountBlock", []any{map[string]any{
+			"address":   alice.addr.String(),
+			"blockType": bt,
+		}})
+		if bt == nom.BlockTypeUserSend {
+			if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != "toAddress is nil" {
+				t.Fatalf("bt=%d absent toAddress = (%s, %v), want -32000 \"toAddress is nil\"", bt, res, rpcErr)
+			}
+		} else {
+			if rpcErr != nil || !strings.Contains(string(res), `"basePlasma":21000`) {
+				t.Fatalf("bt=%d absent toAddress = (%s, %v), want quote with basePlasma 21000", bt, res, rpcErr)
+			}
+		}
+
+		// 2. toAddress == null: identical to absent (-32000 "toAddress is nil" ONLY for blockType == 2).
+		res, rpcErr = callRPC(t, d, "embedded.plasma.getRequiredPoWForAccountBlock", []any{map[string]any{
+			"address":   alice.addr.String(),
+			"blockType": bt,
+			"toAddress": nil,
+		}})
+		if bt == nom.BlockTypeUserSend {
+			if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != "toAddress is nil" {
+				t.Fatalf("bt=%d null toAddress = (%s, %v), want -32000 \"toAddress is nil\"", bt, res, rpcErr)
+			}
+		} else {
+			if rpcErr != nil || !strings.Contains(string(res), `"basePlasma":21000`) {
+				t.Fatalf("bt=%d null toAddress = (%s, %v), want quote with basePlasma 21000", bt, res, rpcErr)
+			}
+		}
+
+		// 3. toAddress == "" (empty string): -32602 for EVERY blockType!
+		if _, rpcErr := callRPC(t, d, "embedded.plasma.getRequiredPoWForAccountBlock", []any{map[string]any{
+			"address":   alice.addr.String(),
+			"blockType": bt,
+			"toAddress": "",
+		}}); rpcErr == nil || rpcErr.Code != rpc.ErrCodeInvalidParams {
+			t.Fatalf("bt=%d empty toAddress = %v, want -32602", bt, rpcErr)
+		}
+
+		// 4. toAddress == invalid string: -32602 for EVERY blockType!
+		if _, rpcErr := callRPC(t, d, "embedded.plasma.getRequiredPoWForAccountBlock", []any{map[string]any{
+			"address":   alice.addr.String(),
+			"blockType": bt,
+			"toAddress": "not-a-valid-address",
+		}}); rpcErr == nil || rpcErr.Code != rpc.ErrCodeInvalidParams {
+			t.Fatalf("bt=%d invalid toAddress = %v, want -32602", bt, rpcErr)
+		}
+
+		// 5. toAddress == ZeroAddress: succeeds and returns quote for EVERY blockType (including blockType == 2)!
+		if res, rpcErr := callRPC(t, d, "embedded.plasma.getRequiredPoWForAccountBlock", []any{map[string]any{
+			"address":   alice.addr.String(),
+			"blockType": bt,
+			"toAddress": types.ZeroAddress.String(),
+		}}); rpcErr != nil || !strings.Contains(string(res), `"basePlasma":21000`) {
+			t.Fatalf("bt=%d ZeroAddress = (%s, %v), want quote with basePlasma 21000", bt, res, rpcErr)
+		}
+
+		// 6. toAddress == valid user address: succeeds for EVERY blockType!
+		if res, rpcErr := callRPC(t, d, "embedded.plasma.getRequiredPoWForAccountBlock", []any{map[string]any{
+			"address":   alice.addr.String(),
+			"blockType": bt,
+			"toAddress": bob.addr.String(),
+		}}); rpcErr != nil || !strings.Contains(string(res), `"basePlasma":21000`) {
+			t.Fatalf("bt=%d valid toAddress = (%s, %v), want quote with basePlasma 21000", bt, res, rpcErr)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-35 & P7-36: publishRawTransaction refusal precedence, chainId==0,
+// ContractReceive, B-14 uncommitted frontier overlay, negative amount, nonce
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P735_P736_PublishRawTransactionRefusalPrecedenceAndParsing(t *testing.T) {
+	alice := makeKey(105)
+	bob := makeKey(106)
+	env := newRPCTestEnv(t, []testKey{alice, bob}, nil)
+	defer env.close()
+
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+	nodeChainID := env.params.ChainIdentifier()
+	unknownZTS := types.ZenonTokenStandard{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01, 0x02, 0x03, 0x04, 0x05}
+
+	// --- P7-35 ---
+	// 1. chainIdentifier == 0 -> verifier "momentum chain-identifier is missing" (NOT network Id mismatch!)
+	_, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":              1,
+		"chainIdentifier":      0,
+		"blockType":            nom.BlockTypeUserSend,
+		"height":               1,
+		"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+		"address":              alice.addr.String(),
+		"toAddress":            bob.addr.String(),
+		"amount":               "10",
+		"tokenStandard":        types.ZnnTokenStandard.String(),
+	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != "momentum chain-identifier is missing" {
+		t.Fatalf("chainIdentifier==0 = %v, want exact -32000 \"momentum chain-identifier is missing\"", rpcErr)
+	}
+
+	// 2. Non-zero wrong chainIdentifier -> exact "the block has a different network Id (%d) from the node (%d)"
+	wrongID := nodeChainID + 42
+	wantNetMsg := fmt.Sprintf("the block has a different network Id (%d) from the node (%d)", wrongID, nodeChainID)
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":              1,
+		"chainIdentifier":      wrongID,
+		"blockType":            nom.BlockTypeUserSend,
+		"height":               1,
+		"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+		"address":              alice.addr.String(),
+		"toAddress":            bob.addr.String(),
+		"amount":               "10",
+		"tokenStandard":        types.ZnnTokenStandard.String(),
+	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != wantNetMsg {
+		t.Fatalf("non-zero wrong chainIdentifier = %v, want exact -32000 %q", rpcErr, wantNetMsg)
+	}
+
+	// 3. BlockTypeContractReceive from a user address -> verifier "account-block type is not suitable for user-blocks"
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":              1,
+		"chainIdentifier":      nodeChainID,
+		"blockType":            nom.BlockTypeContractReceive,
+		"height":               1,
+		"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+		"address":              alice.addr.String(),
+		"fromBlockHash":        makeHash(777).String(),
+	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != "account-block type is not suitable for user-blocks" {
+		t.Fatalf("user BlockTypeContractReceive = %v, want exact -32000 \"account-block type is not suitable for user-blocks\"", rpcErr)
+	}
+
+	// --- P7-36 Precedence: (1) wrong chainId > (2) embedded addr > (3) unknown token > (4) ContractSend > (5) verifier / late negative amount ---
+	// 1 beats 2, 3, 4, negative amount:
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":         0,
+		"chainIdentifier": wrongID,
+		"blockType":       nom.BlockTypeContractSend,
+		"address":         types.PlasmaContract.String(),
+		"tokenStandard":   unknownZTS.String(),
+		"amount":          "-1",
+	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != wantNetMsg {
+		t.Fatalf("precedence 1>2>3>4>5 = %v, want exact %q", rpcErr, wantNetMsg)
+	}
+
+	// 2 beats 3, 4, negative amount:
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":         0,
+		"chainIdentifier": nodeChainID,
+		"blockType":       nom.BlockTypeContractSend,
+		"address":         types.PlasmaContract.String(),
+		"tokenStandard":   unknownZTS.String(),
+		"amount":          "-1",
+	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != "cannot publish a block for an embedded contract address" {
+		t.Fatalf("precedence 2>3>4>5 = %v, want embedded address error", rpcErr)
+	}
+
+	// 3 beats 4, negative amount:
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":         0,
+		"chainIdentifier": nodeChainID,
+		"blockType":       nom.BlockTypeContractSend,
+		"address":         alice.addr.String(),
+		"tokenStandard":   unknownZTS.String(),
+		"amount":          "-1",
+	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != "data non existent" {
+		t.Fatalf("precedence 3>4>5 = %v, want \"data non existent\"", rpcErr)
+	}
+
+	// 4 beats 5 (verifier/negative amount):
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":         0,
+		"chainIdentifier": nodeChainID,
+		"blockType":       nom.BlockTypeContractSend,
+		"address":         alice.addr.String(),
+		"tokenStandard":   types.ZnnTokenStandard.String(),
+		"amount":          "-1",
+	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != "can't apply BlockTypeContractSend" {
+		t.Fatalf("precedence 4>5 = %v, want \"can't apply BlockTypeContractSend\"", rpcErr)
+	}
+
+	// Verifier checks take precedence over negative amount "-1":
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+		wantMsg string
+	}{
+		{
+			name: "missing previous beats negative amount",
+			payload: map[string]any{
+				"version":              1,
+				"chainIdentifier":      nodeChainID,
+				"blockType":            nom.BlockTypeUserSend,
+				"height":               99,
+				"previousHash":         makeHash(888).String(),
+				"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+				"address":              alice.addr.String(),
+				"toAddress":            bob.addr.String(),
+				"tokenStandard":        types.ZnnTokenStandard.String(),
+				"amount":               "-1",
+			},
+			wantMsg: "account-block previous block is missing",
+		},
+		{
+			name: "missing version beats negative amount",
+			payload: map[string]any{
+				"version":              0,
+				"chainIdentifier":      nodeChainID,
+				"blockType":            nom.BlockTypeUserSend,
+				"height":               1,
+				"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+				"address":              alice.addr.String(),
+				"toAddress":            bob.addr.String(),
+				"tokenStandard":        types.ZnnTokenStandard.String(),
+				"amount":               "-1",
+			},
+			wantMsg: "account-block version is missing",
+		},
+		{
+			name: "chainIdentifier==0 beats negative amount",
+			payload: map[string]any{
+				"version":              1,
+				"chainIdentifier":      0,
+				"blockType":            nom.BlockTypeUserSend,
+				"height":               1,
+				"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+				"address":              alice.addr.String(),
+				"toAddress":            bob.addr.String(),
+				"tokenStandard":        types.ZnnTokenStandard.String(),
+				"amount":               "-1",
+			},
+			wantMsg: "momentum chain-identifier is missing",
+		},
+		{
+			name: "user ContractReceive beats negative amount",
+			payload: map[string]any{
+				"version":              1,
+				"chainIdentifier":      nodeChainID,
+				"blockType":            nom.BlockTypeContractReceive,
+				"height":               1,
+				"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+				"address":              alice.addr.String(),
+				"toAddress":            bob.addr.String(),
+				"tokenStandard":        types.ZnnTokenStandard.String(),
+				"amount":               "-1",
+			},
+			wantMsg: "account-block type is not suitable for user-blocks",
+		},
+		{
+			name: "descendants beat negative amount",
+			payload: map[string]any{
+				"version":              1,
+				"chainIdentifier":      nodeChainID,
+				"blockType":            nom.BlockTypeUserSend,
+				"height":               1,
+				"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+				"address":              alice.addr.String(),
+				"toAddress":            bob.addr.String(),
+				"tokenStandard":        types.ZnnTokenStandard.String(),
+				"amount":               "-1",
+				"descendantBlocks":     []any{map[string]any{"version": 1, "blockType": nom.BlockTypeContractSend, "address": alice.addr.String()}},
+			},
+			wantMsg: "account-block descendant blocks must be empty",
+		},
+		{
+			name: "valid earlier checks reach negative amount",
+			payload: map[string]any{
+				"version":              1,
+				"chainIdentifier":      nodeChainID,
+				"blockType":            nom.BlockTypeUserSend,
+				"height":               1,
+				"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+				"address":              alice.addr.String(),
+				"toAddress":            bob.addr.String(),
+				"tokenStandard":        types.ZnnTokenStandard.String(),
+				"amount":               "-1",
+			},
+			wantMsg: "account-block amount can't be negative",
+		},
+	} {
+		_, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{tc.payload})
+		if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != tc.wantMsg {
+			t.Fatalf("%s = %v, want exact -32000 %q", tc.name, rpcErr, tc.wantMsg)
+		}
+	}
+
+	// Bare JSON numeric "amount": 5 -> -32602!
+	if _, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":              1,
+		"chainIdentifier":      nodeChainID,
+		"blockType":            nom.BlockTypeUserSend,
+		"height":               1,
+		"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+		"address":              alice.addr.String(),
+		"toAddress":            bob.addr.String(),
+		"tokenStandard":        types.ZnnTokenStandard.String(),
+		"amount":               5,
+	}}); rpcErr == nil || rpcErr.Code != rpc.ErrCodeInvalidParams {
+		t.Fatalf("numeric amount 5 = %v, want -32602", rpcErr)
+	}
+
+	// Non-hex nonce "zz" proceeds to verifier (-32000), NOT -32602!
+	if _, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":              1,
+		"chainIdentifier":      nodeChainID,
+		"blockType":            nom.BlockTypeUserSend,
+		"height":               1,
+		"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+		"address":              alice.addr.String(),
+		"toAddress":            bob.addr.String(),
+		"tokenStandard":        types.ZnnTokenStandard.String(),
+		"amount":               "10",
+		"nonce":                "zz",
+	}}); rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault {
+		t.Fatalf("non-hex nonce \"zz\" = %v, want -32000 verifier error (not -32602)", rpcErr)
+	}
+
+	// --- P7-36 B-14: UserSend with DescendantBlocks chaining off an UNCOMMITTED AccountPool block! ---
+	send1 := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      nodeChainID,
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: env.genesis.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(50),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+	})
+	if _, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{rpc.ToRPCAccountBlock(send1, nil, env.params, false)}); rpcErr != nil {
+		t.Fatalf("publish uncommitted send1: %v", rpcErr)
+	}
+	// Now chain height-2 UserSend with non-empty DescendantBlocks directly on uncommitted send1:
+	b14Uncommitted := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      nodeChainID,
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               2,
+		PreviousHash:         send1.Hash,
+		MomentumAcknowledged: env.genesis.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(25),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+		DescendantBlocks: []*nom.AccountBlock{
+			{
+				Version:   1,
+				BlockType: nom.BlockTypeContractSend,
+				Address:   alice.addr,
+			},
+		},
+	})
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{rpc.ToRPCAccountBlock(b14Uncommitted, nil, env.params, false)})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != "account-block descendant blocks must be empty" {
+		t.Fatalf("B-14 chaining off uncommitted AccountPool frontier = %v, want exact -32000 \"account-block descendant blocks must be empty\"", rpcErr)
+	}
+	// Whereas a height-3 UserSend with missing previousHash and DescendantBlocks returns previous missing!
+	b14Missing := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      nodeChainID,
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               3,
+		PreviousHash:         makeHash(909),
+		MomentumAcknowledged: env.genesis.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(25),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+		DescendantBlocks: []*nom.AccountBlock{
+			{
+				Version:   1,
+				BlockType: nom.BlockTypeContractSend,
+				Address:   alice.addr,
+			},
+		},
+	})
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{rpc.ToRPCAccountBlock(b14Missing, nil, env.params, false)})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != "account-block previous block is missing" {
+		t.Fatalf("B-14 missing previousHash = %v, want exact -32000 \"account-block previous block is missing\"", rpcErr)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-37: Stalled half-sent POST body graceful shutdown returns nil promptly & drains wg
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P737_StalledPOSTBodyGracefulShutdown(t *testing.T) {
+	alice := makeKey(107)
+	env := newRPCTestEnv(t, []testKey{alice}, nil)
+	var closeOnce sync.Once
+	closeEnv := func() { closeOnce.Do(env.close) }
+	defer closeEnv()
+
+	cfg := rpc.DefaultConfig()
+	cfg.HTTPPort = 0
+	cfg.WSPort = 0
+	srv := rpc.NewServer(cfg, env.backend)
+
+	snapEntered := make(chan struct{})
+	var snapReleased atomic.Bool
+	srv.Dispatcher().RegisterMethod("test.holdSnap", func(ctx context.Context, _ json.RawMessage) (any, error) {
+		ms, rel := env.mp.GetFrontierMomentumStore()
+		if ms == nil {
+			return nil, fmt.Errorf("store closed")
+		}
+		defer func() {
+			rel()
+			snapReleased.Store(true)
+		}()
+		close(snapEntered)
+		<-ctx.Done()
+		time.Sleep(25 * time.Millisecond)
+		return nil, ctx.Err()
+	})
+
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+
+	// 1. Open a real TCP connection sending POST headers (Content-Length: 1024)
+	//    and only a partial body WITHOUT closing the socket!
+	stalledConn, err := net.DialTimeout("tcp", srv.HTTPServer().Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial stalled POST conn: %v", err)
+	}
+	defer func() { _ = stalledConn.Close() }()
+	halfPOST := "POST / HTTP/1.1\r\n" +
+		"Host: localhost\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Content-Length: 1024\r\n\r\n" +
+		`{"jsonrpc":"2.0","id":1,"method":"ledger.string"`
+	if _, err := stalledConn.Write([]byte(halfPOST)); err != nil {
+		t.Fatalf("write half POST: %v", err)
+	}
+
+	// 2. Also launch an active RPC request holding a real MomentumStore snapshot.
+	snapDone := make(chan struct{})
+	go func() {
+		defer close(snapDone)
+		req, _ := http.NewRequest(http.MethodPost, "http://"+srv.HTTPServer().Addr()+"/",
+			strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"test.holdSnap"}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil && resp != nil {
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-snapEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("active snapshot handler did not start in time")
+	}
+
+	// Wait until BOTH the stalled POST handler and the active snapshot handler are in flight.
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for srv.HTTPServer().Gate().InFlight() < 2 && time.Now().Before(waitDeadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.HTTPServer().Gate().InFlight() < 2 {
+		t.Fatalf("expected >= 2 in-flight HTTP handlers (stalled POST + snapshot), got %d", srv.HTTPServer().Gate().InFlight())
+	}
+
+	// 3. Call Server.Stop(): MUST return nil promptly (< 3s) AND drain all handlers + Pebble snapshots!
+	stopStart := time.Now()
+	stopErr := srv.Stop()
+	stopElapsed := time.Since(stopStart)
+	if stopErr != nil {
+		t.Fatalf("Server.Stop() with stalled POST returned error %v, want nil", stopErr)
+	}
+	if stopElapsed >= 3*time.Second {
+		t.Fatalf("Server.Stop() took %v, want < 3s", stopElapsed)
+	}
+	if !snapReleased.Load() {
+		t.Fatalf("Server.Stop() returned BEFORE active handler released MomentumStore snapshot!")
+	}
+	if inflight := srv.HTTPServer().Gate().InFlight(); inflight != 0 {
+		t.Fatalf("HTTPServer Gate().InFlight() = %d after Stop(), want 0 (handlerWG must drain)", inflight)
+	}
+
+	// Closing the underlying MomentumPool/VersionedStore immediately MUST NOT panic!
+	closeEnv()
+	<-snapDone
+}
+
+// -----------------------------------------------------------------------------
+// P7-38: Explicit WSOrigins matching rules
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P738_ExplicitWSOriginsMatching(t *testing.T) {
+	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+	disp.RegisterMethod("test.ok", func(_ context.Context, _ json.RawMessage) (any, error) { return "ok", nil })
+
+	dialWithOrigin := func(addr, originHdr string) int {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		defer func() { _ = conn.Close() }()
+		var req strings.Builder
+		req.WriteString("GET / HTTP/1.1\r\n")
+		req.WriteString("Host: " + addr + "\r\n")
+		req.WriteString("Upgrade: websocket\r\n")
+		req.WriteString("Connection: Upgrade\r\n")
+		req.WriteString("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+		req.WriteString("Sec-WebSocket-Version: 13\r\n")
+		if originHdr != "" {
+			req.WriteString("Origin: " + originHdr + "\r\n")
+		}
+		req.WriteString("\r\n")
+		_, _ = conn.Write([]byte(req.String()))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("read ws resp: %v", err)
+		}
+		return resp.StatusCode
+	}
+
+	// 1. Explicit WSOrigins without "*":
+	cfg := rpc.DefaultConfig()
+	cfg.EnableHTTP = false
+	cfg.WSPort = 0
+	cfg.WSOrigins = []string{
+		" https://padded.example.com ",   // whitespace-padded -> MUST NOT match!
+		" * ",                            // whitespace-padded wildcard -> MUST NOT act as "*"!
+		"HTTPS://App.Example.Com/",       // case-insensitive + trailing slash strip + port-less (matches any port!)
+		"schemeless.example.com",         // scheme-less port-less -> matches any scheme & any port
+		"localhost:3000",                 // scheme-less WITH explicit port -> requires exact :3000
+		"http://portonly.example.com:80", // explicit port -> requires exact :80!
+	}
+	wsSrv := rpc.NewWSServer(cfg, disp, rpc.NewSubscriptionManager(64, 4096))
+	if err := wsSrv.Start(context.Background()); err != nil {
+		t.Fatalf("wsSrv.Start: %v", err)
+	}
+	defer func() { _ = wsSrv.Stop() }()
+
+	for _, allowed := range []string{
+		"https://app.example.com",
+		"https://app.example.com:443",
+		"https://app.example.com:8443",
+		"HTTPS://APP.EXAMPLE.COM:9443",
+		"http://schemeless.example.com",
+		"https://schemeless.example.com",
+		"https://SCHEMELESS.EXAMPLE.COM:8443",
+		"http://localhost:3000",
+		"https://localhost:3000",
+		"http://portonly.example.com:80",
+	} {
+		if code := dialWithOrigin(wsSrv.Addr(), allowed); code != http.StatusSwitchingProtocols {
+			t.Fatalf("explicit WSOrigins rejected expected allowed origin %q: status=%d, want 101", allowed, code)
+		}
+	}
+
+	for _, rejected := range []string{
+		"",                                 // empty Origin MUST be rejected without "*"!
+		"https://padded.example.com",       // whitespace-padded rule MUST NOT match!
+		"http://app.example.com",           // scheme mismatch (rule is https)
+		"http://localhost",                 // rule localhost:3000 requires explicit :3000
+		"http://localhost:3001",            // wrong port
+		"http://portonly.example.com",      // rule :80 requires explicit :80!
+		"https://portonly.example.com:80",  // scheme mismatch
+		"http://portonly.example.com:8080", // wrong port
+		"https://evil.example.com",
+	} {
+		if code := dialWithOrigin(wsSrv.Addr(), rejected); code != http.StatusForbidden {
+			t.Fatalf("explicit WSOrigins allowed expected rejected origin %q: status=%d, want 403", rejected, code)
+		}
+	}
+
+	// 2. Explicit WSOrigins containing exact "*" allows both empty Origin and external origins.
+	cfgStar := rpc.DefaultConfig()
+	cfgStar.EnableHTTP = false
+	cfgStar.WSPort = 0
+	cfgStar.WSOrigins = []string{"https://app.example.com", "*"}
+	wsStar := rpc.NewWSServer(cfgStar, disp, rpc.NewSubscriptionManager(64, 4096))
+	if err := wsStar.Start(context.Background()); err != nil {
+		t.Fatalf("wsStar.Start: %v", err)
+	}
+	defer func() { _ = wsStar.Stop() }()
+	for _, okOrig := range []string{"", "https://anything.example.org"} {
+		if code := dialWithOrigin(wsStar.Addr(), okOrig); code != http.StatusSwitchingProtocols {
+			t.Fatalf("WSOrigins with \"*\" rejected origin %q: status=%d, want 101", okOrig, code)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-39: Envelope jsonrpc/response-shape rules & WS -32700 before close
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P739_EnvelopeAndWSParseError(t *testing.T) {
+	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+	disp.RegisterMethod("test.ping", func(_ context.Context, _ json.RawMessage) (any, error) { return "pong", nil })
+
+	cfg := rpc.DefaultConfig()
+	cfg.HTTPPort = 0
+	cfg.WSPort = 0
+	h := rpc.NewHTTPServer(cfg, disp).Handler()
+
+	// 1. Ignore "jsonrpc" field value completely!
+	for _, jrpcVal := range []string{
+		`"jsonrpc":3,`,
+		`"jsonrpc":true,`,
+		`"jsonrpc":{},`,
+		`"jsonrpc":[2],`,
+		`"jsonrpc":2e0,`,
+		`"jsonrpc":-2,`,
+		`"jsonrpc":"1.0",`,
+		`"jsonrpc":"2.0",`,
+		``, // omitted
+	} {
+		body := fmt.Sprintf(`{%s"id":1,"method":"test.ping"}`, jrpcVal)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"result":"pong"`) {
+			t.Fatalf("jsonrpc variant %s = (%d, %q), want 200 pong", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Invalid/malformed envelopes MUST return -32600 (NOT silent empty-200)!
+	for _, badBody := range []string{
+		`{"jsonrpc":"2.0","id":1,"error":null}`,
+		`{"jsonrpc":"2.0","id":1,"result":null}`,
+		`{"result":5}`,
+		`{"jsonrpc":"2.0","id":null,"result":5}`,
+		`{}`,
+		`{"params":[]}`,
+		`[{}]`,
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(badBody))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fmt.Sprintf(`"code":%d`, rpc.ErrCodeInvalidRequest)) {
+			t.Fatalf("invalid envelope %s = (%d, %q), want -32600", badBody, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Genuine JSON-RPC responses (valid non-null id + non-null result or non-null error + no method) -> silent empty 200 OK!
+	for _, respBody := range []string{
+		`{"jsonrpc":"2.0","id":1,"result":5}`,
+		`{"jsonrpc":"2.0","id":"abc","result":false}`,
+		`{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"boom"}}`,
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(respBody))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+			t.Fatalf("genuine response %s = (%d, %q), want (200, \"\")", respBody, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. WS syntactically invalid non-EOF JSON frames -> send -32700 parse-error frame AND THEN close cleanly!
+	wsSrv := rpc.NewWSServer(cfg, disp, rpc.NewSubscriptionManager(64, 4096))
+	if err := wsSrv.Start(context.Background()); err != nil {
+		t.Fatalf("wsSrv.Start: %v", err)
+	}
+	defer func() { _ = wsSrv.Stop() }()
+
+	invalidFrames := []struct {
+		name    string
+		payload []byte
+	}{
+		{"UTF-8 BOM", append([]byte{0xef, 0xbb, 0xbf}, []byte(`{"jsonrpc":"2.0","id":1,"method":"test.ping"}`)...)},
+		{"trailing comma", []byte(`{"jsonrpc":"2.0","id":1,"method":"test.ping",}`)},
+		{"bare garbage", []byte(`xxx`)},
+	}
+	for _, tc := range invalidFrames {
+		ws, status, err := dialTestWS(wsSrv.Addr(), "")
+		if err != nil || status != http.StatusSwitchingProtocols {
+			t.Fatalf("%s dialTestWS: status=%d err=%v", tc.name, status, err)
+		}
+		if err := ws.writeMaskedFrame(0x1, true, tc.payload); err != nil {
+			ws.close()
+			t.Fatalf("%s writeMaskedFrame: %v", tc.name, err)
+		}
+		// Must FIRST receive a -32700 JSON-RPC parse-error text frame.
+		op1, p1, err1 := ws.readServerFrame(2 * time.Second)
+		if err1 != nil || op1 != 0x1 {
+			ws.close()
+			t.Fatalf("%s first frame = (op=0x%x payload=%q err=%v), want text frame with -32700", tc.name, op1, p1, err1)
+		}
+		var errResp rpc.RPCResponse
+		if err := json.Unmarshal(p1, &errResp); err != nil || errResp.Error == nil || errResp.Error.Code != rpc.ErrCodeParseError {
+			ws.close()
+			t.Fatalf("%s first frame = %q, want JSON-RPC -32700 parse error", tc.name, p1)
+		}
+		// Must THEN receive a close frame (0x8) or EOF, and ActiveConnections drops to 0.
+		op2, p2, err2 := ws.readServerFrame(2 * time.Second)
+		if err2 == nil && op2 != 0x8 {
+			ws.close()
+			t.Fatalf("%s second frame = (op=0x%x payload=%q), want close/EOF", tc.name, op2, p2)
+		}
+		ws.close()
+		deadline := time.Now().Add(2 * time.Second)
+		for wsSrv.ActiveConnections() > 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if wsSrv.ActiveConnections() != 0 {
+			t.Fatalf("%s connection still active after -32700 close: %d", tc.name, wsSrv.ActiveConnections())
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-40: Bounded LRU oversized-momentum cache (instant repeat + reorg invalidation)
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P740_OversizedMomentumCacheAndReorgInvalidation(t *testing.T) {
+	alice := makeKey(108)
+	env := newRPCTestEnv(t, []testKey{alice}, nil)
+	defer env.close()
+
+	// Commit a synthetic oversized momentum at height 2 (~15,000 blocks > 10 MB).
+	const syntheticBlocks = 15_000
+	view := env.nomStore.AcquireView()
+	ov := storage.NewFlatOverlay(view, nil, nil)
+	msW := chain.NewMomentumStoreOverlay(ov, nil, nil)
+	content := make([]types.AccountHeader, syntheticBlocks)
+	blocks := make([]*nom.AccountBlock, syntheticBlocks)
+	for i := 0; i < syntheticBlocks; i++ {
+		var addr types.Address
+		addr[0] = 0x00
+		addr[16] = byte(i >> 24)
+		addr[17] = byte(i >> 16)
+		addr[18] = byte(i >> 8)
+		addr[19] = byte(i)
+		blk := &nom.AccountBlock{
+			Version:              1,
+			ChainIdentifier:      env.params.ChainIdentifier(),
+			BlockType:            nom.BlockTypeGenesisReceive,
+			Height:               1,
+			MomentumAcknowledged: env.genesis.Identifier(),
+			Address:              addr,
+			Amount:               common.FromUint64(uint64(100 + i)),
+			TokenStandard:        types.ZnnTokenStandard,
+		}
+		blk.Hash = blk.ComputeHash()
+		content[i] = blk.Header()
+		blocks[i] = blk
+		if err := msW.GetAccountStore(addr).SetFrontier(blk); err != nil {
+			view.Release()
+			t.Fatalf("SetFrontier(%d): %v", i, err)
+		}
+	}
+	patchBig := ov.Changes()
+	view.Release()
+
+	prevMom, _ := env.mp.Frontier()
+	bigMom := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: env.params.ChainIdentifier(),
+		PreviousHash:    prevMom.Hash,
+		Height:          prevMom.Height + 1,
+		TimestampUnix:   prevMom.TimestampUnix + 10,
+		Content:         content,
+		ChangesHash:     patchBig.PatchHash(),
+		PublicKey:       append([]byte(nil), env.producer.pub...),
+	}
+	bigMom.Hash = bigMom.ComputeHash()
+	if err := env.mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: bigMom, AccountBlocks: blocks},
+		Changes:  patchBig,
+	}); err != nil {
+		t.Fatalf("AddMomentumTransaction(bigMom): %v", err)
+	}
+
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+
+	// 1. First call scans and populates the bounded oversized-momentum cache.
+	_, rpcErr := callRPC(t, d, "ledger.getDetailedMomentumsByHeight", []any{bigMom.Height, 1})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || !strings.Contains(rpcErr.Message, "detailed momentum exceeds the response size limit") {
+		t.Fatalf("first oversized call = %v, want -32000 size limit error", rpcErr)
+	}
+
+	// 2. Repeated concurrent calls hit the cache instantaneously with zero full scan!
+	const concurrentCalls = 64
+	var wg sync.WaitGroup
+	errCh := make(chan error, concurrentCalls)
+	start := time.Now()
+	for i := 0; i < concurrentCalls; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			raw, hasResp := d.HandlePayload(context.Background(), []byte(fmt.Sprintf(
+				`{"jsonrpc":"2.0","id":1,"method":"ledger.getDetailedMomentumsByHeight","params":[%d,1]}`, bigMom.Height,
+			)))
+			if !hasResp || !strings.Contains(string(raw), "detailed momentum exceeds the response size limit") {
+				errCh <- fmt.Errorf("cached oversized call unexpected resp: %s", raw)
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("64 concurrent cached oversized calls took %v, expected fast cache hits (<1s)", elapsed)
+	}
+
+	// 3. Reorg invalidation: roll back bigMom (height 2) and commit a NEW small momentum
+	//    at the SAME height 2 with a DIFFERENT m.Hash -> cache MUST invalidate and return the new momentum!
+	if err := env.mp.RollbackTo(prevMom.Height); err != nil {
+		t.Fatalf("RollbackTo(%d): %v", prevMom.Height, err)
+	}
+	smallDM := env.commitMomentumWithBlocks(t, nil, 20)
+	if smallDM.Momentum.Height != bigMom.Height || smallDM.Momentum.Hash == bigMom.Hash {
+		t.Fatalf("reorg momentum mismatch: small=(%d,%s) big=(%d,%s)",
+			smallDM.Momentum.Height, smallDM.Momentum.Hash, bigMom.Height, bigMom.Hash)
+	}
+
+	res, rpcErr := callRPC(t, d, "ledger.getDetailedMomentumsByHeight", []any{smallDM.Momentum.Height, 1})
+	if rpcErr != nil {
+		t.Fatalf("post-reorg getDetailedMomentumsByHeight(%d,1) failed (stale cache?): %v", smallDM.Momentum.Height, rpcErr)
+	}
+	var dmList rpc.RPCDetailedMomentumList
+	if err := json.Unmarshal(res, &dmList); err != nil {
+		t.Fatalf("unmarshal post-reorg detailed momentum: %v", err)
+	}
+	if len(dmList.List) != 1 || dmList.List[0].Momentum.Hash != smallDM.Momentum.Hash.String() {
+		t.Fatalf("post-reorg detailed momentum = %s, want hash %s", res, smallDM.Momentum.Hash.String())
 	}
 }

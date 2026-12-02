@@ -268,7 +268,7 @@ func (m *SetTokenTupleMethod) validateSend(params *common.ProtocolParams, block 
 	bpsDenom := uint32(abi_common.ResolveParams(params).Config().BasisPointsDenominator)
 	tuples := make([]TokenTuple, n)
 	if n > 0 {
-		seen := make(map[string]struct{}, n)
+		seen := make(map[types.ZenonTokenStandard]struct{}, n)
 		var sumZ32, sumQ32 uint32
 		for i := 0; i < n; i++ {
 			zts, err := types.ParseZTS(p.TokenStandards[i])
@@ -278,15 +278,16 @@ func (m *SetTokenTupleMethod) validateSend(params *common.ProtocolParams, block 
 			if zts == types.ZeroTokenStandard {
 				return p, nil, vmerr.ErrForbiddenParam
 			}
-			norm := zts.String()
-			if _, dup := seen[norm]; dup {
+			if _, dup := seen[zts]; dup {
 				return p, nil, vmerr.ErrForbiddenParam
 			}
-			seen[norm] = struct{}{}
+			seen[zts] = struct{}{}
 			sumZ32 += p.ZnnPercentages[i]
 			sumQ32 += p.QsrPercentages[i]
+			// Preserve the exact incoming as-sent TokenStandard string for both
+			// TimeChallenge ParamsHash and stored LiquidityInfo (P5-20).
 			tuples[i] = TokenTuple{
-				TokenStandard: norm,
+				TokenStandard: p.TokenStandards[i],
 				ZnnPercentage: p.ZnnPercentages[i],
 				QsrPercentage: p.QsrPercentages[i],
 				MinAmount:     p.MinAmounts[i],

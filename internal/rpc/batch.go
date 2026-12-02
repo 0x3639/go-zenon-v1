@@ -247,12 +247,11 @@ func (d *Dispatcher) HandlePayload(ctx context.Context, raw []byte) ([]byte, boo
 
 func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RPCResponse, bool) {
 	var req struct {
-		JSONRPC json.RawMessage `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id,omitempty"`
-		Method  string          `json:"method"`
-		Params  json.RawMessage `json:"params,omitempty"`
-		Result  json.RawMessage `json:"result,omitempty"`
-		Error   json.RawMessage `json:"error,omitempty"`
+		ID     json.RawMessage `json:"id,omitempty"`
+		Method json.RawMessage `json:"method,omitempty"`
+		Params json.RawMessage `json:"params,omitempty"`
+		Result json.RawMessage `json:"result,omitempty"`
+		Error  json.RawMessage `json:"error,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return RPCResponse{
@@ -261,40 +260,47 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RP
 			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: fmt.Sprintf("invalid request: %s", sanitizeJSONErr(err))},
 		}, true
 	}
-	// P7-33: accept string jsonrpc ("2.0", "1.0", ...) as well as numeric 2 / 2.0 / 1 / 1.0.
-	if !isJSONNull(req.JSONRPC) {
-		jv := bytes.TrimSpace(req.JSONRPC)
-		if jv[0] == '"' {
-			var vs string
-			if err := json.Unmarshal(jv, &vs); err != nil {
-				return RPCResponse{
-					JSONRPC: "2.0",
-					ID:      json.RawMessage("null"),
-					Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: fmt.Sprintf("invalid request: %s", sanitizeJSONErr(err))},
-				}, true
-			}
-		} else if !bytes.Equal(jv, []byte("2")) && !bytes.Equal(jv, []byte("2.0")) &&
-			!bytes.Equal(jv, []byte("1")) && !bytes.Equal(jv, []byte("1.0")) {
-			return RPCResponse{
-				JSONRPC: "2.0",
-				ID:      json.RawMessage("null"),
-				Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: "invalid request: invalid jsonrpc version"},
-			}, true
-		}
-	}
-	isNotification := len(bytes.TrimSpace(req.ID)) == 0
-	if req.Method == "" {
-		// P7-33: response-shaped objects (carrying result or error with no method)
-		// produce no JSON-RPC error response (empty 200 OK on HTTP).
-		if isNotification || len(bytes.TrimSpace(req.Result)) > 0 || len(bytes.TrimSpace(req.Error)) > 0 {
+	// P7-39: ignore "jsonrpc" field value entirely; only treat as silent/empty-200
+	// a genuine JSON-RPC response carrying a valid non-null id AND either non-null
+	// "result" or non-null "error" with no "method" field.
+	if len(bytes.TrimSpace(req.Method)) == 0 {
+		if isNonNullValidRPCID(req.ID) && (!isJSONNull(req.Result) || !isJSONNull(req.Error)) {
 			return RPCResponse{}, false
+		}
+		respID := json.RawMessage("null")
+		if isValidRPCID(req.ID) {
+			respID = req.ID
 		}
 		return RPCResponse{
 			JSONRPC: "2.0",
-			ID:      req.ID,
+			ID:      respID,
 			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: "missing method"},
 		}, true
 	}
+	var method string
+	if err := json.Unmarshal(req.Method, &method); err != nil {
+		respID := json.RawMessage("null")
+		if isValidRPCID(req.ID) {
+			respID = req.ID
+		}
+		return RPCResponse{
+			JSONRPC: "2.0",
+			ID:      respID,
+			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: fmt.Sprintf("invalid request: %s", sanitizeJSONErr(err))},
+		}, true
+	}
+	if method == "" {
+		respID := json.RawMessage("null")
+		if isValidRPCID(req.ID) {
+			respID = req.ID
+		}
+		return RPCResponse{
+			JSONRPC: "2.0",
+			ID:      respID,
+			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: "missing method"},
+		}, true
+	}
+	isNotification := len(bytes.TrimSpace(req.ID)) == 0
 	if !isNotification && !isValidRPCID(req.ID) {
 		return RPCResponse{
 			JSONRPC: "2.0",
@@ -303,7 +309,7 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RP
 		}, true
 	}
 
-	fn, ok := d.lookup(req.Method)
+	fn, ok := d.lookup(method)
 	if !ok {
 		if isNotification {
 			return RPCResponse{}, false
@@ -311,7 +317,7 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RP
 		return RPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Error:   &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("the method %s does not exist/is not available", req.Method)},
+			Error:   &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("the method %s does not exist/is not available", method)},
 		}, true
 	}
 
@@ -456,6 +462,14 @@ func isValidRPCID(raw json.RawMessage) bool {
 	default:
 		return false
 	}
+}
+
+func isNonNullValidRPCID(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return false
+	}
+	return isValidRPCID(b)
 }
 
 // ParseEnabledNamespaces resolves Config.Endpoints into a set of enabled

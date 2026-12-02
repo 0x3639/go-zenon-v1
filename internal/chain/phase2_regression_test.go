@@ -2074,3 +2074,296 @@ func TestPhase2_Finding3_IsSporkActiveAtHeightAndSporkMaskAtHeight(t *testing.T)
 	}
 	vErr.Release()
 }
+
+// TestPhase2_P201_P216_ChainCacheRollbackRaceZeroWrongAnswers reproduces Fable's
+// concurrent ChainCache rollback race across 450+ RollbackTo(30) + replacement-branch
+// (and identical-branch ABA) cycles with 4 concurrent readers hammering Check,
+// SporkMaskAtHeight(32), and IsSporkActiveAtHeight(Accelerator, 30|31|32) on both
+// MomentumPool frontier stores and ChainCache-only pinned views -> asserts 0 wrong answers.
+func TestPhase2_P201_P216_ChainCacheRollbackRaceZeroWrongAnswers(t *testing.T) {
+	nomEng := storage.NewMemEngine()
+	defer nomEng.Close()
+	vs, err := storage.NewVersionedStore(nomEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	ccEng := storage.NewMemEngine()
+	defer ccEng.Close()
+	cc, err := cache.NewChainCache(ccEng)
+	if err != nil {
+		t.Fatalf("NewChainCache: %v", err)
+	}
+	defer cc.Close()
+
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:   vs,
+		ChainCache: cc,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	// Shared canonical prefix 1..30 with DynamicPlasmaSpork active from height 2.
+	prefixMoms := make([]*nom.Momentum, 0, 30)
+	prevHash := types.ZeroHash
+	for h := uint64(1); h <= 30; h++ {
+		p := storage.NewPatch()
+		if h == 2 {
+			rawDP, _ := SporkRecord{
+				ID:                types.DynamicPlasmaSpork,
+				Name:              "dp",
+				Activated:         true,
+				EnforcementHeight: 2,
+			}.EncodeABI()
+			kDP := NomSporkKey(types.DynamicPlasmaSpork)
+			p.Put(kDP[:], rawDP)
+		}
+		m := makeMomentum(h, 1000+h*10, prevHash, p.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			t.Fatalf("prefix commit(%d): %v", h, err)
+		}
+		prefixMoms = append(prefixMoms, m)
+		prevHash = m.Hash
+	}
+
+	rawAcc, _ := SporkRecord{
+		ID:                types.AcceleratorSpork,
+		Name:              "accel",
+		Activated:         true,
+		EnforcementHeight: 15,
+	}.EncodeABI()
+	kAcc := NomSporkKey(types.AcceleratorSpork)
+
+	commitBranchA := func() (m31, m32, m33 *nom.Momentum) {
+		prev := prefixMoms[29].Hash
+		for h := uint64(31); h <= 33; h++ {
+			p := storage.NewPatch()
+			if h == 31 {
+				p.Put(kAcc[:], rawAcc)
+			}
+			m := makeMomentum(h, 1000+h*10, prev, p.PatchHash())
+			if err := mp.AddMomentumTransaction(&MomentumTransaction{
+				Detailed: &nom.DetailedMomentum{Momentum: m},
+				Changes:  p,
+			}); err != nil {
+				t.Fatalf("commitBranchA(%d): %v", h, err)
+			}
+			switch h {
+			case 31:
+				m31 = m
+			case 32:
+				m32 = m
+			case 33:
+				m33 = m
+			}
+			prev = m.Hash
+		}
+		return m31, m32, m33
+	}
+
+	commitBranchB := func(cycle uint64) {
+		prev := prefixMoms[29].Hash
+		for h := uint64(31); h <= 33; h++ {
+			p := storage.NewPatch()
+			// Distinct timestamp per cycle and NO AcceleratorSpork on Branch B!
+			m := makeMomentum(h, 5000+cycle*100+h*10, prev, p.PatchHash())
+			if err := mp.AddMomentumTransaction(&MomentumTransaction{
+				Detailed: &nom.DetailedMomentum{Momentum: m},
+				Changes:  p,
+			}); err != nil {
+				t.Fatalf("commitBranchB(cycle=%d, h=%d): %v", cycle, h, err)
+			}
+			prev = m.Hash
+		}
+	}
+
+	// Build initial Branch A (31..33) so pinned stores exist before launching readers.
+	m31A, m32A, _ := commitBranchA()
+	m30ID := prefixMoms[29].Identifier()
+	m31ID := m31A.Identifier()
+	m32ID := m32A.Identifier()
+
+	type pinnedBundle struct {
+		poolMS       *MomentumStore // full MomentumPool frontier store (SporkIndex + ChainCache + canonStore + rollbackSeq)
+		cacheCanonMS *MomentumStore // ChainCache + canonStore + rollbackSeq (forces Path 3a -> evalSporksFromChainCacheValidated)
+		cacheOnlyMS  *MomentumStore // standalone ChainCache-only (forces Path 3b -> evalSporksFromChainCacheValidated)
+		release      func()
+	}
+
+	acquireBundle := func() *pinnedBundle {
+		poolMS, relPool := mp.GetFrontierMomentumStore()
+		v1 := vs.AcquireView()
+		cacheCanonMS := NewMomentumStoreReader(v1, nil, nil, mp.TimestampIndex())
+		cacheCanonMS.SetChainCache(cc)
+		cacheCanonMS.SetCanonicalStore(vs)
+		cacheCanonMS.SetRollbackSeq(&mp.rollbackSeq)
+
+		v2 := vs.AcquireView()
+		cacheOnlyMS := NewMomentumStoreReader(v2, nil, nil, mp.TimestampIndex())
+		cacheOnlyMS.SetChainCache(cc)
+		cacheOnlyMS.SetRollbackSeq(&mp.rollbackSeq)
+
+		return &pinnedBundle{
+			poolMS:       poolMS,
+			cacheCanonMS: cacheCanonMS,
+			cacheOnlyMS:  cacheOnlyMS,
+			release: func() {
+				relPool()
+				v1.Release()
+				v2.Release()
+			},
+		}
+	}
+
+	var mu sync.RWMutex
+	curBundle := acquireBundle()
+	var oldBundles []*pinnedBundle
+	defer func() {
+		mu.Lock()
+		curBundle.release()
+		for _, b := range oldBundles {
+			b.release()
+		}
+		mu.Unlock()
+	}()
+
+	var stop atomic.Bool
+	var wrongAnswers atomic.Int64
+	var totalChecks atomic.Int64
+	var firstFailure atomic.Pointer[string]
+	failOnce := func(msg string) {
+		wrongAnswers.Add(1)
+		firstFailure.CompareAndSwap(nil, &msg)
+	}
+
+	const wantMask30 = uint8(8) // DynamicPlasma only (bit 3)
+	const wantMask32 = uint8(9) // Accelerator (bit 0) | DynamicPlasma (bit 3)
+
+	var wg sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			alice := testUserAddr(byte(0xE0 + id))
+			bob := testUserAddr(0xF0)
+			blkM30 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m30ID, 21_000, 0, 21_000, 21_000, 30)
+			blkM31 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m31ID, 21_000, 0, 21_000, 21_000, 31)
+			blkM32 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m32ID, 21_000, 0, 21_000, 21_000, 32)
+
+			for !stop.Load() {
+				mu.RLock()
+				b := curBundle
+				var ms *MomentumStore
+				switch id % 3 {
+				case 0:
+					ms = b.poolMS
+				case 1:
+					ms = b.cacheCanonMS
+				default:
+					ms = b.cacheOnlyMS
+				}
+
+				req, err := NewAcknowledgementRequirement(ms)
+				if err != nil {
+					mu.RUnlock()
+					failOnce(fmt.Sprintf("r=%d NewAcknowledgementRequirement: %v", id, err))
+					return
+				}
+				if err := req.Check(blkM30); !errors.Is(err, ErrABMAStale) {
+					mu.RUnlock()
+					failOnce(fmt.Sprintf("r=%d Check(M=30) = %v, want ErrABMAStale", id, err))
+					return
+				}
+				if err := req.Check(blkM31); err != nil {
+					mu.RUnlock()
+					failOnce(fmt.Sprintf("r=%d Check(M=31) = %v, want nil", id, err))
+					return
+				}
+				if err := req.Check(blkM32); err != nil {
+					mu.RUnlock()
+					failOnce(fmt.Sprintf("r=%d Check(M=32) = %v, want nil", id, err))
+					return
+				}
+				mask30, err := ms.SporkMaskAtHeight(30, nil)
+				if err != nil || mask30 != wantMask30 {
+					mu.RUnlock()
+					failOnce(fmt.Sprintf("r=%d SporkMaskAtHeight(30) = (%d, %v), want (%d, nil)", id, mask30, err, wantMask30))
+					return
+				}
+				mask32, err := ms.SporkMaskAtHeight(32, nil)
+				if err != nil || mask32 != wantMask32 {
+					mu.RUnlock()
+					failOnce(fmt.Sprintf("r=%d SporkMaskAtHeight(32) = (%d, %v), want (%d, nil)", id, mask32, err, wantMask32))
+					return
+				}
+				act30, err := ms.IsSporkActiveAtHeight(types.AcceleratorSpork, 30)
+				if err != nil || act30 {
+					mu.RUnlock()
+					failOnce(fmt.Sprintf("r=%d IsSporkActiveAtHeight(Accel, 30) = (%v, %v), want (false, nil)", id, act30, err))
+					return
+				}
+				act31, err := ms.IsSporkActiveAtHeight(types.AcceleratorSpork, 31)
+				if err != nil || !act31 {
+					mu.RUnlock()
+					failOnce(fmt.Sprintf("r=%d IsSporkActiveAtHeight(Accel, 31) = (%v, %v), want (true, nil)", id, act31, err))
+					return
+				}
+				act32, err := ms.IsSporkActiveAtHeight(types.AcceleratorSpork, 32)
+				if err != nil || !act32 {
+					mu.RUnlock()
+					failOnce(fmt.Sprintf("r=%d IsSporkActiveAtHeight(Accel, 32) = (%v, %v), want (true, nil)", id, act32, err))
+					return
+				}
+				mu.RUnlock()
+				totalChecks.Add(1)
+			}
+		}(r)
+	}
+
+	// Drive 450 rollback + replacement-branch + identical-branch-ABA cycles!
+	for cycle := uint64(0); cycle < 450; cycle++ {
+		if err := mp.RollbackTo(30); err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("cycle %d RollbackTo(30) from A: %v", cycle, err)
+		}
+		commitBranchB(cycle)
+		if err := mp.RollbackTo(30); err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("cycle %d RollbackTo(30) from B: %v", cycle, err)
+		}
+		commitBranchA()
+		// Periodically refresh the pinned Branch A bundle right before the next
+		// RollbackTo(30) so readers repeatedly traverse the live->abandoned race.
+		if cycle%5 == 0 {
+			next := acquireBundle()
+			mu.Lock()
+			old := curBundle
+			curBundle = next
+			mu.Unlock()
+			old.release()
+		}
+	}
+
+	stop.Store(true)
+	wg.Wait()
+
+	if wrongAnswers.Load() != 0 {
+		msg := ""
+		if p := firstFailure.Load(); p != nil {
+			msg = *p
+		}
+		t.Fatalf("ChainCache rollback race failed: wrongAnswers=%d totalChecks=%d first=%s",
+			wrongAnswers.Load(), totalChecks.Load(), msg)
+	}
+	if totalChecks.Load() == 0 {
+		t.Fatal("expected >0 concurrent reader checks during 450 rollback cycles")
+	}
+}

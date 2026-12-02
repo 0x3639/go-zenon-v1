@@ -383,13 +383,13 @@ func verifyMomentumContent(
 			raw, err := blk.SerializeProto()
 			if err != nil {
 				if errors.Is(err, nom.ErrMaxDescendantDepth) {
-					return vmerr.ErrMContentTooBig
+					return vmerr.UncommittedBodyError(vmerr.ErrMContentTooBig)
 				}
 				return vmerr.InternalError(err)
 			}
 			totalProtoBytes += uint64(len(raw))
 			if totalProtoBytes > maxContentBytes {
-				return vmerr.ErrMContentTooBig
+				return vmerr.UncommittedBodyError(vmerr.ErrMContentTooBig)
 			}
 
 			if types.IsEmbeddedAddress(blk.Address) {

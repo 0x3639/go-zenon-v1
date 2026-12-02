@@ -200,13 +200,49 @@ func isValidationRejection(err error) bool {
 	return false
 }
 
-func (rm *ReorgManager) rejectOrigin(origin p2p.NodeID, hash types.Hash, height uint64, cause error) error {
-	// P4-04: Never blacklist a canonical momentum hash on uncommitted wire-body
-	// delivery defects (tampered AccountBlock body/signature/data/ChangesHash or
-	// body/content mismatch with intact Momentum.Header + Content headers). Still
-	// quarantine originPeer and return *SideChainRejected so an honest peer can
-	// deliver the canonical body!
-	if hash != types.ZeroHash && !vmerr.IsBodyDeliveryError(cause) {
+// shouldBlacklistMomentumHash reports whether err is a header-committed
+// validation verdict whose candidate momentum hash may safely be recorded in
+// rm.rejected (P4-04 residual-2):
+//   - NEVER blacklist on uncommitted wire-body delivery errors
+//     (vmerr.IsBodyDeliveryError)
+//   - NEVER blacklist on hash-mismatch / missing-hash verdicts
+//     (ErrMHashInvalid, ErrMMissing)
+//   - NEVER blacklist on signature / public-key / producer verdicts
+//     (ErrMSignatureMissing, ErrMSignatureInvalid, ErrMPublicKeyMissing,
+//     ErrMProducerInvalid, engine.ErrMProducerInvalid)
+//   - NEVER blacklist on batch-shape defects (ErrBatchNonContiguous)
+//   - NEVER re-add / refresh 1h TTL on already-rejected hits
+//     (ErrBatchRejectedCandidate)
+//   - ONLY blacklist for other header-committed validation verdicts when
+//     m.ComputeHash() == m.Hash, proving m.Hash genuinely commits to the
+//     failing header fields.
+func shouldBlacklistMomentumHash(m *nom.Momentum, err error) bool {
+	if m == nil || m.Hash == types.ZeroHash || err == nil {
+		return false
+	}
+	if vmerr.IsBodyDeliveryError(err) ||
+		errors.Is(err, vmerr.ErrMHashInvalid) ||
+		errors.Is(err, vmerr.ErrMMissing) ||
+		errors.Is(err, vmerr.ErrMSignatureMissing) ||
+		errors.Is(err, vmerr.ErrMSignatureInvalid) ||
+		errors.Is(err, vmerr.ErrMPublicKeyMissing) ||
+		errors.Is(err, vmerr.ErrMProducerInvalid) ||
+		errors.Is(err, engine.ErrMProducerInvalid) ||
+		errors.Is(err, ErrBatchNonContiguous) ||
+		errors.Is(err, ErrBatchRejectedCandidate) {
+		return false
+	}
+	return m.ComputeHash() == m.Hash
+}
+
+func (rm *ReorgManager) rejectOrigin(origin p2p.NodeID, m *nom.Momentum, cause error) error {
+	var hash types.Hash
+	var height uint64
+	if m != nil {
+		hash = m.Hash
+		height = m.Height
+	}
+	if shouldBlacklistMomentumHash(m, cause) {
 		rm.rejected.Add(hash)
 	}
 	var remoteAddr string
@@ -298,19 +334,17 @@ func (rm *ReorgManager) applyBatchInternal(
 		if errors.Is(err, ErrEmptyBatch) {
 			return ReorgOutcome{}, err
 		}
-		var h types.Hash
-		var ht uint64
-		if badIdx >= 0 && badIdx < len(batch) && batch[badIdx] != nil && batch[badIdx].Momentum != nil {
-			h = batch[badIdx].Momentum.Hash
-			ht = batch[badIdx].Momentum.Height
+		var badMom *nom.Momentum
+		if badIdx >= 0 && badIdx < len(batch) && batch[badIdx] != nil {
+			badMom = batch[badIdx].Momentum
 		}
-		return ReorgOutcome{}, rm.rejectOrigin(originPeer, h, ht, err)
+		return ReorgOutcome{}, rm.rejectOrigin(originPeer, badMom, err)
 	}
 
 	// Fast O(1) check against previously rejected candidate hashes.
 	for _, dm := range batch {
 		if rm.rejected.Contains(dm.Momentum.Hash) {
-			return ReorgOutcome{}, rm.rejectOrigin(originPeer, dm.Momentum.Hash, dm.Momentum.Height, ErrBatchRejectedCandidate)
+			return ReorgOutcome{}, rm.rejectOrigin(originPeer, dm.Momentum, ErrBatchRejectedCandidate)
 		}
 	}
 
@@ -437,7 +471,7 @@ func (rm *ReorgManager) applyBatchInternal(
 		for _, dm := range sideChain {
 			if err := verifier.VerifyMomentumStatic(dm.Momentum); err != nil {
 				releaseFork()
-				return ReorgOutcome{}, nil, nil, rm.rejectOrigin(originPeer, dm.Momentum.Hash, dm.Momentum.Height, err)
+				return ReorgOutcome{}, nil, nil, rm.rejectOrigin(originPeer, dm.Momentum, err)
 			}
 		}
 		forkVctx := verifier.NewStoreContext(forkTarget, rm.mp, nil, rm.params).
@@ -445,7 +479,7 @@ func (rm *ReorgManager) applyBatchInternal(
 		if err := verifier.VerifyMomentum(forkVctx, sideHead, nowUnix); err != nil {
 			releaseFork()
 			if isValidationRejection(err) {
-				return ReorgOutcome{}, nil, nil, rm.rejectOrigin(originPeer, sideHead.Momentum.Hash, sideHead.Momentum.Height, err)
+				return ReorgOutcome{}, nil, nil, rm.rejectOrigin(originPeer, sideHead.Momentum, err)
 			}
 			return ReorgOutcome{}, nil, nil, err
 		}
@@ -453,7 +487,7 @@ func (rm *ReorgManager) applyBatchInternal(
 			if err := rm.seal.VerifySeal(forkTarget, sideHead.Momentum); err != nil {
 				releaseFork()
 				if isValidationRejection(err) {
-					return ReorgOutcome{}, nil, nil, rm.rejectOrigin(originPeer, sideHead.Momentum.Hash, sideHead.Momentum.Height, err)
+					return ReorgOutcome{}, nil, nil, rm.rejectOrigin(originPeer, sideHead.Momentum, err)
 				}
 				return ReorgOutcome{}, nil, nil, err
 			}
@@ -564,13 +598,11 @@ func (rm *ReorgManager) classifyImportError(
 	}
 
 	if isValidationRejection(err) {
-		var h types.Hash
-		var ht uint64
-		if failMom != nil && failMom.Momentum != nil {
-			h = failMom.Momentum.Hash
-			ht = failMom.Momentum.Height
+		var m *nom.Momentum
+		if failMom != nil {
+			m = failMom.Momentum
 		}
-		return rm.rejectOrigin(originPeer, h, ht, err)
+		return rm.rejectOrigin(originPeer, m, err)
 	}
 	return err
 }

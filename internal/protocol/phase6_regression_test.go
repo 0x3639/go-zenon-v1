@@ -9,13 +9,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
 )
 
 func TestPhase6_P6_01_02_03_CapacityReservationNoOrphansAndHoLNoDeadlock(t *testing.T) {
@@ -1065,5 +1068,149 @@ func TestPhase6_BatchCapAdaptsBelow16OnSmallPartialReplies(t *testing.T) {
 	}
 	if minLater >= 32 {
 		t.Fatalf("expected batchCap to adapt below 32 for 8-block partial replies, saw reqLens=%v", reqLens)
+	}
+}
+
+type staticAndProducerSealVerifier struct {
+	expectedPub []byte
+}
+
+func (s *staticAndProducerSealVerifier) VerifySeal(_ *chain.MomentumStore, m *nom.Momentum) error {
+	if err := verifier.VerifyMomentumStatic(m); err != nil {
+		return err
+	}
+	if len(s.expectedPub) > 0 && string(m.PublicKey) != string(s.expectedPub) {
+		return engine.ErrMProducerInvalid
+	}
+	return nil
+}
+
+func (s *staticAndProducerSealVerifier) MaxReorgDepth(frontierHeight, finalizedHeight uint64) uint64 {
+	return engine.EffectiveMaxReorgDepth(frontierHeight, finalizedHeight)
+}
+
+func TestPhase4_P4_04_Residual2_MomentumTamperBatchShapeAndTTLNonRefresh(t *testing.T) {
+	env := newProtoTestEnv(t, nil)
+	defer env.close()
+
+	validChain := buildForkChain(t, env.producer, env.params.ChainIdentifier(), env.genesis, 3, 10)
+	env.clock.Set(time.Unix(int64(validChain[2].Momentum.TimestampUnix+5), 0).UTC())
+
+	rm, err := protocol.NewReorgManager(protocol.ReorgConfig{
+		MomentumPool: env.mp,
+		NomStore:     env.nomStore,
+		MomentumVM:   env.mvm,
+		SealVerifier: &staticAndProducerSealVerifier{expectedPub: env.producer.pub},
+		Params:       env.params,
+		Clock:        env.clock,
+	})
+	if err != nil {
+		t.Fatalf("NewReorgManager: %v", err)
+	}
+
+	// (a) Momentum-level uncommitted / kept-Hash tampers MUST quarantine the bad
+	// peer and return *SideChainRejected WITHOUT blacklisting canonical Hash!
+	wrongProd := makePKey(99)
+	tampers := []struct {
+		name   string
+		mutate func(*nom.Momentum)
+	}{
+		{"bad-signature", func(m *nom.Momentum) { m.Signature[0] ^= 0xff }},
+		{"missing-signature", func(m *nom.Momentum) { m.Signature = nil }},
+		{"missing-pubkey", func(m *nom.Momentum) { m.PublicKey = nil }},
+		{"wrong-producer", func(m *nom.Momentum) {
+			m.PublicKey = append([]byte(nil), wrongProd.pub...)
+			m.Signature = ed25519.Sign(wrongProd.priv, m.Hash[:])
+		}},
+		{"altered-timestamp-kept-hash", func(m *nom.Momentum) { m.TimestampUnix += 9999 }},
+		{"altered-data-kept-hash", func(m *nom.Momentum) { m.Data = []byte{0x42} }},
+		{"altered-version-kept-hash", func(m *nom.Momentum) { m.Version = 99 }},
+		{"altered-changesHash-kept-hash", func(m *nom.Momentum) { m.ChangesHash[0] ^= 0xaa }},
+	}
+
+	canonicalH2 := validChain[0].Momentum.Hash
+	for i, tc := range tampers {
+		badM := validChain[0].Momentum.Copy()
+		tc.mutate(badM)
+		badPeer := makeNodeID(uint64(8100 + i))
+		_, err := rm.ApplyBatch(context.Background(), badPeer, []*nom.DetailedMomentum{{Momentum: badM}})
+		var scr *protocol.SideChainRejected
+		if !errors.As(err, &scr) {
+			t.Fatalf("%s: err = %v, want *SideChainRejected", tc.name, err)
+		}
+		if !rm.Quarantine().IsQuarantined(badPeer) {
+			t.Fatalf("%s: expected badPeer to be quarantined", tc.name)
+		}
+		if rm.Rejected().Contains(canonicalH2) {
+			t.Fatalf("P4-04 residual-2 (%s): canonical hash %s MUST NOT be blacklisted!", tc.name, canonicalH2)
+		}
+	}
+
+	// (b) Non-contiguous malformed batches of canonical momentums ([h+1, h+3],
+	// [h+2, h+1], [h+1, h+1]) MUST quarantine peer WITHOUT blacklisting any hash!
+	malformedBatches := [][]*nom.DetailedMomentum{
+		{validChain[0], validChain[2]},
+		{validChain[1], validChain[0]},
+		{validChain[0], validChain[0]},
+	}
+	for i, batch := range malformedBatches {
+		badPeer := makeNodeID(uint64(8200 + i))
+		_, err := rm.ApplyBatch(context.Background(), badPeer, batch)
+		var scr *protocol.SideChainRejected
+		if !errors.As(err, &scr) {
+			t.Fatalf("malformed batch #%d: err = %v, want *SideChainRejected", i, err)
+		}
+		if !rm.Quarantine().IsQuarantined(badPeer) {
+			t.Fatalf("malformed batch #%d: expected badPeer to be quarantined", i)
+		}
+		for j, dm := range validChain {
+			if rm.Rejected().Contains(dm.Momentum.Hash) {
+				t.Fatalf("malformed batch #%d blacklisted canonical height %d hash %s!", i, j+2, dm.Momentum.Hash)
+			}
+		}
+	}
+
+	// Honest peer delivering the intact canonical [h+1, h+2, h+3] MUST succeed!
+	honestPeer := makeNodeID(8300)
+	outcome, err := rm.ApplyBatch(context.Background(), honestPeer, validChain)
+	if err != nil {
+		t.Fatalf("honest canonical import failed after tampers/malformed batches: %v", err)
+	}
+	if outcome.Imported != 3 || env.mp.Height() != 4 {
+		t.Fatalf("unexpected honest outcome=%+v height=%d", outcome, env.mp.Height())
+	}
+
+	// (c) & (d) Genuinely re-hashed header-committed bad momentum (ComputeHash() == Hash)
+	// DOES get recorded in rm.Rejected(), AND subsequent ErrBatchRejectedCandidate hits
+	// MUST NOT refresh/extend its 1h TTL!
+	genuinelyBad := buildForkChain(t, env.producer, env.params.ChainIdentifier(), validChain[2].Momentum, 1, 10)[0]
+	genuinelyBad.Momentum.Data = []byte{0x01}
+	genuinelyBad.Momentum.Hash = genuinelyBad.Momentum.ComputeHash()
+	genuinelyBad.Momentum.Signature = ed25519.Sign(env.producer.priv, genuinelyBad.Momentum.Hash[:])
+
+	peerBad1 := makeNodeID(8401)
+	if _, err := rm.ApplyBatch(context.Background(), peerBad1, []*nom.DetailedMomentum{genuinelyBad}); err == nil {
+		t.Fatalf("expected header-committed bad momentum to be rejected")
+	}
+	if !rm.Rejected().Contains(genuinelyBad.Momentum.Hash) {
+		t.Fatalf("genuinely re-hashed bad header momentum MUST be recorded in rm.Rejected()")
+	}
+
+	// Advance 50m (< 1h TTL) and trigger ErrBatchRejectedCandidate from peerBad2.
+	env.clock.Advance(50 * time.Minute)
+	peerBad2 := makeNodeID(8402)
+	_, err = rm.ApplyBatch(context.Background(), peerBad2, []*nom.DetailedMomentum{genuinelyBad})
+	if !errors.Is(err, protocol.ErrBatchRejectedCandidate) {
+		t.Fatalf("re-delivery at t=50m err = %v, want ErrBatchRejectedCandidate", err)
+	}
+	if !rm.Quarantine().IsQuarantined(peerBad2) {
+		t.Fatalf("expected peerBad2 to be quarantined on ErrBatchRejectedCandidate")
+	}
+
+	// Advance 11m more (t=61m > 1h from original add, but only 11m after hit):
+	// TTL MUST have expired (not refreshed by ErrBatchRejectedCandidate!).
+	env.clock.Advance(11 * time.Minute)
+	if rm.Rejected().Contains(genuinelyBad.Momentum.Hash) {
+		t.Fatalf("ErrBatchRejectedCandidate MUST NOT refresh/extend 1h rm.Rejected() TTL")
 	}
 }
