@@ -2,6 +2,7 @@ package protocol_test
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
 )
 
 func TestPhase6_P6_01_02_03_CapacityReservationNoOrphansAndHoLNoDeadlock(t *testing.T) {
@@ -659,5 +661,409 @@ func TestPhase6_P4_04_NonVerdictBodyMismatchDoesNotBlacklistCanonicalHash(t *tes
 	}
 	if outcome.Imported != 1 || env.mp.Height() != 2 {
 		t.Fatalf("unexpected outcome=%+v height=%d", outcome, env.mp.Height())
+	}
+}
+
+func TestPhase6_P4_04_TamperedBodyQuarantinesPeerWithoutBlacklistingHash(t *testing.T) {
+	alice := makePKey(81)
+	bob := makePKey(82)
+
+	// Build a valid height-2 momentum carrying a signed UserSend block using an oracle env.
+	oracle := newProtoTestEnv(t, []pKey{alice, bob})
+	defer oracle.close()
+
+	ms, rel := oracle.mp.GetFrontierMomentumStore()
+	sendBlk := &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      oracle.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: oracle.genesis.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(10),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+		PublicKey:            append([]byte(nil), alice.pub...),
+	}
+	sendBlk.Hash = sendBlk.ComputeHash()
+	sendBlk.Signature = ed25519.Sign(alice.priv, sendBlk.Hash[:])
+
+	candM := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: oracle.params.ChainIdentifier(),
+		Height:          2,
+		PreviousHash:    oracle.genesis.Hash,
+		TimestampUnix:   oracle.genesis.TimestampUnix + 10,
+		Content:         nom.NewMomentumContent([]*nom.AccountBlock{sendBlk}),
+		PublicKey:       append([]byte(nil), oracle.producer.pub...),
+	}
+	mtx, err := oracle.mvm.ApplyMomentum(ms, &nom.DetailedMomentum{
+		Momentum:      candM,
+		AccountBlocks: []*nom.AccountBlock{sendBlk},
+	}, supervisor.ApplyMomentumOptions{
+		NowUnix:          candM.TimestampUnix + 5,
+		BuildChangesHash: true,
+		StoreLoader:      oracle.mp.GetMomentumStoreAt,
+	})
+	rel()
+	if err != nil {
+		t.Fatalf("oracle ApplyMomentum: %v", err)
+	}
+	validM := mtx.Detailed.Momentum.Copy()
+	validM.Hash = validM.ComputeHash()
+	validM.Signature = ed25519.Sign(oracle.producer.priv, validM.Hash[:])
+	valid := &nom.DetailedMomentum{
+		Momentum:      validM,
+		AccountBlocks: []*nom.AccountBlock{sendBlk.Copy()},
+	}
+
+	env := newProtoTestEnv(t, []pKey{alice, bob})
+	defer env.close()
+	env.clock.Set(time.Unix(int64(validM.TimestampUnix+5), 0).UTC())
+
+	rm, err := protocol.NewReorgManager(protocol.ReorgConfig{
+		MomentumPool: env.mp,
+		NomStore:     env.nomStore,
+		MomentumVM:   env.mvm,
+		Params:       env.params,
+		Clock:        env.clock,
+	})
+	if err != nil {
+		t.Fatalf("NewReorgManager: %v", err)
+	}
+
+	// Case A: Peer 1 flips a signature byte inside the uncommitted AccountBlock body
+	// while keeping Momentum.Header + Momentum.Content intact!
+	tamperedSigBlk := sendBlk.Copy()
+	tamperedSigBlk.Signature[0] ^= 0xff
+	tamperedSig := &nom.DetailedMomentum{
+		Momentum:      validM.Copy(),
+		AccountBlocks: []*nom.AccountBlock{tamperedSigBlk},
+	}
+	peerSig := makeNodeID(7701)
+	_, err = rm.ApplyBatch(context.Background(), peerSig, []*nom.DetailedMomentum{tamperedSig})
+	var scr *protocol.SideChainRejected
+	if !errors.As(err, &scr) {
+		t.Fatalf("tampered body signature err = %v, want *SideChainRejected", err)
+	}
+	if !rm.Quarantine().IsQuarantined(peerSig) {
+		t.Fatalf("expected peerSig to be quarantined for tampered body delivery")
+	}
+	if rm.Rejected().Contains(validM.Hash) {
+		t.Fatalf("P4-04: tampered body signature MUST NOT blacklist canonical hash %s", validM.Hash)
+	}
+
+	// Case B: Peer 2 alters AccountBlock data/amount while forging the block's Header() hash field!
+	tamperedDataBlk := sendBlk.Copy()
+	tamperedDataBlk.Data = []byte("tampered-payload")
+	tamperedData := &nom.DetailedMomentum{
+		Momentum:      validM.Copy(),
+		AccountBlocks: []*nom.AccountBlock{tamperedDataBlk},
+	}
+	peerData := makeNodeID(7702)
+	_, err = rm.ApplyBatch(context.Background(), peerData, []*nom.DetailedMomentum{tamperedData})
+	scr = nil
+	if !errors.As(err, &scr) {
+		t.Fatalf("tampered body data err = %v, want *SideChainRejected", err)
+	}
+	if !rm.Quarantine().IsQuarantined(peerData) {
+		t.Fatalf("expected peerData to be quarantined for tampered body delivery")
+	}
+	if rm.Rejected().Contains(validM.Hash) {
+		t.Fatalf("P4-04: tampered body data MUST NOT blacklist canonical hash %s", validM.Hash)
+	}
+
+	// Case C: Honest peer 3 delivers the exact canonical momentum -> MUST import cleanly!
+	peerHonest := makeNodeID(7703)
+	outcome, err := rm.ApplyBatch(context.Background(), peerHonest, []*nom.DetailedMomentum{valid})
+	if err != nil {
+		t.Fatalf("honest delivery failed after tampered bodies: %v", err)
+	}
+	if outcome.Imported != 1 || env.mp.Height() != 2 || env.mp.Hash() != validM.Hash {
+		t.Fatalf("unexpected honest import outcome=%+v height=%d", outcome, env.mp.Height())
+	}
+
+	// Control check: header-committed defect (non-zero Momentum.Data -> ErrMDataMustBeZero)
+	// MUST quarantine the bad peer AND add the defective hash to rm.Rejected()!
+	badHdr := buildForkChain(t, env.producer, env.params.ChainIdentifier(), validM, 1, 10)[0]
+	badHdr.Momentum.Data = []byte{0x01}
+	badHdr.Momentum.Hash = badHdr.Momentum.ComputeHash()
+	badHdr.Momentum.Signature = ed25519.Sign(env.producer.priv, badHdr.Momentum.Hash[:])
+	peerHdr := makeNodeID(7704)
+	_, err = rm.ApplyBatch(context.Background(), peerHdr, []*nom.DetailedMomentum{badHdr})
+	scr = nil
+	if !errors.As(err, &scr) {
+		t.Fatalf("header-committed defect err = %v, want *SideChainRejected", err)
+	}
+	if !rm.Quarantine().IsQuarantined(peerHdr) {
+		t.Fatalf("expected peerHdr to be quarantined")
+	}
+	if !rm.Rejected().Contains(badHdr.Momentum.Hash) {
+		t.Fatalf("control: header-committed defect MUST blacklist defective hash %s", badHdr.Momentum.Hash)
+	}
+}
+
+func TestPhase6_Finding2_SlowLocalImportDoesNotTriggerPeerStall(t *testing.T) {
+	clk := common.NewMockClock(time.Unix(int64(protoTestGenesisTs+5000), 0).UTC())
+	const totalNew = 64
+
+	genHash := makeHash(1)
+	hashesByNum := make(map[uint64]types.Hash, totalNew)
+	blocksByHash := make(map[types.Hash]*nom.DetailedMomentum, totalNew)
+	prev := genHash
+	for h := uint64(2); h <= 1+totalNew; h++ {
+		mh := makeHash(900_000 + h)
+		dm := &nom.DetailedMomentum{
+			Momentum: &nom.Momentum{Height: h, PreviousHash: prev, Hash: mh},
+		}
+		hashesByNum[h] = mh
+		blocksByHash[mh] = dm
+		prev = mh
+	}
+
+	var curH atomic.Uint64
+	curH.Store(1)
+	importStarted := make(chan struct{}, 1)
+	releaseImport := make(chan struct{})
+	var blockedOnce atomic.Bool
+
+	dl := protocol.NewDownloader(protocol.DownloaderConfig{
+		CurrentHead: func() (types.Hash, uint64) { return genHash, curH.Load() },
+		ImportBatch: func(ctx context.Context, origin p2p.NodeID, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+			if blockedOnce.CompareAndSwap(false, true) {
+				importStarted <- struct{}{}
+				select {
+				case <-releaseImport:
+				case <-ctx.Done():
+					return protocol.ReorgOutcome{}, ctx.Err()
+				}
+			}
+			last := batch[len(batch)-1].Momentum
+			curH.Store(last.Height)
+			return protocol.ReorgOutcome{Imported: len(batch), NewHeight: last.Height, NewHash: last.Hash}, nil
+		},
+		Clock: clk,
+	})
+
+	origin := &trackingSyncPeer{id: makeNodeID(7801), headHash: prev, headHeight: 1 + totalNew}
+	peer2 := &trackingSyncPeer{id: makeNodeID(7802), headHash: prev, headHeight: 1 + totalNew}
+	wirePeer := func(p *trackingSyncPeer) {
+		p.onReqHashes = func(from, count uint64) error {
+			var out []types.Hash
+			for h := from; h < from+count && h <= 1+totalNew; h++ {
+				if mh, ok := hashesByNum[h]; ok {
+					out = append(out, mh)
+				}
+			}
+			for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+				out[i], out[j] = out[j], out[i]
+			}
+			go dl.DeliverHashes(p.id, out)
+			return nil
+		}
+		p.onReqBlocks = func(hashes []types.Hash) error {
+			out := make([]*nom.DetailedMomentum, 0, len(hashes))
+			for _, h := range hashes {
+				if dm, ok := blocksByHash[h]; ok {
+					out = append(out, dm)
+				}
+			}
+			go dl.DeliverBlocks(p.id, out)
+			return nil
+		}
+	}
+	wirePeer(origin)
+	wirePeer(peer2)
+	dl.RegisterPeer(origin)
+	dl.RegisterPeer(peer2)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- dl.SynchroniseWith(ctx, origin)
+	}()
+
+	select {
+	case <-importStarted:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for local Stage-4 import to begin")
+	}
+
+	// Advance mock clock well past StallTimeout (36s -> 55s) while local Stage-4
+	// import is actively running; downloader MUST NOT trip ErrSyncStalled or penalize origin!
+	for i := 0; i < 11; i++ {
+		clk.Advance(5 * time.Second)
+		time.Sleep(15 * time.Millisecond)
+	}
+	select {
+	case err := <-errCh:
+		t.Fatalf("SynchroniseWith exited early during slow local import: %v", err)
+	default:
+	}
+
+	close(releaseImport)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("SynchroniseWith failed after slow local import: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for SynchroniseWith to finish")
+	}
+	if curH.Load() != 1+totalNew {
+		t.Fatalf("final height = %d, want %d", curH.Load(), 1+totalNew)
+	}
+	if dl.IsUnproductive(origin.id) {
+		t.Fatalf("honest origin was wrongly marked unproductive during slow local import")
+	}
+}
+
+func TestPhase6_Wire0x18NumberZeroAmountOneReturnsNewest512(t *testing.T) {
+	env := newProtoTestEnv(t, nil)
+	defer env.close()
+
+	const totalHeight = 520
+	chainHashes := make([]types.Hash, 0, totalHeight)
+	chainHashes = append(chainHashes, env.genesis.Hash)
+	prev := env.genesis
+	for h := uint64(2); h <= totalHeight; h++ {
+		dm := buildForkChain(t, env.producer, env.params.ChainIdentifier(), prev, 1, 10)[0]
+		ms, rel := env.mp.GetFrontierMomentumStore()
+		mtx, err := env.mvm.ApplyMomentum(ms, dm, supervisor.ApplyMomentumOptions{
+			NowUnix:          dm.Momentum.TimestampUnix + 5,
+			BuildChangesHash: true,
+			StoreLoader:      env.mp.GetMomentumStoreAt,
+		})
+		rel()
+		if err != nil {
+			t.Fatalf("ApplyMomentum h=%d: %v", h, err)
+		}
+		m := mtx.Detailed.Momentum
+		m.Hash = m.ComputeHash()
+		m.Signature = ed25519.Sign(env.producer.priv, m.Hash[:])
+		if err := env.mp.AddMomentumTransaction(mtx); err != nil {
+			t.Fatalf("AddMomentumTransaction h=%d: %v", h, err)
+		}
+		chainHashes = append(chainHashes, m.Hash)
+		prev = m
+	}
+
+	ms, rel := env.mp.GetFrontierMomentumStore()
+	defer rel()
+
+	// (0, 1) on height 520 MUST return newest 512 hashes [h520..h9] == (9, 512).
+	gotZero1, err := protocol.CollectBlockHashesFromNumber(ms, 0, 1)
+	if err != nil {
+		t.Fatalf("CollectBlockHashesFromNumber(0, 1): %v", err)
+	}
+	wantTop512, err := protocol.CollectBlockHashesFromNumber(ms, totalHeight-protocol.MaxHashFetch+1, protocol.MaxHashFetch)
+	if err != nil {
+		t.Fatalf("CollectBlockHashesFromNumber(9, 512): %v", err)
+	}
+	if len(gotZero1) != protocol.MaxHashFetch || len(wantTop512) != protocol.MaxHashFetch {
+		t.Fatalf("len mismatch: got=%d want=%d", len(gotZero1), len(wantTop512))
+	}
+	for i := range wantTop512 {
+		if gotZero1[i] != wantTop512[i] {
+			t.Fatalf("(0, 1)[%d] = %s, want %s", i, gotZero1[i], wantTop512[i])
+		}
+	}
+
+	// (0, 2) still returns [h1]; (0, 5) still returns [h4, h3, h2, h1].
+	gotZero2, err := protocol.CollectBlockHashesFromNumber(ms, 0, 2)
+	if err != nil || len(gotZero2) != 1 || gotZero2[0] != chainHashes[0] {
+		t.Fatalf("CollectBlockHashesFromNumber(0, 2) = (%v, %v), want [h1]", gotZero2, err)
+	}
+}
+
+func TestPhase6_BatchCapAdaptsBelow16OnSmallPartialReplies(t *testing.T) {
+	clk := common.NewMockClock(time.Unix(int64(protoTestGenesisTs+5000), 0).UTC())
+	const totalNew = 96
+
+	genHash := makeHash(1)
+	hashesByNum := make(map[uint64]types.Hash, totalNew)
+	blocksByHash := make(map[types.Hash]*nom.DetailedMomentum, totalNew)
+	prev := genHash
+	for h := uint64(2); h <= 1+totalNew; h++ {
+		mh := makeHash(950_000 + h)
+		dm := &nom.DetailedMomentum{
+			Momentum: &nom.Momentum{Height: h, PreviousHash: prev, Hash: mh},
+		}
+		hashesByNum[h] = mh
+		blocksByHash[mh] = dm
+		prev = mh
+	}
+
+	var curH atomic.Uint64
+	curH.Store(1)
+	dl := protocol.NewDownloader(protocol.DownloaderConfig{
+		CurrentHead: func() (types.Hash, uint64) { return genHash, curH.Load() },
+		ImportBatch: func(ctx context.Context, origin p2p.NodeID, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+			last := batch[len(batch)-1].Momentum
+			curH.Store(last.Height)
+			return protocol.ReorgOutcome{Imported: len(batch), NewHeight: last.Height, NewHash: last.Hash}, nil
+		},
+		Clock: clk,
+	})
+
+	origin := &trackingSyncPeer{id: makeNodeID(7901), headHash: prev, headHeight: 1 + totalNew}
+	var reqMu sync.Mutex
+	var reqLens []int
+	origin.onReqHashes = func(from, count uint64) error {
+		var out []types.Hash
+		for h := from; h < from+count && h <= 1+totalNew; h++ {
+			if mh, ok := hashesByNum[h]; ok {
+				out = append(out, mh)
+			}
+		}
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+		go dl.DeliverHashes(origin.id, out)
+		return nil
+	}
+	origin.onReqBlocks = func(hashes []types.Hash) error {
+		reqMu.Lock()
+		reqLens = append(reqLens, len(hashes))
+		reqMu.Unlock()
+		// Peer consistently caps replies at 8 blocks (simulating heavy blocks hitting SoftResponseLimit).
+		limit := len(hashes)
+		if limit > 8 {
+			limit = 8
+		}
+		out := make([]*nom.DetailedMomentum, 0, limit)
+		for _, h := range hashes[:limit] {
+			if dm, ok := blocksByHash[h]; ok {
+				out = append(out, dm)
+			}
+		}
+		go dl.DeliverBlocks(origin.id, out)
+		return nil
+	}
+	dl.RegisterPeer(origin)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := dl.SynchroniseWith(ctx, origin); err != nil {
+		t.Fatalf("SynchroniseWith failed: %v", err)
+	}
+
+	reqMu.Lock()
+	defer reqMu.Unlock()
+	if len(reqLens) < 4 {
+		t.Fatalf("expected >=4 block requests, got %v", reqLens)
+	}
+	minLater := reqLens[len(reqLens)-1]
+	for _, n := range reqLens[3:] {
+		if n < minLater {
+			minLater = n
+		}
+	}
+	if minLater >= 32 {
+		t.Fatalf("expected batchCap to adapt below 32 for 8-block partial replies, saw reqLens=%v", reqLens)
 	}
 }

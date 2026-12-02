@@ -127,7 +127,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 
 	contractReceiveRules := vmerr.ContractReceiveRulesActiveWithParams(params, m.Height)
 	if err := verifyDetailedAccountBlockCommitments(detailed.AccountBlocks, contractReceiveRules); err != nil {
-		return nil, err
+		return nil, vmerr.UncommittedBodyError(err)
 	}
 
 	var addrRemaining map[types.Address]int
@@ -186,7 +186,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 
 		tx, err := mvm.supervisor.ApplyBlock(blockVctx, blk, applyOpts)
 		if err != nil {
-			return nil, err
+			return nil, vmerr.UncommittedBodyError(err)
 		}
 
 		storedAccountPatch, err := buildStoredAccountPatch(tx.Block, tx.Changes)
@@ -218,7 +218,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 		// [0x04] mailboxes & embedded FIFO sequencers.
 		if err := momStore.ApplyAccountBlockCommit(tx.Block, storedAccountPatch, m.Height); err != nil {
 			if errors.Is(err, chain.ErrABFromBlockMissing) {
-				return nil, vmerr.ErrABFromBlockMissing
+				return nil, vmerr.UncommittedBodyError(vmerr.ErrABFromBlockMissing)
 			}
 			return nil, vmerr.InternalError(err)
 		}
@@ -236,6 +236,9 @@ func (mvm *MomentumVM) ApplyMomentum(
 	if opts.BuildChangesHash {
 		outMom.ChangesHash = computedChangesHash
 	} else if computedChangesHash != outMom.ChangesHash {
+		if len(outMom.Content) > 0 {
+			return nil, vmerr.UncommittedBodyError(vmerr.ErrMChangesHashInvalid)
+		}
 		return nil, vmerr.ErrMChangesHashInvalid
 	}
 
@@ -270,10 +273,9 @@ func (mvm *MomentumVM) ApplyMomentum(
 }
 
 // verifyDetailedAccountBlockCommitments validates account-block body
-// commitments before executing any block in the momentum (matching canonical
-// go-zenon protocol/chain_bridge.go:850-888) and ensures every standalone
-// BlockTypeContractSend is an embedded block committed as a descendant of a
-// hash-verified ContractReceive in the same momentum.
+// commitments before executing any block in the momentum (spec/05 §3.2) and
+// ensures every standalone BlockTypeContractSend is an embedded block committed
+// as a descendant of a hash-verified ContractReceive in the same momentum.
 func verifyDetailedAccountBlockCommitments(blocks []*nom.AccountBlock, contractReceiveRules bool) error {
 	var parentDescendants map[types.AccountHeader]struct{}
 	for _, blk := range blocks {

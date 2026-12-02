@@ -342,6 +342,53 @@ func DescendantVerifyError(err error) error {
 	return &descendantVerifyErr{err: err}
 }
 
+type uncommittedBodyErr struct {
+	cause error
+}
+
+func (e *uncommittedBodyErr) Error() string {
+	return e.cause.Error()
+}
+
+func (e *uncommittedBodyErr) Unwrap() error {
+	return e.cause
+}
+
+// UncommittedBodyError marks a failure that depends on wire-delivered,
+// header-uncommitted DetailedMomentum body bytes (AccountBlocks fields or
+// execution over them) so callers such as ReorgManager can reject and
+// quarantine the serving peer without blacklisting the canonical momentum hash
+// (spec/05 §3.3 #9, P4-04).
+//
+// Error() and Unwrap() preserve cause identically. Nil, ErrVerifierInternal,
+// and AutoReceiveFailedGenerationMismatchError are returned unchanged so local
+// transient faults are never classified as peer body delivery errors.
+func UncommittedBodyError(cause error) error {
+	if cause == nil || IsInternalError(cause) {
+		return cause
+	}
+	var failedGen *AutoReceiveFailedGenerationMismatchError
+	if errors.As(cause, &failedGen) {
+		return cause
+	}
+	var existing *uncommittedBodyErr
+	if errors.As(cause, &existing) {
+		return cause
+	}
+	return &uncommittedBodyErr{cause: cause}
+}
+
+// IsBodyDeliveryError reports whether err was wrapped with UncommittedBodyError
+// as a wire-body delivery defect on a DetailedMomentum (as opposed to a defect
+// in header fields committed by Momentum.Hash or its producer seal).
+func IsBodyDeliveryError(err error) bool {
+	if err == nil || IsInternalError(err) {
+		return false
+	}
+	var bodyErr *uncommittedBodyErr
+	return errors.As(err, &bodyErr)
+}
+
 // AutoReceiveMismatchError reports a consensus validation mismatch between an
 // external ContractReceive block and the deterministically generated local block
 // when local execution succeeded without error (spec/05 §4 #6, Issue #239).
@@ -439,6 +486,11 @@ func IsValidationError(err error) bool {
 	}
 	if _, ok := verifierVerdictSet[err]; ok {
 		return true
+	}
+	if u, ok := err.(*uncommittedBodyErr); ok {
+		if _, ok := verifierVerdictSet[u.cause]; ok {
+			return true
+		}
 	}
 	var mismatch *AutoReceiveMismatchError
 	if errors.As(err, &mismatch) {

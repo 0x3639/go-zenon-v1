@@ -53,7 +53,7 @@ This document specifies Layers 2, 7, 8, and 9 (`internal/p2p`, `internal/protoco
 - `0x15` `GetBlocksMsg`: `[Hash, ...]` (reads `<= 256` hashes, `1` base + `1`/unique + `7`/miss; replies up to `128` blocks or `> 2,097,152` B `SoftResponseLimit` checked *after* append, stopping immediately after emitting genesis height-1).
 - `0x16` `BlocksMsg`: `[DetailedMomentum, ...]` (**Genesis Height-1 strips `Content = []` and `AccountBlocks = []` on wire!**).
 - `0x17` `NewBlockMsg`: `[Momentum, [AccountBlock, ...]]` (admitted when `SyncDone` or direct child of head, max `1` child/peer/head, cap `1024`).
-- `0x18` `GetBlockHashesFromNumberMsg`: `[Number: u64, Amount: u64]` (`<= 512`, returns existing canonical hashes in `[Number, Number+Amount-1]` without coercing `0 -> 1`, in canonical **newest-first descending** height order `[top, ..., bottom]`).
+- `0x18` `GetBlockHashesFromNumberMsg`: `[Number: u64, Amount: u64]` (`<= 512`, returns existing canonical hashes in `[Number, Number+Amount-1]` without coercing `0 -> 1` in canonical **newest-first descending** height order `[top, ..., bottom]`, except `(Number == 0, Amount == 1)` which returns the newest `min(frontierHeight, 512)` hashes newest-first, identical to `(max(1, F-511), 512)`).
 
 ### 2.2 Budgets, Downloader, Quarantine & 30-Block Reorg Rules
 - **`requestBudget`**: Lookup (`8,192/s`, burst `32,768`, miss cost `8`) + Reply bytes (`16 MiB/s`, burst `64 MiB`).

@@ -2721,40 +2721,60 @@ def cons_ptlc_reclaim_fin(
       cons_ptlc_del_leaf(True{}, err_f, M.EState{hv, hs, pxy, pv, ps, sv, ss, plv, fs, bs}, id, rcp, fid, mk, amt, exp, pt, pl, ed, hrl, rpt, rpl, hfind, desc_ok)
 
 def cons_ptlc_reclaim_3(
-  ws: Bool, hrl: Bool, +st: M.EscrowState, +id: Nat, +fid: Nat, +mk: Nat, +amt: Nat, +exp: Nat, +pt: Nat, +pl: Nat, +ed: Nat, +rpt: Nat, +rpl: Nat, +slen: Nat, +sok: Bool,
+  due: Bool, ws: Bool, +st: M.EscrowState, +id: Nat, +fid: Nat, +mk: Nat, +amt: Nat, +exp: Nat, +pt: Nat, +pl: Nat, +ed: Nat, +hrl: Bool, +rpt: Nat, +rpl: Nat, +slen: Nat, +sok: Bool,
   hfind: {M.ptlcs_find(M.st_ptlcs(st), id) == Some{M.PtlcRec{fid, mk, amt, exp, pt, pl, ed, hrl, rpt, rpl}} : Maybe<&2, M.PtlcEntry>}, desc_ok: Bool
 ) ->
-  ({Nat.add(M.total_locked_entries(M.vm_state(M.vm_wrap_res(M.ptlc_reclaim_step3(ws, hrl, st, id, mk, amt, slen, sok), st, 0n, desc_ok))),
-            Nat.add(M.vm_payout(M.vm_wrap_res(M.ptlc_reclaim_step3(ws, hrl, st, id, mk, amt, slen, sok), st, 0n, desc_ok)),
-                    M.vm_refund(M.vm_wrap_res(M.ptlc_reclaim_step3(ws, hrl, st, id, mk, amt, slen, sok), st, 0n, desc_ok))))
+  ({Nat.add(M.total_locked_entries(M.vm_state(M.vm_wrap_res(M.ptlc_reclaim_step3(due, ws, st, id, mk, amt, slen, sok), st, 0n, desc_ok))),
+            Nat.add(M.vm_payout(M.vm_wrap_res(M.ptlc_reclaim_step3(due, ws, st, id, mk, amt, slen, sok), st, 0n, desc_ok)),
+                    M.vm_refund(M.vm_wrap_res(M.ptlc_reclaim_step3(due, ws, st, id, mk, amt, slen, sok), st, 0n, desc_ok))))
     == Nat.add(M.total_locked_entries(st), 0n) : Nat}
    & ({M.vaults_match_entries(st) == True{} : Bool} ->
-      {M.vaults_match_entries(M.vm_state(M.vm_wrap_res(M.ptlc_reclaim_step3(ws, hrl, st, id, mk, amt, slen, sok), st, 0n, desc_ok))) == True{} : Bool})):
-  match ws hrl:
-    case False{} False{}:
-      cons_ptlc_reclaim_fin(M.ptlc_reclaim_must_have_no_lock(False{}), M.EErrReclaimSignatureRequired{}, st, id, mk, fid, mk, amt, exp, pt, pl, ed, False{}, rpt, rpl, hfind, desc_ok)
-    case False{} True{}:
-      cons_ptlc_reclaim_fin(M.ptlc_reclaim_must_have_no_lock(True{}), M.EErrReclaimSignatureRequired{}, st, id, mk, fid, mk, amt, exp, pt, pl, ed, True{}, rpt, rpl, hfind, desc_ok)
-    case True{} False{}:
-      vm_wrap_err_conserves(M.EErrNoReclaimLock{}, st, st, 0n, desc_ok)
-    case True{} True{}:
-      cons_ptlc_reclaim_fin(Bool.and(Nat.is_eq(slen, 64n), sok), M.EErrInvalidPointSignature{}, st, id, mk, fid, mk, amt, exp, pt, pl, ed, True{}, rpt, rpl, hfind, desc_ok)
-
-def cons_ptlc_reclaim_2(
-  due: Bool, ws: Bool, hrl: Bool, +st: M.EscrowState, +id: Nat, +fid: Nat, +mk: Nat, +amt: Nat, +exp: Nat, +pt: Nat, +pl: Nat, +ed: Nat, +rpt: Nat, +rpl: Nat, +slen: Nat, +sok: Bool,
-  hfind: {M.ptlcs_find(M.st_ptlcs(st), id) == Some{M.PtlcRec{fid, mk, amt, exp, pt, pl, ed, hrl, rpt, rpl}} : Maybe<&2, M.PtlcEntry>}, desc_ok: Bool
-) ->
-  ({Nat.add(M.total_locked_entries(M.vm_state(M.vm_wrap_res(M.ptlc_reclaim_step2(due, ws, hrl, st, id, mk, amt, slen, sok), st, 0n, desc_ok))),
-            Nat.add(M.vm_payout(M.vm_wrap_res(M.ptlc_reclaim_step2(due, ws, hrl, st, id, mk, amt, slen, sok), st, 0n, desc_ok)),
-                    M.vm_refund(M.vm_wrap_res(M.ptlc_reclaim_step2(due, ws, hrl, st, id, mk, amt, slen, sok), st, 0n, desc_ok))))
-    == Nat.add(M.total_locked_entries(st), 0n) : Nat}
-   & ({M.vaults_match_entries(st) == True{} : Bool} ->
-      {M.vaults_match_entries(M.vm_state(M.vm_wrap_res(M.ptlc_reclaim_step2(due, ws, hrl, st, id, mk, amt, slen, sok), st, 0n, desc_ok))) == True{} : Bool})):
+      {M.vaults_match_entries(M.vm_state(M.vm_wrap_res(M.ptlc_reclaim_step3(due, ws, st, id, mk, amt, slen, sok), st, 0n, desc_ok))) == True{} : Bool})):
   match due:
     case False{}:
       vm_wrap_err_conserves(M.EErrReclaimNotDue{}, st, st, 0n, desc_ok)
     case True{}:
-      cons_ptlc_reclaim_3(ws, hrl, st, id, fid, mk, amt, exp, pt, pl, ed, rpt, rpl, slen, sok, hfind, desc_ok)
+      match ws:
+        case False{}:
+          cons_ptlc_reclaim_fin(True{}, M.EErrReclaimSignatureRequired{}, st, id, mk, fid, mk, amt, exp, pt, pl, ed, hrl, rpt, rpl, hfind, desc_ok)
+        case True{}:
+          cons_ptlc_reclaim_fin(Bool.and(Nat.is_eq(slen, 64n), sok), M.EErrInvalidPointSignature{}, st, id, mk, fid, mk, amt, exp, pt, pl, ed, hrl, rpt, rpl, hfind, desc_ok)
+
+def cons_ptlc_reclaim_2_nolock(
+  no_lock_ok: Bool, due: Bool, +st: M.EscrowState, +id: Nat, +fid: Nat, +mk: Nat, +amt: Nat, +exp: Nat, +pt: Nat, +pl: Nat, +ed: Nat, +hrl: Bool, +rpt: Nat, +rpl: Nat,
+  hfind: {M.ptlcs_find(M.st_ptlcs(st), id) == Some{M.PtlcRec{fid, mk, amt, exp, pt, pl, ed, hrl, rpt, rpl}} : Maybe<&2, M.PtlcEntry>}, desc_ok: Bool
+) ->
+  ({Nat.add(M.total_locked_entries(M.vm_state(M.vm_wrap_res(M.ptlc_reclaim_step2_nolock(no_lock_ok, due, st, id, mk, amt), st, 0n, desc_ok))),
+            Nat.add(M.vm_payout(M.vm_wrap_res(M.ptlc_reclaim_step2_nolock(no_lock_ok, due, st, id, mk, amt), st, 0n, desc_ok)),
+                    M.vm_refund(M.vm_wrap_res(M.ptlc_reclaim_step2_nolock(no_lock_ok, due, st, id, mk, amt), st, 0n, desc_ok))))
+    == Nat.add(M.total_locked_entries(st), 0n) : Nat}
+   & ({M.vaults_match_entries(st) == True{} : Bool} ->
+      {M.vaults_match_entries(M.vm_state(M.vm_wrap_res(M.ptlc_reclaim_step2_nolock(no_lock_ok, due, st, id, mk, amt), st, 0n, desc_ok))) == True{} : Bool})):
+  match no_lock_ok:
+    case False{}:
+      vm_wrap_err_conserves(M.EErrReclaimSignatureRequired{}, st, st, 0n, desc_ok)
+    case True{}:
+      cons_ptlc_reclaim_3(due, False{}, st, id, fid, mk, amt, exp, pt, pl, ed, hrl, rpt, rpl, 0n, False{}, hfind, desc_ok)
+
+def cons_ptlc_reclaim_2(
+  ws: Bool, hrl: Bool, due: Bool, +st: M.EscrowState, +id: Nat, +fid: Nat, +mk: Nat, +amt: Nat, +exp: Nat, +pt: Nat, +pl: Nat, +ed: Nat, +rpt: Nat, +rpl: Nat, +slen: Nat, +sok: Bool,
+  hfind: {M.ptlcs_find(M.st_ptlcs(st), id) == Some{M.PtlcRec{fid, mk, amt, exp, pt, pl, ed, hrl, rpt, rpl}} : Maybe<&2, M.PtlcEntry>}, desc_ok: Bool
+) ->
+  ({Nat.add(M.total_locked_entries(M.vm_state(M.vm_wrap_res(M.ptlc_reclaim_step2(ws, hrl, due, st, id, mk, amt, slen, sok), st, 0n, desc_ok))),
+            Nat.add(M.vm_payout(M.vm_wrap_res(M.ptlc_reclaim_step2(ws, hrl, due, st, id, mk, amt, slen, sok), st, 0n, desc_ok)),
+                    M.vm_refund(M.vm_wrap_res(M.ptlc_reclaim_step2(ws, hrl, due, st, id, mk, amt, slen, sok), st, 0n, desc_ok))))
+    == Nat.add(M.total_locked_entries(st), 0n) : Nat}
+   & ({M.vaults_match_entries(st) == True{} : Bool} ->
+      {M.vaults_match_entries(M.vm_state(M.vm_wrap_res(M.ptlc_reclaim_step2(ws, hrl, due, st, id, mk, amt, slen, sok), st, 0n, desc_ok))) == True{} : Bool})):
+  match ws hrl:
+    case False{} False{}:
+      cons_ptlc_reclaim_2_nolock(M.ptlc_reclaim_must_have_no_lock(False{}), due, st, id, fid, mk, amt, exp, pt, pl, ed, False{}, rpt, rpl, hfind, desc_ok)
+    case False{} True{}:
+      cons_ptlc_reclaim_2_nolock(M.ptlc_reclaim_must_have_no_lock(True{}), due, st, id, fid, mk, amt, exp, pt, pl, ed, True{}, rpt, rpl, hfind, desc_ok)
+    case True{} False{}:
+      vm_wrap_err_conserves(M.EErrNoReclaimLock{}, st, st, 0n, desc_ok)
+    case True{} True{}:
+      cons_ptlc_reclaim_3(due, True{}, st, id, fid, mk, amt, exp, pt, pl, ed, True{}, rpt, rpl, slen, sok, hfind, desc_ok)
 
 def cons_ptlc_reclaim_1(
   b: Bool, ws: Bool, hrl: Bool, +st: M.EscrowState, +id: Nat, +fid: Nat, +mk: Nat, +amt: Nat, +exp: Nat, +pt: Nat, +pl: Nat, +ed: Nat, +rpt: Nat, +rpl: Nat, +now: Nat, +slen: Nat, +sok: Bool,
@@ -2770,7 +2790,7 @@ def cons_ptlc_reclaim_1(
     case False{}:
       vm_wrap_err_conserves(M.EErrPermissionDenied{}, st, st, 0n, desc_ok)
     case True{}:
-      cons_ptlc_reclaim_2(M.ptlc_reclaim_window(now, exp), ws, hrl, st, id, fid, mk, amt, exp, pt, pl, ed, rpt, rpl, slen, sok, hfind, desc_ok)
+      cons_ptlc_reclaim_2(ws, hrl, M.ptlc_reclaim_window(now, exp), st, id, fid, mk, amt, exp, pt, pl, ed, rpt, rpl, slen, sok, hfind, desc_ok)
 
 def cons_ptlc_reclaim_0(
   found: Maybe<&2, M.PtlcEntry>, ws: Bool, +st: M.EscrowState, +snd: Nat, +id: Nat, +now: Nat, +slen: Nat, +sok: Bool,
@@ -4217,29 +4237,43 @@ def ptlc_reclaim_fin_inv(ok: Bool, +err_f: M.EscrowErr, +st: M.EscrowState, +id:
           M.EscOk{mk, amt, M.EState{hv, hs, pxy, Nat.sub(pv, amt), M.ptlcs_delete(ps, id), sv, ss, plv, fs, bs}},
           M.EscOk{rcp, pay, st1}, r => M.st_ptlcs(M.esc_state(r)), hok))
 
-def ptlc_reclaim_ok_inv_3(ws: Bool, hrl: Bool, +st: M.EscrowState, +id: Nat, +mk: Nat, +amt: Nat, +sl: Nat, +sok: Bool, +rcp: Nat, +pay: Nat, +st1: M.EscrowState,
-  hok: {M.ptlc_reclaim_step3(ws, hrl, st, id, mk, amt, sl, sok) == M.EscOk{rcp, pay, st1} : M.EscrowRes}
-) -> {M.st_ptlcs(st1) == M.ptlcs_delete(M.st_ptlcs(st), id) : List<&2, M.PtlcEntry>}:
-  match ws hrl:
-    case False{} False{}:
-      ptlc_reclaim_fin_inv(M.ptlc_reclaim_must_have_no_lock(False{}), M.EErrReclaimSignatureRequired{}, st, id, mk, amt, rcp, pay, st1, hok)
-    case False{} True{}:
-      ptlc_reclaim_fin_inv(M.ptlc_reclaim_must_have_no_lock(True{}), M.EErrReclaimSignatureRequired{}, st, id, mk, amt, rcp, pay, st1, hok)
-    case True{} False{}:
-      Arith.absurd({M.st_ptlcs(st1) == M.ptlcs_delete(M.st_ptlcs(st), id) : List<&2, M.PtlcEntry>},
-        esc_err_ne_ok(M.EErrNoReclaimLock{}, st, rcp, pay, st1, hok))
-    case True{} True{}:
-      ptlc_reclaim_fin_inv(Bool.and(Nat.is_eq(sl, 64n), sok), M.EErrInvalidPointSignature{}, st, id, mk, amt, rcp, pay, st1, hok)
-
-def ptlc_reclaim_ok_inv_2(due: Bool, ws: Bool, hrl: Bool, +st: M.EscrowState, +id: Nat, +mk: Nat, +amt: Nat, +sl: Nat, +sok: Bool, +rcp: Nat, +pay: Nat, +st1: M.EscrowState,
-  hok: {M.ptlc_reclaim_step2(due, ws, hrl, st, id, mk, amt, sl, sok) == M.EscOk{rcp, pay, st1} : M.EscrowRes}
+def ptlc_reclaim_ok_inv_3(due: Bool, ws: Bool, +st: M.EscrowState, +id: Nat, +mk: Nat, +amt: Nat, +sl: Nat, +sok: Bool, +rcp: Nat, +pay: Nat, +st1: M.EscrowState,
+  hok: {M.ptlc_reclaim_step3(due, ws, st, id, mk, amt, sl, sok) == M.EscOk{rcp, pay, st1} : M.EscrowRes}
 ) -> {M.st_ptlcs(st1) == M.ptlcs_delete(M.st_ptlcs(st), id) : List<&2, M.PtlcEntry>}:
   match due:
     case False{}:
       Arith.absurd({M.st_ptlcs(st1) == M.ptlcs_delete(M.st_ptlcs(st), id) : List<&2, M.PtlcEntry>},
         esc_err_ne_ok(M.EErrReclaimNotDue{}, st, rcp, pay, st1, hok))
     case True{}:
-      ptlc_reclaim_ok_inv_3(ws, hrl, st, id, mk, amt, sl, sok, rcp, pay, st1, hok)
+      match ws:
+        case False{}:
+          ptlc_reclaim_fin_inv(True{}, M.EErrReclaimSignatureRequired{}, st, id, mk, amt, rcp, pay, st1, hok)
+        case True{}:
+          ptlc_reclaim_fin_inv(Bool.and(Nat.is_eq(sl, 64n), sok), M.EErrInvalidPointSignature{}, st, id, mk, amt, rcp, pay, st1, hok)
+
+def ptlc_reclaim_ok_inv_2_nolock(no_lock_ok: Bool, due: Bool, +st: M.EscrowState, +id: Nat, +mk: Nat, +amt: Nat, +rcp: Nat, +pay: Nat, +st1: M.EscrowState,
+  hok: {M.ptlc_reclaim_step2_nolock(no_lock_ok, due, st, id, mk, amt) == M.EscOk{rcp, pay, st1} : M.EscrowRes}
+) -> {M.st_ptlcs(st1) == M.ptlcs_delete(M.st_ptlcs(st), id) : List<&2, M.PtlcEntry>}:
+  match no_lock_ok:
+    case False{}:
+      Arith.absurd({M.st_ptlcs(st1) == M.ptlcs_delete(M.st_ptlcs(st), id) : List<&2, M.PtlcEntry>},
+        esc_err_ne_ok(M.EErrReclaimSignatureRequired{}, st, rcp, pay, st1, hok))
+    case True{}:
+      ptlc_reclaim_ok_inv_3(due, False{}, st, id, mk, amt, 0n, False{}, rcp, pay, st1, hok)
+
+def ptlc_reclaim_ok_inv_2(ws: Bool, hrl: Bool, due: Bool, +st: M.EscrowState, +id: Nat, +mk: Nat, +amt: Nat, +sl: Nat, +sok: Bool, +rcp: Nat, +pay: Nat, +st1: M.EscrowState,
+  hok: {M.ptlc_reclaim_step2(ws, hrl, due, st, id, mk, amt, sl, sok) == M.EscOk{rcp, pay, st1} : M.EscrowRes}
+) -> {M.st_ptlcs(st1) == M.ptlcs_delete(M.st_ptlcs(st), id) : List<&2, M.PtlcEntry>}:
+  match ws hrl:
+    case False{} False{}:
+      ptlc_reclaim_ok_inv_2_nolock(M.ptlc_reclaim_must_have_no_lock(False{}), due, st, id, mk, amt, rcp, pay, st1, hok)
+    case False{} True{}:
+      ptlc_reclaim_ok_inv_2_nolock(M.ptlc_reclaim_must_have_no_lock(True{}), due, st, id, mk, amt, rcp, pay, st1, hok)
+    case True{} False{}:
+      Arith.absurd({M.st_ptlcs(st1) == M.ptlcs_delete(M.st_ptlcs(st), id) : List<&2, M.PtlcEntry>},
+        esc_err_ne_ok(M.EErrNoReclaimLock{}, st, rcp, pay, st1, hok))
+    case True{} True{}:
+      ptlc_reclaim_ok_inv_3(due, True{}, st, id, mk, amt, sl, sok, rcp, pay, st1, hok)
 
 def ptlc_reclaim_ok_inv_1(b: Bool, ws: Bool, hrl: Bool, +st: M.EscrowState, +id: Nat, +mk: Nat, +amt: Nat, +exp: Nat, +now: Nat, +sl: Nat, +sok: Bool, +rcp: Nat, +pay: Nat, +st1: M.EscrowState,
   hok: {M.ptlc_reclaim_step1(b, ws, hrl, st, id, mk, amt, exp, now, sl, sok) == M.EscOk{rcp, pay, st1} : M.EscrowRes}
@@ -4249,7 +4283,7 @@ def ptlc_reclaim_ok_inv_1(b: Bool, ws: Bool, hrl: Bool, +st: M.EscrowState, +id:
       Arith.absurd({M.st_ptlcs(st1) == M.ptlcs_delete(M.st_ptlcs(st), id) : List<&2, M.PtlcEntry>},
         esc_err_ne_ok(M.EErrPermissionDenied{}, st, rcp, pay, st1, hok))
     case True{}:
-      ptlc_reclaim_ok_inv_2(M.ptlc_reclaim_window(now, exp), ws, hrl, st, id, mk, amt, sl, sok, rcp, pay, st1, hok)
+      ptlc_reclaim_ok_inv_2(ws, hrl, M.ptlc_reclaim_window(now, exp), st, id, mk, amt, sl, sok, rcp, pay, st1, hok)
 
 def ptlc_reclaim_ok_inv_0(found: Maybe<&2, M.PtlcEntry>, ws: Bool, +st: M.EscrowState, +snd: Nat, +id: Nat, +now: Nat, +sl: Nat, +sok: Bool, +rcp: Nat, +pay: Nat, +st1: M.EscrowState,
   hok: {M.ptlc_reclaim_step0(found, ws, st, snd, id, now, sl, sok) == M.EscOk{rcp, pay, st1} : M.EscrowRes}
@@ -4378,8 +4412,6 @@ def Laws.ptlc_reclaim_without_signature_rejected_when_reclaim_lock_present(st, i
         {M.ptlc_reclaim_step0(_, False{}, s, maker, id, now, sl, sok) == M.EscErr{M.EErrReclaimSignatureRequired{}, s} : M.EscrowRes}
       %sym_t(Nat.is_eq(maker, maker), Arith.nat_eq_refl(maker)) :
         {M.ptlc_reclaim_step1(_, False{}, True{}, s, id, maker, amt, exp, now, sl, sok) == M.EscErr{M.EErrReclaimSignatureRequired{}, s} : M.EscrowRes}
-      %sym_t(Nat.is_le(exp, now), hdue) :
-        {M.ptlc_reclaim_step2(_, False{}, True{}, s, id, maker, amt, sl, sok) == M.EscErr{M.EErrReclaimSignatureRequired{}, s} : M.EscrowRes}
       {==}
 
 # Law 22: ptlc_reclaim_with_signature_requires_reclaim_lock_and_valid_64b_sig
@@ -4394,8 +4426,6 @@ def ptlc_rws_no_lock(st: M.EscrowState, +id: Nat, +mk: Nat, +amt: Nat, +now: Nat
         {M.ptlc_reclaim_step0(_, True{}, s, mk, id, now, sl, sok) == M.EscErr{M.EErrNoReclaimLock{}, s} : M.EscrowRes}
       %sym_t(Nat.is_eq(mk, mk), Arith.nat_eq_refl(mk)) :
         {M.ptlc_reclaim_step1(_, True{}, False{}, s, id, mk, amt, exp, now, sl, sok) == M.EscErr{M.EErrNoReclaimLock{}, s} : M.EscrowRes}
-      %sym_t(Nat.is_le(exp, now), hdue) :
-        {M.ptlc_reclaim_step2(_, True{}, False{}, s, id, mk, amt, sl, sok) == M.EscErr{M.EErrNoReclaimLock{}, s} : M.EscrowRes}
       {==}
 
 def ptlc_rws_with_lock(st: M.EscrowState, +id: Nat, +mk: Nat, +amt: Nat, +now: Nat, +exp: Nat, +pt: Nat, +pl: Nat, +ed: Nat, +rpt: Nat, +rpl: Nat, +sl: Nat, +sok: Bool,
@@ -4422,11 +4452,11 @@ def ptlc_rws_with_lock(st: M.EscrowState, +id: Nat, +mk: Nat, +amt: Nat, +now: N
          & {M.esc_recipient(M.ptlc_reclaim_step1(_, True{}, True{}, s, id, mk, amt, exp, now, 64n, True{})) == mk : Nat}
          & {M.esc_payout(M.ptlc_reclaim_step1(_, True{}, True{}, s, id, mk, amt, exp, now, 64n, True{})) == amt : Nat})
       %sym_t(Nat.is_le(exp, now), hdue) :
-        (({Nat.is_eq(sl, 64n) == False{} : Bool} -> {M.ptlc_reclaim_step2(_, True{}, True{}, s, id, mk, amt, sl, sok) == M.EscErr{M.EErrInvalidPointSignature{}, s} : M.EscrowRes})
-         & {M.ptlc_reclaim_step2(_, True{}, True{}, s, id, mk, amt, 64n, False{}) == M.EscErr{M.EErrInvalidPointSignature{}, s} : M.EscrowRes}
-         & {M.esc_is_ok(M.ptlc_reclaim_step2(_, True{}, True{}, s, id, mk, amt, 64n, True{})) == True{} : Bool}
-         & {M.esc_recipient(M.ptlc_reclaim_step2(_, True{}, True{}, s, id, mk, amt, 64n, True{})) == mk : Nat}
-         & {M.esc_payout(M.ptlc_reclaim_step2(_, True{}, True{}, s, id, mk, amt, 64n, True{})) == amt : Nat})
+        (({Nat.is_eq(sl, 64n) == False{} : Bool} -> {M.ptlc_reclaim_step3(_, True{}, s, id, mk, amt, sl, sok) == M.EscErr{M.EErrInvalidPointSignature{}, s} : M.EscrowRes})
+         & {M.ptlc_reclaim_step3(_, True{}, s, id, mk, amt, 64n, False{}) == M.EscErr{M.EErrInvalidPointSignature{}, s} : M.EscrowRes}
+         & {M.esc_is_ok(M.ptlc_reclaim_step3(_, True{}, s, id, mk, amt, 64n, True{})) == True{} : Bool}
+         & {M.esc_recipient(M.ptlc_reclaim_step3(_, True{}, s, id, mk, amt, 64n, True{})) == mk : Nat}
+         & {M.esc_payout(M.ptlc_reclaim_step3(_, True{}, s, id, mk, amt, 64n, True{})) == amt : Nat})
       (hne => cong(Bool, M.EscrowRes, Bool.and(Nat.is_eq(sl, 64n), sok), False{},
          b => M.ptlc_reclaim_finish(b, M.EErrInvalidPointSignature{}, s, id, mk, amt), bool_and_false_l(Nat.is_eq(sl, 64n), sok, hne)),
         ({==}, ({==}, ({==}, {==}))))
@@ -4469,8 +4499,22 @@ def ptlc_unlock_expired(st: M.EscrowState, +ip: Bool, +snd: Nat, +dst: Nat, +iu:
         {M.ptlc_unlock_step4(_, s, id, edst, amt, pt, sl, wok) == M.EscErr{M.EErrExpired{}, s} : M.EscrowRes}
       {==}
 
+def ptlc_reclaim_early_match(hrl: Bool, +s: M.EscrowState, +id: Nat, +mk: Nat, +amt: Nat, +now: Nat, +exp: Nat, +sl: Nat, +wok: Bool,
+  hlt: {Nat.is_lt(now, exp) == True{} : Bool}
+) -> {M.ptlc_reclaim_step2(hrl, hrl, M.ptlc_reclaim_window(now, exp), s, id, mk, amt, sl, wok) == M.EscErr{M.EErrReclaimNotDue{}, s} : M.EscrowRes}:
+  match hrl:
+    case False{}:
+      %sym_f(Nat.is_le(exp, now), Arith.nat_le_false_of_lt(now, exp, hlt)) :
+        {M.ptlc_reclaim_step3(_, False{}, s, id, mk, amt, 0n, False{}) == M.EscErr{M.EErrReclaimNotDue{}, s} : M.EscrowRes}
+      {==}
+    case True{}:
+      %sym_f(Nat.is_le(exp, now), Arith.nat_le_false_of_lt(now, exp, hlt)) :
+        {M.ptlc_reclaim_step3(_, True{}, s, id, mk, amt, sl, wok) == M.EscErr{M.EErrReclaimNotDue{}, s} : M.EscrowRes}
+      {==}
+
 def ptlc_reclaim_early(st: M.EscrowState, +ws: Bool, +id: Nat, +mk: Nat, +amt: Nat, +now: Nat, +exp: Nat, +pt: Nat, +pl: Nat, +ed: Nat, +hrl: Bool, +rpt: Nat, +rpl: Nat, +sl: Nat, +wok: Bool,
   hfind: {M.ptlcs_find(M.st_ptlcs(st), id) == Some{M.PtlcRec{id, mk, amt, exp, pt, pl, ed, hrl, rpt, rpl}} : Maybe<&2, M.PtlcEntry>},
+  heq: {ws == hrl : Bool},
   hlt: {Nat.is_lt(now, exp) == True{} : Bool}
 ) -> {M.ptlc_reclaim(st, ws, mk, id, now, sl, wok) == M.EscErr{M.EErrReclaimNotDue{}, st} : M.EscrowRes}:
   match st:
@@ -4480,9 +4524,9 @@ def ptlc_reclaim_early(st: M.EscrowState, +ws: Bool, +id: Nat, +mk: Nat, +amt: N
         {M.ptlc_reclaim_step0(_, ws, s, mk, id, now, sl, wok) == M.EscErr{M.EErrReclaimNotDue{}, s} : M.EscrowRes}
       %sym_t(Nat.is_eq(mk, mk), Arith.nat_eq_refl(mk)) :
         {M.ptlc_reclaim_step1(_, ws, hrl, s, id, mk, amt, exp, now, sl, wok) == M.EscErr{M.EErrReclaimNotDue{}, s} : M.EscrowRes}
-      %sym_f(Nat.is_le(exp, now), Arith.nat_le_false_of_lt(now, exp, hlt)) :
-        {M.ptlc_reclaim_step2(_, ws, hrl, s, id, mk, amt, sl, wok) == M.EscErr{M.EErrReclaimNotDue{}, s} : M.EscrowRes}
-      {==}
+      %Equal.sym(Bool, ws, hrl, heq) :
+        {M.ptlc_reclaim_step2(_, hrl, M.ptlc_reclaim_window(now, exp), s, id, mk, amt, sl, wok) == M.EscErr{M.EErrReclaimNotDue{}, s} : M.EscrowRes}
+      ptlc_reclaim_early_match(hrl, s, id, mk, amt, now, exp, sl, wok, hlt)
 
 def Laws.ptlc_unlock_refused_at_or_after_expiry_and_reclaim_before_expiry(st, is_proxy, with_sig, sender, dest, is_user, id, maker, amt, now, exp, pt, pl, ed, hrl, rpt, rpl, sl, wok, hfind):
   dup_k(Maybe<&2, M.PtlcEntry>, M.ptlcs_find(M.st_ptlcs(st), id), Some{M.PtlcRec{id, maker, amt, exp, pt, pl, ed, hrl, rpt, rpl}},
@@ -4491,11 +4535,12 @@ def Laws.ptlc_unlock_refused_at_or_after_expiry_and_reclaim_before_expiry(st, is
      {Bool.or(Nat.is_eq(ed, 0n), Nat.is_eq(M.ptlc_effective_dest(is_proxy, sender, dest), ed)) == True{} : Bool} ->
      {Nat.is_le(exp, now) == True{} : Bool} ->
      {M.ptlc_unlock(st, is_proxy, sender, id, dest, is_user, now, sl, wok) == M.EscErr{M.EErrExpired{}, st} : M.EscrowRes})
-    & ({Nat.is_lt(now, exp) == True{} : Bool} ->
+    & ({with_sig == hrl : Bool} ->
+       {Nat.is_lt(now, exp) == True{} : Bool} ->
        {M.ptlc_reclaim(st, with_sig, maker, id, now, sl, wok) == M.EscErr{M.EErrReclaimNotDue{}, st} : M.EscrowRes}),
     hfind)(hf1 => hf2 =>
       (hl => hp => hb => he => ptlc_unlock_expired(st, is_proxy, sender, dest, is_user, id, maker, amt, now, exp, pt, pl, ed, hrl, rpt, rpl, sl, wok, hf1, hl, hp, hb, he),
-        hlt => ptlc_reclaim_early(st, with_sig, id, maker, amt, now, exp, pt, pl, ed, hrl, rpt, rpl, sl, wok, hf2, hlt)))
+        heq => hlt => ptlc_reclaim_early(st, with_sig, id, maker, amt, now, exp, pt, pl, ed, hrl, rpt, rpl, sl, wok, hf2, heq, hlt)))
 
 # =============================================================================
 # Section 5: Group 4 Proofs — Stake Laws (24-28)

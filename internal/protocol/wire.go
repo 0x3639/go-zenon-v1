@@ -525,7 +525,9 @@ func CollectBlockHashesBackward(ms *chain.MomentumStore, origin types.Hash, amou
 
 // CollectBlockHashesAscending returns existing canonical hashes within the
 // closed window [number, number+min(amount, MaxHashFetch)-1] in strictly
-// ascending height order without coercing number==0 to 1 (P6-06).
+// ascending height order without coercing number==0 to 1, except for the
+// special (number==0, amount==1) latest-window query which returns the newest
+// min(frontierHeight, MaxHashFetch) hashes (identical to (max(1, F-511), 512)).
 func CollectBlockHashesAscending(ms *chain.MomentumStore, number, amount uint64) ([]types.Hash, error) {
 	if ms == nil || amount == 0 {
 		return nil, nil
@@ -537,19 +539,28 @@ func CollectBlockHashesAscending(ms *chain.MomentumStore, number, amount uint64)
 	if err != nil || frontier.Height == 0 {
 		return nil, err
 	}
-	var endH uint64
-	if ^uint64(0)-number < amount-1 {
-		endH = ^uint64(0)
-	} else {
-		endH = number + amount - 1
-	}
-	startH := number
-	if startH == 0 {
+	var startH, stopH uint64
+	if number == 0 && amount == 1 {
 		startH = 1
-	}
-	stopH := endH
-	if stopH > frontier.Height {
+		if frontier.Height > MaxHashFetch {
+			startH = frontier.Height - MaxHashFetch + 1
+		}
 		stopH = frontier.Height
+	} else {
+		var endH uint64
+		if ^uint64(0)-number < amount-1 {
+			endH = ^uint64(0)
+		} else {
+			endH = number + amount - 1
+		}
+		startH = number
+		if startH == 0 {
+			startH = 1
+		}
+		stopH = endH
+		if stopH > frontier.Height {
+			stopH = frontier.Height
+		}
 	}
 	if startH > stopH {
 		return nil, nil

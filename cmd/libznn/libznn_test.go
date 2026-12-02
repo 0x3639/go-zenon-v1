@@ -378,3 +378,146 @@ func TestControllerStopsServingOnFatalError(t *testing.T) {
 		t.Fatalf("Stop after fatal auto-stop should be a silent no-op, got %q", stdout.String())
 	}
 }
+
+type panicOnceWriter struct {
+	mu       sync.Mutex
+	panicked bool
+	matchSub string
+	buf      bytes.Buffer
+}
+
+func (w *panicOnceWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if !w.panicked && (w.matchSub == "" || strings.Contains(string(p), w.matchSub)) {
+		w.panicked = true
+		w.mu.Unlock()
+		panic("injected writer panic")
+	}
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *panicOnceWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestControllerMutexNeverLeakedAfterRecoveredPanic(t *testing.T) {
+	dir := t.TempDir()
+	p1 := node.NewDeterministicKeyPair(0x21)
+	sporkKP := node.NewDeterministicKeyPair(0x22)
+	genCfg, err := node.BuildTestGenesis(558, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+	genRaw, err := node.MarshalGenesisJSON(genCfg)
+	if err != nil {
+		t.Fatalf("MarshalGenesisJSON: %v", err)
+	}
+	genPath := filepath.Join(dir, "genesis.json")
+	if err := os.WriteFile(genPath, genRaw, 0o600); err != nil {
+		t.Fatalf("WriteFile genesis: %v", err)
+	}
+
+	validCfgJSON := fmt.Sprintf(`{
+		"DataPath": %q,
+		"GenesisFile": %q,
+		"LogLevel": "error",
+		"SharedCacheBytes": 4194304,
+		"HotCacheBytes": 2097152,
+		"RPC": {"EnableHTTP": true, "HTTPHost": "127.0.0.1", "HTTPPort": 0, "EnableWS": false},
+		"Net": {"ListenHost": "127.0.0.1", "ListenPort": 0, "Seeders": [], "PeerstoreDir": ""}
+	}`, dir, genPath)
+
+	// Subtest 1: Panic inside Stop() (while c.mu is held) MUST unlock c.mu,
+	// clear c.active, stop watchTG outside c.mu, and allow subsequent Start+Stop
+	// without deadlocking (P7-24).
+	t.Run("panic_during_stop", func(t *testing.T) {
+		panicStdout := &panicOnceWriter{matchSub: StoppedBanner}
+		var stderr syncBuffer
+		ctrl := newController(panicStdout, &stderr)
+
+		if rc := ctrl.RunWithConfigJSON(validCfgJSON); rc != 0 {
+			t.Fatalf("initial RunWithConfigJSON rc=%d, want 0 (stderr=%s)", rc, stderr.String())
+		}
+
+		// Trigger panic while writing StoppedBanner under c.mu inside Stop().
+		ctrl.Stop()
+		if !strings.Contains(stderr.String(), "recovered panic in StopNode") {
+			t.Fatalf("expected recovered panic log in stderr, got %q", stderr.String())
+		}
+
+		// Subsequent IsRunning() and RunWithConfigJSON() MUST acquire c.mu promptly
+		// (never deadlock) and start a fresh node cleanly on the same DataPath!
+		done := make(chan int, 1)
+		go func() {
+			if ctrl.IsRunning() {
+				done <- -1
+				return
+			}
+			done <- ctrl.RunWithConfigJSON(validCfgJSON)
+		}()
+
+		select {
+		case rc := <-done:
+			if rc != 0 {
+				ctrl.Stop()
+				t.Fatalf("post-panic RunWithConfigJSON rc=%d, want 0 (stderr=%s)", rc, stderr.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("deadlock: c.mu remained locked after recovered panic in Stop()")
+		}
+
+		ctrl.Stop()
+		if ctrl.IsRunning() {
+			t.Fatalf("expected controller stopped cleanly after restart")
+		}
+		if !strings.Contains(panicStdout.String(), StoppedBanner) {
+			t.Fatalf("expected StoppedBanner on subsequent clean Stop(), got %q", panicStdout.String())
+		}
+	})
+
+	// Subtest 2: Panic inside Start() (startWithConfig while c.mu is held) MUST
+	// unlock c.mu via defer so subsequent RunWithConfigJSON() succeeds cleanly.
+	t.Run("panic_during_start", func(t *testing.T) {
+		var stdout syncBuffer
+		panicStderr := &panicOnceWriter{matchSub: "libznn: node start failed"}
+		ctrl := newController(&stdout, panicStderr)
+
+		badStartJSON := fmt.Sprintf(`{
+			"DataPath": %q,
+			"GenesisFile": %q,
+			"LogLevel": "error",
+			"RPC": {"EnableHTTP": false, "EnableWS": false},
+			"Net": {"ListenHost": "127.0.0.1", "ListenPort": 0, "Seeders": [], "PeerstoreDir": ""}
+		}`, dir, filepath.Join(dir, "does-not-exist-genesis.json"))
+
+		if rc := ctrl.RunWithConfigJSON(badStartJSON); rc != 1 {
+			t.Fatalf("panicking Start rc=%d, want 1", rc)
+		}
+		if !strings.Contains(panicStderr.String(), "recovered panic in RunNodeWithConfig") {
+			t.Fatalf("expected recovered panic log in stderr, got %q", panicStderr.String())
+		}
+
+		done := make(chan int, 1)
+		go func() {
+			done <- ctrl.RunWithConfigJSON(validCfgJSON)
+		}()
+
+		select {
+		case rc := <-done:
+			if rc != 0 {
+				ctrl.Stop()
+				t.Fatalf("post-start-panic RunWithConfigJSON rc=%d, want 0 (stderr=%s)", rc, panicStderr.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("deadlock: c.mu remained locked after recovered panic in Start()")
+		}
+
+		ctrl.Stop()
+		if ctrl.IsRunning() {
+			t.Fatalf("expected controller stopped after clean post-panic start")
+		}
+	})
+}

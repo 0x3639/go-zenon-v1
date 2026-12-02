@@ -1249,3 +1249,86 @@ func TestDiscV4BondedFindNodeTokenBucketBurst(t *testing.T) {
 		t.Fatalf("FindNode after 1-token refill failed: %v", err)
 	}
 }
+
+func TestDiscV4FindNodeEmptyAndSelfOnlyNeighborsReply(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	keyA := mustKey(t)
+	keyB := mustKey(t)
+	dbA, err := NewNodeDB(storage.NewMemEngine(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbB, err := NewNodeDB(storage.NewMemEngine(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	discA, err := NewDiscoveryV4(DiscoveryV4Config{
+		Key:        keyA,
+		ListenAddr: "127.0.0.1:0",
+		NodeDB:     dbA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discA.Stop()
+	discB, err := NewDiscoveryV4(DiscoveryV4Config{
+		Key:        keyB,
+		ListenAddr: "127.0.0.1:0",
+		NodeDB:     dbB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discB.Stop()
+
+	if err := discA.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := discB.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bond A <-> B; B's routing table now contains ONLY A (self to A!).
+	if err := discA.Ping(ctx, discB.SelfEnode()); err != nil {
+		t.Fatalf("Ping(B): %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !discB.db.HasBondWithIP(keyA.NodeID(), net.IPv4(127, 0, 0, 1), DiscV4BondExpiration) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 1. Self-only NEIGHBORS reply: B returns [A], A filters self -> must succeed
+	// with empty slice (no ErrDiscTimeout, no RecordFindFail!).
+	nodes, err := discA.FindNode(ctx, discB.SelfEnode(), keyB.NodeID())
+	if err != nil {
+		t.Fatalf("self-only NEIGHBORS FindNode err = %v, want nil", err)
+	}
+	if len(nodes) != 0 {
+		t.Fatalf("self-only NEIGHBORS FindNode len = %d, want 0", len(nodes))
+	}
+	if fails := dbA.FindFails(keyB.NodeID()); fails != 0 {
+		t.Fatalf("self-only NEIGHBORS recorded findFails = %d, want 0", fails)
+	}
+
+	// 2. Truly empty NEIGHBORS reply: clear B's buckets so B sends empty NEIGHBORS.
+	discB.mu.Lock()
+	for i := range discB.buckets {
+		discB.buckets[i] = nil
+	}
+	discB.mu.Unlock()
+
+	nodes, err = discA.FindNode(ctx, discB.SelfEnode(), keyB.NodeID())
+	if err != nil {
+		t.Fatalf("empty NEIGHBORS FindNode err = %v, want nil", err)
+	}
+	if len(nodes) != 0 {
+		t.Fatalf("empty NEIGHBORS FindNode len = %d, want 0", len(nodes))
+	}
+	if fails := dbA.FindFails(keyB.NodeID()); fails != 0 {
+		t.Fatalf("empty NEIGHBORS recorded findFails = %d, want 0", fails)
+	}
+}

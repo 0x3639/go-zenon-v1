@@ -1880,6 +1880,54 @@ func TestSporkMaskAtHeight_EnforcementHeightZeroAndParamsIDs(t *testing.T) {
 			t.Fatalf("sporkMaskAtHeight(default) = %d, want 0 for non-default IDs", defaultMask)
 		}
 	})
+
+	t.Run("later_activation_not_retroactively_active_before_activated_at", func(t *testing.T) {
+		tl := newTestLedger(t, nil, genesisTs)
+
+		// Commit empty momentums at heights 2, 3, 4 (no spork recorded yet).
+		tl.commitStatePatch(genesisTs+10, false, 0, 0, nil) // height 2
+		tl.commitStatePatch(genesisTs+20, false, 0, 0, nil) // height 3
+		tl.commitStatePatch(genesisTs+30, false, 0, 0, nil) // height 4
+
+		// At height 5 (activatedAt == 5), land AcceleratorSpork with an earlier
+		// EnforcementHeight == 3 (activatedAt > H for H in {3, 4} even though
+		// EnforcementHeight <= H!).
+		tl.commitStatePatch(genesisTs+40, false, 0, 0, func(p *storage.Patch) {
+			tl.putActiveSpork(p, types.AcceleratorSpork, "accelerator", 3)
+		}) // height 5
+
+		// Advance frontier to height 6 so heights 2..5 are all historical relative to frontier.
+		tl.commitStatePatch(genesisTs+50, false, 0, 0, nil) // height 6
+
+		ms, rel := tl.mp.GetFrontierMomentumStore()
+		defer rel()
+
+		wantAccel := common.SporkVariantKey(true, false, false, false, false)
+
+		// Heights 1..4 MUST return mask 0 because the spork had not yet landed at
+		// those heights (activatedAt == 5 > H), even for H in {3, 4} where
+		// EnforcementHeight (3) <= H!
+		for _, h := range []uint64{1, 2, 3, 4} {
+			got, err := sporkMaskAtHeight(ms, h, tl.params)
+			if err != nil {
+				t.Fatalf("sporkMaskAtHeight(%d): %v", h, err)
+			}
+			if got != 0 {
+				t.Fatalf("sporkMaskAtHeight(%d) = %d, want 0 (activatedAt=5 > %d despite EnforcementHeight=3)", h, got, h)
+			}
+		}
+
+		// Heights >= activatedAt (5 and 6) MUST see AcceleratorSpork active.
+		for _, h := range []uint64{5, 6} {
+			got, err := sporkMaskAtHeight(ms, h, tl.params)
+			if err != nil {
+				t.Fatalf("sporkMaskAtHeight(%d): %v", h, err)
+			}
+			if got != wantAccel {
+				t.Fatalf("sporkMaskAtHeight(%d) = %d, want %d (Accelerator active at height >= activatedAt=5)", h, got, wantAccel)
+			}
+		}
+	})
 }
 
 func TestSelectAndBuildMomentum_AlignsAccountBlocksWithContent_MixedEmbeddedAndUsers(t *testing.T) {

@@ -1465,3 +1465,167 @@ func TestConfigPreservesExplicitEmptyHTTPVirtualHosts(t *testing.T) {
 		t.Fatalf("ToServerConfig HTTPVirtualHosts = %#v, want non-nil empty []string{}", srvCfg.HTTPVirtualHosts)
 	}
 }
+
+func TestConfigValidateAcceptsTraceLogLevel(t *testing.T) {
+	for _, rawLevel := range []string{"trace", "TRACE", "Trace", " trace "} {
+		cfg := DefaultConfig()
+		cfg.LogLevel = rawLevel
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Config.Validate() rejected LogLevel %q: %v", rawLevel, err)
+		}
+		lvl, err := parseNodeLogLevel(rawLevel)
+		if err != nil {
+			t.Fatalf("parseNodeLogLevel(%q): %v", rawLevel, err)
+		}
+		if lvl != common.LevelDebug {
+			t.Fatalf("parseNodeLogLevel(%q) = %v, want %v", rawLevel, lvl, common.LevelDebug)
+		}
+	}
+
+	// Verify OverlayConfigJSON and full Node Start/Stop succeed with LogLevel: "trace".
+	dir := t.TempDir()
+	cfg := DefaultConfig()
+	raw := fmt.Sprintf(`{
+		"DataPath": %q,
+		"LogLevel": "trace",
+		"RPC": {"EnableHTTP": false, "EnableWS": false},
+		"Net": {"PeerstoreDir": ""}
+	}`, dir)
+	if err := OverlayConfigJSON(cfg, []byte(raw)); err != nil {
+		t.Fatalf("OverlayConfigJSON(trace): %v", err)
+	}
+	if cfg.LogLevel != "trace" {
+		t.Fatalf("LogLevel = %q, want trace", cfg.LogLevel)
+	}
+
+	p1 := NewDeterministicKeyPair(0x61)
+	sporkKP := NewDeterministicKeyPair(0x62)
+	genCfg, err := BuildTestGenesis(701, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+	n, err := New(cfg, Options{
+		GenesisConfig:       genCfg,
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+		DisableP2P:          true,
+		DisableDiscovery:    true,
+		DisableAutoSlotLoop: true,
+		LogWriter:           io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("New(trace): %v", err)
+	}
+	if err := n.Start(context.Background()); err != nil {
+		t.Fatalf("Start(trace): %v", err)
+	}
+	if err := n.Stop(); err != nil {
+		t.Fatalf("Stop(trace): %v", err)
+	}
+
+	// Control: invalid log levels must still fail validation.
+	bad := DefaultConfig()
+	bad.LogLevel = "verbose"
+	if err := bad.Validate(); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Validate(verbose) = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestNodeStopDrainsActiveHTTPRequestsBeforeClosingStorage(t *testing.T) {
+	dir := t.TempDir()
+	p1 := NewDeterministicKeyPair(0x71)
+	sporkKP := NewDeterministicKeyPair(0x72)
+	genCfg, err := BuildTestGenesis(702, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+
+	emptyPS := ""
+	cfg := DefaultConfig()
+	cfg.DataPath = dir
+	cfg.WalletPath = filepath.Join(dir, "wallet")
+	cfg.LogLevel = "error"
+	cfg.RPC.EnableHTTP = true
+	cfg.RPC.HTTPHost = "127.0.0.1"
+	cfg.RPC.HTTPPort = 0
+	cfg.RPC.EnableWS = false
+	cfg.Net.PeerstoreDir = &emptyPS
+
+	n, err := New(cfg, Options{
+		GenesisConfig:       genCfg,
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+		DisableP2P:          true,
+		DisableDiscovery:    true,
+		DisableAutoSlotLoop: true,
+		LogWriter:           io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	if err := n.Start(runCtx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	httpURL := "http://" + n.HTTPAddr()
+
+	// Hammer HTTP JSON-RPC concurrently across workers while triggering Stop().
+	// Stop() MUST stop RPC and drain all active handlers strictly BEFORE closing
+	// nomStore / Pebble DBs (zero panics, zero leaked snapshots; P7-24).
+	stopHammer := make(chan struct{})
+	var succeeded atomic.Int64
+	var wg sync.WaitGroup
+	payloads := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"ledger.getFrontierMomentum","params":[]}`,
+		`{"jsonrpc":"2.0","id":2,"method":"ledger.getDetailedMomentumsByHeight","params":[1,1]}`,
+		`{"jsonrpc":"2.0","id":3,"method":"stats.syncInfo","params":[]}`,
+		`{"jsonrpc":"2.0","id":4,"method":"stats.networkInfo","params":[]}`,
+	}
+	for w := 0; w < 6; w++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cli := &http.Client{Timeout: 2 * time.Second}
+			for i := 0; ; i++ {
+				select {
+				case <-stopHammer:
+					return
+				default:
+				}
+				body := payloads[(idx+i)%len(payloads)]
+				resp, reqErr := cli.Post(httpURL, "application/json", strings.NewReader(body))
+				if reqErr != nil {
+					continue
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					succeeded.Add(1)
+				}
+			}
+		}(w)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for succeeded.Load() < 10 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if succeeded.Load() == 0 {
+		close(stopHammer)
+		wg.Wait()
+		_ = n.Stop()
+		t.Fatalf("expected at least one successful HTTP RPC call before shutdown")
+	}
+
+	cancelRun()
+	stopErr := n.Stop()
+	close(stopHammer)
+	wg.Wait()
+	if stopErr != nil {
+		t.Fatalf("Node.Stop() under active HTTP RPC load returned error: %v", stopErr)
+	}
+	if n.RPC() != nil || n.NomStore() != nil || n.MomentumPool() != nil {
+		t.Fatalf("expected all subsystems cleared after Stop()")
+	}
+}

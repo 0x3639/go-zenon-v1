@@ -24,6 +24,10 @@ const (
 
 	viewStripeMask  = 31
 	viewStripeCount = viewStripeMask + 1
+
+	pendingDrainSoftLimit  = 256
+	pendingDrainHardLimit  = 512
+	pendingMaxYieldAttempt = 4
 )
 
 // Internal metadata keys live under [PrefixMetadata, 0x00, ...] so they never
@@ -194,6 +198,21 @@ func (v *FrontierView) Release() {
 		return
 	}
 	v.tryCloseRetired(true)
+}
+
+// releaseDirect decrements v's refcount and closes v.snap synchronously if v
+// is already retired and this was the final reference. Used by BatchCommitter
+// so single-goroutine Commit/Abort error paths drop Snapshots.Count immediately.
+func (v *FrontierView) releaseDirect() {
+	if v == nil {
+		return
+	}
+	idx := acquireStripeIdx(viewStripeMask)
+	v.stripes[idx].count.Add(-1)
+	if !v.retired.Load() {
+		return
+	}
+	v.tryCloseRetired(false)
 }
 
 // retire marks v as superseded by a newer view (or store Close) after all
@@ -552,10 +571,14 @@ type VersionedStore struct {
 	_               [24]byte
 
 	// Intrusive lock-free Treiber stack of retired views whose refcount reached 0
-	// on a reader goroutine; drained on the writer goroutine (and Close) so readers
-	// never contend on Pebble's DB mutex during oversubscribed commits.
-	readyClose atomic.Pointer[FrontierView]
-	_          [56]byte
+	// on a reader goroutine; drained both by a dedicated background closer
+	// goroutine (for idle stores) and on the writer goroutine (and Close) so
+	// readers never contend on Pebble's DB mutex during oversubscribed commits.
+	readyClose  atomic.Pointer[FrontierView]
+	closeNotify chan struct{} // buffered(1), non-blocking wakeup for readyCloseLoop
+	closeStop   chan struct{} // closed once in Close()
+	closeDone   chan struct{} // closed by readyCloseLoop() before exit
+	_           [32]byte
 
 	// Per-P cache-line-padded two-phase reader acquire-section counters.
 	slots [viewStripeCount]viewAcquireSlot
@@ -605,6 +628,10 @@ func NewVersionedStore(engine KVEngine, opts VersionedOptions) (*VersionedStore,
 	view := newFrontierView(s, s.height, s.hash, 0, engine.NewSnapshot(), opts.PreserveEmptyValues, opts.FullDelete)
 	s.current = view
 	s.frontierPtr.Store(view)
+	s.closeNotify = make(chan struct{}, 1)
+	s.closeStop = make(chan struct{})
+	s.closeDone = make(chan struct{})
+	go s.readyCloseLoop()
 	return s, nil
 }
 
@@ -723,18 +750,39 @@ func (s *VersionedStore) stepDrainPendingLocked(dst []*FrontierView) []*Frontier
 		if len(s.pending[other]) > 0 {
 			dst = append(dst, s.pending[other]...)
 			clear(s.pending[other])
-			s.pending[other] = s.pending[other][:0]
+			if cap(s.pending[other]) > pendingDrainHardLimit*2 {
+				s.pending[other] = nil
+			} else {
+				s.pending[other] = s.pending[other][:0]
+			}
 		}
 		if len(s.pending[p]) > 0 {
 			s.curPhase.Store(other)
 			if s.allSlotsZero(p) {
 				dst = append(dst, s.pending[p]...)
 				clear(s.pending[p])
-				s.pending[p] = s.pending[p][:0]
+				if cap(s.pending[p]) > pendingDrainHardLimit*2 {
+					s.pending[p] = nil
+				} else {
+					s.pending[p] = s.pending[p][:0]
+				}
 			}
 		}
 	}
 	return dst
+}
+
+func (s *VersionedStore) readyCloseLoop() {
+	defer close(s.closeDone)
+	for {
+		select {
+		case <-s.closeNotify:
+			s.drainReadyClose()
+		case <-s.closeStop:
+			s.drainReadyClose()
+			return
+		}
+	}
 }
 
 func (s *VersionedStore) pushReadyClose(v *FrontierView) {
@@ -742,7 +790,13 @@ func (s *VersionedStore) pushReadyClose(v *FrontierView) {
 		head := s.readyClose.Load()
 		v.nextClose = head
 		if s.readyClose.CompareAndSwap(head, v) {
-			return
+			break
+		}
+	}
+	if s.closeNotify != nil {
+		select {
+		case s.closeNotify <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -775,6 +829,22 @@ func (s *VersionedStore) publishViewLocked(height uint64, hash types.Hash, epoch
 		toRetire := s.stepDrainPendingLocked(buf[:0])
 		for _, v := range toRetire {
 			v.retire()
+		}
+		// P1-10: bound deferred-retirement backlog if an unusually long reader
+		// preemption accumulated many views, without re-introducing unbounded
+		// busy-yield stalls under oversubscription.
+		if len(s.pending[0])+len(s.pending[1]) > pendingDrainSoftLimit {
+			toRetire = s.stepDrainPendingLocked(buf[:0])
+			for _, v := range toRetire {
+				v.retire()
+			}
+			for attempts := 0; attempts < pendingMaxYieldAttempt && len(s.pending[0])+len(s.pending[1]) > pendingDrainHardLimit; attempts++ {
+				runtime.Gosched()
+				toRetire = s.stepDrainPendingLocked(buf[:0])
+				for _, v := range toRetire {
+					v.retire()
+				}
+			}
 		}
 	}
 	s.drainReadyClose()
@@ -1496,6 +1566,14 @@ func (s *VersionedStore) Close() error {
 	s.current = nil
 	s.commitMu.Unlock()
 
+	// Deterministically stop and join the background closer goroutine before
+	// Close()'s final synchronous drain so zero goroutines remain active when
+	// Close() returns.
+	if s.closeStop != nil {
+		close(s.closeStop)
+		<-s.closeDone
+	}
+
 	// After closed=true under commitMu, no writer can mutate s.pending and
 	// closedFlag prevents any new reader from entering AcquireView slots.
 	// Synchronously drain both phases so Snapshots.Count == 0 is deterministic.
@@ -1796,6 +1874,14 @@ func (bc *BatchCommitter) Commit() error {
 		return err
 	}
 
+	// Release bc.baseView before publishing the new frontier so publishViewLocked
+	// retires and closes the superseded snapshot synchronously (ensuring
+	// Snapshots.Count == 1 immediately when Commit returns on an idle store).
+	if bc.baseView != nil {
+		bc.baseView.Release()
+		bc.baseView = nil
+	}
+
 	nextEpoch := s.beginHotMutation()
 	s.applyHotCachePatch(coalescedPatch)
 	s.publishViewLocked(bc.curHeight, bc.curHash, nextEpoch)
@@ -1811,7 +1897,7 @@ func (bc *BatchCommitter) Abort() {
 	}
 	bc.done = true
 	if bc.baseView != nil {
-		bc.baseView.Release()
+		bc.baseView.releaseDirect()
 		bc.baseView = nil
 	}
 	clear(bc.staged)

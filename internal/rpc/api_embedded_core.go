@@ -911,7 +911,7 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		}, nil
 	})
 
-	d.RegisterMethod("embedded.plasma.getEntriesByAddress", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("embedded.plasma.getEntriesByAddress", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -948,6 +948,9 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		var all []rpcFusionEntry
 		totalQsr := common.ZeroUint256()
 		for it.First(); it.Valid(); it.Next() {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			key := it.Key()
 			if len(key) < types.HashSize {
 				continue
@@ -970,7 +973,7 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		if err := it.Error(); err != nil {
 			return nil, err
 		}
-		// P7-11: sort by ascending expirationHeight (tie-break deterministically by id)
+		// P7-11 & P7-30: sort by (ExpirationHeight asc, Beneficiary.String() ASCII asc, Id asc)
 		// BEFORE paginating.
 		slices.SortFunc(all, func(a, b rpcFusionEntry) int {
 			if a.ExpirationHeight < b.ExpirationHeight {
@@ -978,6 +981,9 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 			}
 			if a.ExpirationHeight > b.ExpirationHeight {
 				return 1
+			}
+			if cmp := strings.Compare(a.Beneficiary, b.Beneficiary); cmp != 0 {
+				return cmp
 			}
 			return strings.Compare(a.ID, b.ID)
 		})
@@ -1004,11 +1010,16 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid address: %v", err)}
 			}
 		}
-		var toAddr types.Address
-		if req.ToAddress != "" {
-			if toAddr, err = types.ParseAddress(req.ToAddress); err != nil {
-				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid toAddress: %v", err)}
-			}
+		// P7-32: reject missing/empty or zero toAddress.
+		if req.ToAddress == "" {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "missing toAddress"}
+		}
+		toAddr, err := types.ParseAddress(req.ToAddress)
+		if err != nil {
+			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid toAddress: %v", err)}
+		}
+		if toAddr == types.ZeroAddress {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "toAddress cannot be zero address"}
 		}
 
 		ms, rel, err := requireMomentumStore(b)

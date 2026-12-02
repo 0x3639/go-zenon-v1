@@ -9,6 +9,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
@@ -427,10 +428,20 @@ func TestP4_05_SporkEnforcementZeroFailClosedIOAndMultiBlockWithReader(t *testin
 		prefix: chain.AccountStorePrefix(types.SporkContract),
 		err:    ioErr,
 	}
-	// Bare reader store (no SporkIndex) so spork reads hit storage directly and trigger ioErr.
+	// Bare reader store (no SporkIndex):
+	// (a) Querying historical SporkHeight=2 (< frontier 3) fails closed with ErrHistoricalSporkStateUnavailable.
 	failMS := chain.NewMomentumStoreReader(failReader, nil, nil, nil)
-	ctxFail := NewAccountVmContext(AccountVmContextConfig{
+	ctxBareHist := NewAccountVmContext(AccountVmContextConfig{
 		Address: alice.addr, MomentumStore: failMS, Params: h.params, SporkHeight: 2,
+	})
+	defer ctxBareHist.Release()
+	if _, err := ctxBareHist.IsSporkActiveErr(types.DynamicPlasmaSpork); !errors.Is(err, chain.ErrHistoricalSporkStateUnavailable) {
+		t.Fatalf("bare historical IsSporkActiveErr: got %v, want ErrHistoricalSporkStateUnavailable", err)
+	}
+
+	// (b) Querying frontier SporkHeight=3 hits storage through failReader and propagates ioErr!
+	ctxFail := NewAccountVmContext(AccountVmContextConfig{
+		Address: alice.addr, MomentumStore: failMS, Params: h.params, SporkHeight: 3,
 	})
 	defer ctxFail.Release()
 
@@ -450,12 +461,12 @@ func TestP4_05_SporkEnforcementZeroFailClosedIOAndMultiBlockWithReader(t *testin
 
 	vm := NewVM(NewFullRegistry(h.params))
 	ctxFail2 := NewAccountVmContext(AccountVmContextConfig{
-		Address: alice.addr, MomentumStore: failMS, Params: h.params, SporkHeight: 2, ChainCache: h.chainCache,
+		Address: alice.addr, MomentumStore: failMS, Params: h.params, SporkHeight: 3, ChainCache: h.chainCache,
 	})
 	defer ctxFail2.Release()
 	blk := &nom.AccountBlock{
 		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
-		Height: 1, MomentumAcknowledged: m2.Identifier(),
+		Height: 1, MomentumAcknowledged: m3.Identifier(),
 		Address: alice.addr, ToAddress: bob.addr, FusedPlasma: 21_000,
 	}
 	signAB(blk, alice)
@@ -464,18 +475,19 @@ func TestP4_05_SporkEnforcementZeroFailClosedIOAndMultiBlockWithReader(t *testin
 	}
 
 	ctxFail3 := NewAccountVmContext(AccountVmContextConfig{
-		Address: alice.addr, MomentumStore: failMS, Params: h.params, SporkHeight: 2,
+		Address: alice.addr, MomentumStore: failMS, Params: h.params, SporkHeight: 3,
 	})
 	defer ctxFail3.Release()
 	blkToContract := &nom.AccountBlock{
 		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
-		Height: 1, MomentumAcknowledged: m2.Identifier(),
+		Height: 1, MomentumAcknowledged: m3.Identifier(),
 		Address: alice.addr, ToAddress: types.PlasmaContract,
 		Data: []byte{0x01, 0x02, 0x03, 0x04}, FusedPlasma: 52_500,
 	}
 	if err := vm.ApplySend(ctxFail3, blkToContract); !vmerr.IsInternalError(err) || !errors.Is(err, ioErr) {
 		t.Fatalf("VM.ApplySend on spork I/O fault: got %v, want InternalError(%v)", err, ioErr)
 	}
+	_ = m2
 
 	// 3. Multi-block same-account momentum inherits parentStore indexes via parentStore.WithReader (#287)!
 	sup := NewSupervisor(SupervisorConfig{
@@ -970,5 +982,251 @@ func TestP5_08_P5_09_LiquidityFundAndBurnZnnInVMStep5(t *testing.T) {
 		}
 		prevMom = nextTx.Detailed.Momentum
 		ts += 10
+	}
+}
+
+// TestP4_04_UncommittedBodyTamperingMarkedBodyDeliveryError verifies P4-04
+// residual: tampering with uncommitted AccountBlock body bytes (signature,
+// pubkey, data/amount, ChangesHash) while keeping Momentum.Header & Content
+// intact returns a validation verdict marked with IsBodyDeliveryError == true
+// (so ReorgManager does NOT blacklist the canonical momentum hash), while
+// empty-momentum ChangesHash, header defects, and seal errors remain unmarked.
+func TestP4_04_UncommittedBodyTamperingMarkedBodyDeliveryError(t *testing.T) {
+	t.Parallel()
+	h := newSupHarness(t, nil)
+	alice := newKP(0xe1)
+	bob := newKP(0xe2)
+
+	m1 := h.commitGenesis(func(ms *chain.MomentumStore) {
+		seedFusedQsr(t, ms, alice.addr, 10_000_000_000)
+		_ = ms.GetAccountStore(alice.addr).AddBalance(types.ZnnTokenStandard, common.FromUint64(500))
+	})
+
+	sup := NewSupervisor(SupervisorConfig{
+		Registry:   NewFullRegistry(h.params),
+		Params:     h.params,
+		ChainCache: h.chainCache,
+	})
+	mvm := NewMomentumVM(sup)
+
+	blk := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Height: 1, MomentumAcknowledged: m1.Identifier(),
+		Address: alice.addr, ToAddress: bob.addr,
+		TokenStandard: types.ZnnTokenStandard, Amount: common.FromUint64(10),
+		FusedPlasma: 21_000,
+	}
+	signAB(blk, alice)
+
+	ms1, rel1 := h.mp.GetFrontierMomentumStore()
+	defer rel1()
+
+	cand := &nom.Momentum{
+		Version: 1, ChainIdentifier: 1, PreviousHash: m1.Hash, Height: 2, TimestampUnix: 1_700_000_010,
+		Content: nom.NewMomentumContent([]*nom.AccountBlock{blk}),
+	}
+	builtTx, err := mvm.ApplyMomentum(ms1, &nom.DetailedMomentum{Momentum: cand, AccountBlocks: []*nom.AccountBlock{blk}}, ApplyMomentumOptions{
+		NowUnix: 1_700_000_015, BuildChangesHash: true,
+	})
+	if err != nil {
+		t.Fatalf("ApplyMomentum build: %v", err)
+	}
+	signMom(builtTx.Detailed.Momentum, h.producer)
+
+	tamperCases := []struct {
+		name   string
+		mutate func(*nom.AccountBlock)
+		want   error
+	}{
+		{
+			name:   "flipped_signature",
+			mutate: func(b *nom.AccountBlock) { b.Signature[0] ^= 0xff },
+			want:   vmerr.ErrABSignatureInvalid,
+		},
+		{
+			name:   "flipped_pubkey",
+			mutate: func(b *nom.AccountBlock) { b.PublicKey[0] ^= 0xff },
+			want:   vmerr.ErrABSignatureInvalid,
+		},
+		{
+			name:   "altered_amount_same_hash",
+			mutate: func(b *nom.AccountBlock) { b.Amount = common.FromUint64(99) },
+			want:   vmerr.ErrABHashInvalid,
+		},
+		{
+			name:   "altered_account_changes_hash",
+			mutate: func(b *nom.AccountBlock) { b.ChangesHash[0] ^= 0x01 },
+			want:   vmerr.ErrMChangesHashInvalid,
+		},
+	}
+
+	for _, tc := range tamperCases {
+		t.Run(tc.name, func(t *testing.T) {
+			badBlk := builtTx.Detailed.AccountBlocks[0].Copy()
+			tc.mutate(badBlk)
+			_, err := mvm.ApplyMomentum(ms1, &nom.DetailedMomentum{
+				Momentum:      builtTx.Detailed.Momentum,
+				AccountBlocks: []*nom.AccountBlock{badBlk},
+			}, ApplyMomentumOptions{NowUnix: 1_700_000_015})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("%s: got %v, want %v", tc.name, err, tc.want)
+			}
+			if !vmerr.IsBodyDeliveryError(err) || !vmerr.IsValidationError(err) {
+				t.Fatalf("%s: IsBodyDeliveryError=%v IsValidationError=%v, want true/true",
+					tc.name, vmerr.IsBodyDeliveryError(err), vmerr.IsValidationError(err))
+			}
+		})
+	}
+
+	// Contrast 1: empty momentum with wrong ChangesHash MUST NOT be marked body delivery!
+	emptyBad := &nom.Momentum{
+		Version: 1, ChainIdentifier: 1, PreviousHash: m1.Hash, Height: 2, TimestampUnix: 1_700_000_010,
+		ChangesHash: types.Hash{0xde, 0xad},
+	}
+	signMom(emptyBad, h.producer)
+	if _, err := mvm.ApplyMomentum(ms1, &nom.DetailedMomentum{Momentum: emptyBad}, ApplyMomentumOptions{
+		NowUnix: 1_700_000_015,
+	}); !errors.Is(err, vmerr.ErrMChangesHashInvalid) || vmerr.IsBodyDeliveryError(err) {
+		t.Fatalf("empty momentum bad ChangesHash: err=%v body=%v, want ErrMChangesHashInvalid + body=false",
+			err, vmerr.IsBodyDeliveryError(err))
+	}
+
+	// Contrast 2: header defect (bad Version) and bad producer seal MUST NOT be marked body delivery!
+	badVer := builtTx.Detailed.Momentum.Copy()
+	badVer.Version = 99
+	if _, err := mvm.ApplyMomentum(ms1, &nom.DetailedMomentum{
+		Momentum: badVer, AccountBlocks: builtTx.Detailed.AccountBlocks,
+	}, ApplyMomentumOptions{NowUnix: 1_700_000_015}); !errors.Is(err, vmerr.ErrMVersionInvalid) || vmerr.IsBodyDeliveryError(err) {
+		t.Fatalf("header bad Version: err=%v body=%v, want ErrMVersionInvalid + body=false",
+			err, vmerr.IsBodyDeliveryError(err))
+	}
+	if _, err := mvm.ApplyMomentum(ms1, builtTx.Detailed, ApplyMomentumOptions{
+		NowUnix: 1_700_000_015, SealVerifier: testSealVerifier{err: engine.ErrMProducerInvalid},
+	}); !errors.Is(err, vmerr.ErrMProducerInvalid) || vmerr.IsBodyDeliveryError(err) {
+		t.Fatalf("bad producer seal: err=%v body=%v, want vmerr.ErrMProducerInvalid + body=false",
+			err, vmerr.IsBodyDeliveryError(err))
+	}
+}
+
+// TestP6_09_ResolvePlasmaSnapshotUsesChainCacheWhenFrontierAhead verifies P6-09
+// residual: during coalesced sync chunks where the staged MomentumStore frontier
+// (h=5) is ahead of ChainCache (h=3), resolvePlasmaSnapshot still hits ChainCache
+// in O(log H) for any canonical MA with ma.Height <= cc.Height() (avoiding
+// StoreLoader rollback-patch walks), while refusing ChainCache if cc's tip is
+// NOT canonical in ms.
+func TestP6_09_ResolvePlasmaSnapshotUsesChainCacheWhenFrontierAhead(t *testing.T) {
+	t.Parallel()
+	h := newSupHarness(t, nil)
+	alice := newKP(0xf1)
+	bob := newKP(0xf2)
+
+	h.commitGenesis(nil) // h=1
+	m2 := h.commitCustomMomentum(1_700_000_010, 1, 0, 0, func(ms *chain.MomentumStore) {
+		seedFusedQsr(t, ms, alice.addr, 2_000_000_000) // 20 QSR = 42,000 plasma at h=2!
+	})
+	m3 := h.commitCustomMomentum(1_700_000_020, 1, 0, 0, nil) // h=3: ChainCache tip is now (m3.Hash, 3)
+
+	if h.chainCache.Height() != 3 || h.chainCache.Hash() != m3.Hash {
+		t.Fatalf("expected ChainCache at h=3, got (%d, %s)", h.chainCache.Height(), h.chainCache.Hash())
+	}
+
+	// Stage heights 4 & 5 in a MomentumStore overlay on top of ms3 WITHOUT advancing ChainCache!
+	ms3, rel3 := h.mp.GetFrontierMomentumStore()
+	defer rel3()
+
+	ov := storage.NewFlatOverlay(&momentumStoreKVReader{ms: ms3}, nil, nil)
+	stagedMS := chain.NewMomentumStoreOverlay(ov, nil, nil)
+	m4 := &nom.Momentum{
+		Version: 1, ChainIdentifier: 1, PreviousHash: m3.Hash, Height: 4, TimestampUnix: 1_700_000_030,
+		ChangesHash: storage.NewPatch().PatchHash(),
+	}
+	signMom(m4, h.producer)
+	if err := stagedMS.SetFrontier(m4); err != nil {
+		t.Fatalf("SetFrontier m4: %v", err)
+	}
+	m5 := &nom.Momentum{
+		Version: 1, ChainIdentifier: 1, PreviousHash: m4.Hash, Height: 5, TimestampUnix: 1_700_000_040,
+		ChangesHash: storage.NewPatch().PatchHash(),
+	}
+	signMom(m5, h.producer)
+	if err := stagedMS.SetFrontier(m5); err != nil {
+		t.Fatalf("SetFrontier m5: %v", err)
+	}
+
+	// StoreLoader panics if called — proving Priority 2 ChainCache handled ma=m2 directly!
+	storeLoaderCalled := false
+	panicLoader := func(hh types.HashHeight) (*chain.MomentumStore, func(), error) {
+		storeLoaderCalled = true
+		return nil, nil, errors.New("StoreLoader must NOT be called when ChainCache tip is canonical ancestor")
+	}
+
+	sup := NewSupervisor(SupervisorConfig{
+		Registry:   NewFullRegistry(h.params),
+		Params:     h.params,
+		ChainCache: h.chainCache,
+	})
+	blk := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Height: 1, MomentumAcknowledged: m2.Identifier(), // h=2 <= cc.Height()=3 < stagedMS.Height=5
+		Address: alice.addr, ToAddress: bob.addr,
+		FusedPlasma: 21_000,
+	}
+	signAB(blk, alice)
+
+	vctx := verifier.NewStoreContext(stagedMS, nil, nil, h.params).WithMomentumStoreLoader(panicLoader)
+	if _, err := sup.ApplyBlock(vctx, blk, ApplyOptions{
+		External: true, StoreLoader: panicLoader, MomentumStore: stagedMS,
+	}); err != nil {
+		t.Fatalf("P6-09 ApplyBlock with staged frontier h=5 > ChainCache h=3 failed: %v", err)
+	}
+	if storeLoaderCalled {
+		t.Fatalf("P6-09 StoreLoader was unexpectedly called instead of O(log H) ChainCache")
+	}
+}
+
+// TestPhase2_Finding3_SupervisorSporkAtAcknowledgedHeight verifies Phase 2
+// Finding 3 in AccountVmContext: when a spork lands at height 5 with
+// EnforcementHeight = 3, AccountVmContext anchored at SporkHeight = 3 or 4
+// sees the spork as INACTIVE (mask 0), while SporkHeight = 5 sees it ACTIVE.
+func TestPhase2_Finding3_SupervisorSporkAtAcknowledgedHeight(t *testing.T) {
+	t.Parallel()
+	h := newSupHarness(t, nil)
+	alice := newKP(0xf5)
+
+	h.commitGenesis(nil)                                // h=1
+	h.commitCustomMomentum(1_700_000_010, 1, 0, 0, nil) // h=2
+	h.commitCustomMomentum(1_700_000_020, 1, 0, 0, nil) // h=3
+	h.commitCustomMomentum(1_700_000_030, 1, 0, 0, nil) // h=4
+	h.commitCustomMomentum(1_700_000_040, 1, 0, 0, func(ms *chain.MomentumStore) {
+		seedSporkInStore(t, ms, types.AcceleratorSpork, "Accelerator", true, 3)
+		seedSporkInStore(t, ms, types.DynamicPlasmaSpork, "DynamicPlasma", true, 3)
+	}) // h=5: landed at 5 with EnforcementHeight=3!
+
+	ms5, rel5 := h.mp.GetFrontierMomentumStore()
+	defer rel5()
+
+	for _, ht := range []uint64{2, 3, 4} {
+		ctx := NewAccountVmContext(AccountVmContextConfig{
+			Address: alice.addr, MomentumStore: ms5, Params: h.params, SporkHeight: ht,
+		})
+		active, err := ctx.IsSporkActiveErr(types.DynamicPlasmaSpork)
+		mask, mErr := ctx.SporkMaskErr()
+		ctx.Release()
+		if err != nil || active || mErr != nil || mask != 0 {
+			t.Fatalf("h=%d (landed=5, enf=3): active=(%v,%v) mask=(%d,%v), want (false,nil)/(0,nil)",
+				ht, active, err, mask, mErr)
+		}
+	}
+
+	ctx5 := NewAccountVmContext(AccountVmContextConfig{
+		Address: alice.addr, MomentumStore: ms5, Params: h.params, SporkHeight: 5,
+	})
+	defer ctx5.Release()
+	active5, err := ctx5.IsSporkActiveErr(types.DynamicPlasmaSpork)
+	mask5, mErr := ctx5.SporkMaskErr()
+	wantMask := common.SporkVariantKey(true, false, false, true, false)
+	if err != nil || !active5 || mErr != nil || mask5 != wantMask {
+		t.Fatalf("h=5 (landed=5, enf=3): active=(%v,%v) mask=(%d,%v), want (true,nil)/(%d,nil)",
+			active5, err, mask5, mErr, wantMask)
 	}
 }

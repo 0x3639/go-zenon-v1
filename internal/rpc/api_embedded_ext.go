@@ -107,7 +107,7 @@ func registerEmbeddedSwapAPI(d *Dispatcher, b *Backend) {
 		}, nil
 	})
 
-	d.RegisterMethod("embedded.swap.getAssets", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("embedded.swap.getAssets", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		if _, err := decodeParams(raw, 0, 0); err != nil {
 			return nil, err
 		}
@@ -128,6 +128,9 @@ func registerEmbeddedSwapAPI(d *Dispatcher, b *Backend) {
 
 		out := make(map[string]rpcSwapAssetAmounts)
 		for it.First(); it.Valid(); it.Next() {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			// P7-08: AccountStore.NewStorageIter already strips [0x03]||addr||[0x04];
 			// SwapEntry keys are bare 32-byte keyIdHash values (which may legitimately
 			// begin with 0x04), so NEVER strip any leading byte from it.Key()!
@@ -1105,10 +1108,12 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		}
 		ni, err := bridge.GetNetworkInfo(vctx, netClass, chainID)
 		if err != nil || ni == nil {
-			// Spec/08 §3.2: tokenPairs MUST be JSON null if network is unknown!
+			// Spec/08 §3.2 & P7-31: absent network emits zero networkClass/chainId,
+			// metadata "{}", and tokenPairs: null!
 			return rpcNetworkInfo{
-				NetworkClass: netClass,
-				ChainID:      chainID,
+				NetworkClass: 0,
+				ChainID:      0,
+				Metadata:     "{}",
 				TokenPairs:   nil,
 			}, nil
 		}
@@ -1394,18 +1399,26 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 	})
 
 	// 14. embedded.bridge.getAllUnwrapTokenRequestsByToAddress([toAddr, pIdx, pSize])
+	//     P7-32: non-address string ("", "nonsense") returns empty list {"count":0,"list":[]}.
 	d.RegisterMethod("embedded.bridge.getAllUnwrapTokenRequestsByToAddress", func(_ context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
 		}
-		toAddr, err := decodeAddressArg(params, 0)
+		toAddrStr, err := decodeArg[string](params, 0)
 		if err != nil {
 			return nil, err
 		}
 		pIdx, pSize, err := decodePageParams(params, 1, MaxPageSize)
 		if err != nil {
 			return nil, err
+		}
+		if toAddrStr == "" {
+			return rpcUnwrapTokenRequestList{Count: 0, List: []rpcUnwrapTokenRequest{}}, nil
+		}
+		toAddr, parseErr := types.ParseAddress(toAddrStr)
+		if parseErr != nil {
+			return rpcUnwrapTokenRequestList{Count: 0, List: []rpcUnwrapTokenRequest{}}, nil
 		}
 		ms, rel, err := requireMomentumStore(b)
 		if err != nil {

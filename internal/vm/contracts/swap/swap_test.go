@@ -398,3 +398,56 @@ func TestSwapRetrieveAssetsBareKeyDecayMintAndClaimOnce(t *testing.T) {
 		t.Fatalf("epoch 389 second claim: got %v, want ErrDataNonExistent", err)
 	}
 }
+
+// TestP5_18_RetrieveAssetsValidatesSignatureBeforeAmount verifies P5-18:
+// Swap.RetrieveAssets runs full base64 pubkey/signature validation BEFORE
+// checking block.Amount == 0 (ErrInvalidTokenOrAmount).
+func TestP5_18_RetrieveAssetsValidatesSignatureBeforeAmount(t *testing.T) {
+	t.Parallel()
+	const genesisTs = int64(1_700_000_000)
+	params := common.AlphanetParams().WithGenesis(genesisTs, [20]byte{})
+	c := swap.NewContract(params)
+	method, _ := c.GetMethod(swap.SelectorRetrieveAssets)
+	ctx := newSwapTestCtx(100, uint64(genesisTs+10), params)
+
+	sender := testAddr(0x77)
+	var priv [32]byte
+	priv[31] = 0x3b
+	pubStr, sigStr, _ := signSwap(t, priv, sender, "", false)
+
+	// 1. Invalid base64 pubkey + Amount > 0 -> ErrInvalidB64Decode (NOT ErrInvalidTokenOrAmount!).
+	badPubData, _ := swap.ABI().PackMethod("RetrieveAssets", "!!!bad-b64!!!", sigStr)
+	badPubBlk := &nom.AccountBlock{
+		Address: sender, ToAddress: types.SwapContract,
+		Amount: common.FromUint64(5), TokenStandard: types.ZnnTokenStandard, Data: badPubData,
+	}
+	if err := method.ValidateSendBlock(badPubBlk); !errors.Is(err, vmerr.ErrInvalidB64Decode) {
+		t.Fatalf("P5-18 bad pubkey b64 with Amount>0 ValidateSendBlock: got %v, want ErrInvalidB64Decode", err)
+	}
+	if _, err := method.ReceiveBlock(ctx, badPubBlk); !errors.Is(err, vmerr.ErrInvalidB64Decode) {
+		t.Fatalf("P5-18 bad pubkey b64 with Amount>0 ReceiveBlock: got %v, want ErrInvalidB64Decode", err)
+	}
+
+	// 2. Valid base64 pubkey, bad signature + Amount > 0 -> ErrInvalidSignature (NOT ErrInvalidTokenOrAmount!).
+	badSigData, _ := swap.ABI().PackMethod("RetrieveAssets", pubStr, base64.StdEncoding.EncodeToString(make([]byte, 64)))
+	badSigBlk := &nom.AccountBlock{
+		Address: sender, ToAddress: types.SwapContract,
+		Amount: common.FromUint64(5), TokenStandard: types.ZnnTokenStandard, Data: badSigData,
+	}
+	if err := method.ValidateSendBlock(badSigBlk); !errors.Is(err, vmerr.ErrInvalidSignature) {
+		t.Fatalf("P5-18 bad signature with Amount>0 ValidateSendBlock: got %v, want ErrInvalidSignature", err)
+	}
+	if _, err := method.ReceiveBlock(ctx, badSigBlk); !errors.Is(err, vmerr.ErrInvalidSignature) {
+		t.Fatalf("P5-18 bad signature with Amount>0 ReceiveBlock: got %v, want ErrInvalidSignature", err)
+	}
+
+	// 3. Valid signature + Amount > 0 -> ErrInvalidTokenOrAmount!
+	goodSigData, _ := swap.ABI().PackMethod("RetrieveAssets", pubStr, sigStr)
+	goodSigBlk := &nom.AccountBlock{
+		Address: sender, ToAddress: types.SwapContract,
+		Amount: common.FromUint64(5), TokenStandard: types.ZnnTokenStandard, Data: goodSigData,
+	}
+	if err := method.ValidateSendBlock(goodSigBlk); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("P5-18 valid signature with Amount>0 ValidateSendBlock: got %v, want ErrInvalidTokenOrAmount", err)
+	}
+}

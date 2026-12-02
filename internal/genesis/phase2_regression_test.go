@@ -106,19 +106,19 @@ func TestPhase2_P203_FusionCanonicalJSONAliases(t *testing.T) {
 	if !bytes.Contains(marshaled, []byte(`"withdrawHeight"`)) || !bytes.Contains(marshaled, []byte(`"beneficiaryAddress"`)) {
 		t.Fatalf("MarshalGenesisJSON did not emit canonical withdrawHeight/beneficiaryAddress keys")
 	}
-	// P2-03 Iter 2: amounts MUST be emitted as unquoted JSON numbers (not quoted strings),
-	// and LegacyPillars MUST use canonical keys "LegacyEntries" and "NumPillars".
+	// P2-03 Iter 3: amounts MUST be emitted as unquoted JSON numbers (not quoted strings),
+	// and LegacyPillars MUST use canonical keys "LegacyEntries" and "pillarCount" (never "NumPillars").
 	if !bytes.Contains(marshaled, []byte(`"Amount": 1000000000`)) || bytes.Contains(marshaled, []byte(`"Amount": "1000000000"`)) {
 		t.Fatalf("MarshalGenesisJSON must emit unquoted numeric Amount, got:\n%s", string(marshaled))
 	}
 	if !bytes.Contains(marshaled, []byte(`"TotalSupply": 3000000000`)) || bytes.Contains(marshaled, []byte(`"TotalSupply": "3000000000"`)) {
 		t.Fatalf("MarshalGenesisJSON must emit unquoted numeric TotalSupply, got:\n%s", string(marshaled))
 	}
-	if !bytes.Contains(marshaled, []byte(`"LegacyEntries"`)) || !bytes.Contains(marshaled, []byte(`"NumPillars"`)) {
-		t.Fatalf("MarshalGenesisJSON must emit canonical LegacyEntries/NumPillars keys, got:\n%s", string(marshaled))
+	if !bytes.Contains(marshaled, []byte(`"LegacyEntries"`)) || !bytes.Contains(marshaled, []byte(`"pillarCount"`)) {
+		t.Fatalf("MarshalGenesisJSON must emit canonical LegacyEntries/pillarCount keys, got:\n%s", string(marshaled))
 	}
-	if bytes.Contains(marshaled, []byte(`"LegacyPillars"`)) || bytes.Contains(marshaled, []byte(`"PillarCount"`)) {
-		t.Fatalf("MarshalGenesisJSON must NOT emit non-canonical LegacyPillars/PillarCount keys, got:\n%s", string(marshaled))
+	if bytes.Contains(marshaled, []byte(`"LegacyPillars"`)) || bytes.Contains(marshaled, []byte(`"NumPillars"`)) {
+		t.Fatalf("MarshalGenesisJSON must NOT emit non-canonical LegacyPillars/NumPillars keys, got:\n%s", string(marshaled))
 	}
 
 	roundTripped, err := ParseGenesisJSON(marshaled)

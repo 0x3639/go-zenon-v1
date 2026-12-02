@@ -444,12 +444,22 @@ func (c *Config) Normalize() {
 	}
 }
 
+// parseNodeLogLevel parses a node config LogLevel string, accepting all
+// common.ParseLogLevel levels plus "trace" (case-insensitive, mapped to
+// common.LevelDebug; P7-33).
+func parseNodeLogLevel(s string) (common.LogLevel, error) {
+	if strings.EqualFold(strings.TrimSpace(s), "trace") {
+		return common.LevelDebug, nil
+	}
+	return common.ParseLogLevel(s)
+}
+
 // Validate checks configuration bounds and enum values.
 func (c *Config) Validate() error {
 	if c == nil {
 		return fmt.Errorf("%w: nil config", ErrInvalidConfig)
 	}
-	if _, err := common.ParseLogLevel(c.LogLevel); err != nil {
+	if _, err := parseNodeLogLevel(c.LogLevel); err != nil {
 		return fmt.Errorf("%w: log level %q: %v", ErrInvalidConfig, c.LogLevel, err)
 	}
 	backend := strings.ToLower(strings.TrimSpace(c.Net.P2PBackend))

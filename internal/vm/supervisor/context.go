@@ -184,8 +184,9 @@ func (c *AccountVmContext) SporkErr() error {
 }
 
 // IsSporkActiveErr reports whether spork id is active and enforced at
-// c.sporkHeight (always false when sporkHeight <= 1; spec/05 §1.2), propagating
-// any storage or decode errors instead of swallowing them as inactive.
+// c.sporkHeight (always false when sporkHeight <= 1; spec/05 §1.2), evaluating
+// spork state as of c.sporkHeight (Phase 2 Finding 3) and propagating any
+// storage or decode errors instead of swallowing them as inactive.
 func (c *AccountVmContext) IsSporkActiveErr(id types.Hash) (bool, error) {
 	if c == nil || c.momentumStore == nil {
 		return false, nil
@@ -195,13 +196,6 @@ func (c *AccountVmContext) IsSporkActiveErr(id types.Hash) (bool, error) {
 	}
 	if c.sporkHeight <= 1 {
 		return false, nil
-	}
-	hh, err := c.momentumStore.Identifier()
-	if err != nil {
-		return false, err
-	}
-	if hh.Height == c.sporkHeight {
-		return c.momentumStore.IsSporkActiveErr(id)
 	}
 	return isSporkActiveAtHeight(c.momentumStore, c.sporkHeight, id)
 }
@@ -223,35 +217,31 @@ func (c *AccountVmContext) IsSporkActive(id types.Hash) bool {
 
 // SporkMaskErr returns the canonical 5-bit embedded contract variant mask with
 // downward closure at c.sporkHeight (always 0 when sporkHeight <= 1; spec/05 §1.2),
-// routing spork IDs through c.params and propagating any storage or decode errors.
+// routing spork IDs through c.params, evaluating spork state as of c.sporkHeight
+// (Phase 2 Finding 3), and propagating any storage or decode errors.
 func (c *AccountVmContext) SporkMaskErr() (uint8, error) {
 	if c == nil || c.momentumStore == nil {
 		return 0, nil
 	}
-	defaultIDs := hasDefaultSporkIDs(c.params)
 	if c.sporkHeight == 0 {
-		if defaultIDs {
+		if hasDefaultSporkIDs(c.params) {
 			return c.momentumStore.SporkMaskErr()
 		}
 		hh, err := c.momentumStore.Identifier()
 		if err != nil {
 			return 0, err
 		}
-		return sporkMaskAtHeight(c.momentumStore, hh.Height, c.params)
+		return c.momentumStore.SporkMaskAtHeight(hh.Height, c.params)
 	}
 	if c.sporkHeight <= 1 {
 		return 0, nil
 	}
-	if defaultIDs {
-		hh, err := c.momentumStore.Identifier()
-		if err != nil {
-			return 0, err
-		}
-		if hh.Height == c.sporkHeight {
-			return c.momentumStore.SporkMaskErr()
+	if !c.momentumStore.ReadOnly() {
+		if hh, err := c.momentumStore.Identifier(); err == nil && hh.Height == 0 {
+			return sporkMaskFromOverlay(c.momentumStore, c.sporkHeight, c.params)
 		}
 	}
-	return sporkMaskAtHeight(c.momentumStore, c.sporkHeight, c.params)
+	return c.momentumStore.SporkMaskAtHeight(c.sporkHeight, c.params)
 }
 
 // SporkMask returns the canonical 5-bit embedded contract variant mask with
@@ -379,6 +369,15 @@ func isSporkActiveAtHeight(ms *chain.MomentumStore, height uint64, sporkID types
 	if height <= 1 || ms == nil {
 		return false, nil
 	}
+	if !ms.ReadOnly() {
+		if hh, err := ms.Identifier(); err == nil && hh.Height == 0 {
+			return isSporkActiveFromOverlay(ms, height, sporkID)
+		}
+	}
+	return ms.IsSporkActiveAtHeight(sporkID, height)
+}
+
+func isSporkActiveFromOverlay(ms *chain.MomentumStore, height uint64, sporkID types.Hash) (bool, error) {
 	var key [1 + types.HashSize]byte
 	key[0] = sporkInfoStoragePrefix
 	copy(key[1:], sporkID[:])
@@ -394,28 +393,25 @@ func isSporkActiveAtHeight(ms *chain.MomentumStore, height uint64, sporkID types
 	return chain.IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height), nil
 }
 
-func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint8, error) {
-	if height <= 1 || ms == nil {
-		return 0, nil
-	}
+func sporkMaskFromOverlay(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint8, error) {
 	cfg := abi_common.ResolveParams(params).Config()
-	acc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.AcceleratorSporkID))
+	acc, err := isSporkActiveFromOverlay(ms, height, types.Hash(cfg.AcceleratorSporkID))
 	if err != nil {
 		return 0, err
 	}
-	bl, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.BridgeAndLiquiditySporkID))
+	bl, err := isSporkActiveFromOverlay(ms, height, types.Hash(cfg.BridgeAndLiquiditySporkID))
 	if err != nil {
 		return 0, err
 	}
-	htlc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.HtlcSporkID))
+	htlc, err := isSporkActiveFromOverlay(ms, height, types.Hash(cfg.HtlcSporkID))
 	if err != nil {
 		return 0, err
 	}
-	dp, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.DynamicPlasmaSporkID))
+	dp, err := isSporkActiveFromOverlay(ms, height, types.Hash(cfg.DynamicPlasmaSporkID))
 	if err != nil {
 		return 0, err
 	}
-	ptlc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.PtlcSporkID))
+	ptlc, err := isSporkActiveFromOverlay(ms, height, types.Hash(cfg.PtlcSporkID))
 	if err != nil {
 		return 0, err
 	}

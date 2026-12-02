@@ -13,7 +13,6 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
-	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
@@ -22,12 +21,18 @@ import (
 )
 
 // formatPublishTxError converts a publishRawTransaction admission error into
-// an *RPCError, enriching stale-acknowledgement refusals with the offending
-// enforced spork ID (P7-22).
+// an *RPCError, aligning canonical refusal messages (P7-23) and enriching
+// stale-acknowledgement refusals with the offending enforced spork ID (P7-22).
 func formatPublishTxError(b *Backend, blk *nom.AccountBlock, err error) *RPCError {
 	rpcErr := toRPCError(err)
 	if rpcErr == nil {
 		return nil
+	}
+	if errors.Is(err, vmerr.ErrMChainIdentifierMismatch) || errors.Is(err, vmerr.ErrABChainIdentifierMismatch) {
+		return &RPCError{Code: ErrCodeDefault, Message: fmt.Sprintf("the block has a different network Id (%v)", err)}
+	}
+	if errors.Is(err, vmerr.ErrABTypeInvalidExternal) {
+		return &RPCError{Code: ErrCodeDefault, Message: "can't apply BlockTypeContractSend"}
 	}
 	if !errors.Is(err, vmerr.ErrABMAStale) && !errors.Is(err, chain.ErrABMAStale) {
 		return rpcErr
@@ -89,6 +94,55 @@ func requireMomentumStore(b *Backend) (*chain.MomentumStore, func(), error) {
 	return ms, rel, nil
 }
 
+func collectUncommittedAbove(ap *chain.AccountPool, addr types.Address, confirmedH uint64) []*nom.AccountBlock {
+	if ap == nil {
+		return nil
+	}
+	raw := ap.GetUncommittedAccountBlocksByAddress(addr)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]*nom.AccountBlock, 0, len(raw))
+	for _, u := range raw {
+		if u == nil || u.Height <= confirmedH {
+			continue
+		}
+		out = append(out, u)
+	}
+	if len(out) <= 1 {
+		return out
+	}
+	slices.SortFunc(out, func(a, b *nom.AccountBlock) int {
+		if a.Height < b.Height {
+			return -1
+		}
+		if a.Height > b.Height {
+			return 1
+		}
+		return 0
+	})
+	dedup := out[:1]
+	for _, u := range out[1:] {
+		if u.Height == dedup[len(dedup)-1].Height {
+			dedup[len(dedup)-1] = u
+		} else {
+			dedup = append(dedup, u)
+		}
+	}
+	return dedup
+}
+
+type rpcDetailedMomentumRaw struct {
+	Blocks   []json.RawMessage `json:"blocks"`
+	Momentum json.RawMessage   `json:"momentum"`
+}
+
+type rpcDetailedMomentumListRaw struct {
+	List  []rpcDetailedMomentumRaw `json:"list"`
+	Count int                      `json:"count"`
+	More  bool                     `json:"more,omitempty"`
+}
+
 func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 	d.RegisterModule("ledger")
 
@@ -101,36 +155,69 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 	})
 
 	// 2. ledger.publishRawTransaction([block: AccountBlock]) -> null
-	//    Enforces: non-null, !IsEmbeddedAddress, known ZTS, <=77 digits, <=10,000 depth.
+	//    Enforces: non-null, !IsEmbeddedAddress, empty DescendantBlocks,
+	//    user block type, known ZTS, matching chain id, <=77 digits, <=10,000 depth.
 	d.RegisterMethod("ledger.publishRawTransaction", func(ctx context.Context, raw json.RawMessage) (any, error) {
-		params, err := decodeParams(raw, 1, 1)
+		params, err := decodeParams(raw, 0, 1)
 		if err != nil {
 			return nil, err
+		}
+		if len(params) == 0 {
+			// P7-32: ledger.publishRawTransaction([]) returns -32000.
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "account block must not be null"}
 		}
 		blk, err := ParseIncomingAccountBlockJSON(params[0])
 		if err != nil {
 			return nil, err
 		}
 		if types.IsEmbeddedAddress(blk.Address) {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: "cannot publish embedded contract account block directly"}
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "cannot publish a block for an embedded contract address"}
+		}
+		// P7-23 (B-14): reject non-empty descendantBlocks BEFORE contiguity / previousHash checks.
+		if len(blk.DescendantBlocks) > 0 {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABDescendantMustBeZero.Error()}
+		}
+		// P7-23 (B-5k): reject externally submitted contract block types with canonical message.
+		if blk.BlockType == nom.BlockTypeContractSend {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "can't apply BlockTypeContractSend"}
+		}
+		if blk.BlockType == nom.BlockTypeContractReceive {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "can't apply BlockTypeContractReceive"}
 		}
 
-		// Require known ZTS when TokenStandard != ZeroTokenStandard.
-		if blk.TokenStandard != types.ZeroTokenStandard {
-			ms, rel, err := requireMomentumStore(b)
-			if err != nil {
-				return nil, err
-			}
-			vctx, vErr := newRPCVmContext(ms, types.TokenContract, b.params(), b.Consensus)
-			var known bool
-			if vErr == nil {
-				if ti, tErr := token.GetTokenInfo(vctx, blk.TokenStandard); tErr == nil && ti != nil {
-					known = true
+		// Require known ZTS (P7-23 B-5h) and verify ChainIdentifier (P7-23 B-5f).
+		expectedChainID := b.params().ChainIdentifier()
+		if blk.TokenStandard != types.ZeroTokenStandard || (b != nil && b.MomentumPool != nil) {
+			if b != nil && b.MomentumPool != nil {
+				ms, rel, err := requireMomentumStore(b)
+				if err != nil {
+					return nil, err
 				}
+				if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil && frontier.ChainIdentifier != 0 {
+					expectedChainID = frontier.ChainIdentifier
+				}
+				if blk.TokenStandard != types.ZeroTokenStandard {
+					vctx, vErr := newRPCVmContext(ms, types.TokenContract, b.params(), b.Consensus)
+					var known bool
+					if vErr == nil {
+						if ti, tErr := token.GetTokenInfo(vctx, blk.TokenStandard); tErr == nil && ti != nil {
+							known = true
+						}
+					}
+					if !known {
+						rel()
+						return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrDataNonExistent.Error()}
+					}
+				}
+				rel()
+			} else if blk.TokenStandard != types.ZeroTokenStandard {
+				return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrDataNonExistent.Error()}
 			}
-			rel()
-			if !known {
-				return nil, &RPCError{Code: ErrCodeDefault, Message: fmt.Sprintf("unknown token standard %s", blk.TokenStandard)}
+		}
+		if expectedChainID != 0 && blk.ChainIdentifier != expectedChainID {
+			return nil, &RPCError{
+				Code:    ErrCodeDefault,
+				Message: fmt.Sprintf("the block has a different network Id: expected %d, got %d", expectedChainID, blk.ChainIdentifier),
 			}
 		}
 
@@ -174,7 +261,7 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 	})
 
 	// 3. ledger.getUnconfirmedBlocksByAddress([address, pageIndex, pageSize])
-	d.RegisterMethod("ledger.getUnconfirmedBlocksByAddress", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("ledger.getUnconfirmedBlocksByAddress", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -198,9 +285,13 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 			all = b.AccountPool.GetUncommittedAccountBlocksByAddress(addr)
 		}
 		paged, _ := paginateSlice(all, pageIndex, pageSize)
+		fmtCache := newAccountBlockFormatCache(ms, b.params())
 		list := make([]*RPCAccountBlock, 0, len(paged))
 		for _, blk := range paged {
-			list = append(list, ToRPCAccountBlock(blk, ms, b.params(), true))
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			list = append(list, fmtCache.formatBlock(blk, nil, true))
 		}
 		return RPCAccountBlockList{
 			List:  list,
@@ -274,7 +365,8 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 	})
 
 	// 6. ledger.getAccountBlocksByHeight([address, height, count]) -> ascending, height>=1, count<=1024
-	d.RegisterMethod("ledger.getAccountBlocksByHeight", func(_ context.Context, raw json.RawMessage) (any, error) {
+	//    P7-28: includes uncommitted AccountPool blocks above the confirmed account frontier.
+	d.RegisterMethod("ledger.getAccountBlocksByHeight", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -308,23 +400,55 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		if err != nil {
 			return nil, err
 		}
-		blocks, err := as.MoreByHeight(height, count)
-		if err != nil {
-			return nil, err
+		confirmedH := id.Height
+		uncommitted := collectUncommittedAbove(b.AccountPool, addr, confirmedH)
+		totalH := confirmedH + uint64(len(uncommitted))
+
+		var blocks []*nom.AccountBlock
+		if count > 0 {
+			var endH uint64
+			if count-1 > math.MaxUint64-height {
+				endH = math.MaxUint64
+			} else {
+				endH = height + count - 1
+			}
+			if height <= confirmedH {
+				confWant := min(count, confirmedH-height+1)
+				confBlocks, err := as.MoreByHeight(height, confWant)
+				if err != nil {
+					return nil, err
+				}
+				blocks = append(blocks, confBlocks...)
+			}
+			for _, u := range uncommitted {
+				if u.Height < height {
+					continue
+				}
+				if u.Height > endH {
+					break
+				}
+				blocks = append(blocks, u)
+			}
 		}
+
+		fmtCache := newAccountBlockFormatCache(ms, b.params())
 		list := make([]*RPCAccountBlock, 0, len(blocks))
 		for _, blk := range blocks {
-			list = append(list, ToRPCAccountBlock(blk, ms, b.params(), true))
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			list = append(list, fmtCache.formatBlock(blk, nil, true))
 		}
 		return RPCAccountBlockList{
 			List:  list,
-			Count: int(id.Height),
+			Count: int(totalH),
 			More:  false,
 		}, nil
 	})
 
 	// 7. ledger.getAccountBlocksByPage([address, pageIndex, pageSize]) -> newest-first, pageSize<=1024
-	d.RegisterMethod("ledger.getAccountBlocksByPage", func(_ context.Context, raw json.RawMessage) (any, error) {
+	//    P7-28: includes uncommitted AccountPool blocks above the confirmed account frontier.
+	d.RegisterMethod("ledger.getAccountBlocksByPage", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -348,7 +472,9 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		if err != nil {
 			return nil, err
 		}
-		totalH := id.Height
+		confirmedH := id.Height
+		uncommitted := collectUncommittedAbove(b.AccountPool, addr, confirmedH)
+		totalH := confirmedH + uint64(len(uncommitted))
 		if totalH == 0 || pageSize == 0 {
 			return RPCAccountBlockList{List: []*RPCAccountBlock{}, Count: int(totalH), More: false}, nil
 		}
@@ -361,15 +487,37 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		if top > uint64(pageSize) {
 			low = top - uint64(pageSize) + 1
 		}
-		blocks, err := as.MoreByHeight(low, top-low+1)
-		if err != nil {
-			return nil, err
+
+		blocks := make([]*nom.AccountBlock, 0, int(top-low+1))
+		if top > confirmedH && len(uncommitted) > 0 {
+			uHigh := int(top - confirmedH - 1)
+			if uHigh >= len(uncommitted) {
+				uHigh = len(uncommitted) - 1
+			}
+			uLowPos := max(low, confirmedH+1)
+			uLow := int(uLowPos - confirmedH - 1)
+			for i := uHigh; i >= uLow; i-- {
+				blocks = append(blocks, uncommitted[i])
+			}
 		}
-		// Reverse ascending range [low..top] into newest-first [top..low].
-		slices.Reverse(blocks)
+		if low <= confirmedH {
+			cTop := min(top, confirmedH)
+			confBlocks, err := as.MoreByHeight(low, cTop-low+1)
+			if err != nil {
+				return nil, err
+			}
+			// Reverse ascending range [low..cTop] into newest-first [cTop..low].
+			slices.Reverse(confBlocks)
+			blocks = append(blocks, confBlocks...)
+		}
+
+		fmtCache := newAccountBlockFormatCache(ms, b.params())
 		list := make([]*RPCAccountBlock, 0, len(blocks))
 		for _, blk := range blocks {
-			list = append(list, ToRPCAccountBlock(blk, ms, b.params(), true))
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			list = append(list, fmtCache.formatBlock(blk, nil, true))
 		}
 		more := low > 1
 		return RPCAccountBlockList{
@@ -438,7 +586,7 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 	// 9. ledger.getUnreceivedBlocksByAddress([address, pageIndex, pageSize])
 	//    Caps: pageSize <= 50, pageIndex*pageSize < 10,000!
 	//    P7-03: excludes send hashes already received by uncommitted AccountPool blocks.
-	d.RegisterMethod("ledger.getUnreceivedBlocksByAddress", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("ledger.getUnreceivedBlocksByAddress", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -548,11 +696,15 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 			}
 		}
 
+		fmtCache := newAccountBlockFormatCache(ms, b.params())
 		list := make([]*RPCAccountBlock, 0, len(hashes))
 		for _, h := range hashes {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			blk, bErr := ms.GetAccountBlockByHash(h)
 			if bErr == nil && blk != nil {
-				list = append(list, ToRPCAccountBlock(blk, ms, b.params(), false))
+				list = append(list, fmtCache.formatBlock(blk, nil, false))
 			}
 		}
 		more := pageSize > 0 && (uint64(pageIndex)+1)*uint64(pageSize) < total
@@ -639,7 +791,7 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 	})
 
 	// 13. ledger.getMomentumsByHeight([height, count]) -> height>=1, count<=1024, ascending
-	d.RegisterMethod("ledger.getMomentumsByHeight", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("ledger.getMomentumsByHeight", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 2, 2)
 		if err != nil {
 			return nil, err
@@ -670,6 +822,9 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		}
 		list := make([]*RPCMomentum, 0, min(count, 64))
 		for i := uint64(0); i < count && height+i <= frontier.Height; i++ {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			m, err := ms.ByHeight(height + i)
 			if err != nil {
 				return nil, err
@@ -686,7 +841,7 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 	})
 
 	// 14. ledger.getMomentumsByPage([pageIndex, pageSize]) -> newest-first, pageSize<=1024
-	d.RegisterMethod("ledger.getMomentumsByPage", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("ledger.getMomentumsByPage", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 2, 2)
 		if err != nil {
 			return nil, err
@@ -716,6 +871,9 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		top := totalH - offset
 		list := make([]*RPCMomentum, 0, pageSize)
 		for i := uint64(0); i < uint64(pageSize) && top > i; i++ {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			m, err := ms.ByHeight(top - i)
 			if err != nil {
 				return nil, err
@@ -732,8 +890,9 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 	})
 
 	// 15. ledger.getDetailedMomentumsByHeight([height, count])
-	//     height>=1, count<=1024, 10,000,000 B cap with `more?: true` (omitempty when false!).
-	d.RegisterMethod("ledger.getDetailedMomentumsByHeight", func(_ context.Context, raw json.RawMessage) (any, error) {
+	//     height>=1, count<=1024, streaming 10,000,000 B cap with `more?: true`
+	//     (omitempty when false!), pairedAccountBlock populated (P7-25, P7-27, P7-24).
+	d.RegisterMethod("ledger.getDetailedMomentumsByHeight", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 2, 2)
 		if err != nil {
 			return nil, err
@@ -762,11 +921,22 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		if err != nil {
 			return nil, err
 		}
-		list := make([]*RPCDetailedMomentum, 0, min(count, 64))
-		usedBytes := 64 // envelope overhead
+
+		fmtCache := newAccountBlockFormatCache(ms, b.params())
+		encodedItems := make([]rpcDetailedMomentumRaw, 0, min(count, 64))
+		usedBytes := 64 // envelope overhead: {"list":[],"count":...,"more":true}
 		more := false
 
+		const (
+			dmPrefix = `{"blocks":[`
+			dmMid    = `],"momentum":`
+			dmSuffix = `}`
+		)
+
 		for i := uint64(0); i < count && height+i <= frontier.Height; i++ {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			m, err := ms.ByHeight(height + i)
 			if err != nil {
 				return nil, err
@@ -774,24 +944,19 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 			if m == nil {
 				break
 			}
-			rawBlocks, err := protocol.LoadMomentumAccountBlocks(ms, m)
+			momJSON, err := json.Marshal(ToRPCMomentum(m))
 			if err != nil {
 				return nil, err
 			}
-			rpcBlocks := make([]*RPCAccountBlock, 0, len(rawBlocks))
-			for _, blk := range rawBlocks {
-				rpcBlocks = append(rpcBlocks, ToRPCAccountBlock(blk, ms, b.params(), false))
+			momConf := fmtCache.confirmationForMomentum(m)
+
+			listComma := 0
+			if len(encodedItems) > 0 {
+				listComma = 1
 			}
-			dm := &RPCDetailedMomentum{
-				Blocks:   rpcBlocks,
-				Momentum: ToRPCMomentum(m),
-			}
-			enc, err := json.Marshal(dm)
-			if err != nil {
-				return nil, err
-			}
-			if usedBytes+len(enc)+1 > MaxDetailedMomentumResponseBytes {
-				if len(list) == 0 {
+			itemOverhead := len(dmPrefix) + len(dmMid) + len(momJSON) + len(dmSuffix)
+			if usedBytes+listComma+itemOverhead > MaxDetailedMomentumResponseBytes {
+				if len(encodedItems) == 0 {
 					return nil, &RPCError{
 						Code:    ErrCodeDefault,
 						Message: "detailed momentum exceeds the response size limit",
@@ -800,11 +965,60 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 				more = true
 				break
 			}
-			list = append(list, dm)
-			usedBytes += len(enc) + 1
+
+			// Keep per-block JSON slices (capped small initial capacity) rather than
+			// a single doubling bytes.Buffer so aborting at 10 MB never spikes past ~11 MB!
+			blocksJSON := make([]json.RawMessage, 0, min(len(m.Content), 64))
+			exceeded := false
+			blocksBytes := 0
+
+			for idx, hdr := range m.Content {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				blk, err := ms.GetAccountStore(hdr.Address).ByHeight(hdr.Height)
+				if err != nil {
+					return nil, err
+				}
+				if blk == nil || blk.Hash != hdr.Hash {
+					return nil, fmt.Errorf("rpc: missing confirmed account block %s@%d (%s)", hdr.Address, hdr.Height, hdr.Hash)
+				}
+				rpcBlk := fmtCache.formatBlock(blk, momConf, true)
+				blkJSON, err := json.Marshal(rpcBlk)
+				if err != nil {
+					return nil, err
+				}
+				blkComma := 0
+				if idx > 0 {
+					blkComma = 1
+				}
+				if usedBytes+listComma+itemOverhead+blocksBytes+blkComma+len(blkJSON) > MaxDetailedMomentumResponseBytes {
+					exceeded = true
+					break
+				}
+				blocksJSON = append(blocksJSON, json.RawMessage(blkJSON))
+				blocksBytes += blkComma + len(blkJSON)
+			}
+
+			if exceeded {
+				if len(encodedItems) == 0 {
+					return nil, &RPCError{
+						Code:    ErrCodeDefault,
+						Message: "detailed momentum exceeds the response size limit",
+					}
+				}
+				more = true
+				break
+			}
+
+			encodedItems = append(encodedItems, rpcDetailedMomentumRaw{
+				Blocks:   blocksJSON,
+				Momentum: json.RawMessage(momJSON),
+			})
+			usedBytes += listComma + itemOverhead + blocksBytes
 		}
-		return RPCDetailedMomentumList{
-			List:  list,
+		return rpcDetailedMomentumListRaw{
+			List:  encodedItems,
 			Count: int(frontier.Height),
 			More:  more,
 		}, nil
@@ -847,15 +1061,8 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		return subs.Subscribe(wc.id, stream, addr, wc.enqueueSub)
 	})
 
-	// 17. ledger.unsubscribe([id]) -> WS ONLY (-32000 on HTTP; -32000 if unknown!)
+	// 17. ledger.unsubscribe([id]) -> WS ONLY (-32602 on bad params even over HTTP; -32000 on HTTP with valid string or unknown sub ID!)
 	d.RegisterMethod("ledger.unsubscribe", func(ctx context.Context, raw json.RawMessage) (any, error) {
-		wc, ok := wsConnFromContext(ctx)
-		if !ok {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: "notifications not supported on HTTP"}
-		}
-		if subs == nil {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: "subscriptions unavailable"}
-		}
 		params, err := decodeParams(raw, 1, 1)
 		if err != nil {
 			return nil, err
@@ -863,6 +1070,13 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		id, err := decodeArg[string](params, 0)
 		if err != nil {
 			return nil, err
+		}
+		wc, ok := wsConnFromContext(ctx)
+		if !ok {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "notifications not supported on HTTP"}
+		}
+		if subs == nil {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "subscriptions unavailable"}
 		}
 		if !subs.Unsubscribe(wc.id, id) {
 			return nil, &RPCError{Code: ErrCodeDefault, Message: "subscription not found"}

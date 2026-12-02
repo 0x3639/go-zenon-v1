@@ -212,21 +212,33 @@ func resolvePlasmaSnapshot(
 		return common.ZeroUint256(), common.ZeroUint256(), vmerr.ErrABMAMissing
 	}
 
-	// Priority 2: O(log H) ChainCache when synchronized with ms's exact frontier.
-	if ctx.chainCache != nil &&
-		frontierHH.Height > 0 &&
-		ctx.chainCache.Height() == frontierHH.Height &&
-		ctx.chainCache.Hash() == frontierHH.Hash &&
-		ma.Height <= frontierHH.Height {
-		fq, fErr := ctx.chainCache.GetBeneficiaryFusedQsr(addr, ma.Height)
-		if fErr != nil {
-			return common.ZeroUint256(), common.ZeroUint256(), fErr
+	// Priority 2: O(log H) ChainCache whenever ma.Height <= cc.Height() and
+	// ChainCache's tip (ccH, ccHash) matches or is a canonical ancestor of ms.
+	// Because ma was already proven canonical in ms and ms extends (ccH, ccHash)
+	// with ma.Height <= ccH, ChainCache's snapshot at ma.Height is guaranteed
+	// identical — avoiding StoreLoader rollback-patch walks during coalesced
+	// sync chunks where frontierHH.Height > cc.Height() (P6-09).
+	if ctx.chainCache != nil {
+		ccH := ctx.chainCache.Height()
+		if ccH > 0 && ma.Height <= ccH {
+			ccHash := ctx.chainCache.Hash()
+			ccMatch := ccH == frontierHH.Height && ccHash == frontierHH.Hash
+			if !ccMatch {
+				ccCanonical, cErr := ms.IsCanonical(types.HashHeight{Hash: ccHash, Height: ccH})
+				ccMatch = cErr == nil && ccCanonical
+			}
+			if ccMatch {
+				fq, fErr := ctx.chainCache.GetBeneficiaryFusedQsr(addr, ma.Height)
+				if fErr != nil {
+					return common.ZeroUint256(), common.ZeroUint256(), fErr
+				}
+				cp, pErr := ctx.chainCache.GetChainPlasma(addr, ma.Height)
+				if pErr != nil {
+					return common.ZeroUint256(), common.ZeroUint256(), pErr
+				}
+				return fq, cp, nil
+			}
 		}
-		cp, pErr := ctx.chainCache.GetChainPlasma(addr, ma.Height)
-		if pErr != nil {
-			return common.ZeroUint256(), common.ZeroUint256(), pErr
-		}
-		return fq, cp, nil
 	}
 
 	// Priority 3: Exact historical MomentumStore snapshot via StoreLoader.

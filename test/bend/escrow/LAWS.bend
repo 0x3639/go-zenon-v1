@@ -509,7 +509,8 @@ law ptlc_unlock_refused_at_or_after_expiry_and_reclaim_before_expiry:
    {Bool.or(Nat.is_eq(ed, 0n), Nat.is_eq(M.ptlc_effective_dest(is_proxy, sender, dest), ed)) == True{} : Bool} ->
    {Nat.is_le(exp, now) == True{} : Bool} ->
    {M.ptlc_unlock(st, is_proxy, sender, id, dest, is_user, now, sl, wok) == M.EscErr{M.EErrExpired{}, st} : M.EscrowRes})
-  & ({Nat.is_lt(now, exp) == True{} : Bool} ->
+  & ({with_sig == hrl : Bool} ->
+     {Nat.is_lt(now, exp) == True{} : Bool} ->
      {M.ptlc_reclaim(st, with_sig, maker, id, now, sl, wok) == M.EscErr{M.EErrReclaimNotDue{}, st} : M.EscrowRes})
 
 # =============================================================================

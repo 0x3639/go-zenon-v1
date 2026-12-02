@@ -155,12 +155,13 @@ func IsSporkEnforcedAt(activated bool, enforcementHeight, height uint64) bool {
 // sporkEntryFast stores the hot-path activation fields for a single known spork
 // so sporkSnapshot.maskAt and isActiveAt avoid map lookups on hot paths.
 type sporkEntryFast struct {
-	activated bool
-	enfHeight uint64
+	activated   bool
+	enfHeight   uint64
+	activatedAt uint64
 }
 
 func (f sporkEntryFast) activeAt(height uint64) bool {
-	return f.activated && f.enfHeight <= height
+	return height > 1 && f.activated && f.enfHeight <= height && (f.activatedAt == 0 || f.activatedAt <= height)
 }
 
 // sporkSnapshot is an immutable point-in-time snapshot published via atomic.Pointer
@@ -201,10 +202,15 @@ func newSporkSnapshot(
 		}
 	}
 	var accel, bridgeLiq, htlc, dynPlasma, ptlc sporkEntryFast
+	useLandingFast := !hasPostActivationEdit && !hasSporkDelete
 	for id, rec := range byID {
 		clonedMap[id] = rec
 		recs = append(recs, rec)
-		fe := sporkEntryFast{activated: rec.Activated, enfHeight: rec.EnforcementHeight}
+		var landH uint64
+		if useLandingFast {
+			landH = clonedAct[id]
+		}
+		fe := sporkEntryFast{activated: rec.Activated, enfHeight: rec.EnforcementHeight, activatedAt: landH}
 		switch id {
 		case types.AcceleratorSpork:
 			accel = fe
@@ -269,7 +275,15 @@ func (s *sporkSnapshot) isActiveAt(height uint64, id types.Hash) bool {
 		return s.ptlc.activeAt(height)
 	}
 	rec, ok := s.byID[id]
-	return ok && rec.Activated && rec.EnforcementHeight <= height
+	if !ok || !IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height) {
+		return false
+	}
+	if !s.hasPostActivationEdit && !s.hasSporkDelete {
+		if landH := s.activatedAt[id]; landH > 0 && height < landH {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *sporkSnapshot) maskAt(height uint64) uint8 {
@@ -291,9 +305,15 @@ func (s *sporkSnapshot) enforcedAt(height uint64) []SporkRecord {
 	}
 	var out []SporkRecord
 	for _, rec := range s.records {
-		if rec.Activated && rec.EnforcementHeight <= height {
-			out = append(out, rec)
+		if !IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height) {
+			continue
 		}
+		if !s.hasPostActivationEdit && !s.hasSporkDelete {
+			if landH := s.activatedAt[rec.ID]; landH > 0 && height < landH {
+				continue
+			}
+		}
+		out = append(out, rec)
 	}
 	return out
 }
@@ -695,6 +715,27 @@ func (idx *SporkIndex) IsSporkActiveForFrontier(frontier types.HashHeight, id ty
 	return s.isActiveAt(frontier.Height, id), true
 }
 
+// IsSporkActiveForFrontierAtHeight atomically verifies that idx's snapshot
+// matches frontier (Height, Hash) (or has frontier in recentHashes when
+// evalHeight < frontier.Height) and evaluates whether spork id was both landed
+// and enforced at evalHeight.
+func (idx *SporkIndex) IsSporkActiveForFrontierAtHeight(frontier types.HashHeight, evalHeight uint64, id types.Hash) (active bool, matched bool) {
+	if idx == nil || frontier.Height == 0 || frontier.Hash == types.ZeroHash {
+		return false, false
+	}
+	if evalHeight <= 1 {
+		return false, true
+	}
+	if evalHeight < frontier.Height {
+		return idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, id)
+	}
+	s := idx.snap.Load()
+	if s.height != frontier.Height || s.hash == types.ZeroHash || s.hash != frontier.Hash {
+		return false, false
+	}
+	return s.isActiveAt(evalHeight, id), true
+}
+
 // SporkMaskAt returns the canonical 5-bit embedded contract variant mask at height
 // with mandatory downward closure (spec/05 §1.2):
 //
@@ -717,6 +758,52 @@ func (idx *SporkIndex) SporkMaskForFrontier(frontier types.HashHeight) (mask uin
 		return 0, false
 	}
 	return s.maskAt(frontier.Height), true
+}
+
+// SporkMaskForFrontierAtHeight atomically verifies that idx's state matches
+// frontier (Height, Hash) and computes the canonical 5-bit variant mask as of
+// evalHeight (requiring each spork to have both landed and reached enforcement
+// by evalHeight when evalHeight < frontier.Height).
+func (idx *SporkIndex) SporkMaskForFrontierAtHeight(frontier types.HashHeight, evalHeight uint64) (mask uint8, matched bool) {
+	if idx == nil || frontier.Height == 0 || frontier.Hash == types.ZeroHash {
+		return 0, false
+	}
+	if evalHeight <= 1 {
+		return 0, true
+	}
+	s := idx.snap.Load()
+	if s.height == frontier.Height && s.hash != types.ZeroHash && s.hash == frontier.Hash {
+		if evalHeight >= frontier.Height {
+			return s.maskAt(evalHeight), true
+		}
+		if !s.hasPostActivationEdit && !s.hasSporkDelete && s.fullHistoryKnown {
+			return s.maskAt(evalHeight), true
+		}
+	}
+	if evalHeight < frontier.Height {
+		accel, ok0 := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, types.AcceleratorSpork)
+		if !ok0 {
+			return 0, false
+		}
+		bridgeLiq, ok1 := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, types.BridgeAndLiquiditySpork)
+		if !ok1 {
+			return 0, false
+		}
+		htlc, ok2 := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, types.HtlcSpork)
+		if !ok2 {
+			return 0, false
+		}
+		dp, ok3 := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, types.DynamicPlasmaSpork)
+		if !ok3 {
+			return 0, false
+		}
+		ptlc, ok4 := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, types.PtlcSpork)
+		if !ok4 {
+			return 0, false
+		}
+		return common.SporkVariantKey(accel, bridgeLiq, htlc, dp, ptlc), true
+	}
+	return 0, false
 }
 
 // EnforcedSporksAt returns a fresh slice of all sporks active and enforced at height,

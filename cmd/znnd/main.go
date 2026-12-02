@@ -94,7 +94,7 @@ func bindFlags(fs *flag.FlagSet, opts *cliOptions) {
 	fs.BoolVar(&opts.wsEnable, "ws", true, "enable WebSocket JSON-RPC server")
 	fs.StringVar(&opts.wsAddr, "ws-addr", "", "WebSocket JSON-RPC listen host")
 	fs.IntVar(&opts.wsPort, "ws-port", 0, "WebSocket JSON-RPC listen port")
-	fs.StringVar(&opts.logLevel, "loglevel", "", "log verbosity (crit, error, warn, info, debug)")
+	fs.StringVar(&opts.logLevel, "loglevel", "", "log verbosity (crit, error, warn, info, debug, trace)")
 }
 
 // applyExplicitFlags overlays ONLY flags explicitly passed on the command line
@@ -231,6 +231,9 @@ func buildConfigFromArgs(args []string, stderr io.Writer) (*node.Config, *cliOpt
 		subcmd = fs.Arg(0)
 	}
 	if subcmd == "version" || subcmd == "license" || subcmd == "help" {
+		if fs.NArg() > 1 {
+			return nil, nil, "", fmt.Errorf("unexpected argument %q for subcommand %q", fs.Arg(1), subcmd)
+		}
 		return nil, &opts, subcmd, nil
 	}
 	if subcmd != "" {
@@ -284,18 +287,25 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	if fs.NArg() > 0 {
-		switch fs.Arg(0) {
-		case "version":
-			_, _ = fmt.Fprintf(stdout, "znnd version %s (commit %s)\n", Version, Commit)
-			return 0
-		case "license":
-			_, _ = fmt.Fprint(stdout, licenseText)
-			return 0
-		case "help":
-			printUsage(stdout, fs)
+		subcmd := fs.Arg(0)
+		switch subcmd {
+		case "version", "license", "help":
+			if fs.NArg() > 1 {
+				_, _ = fmt.Fprintf(stderr, "error: unexpected argument %q for subcommand %q\n", fs.Arg(1), subcmd)
+				printUsage(stderr, fs)
+				return 1
+			}
+			switch subcmd {
+			case "version":
+				_, _ = fmt.Fprintf(stdout, "znnd version %s (commit %s)\n", Version, Commit)
+			case "license":
+				_, _ = fmt.Fprint(stdout, licenseText)
+			case "help":
+				printUsage(stdout, fs)
+			}
 			return 0
 		default:
-			_, _ = fmt.Fprintf(stderr, "error: unknown subcommand %q\n", fs.Arg(0))
+			_, _ = fmt.Fprintf(stderr, "error: unknown subcommand %q\n", subcmd)
 			printUsage(stderr, fs)
 			return 1
 		}

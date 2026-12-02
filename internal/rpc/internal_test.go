@@ -136,6 +136,23 @@ func TestParseLinuxOSReleaseAndProcMeminfo(t *testing.T) {
 	if tot != 8000000*1024 || free != 1234567*1024 {
 		t.Fatalf("parseProcMeminfo(fallback MemFree) = (%d, %d)", tot, free)
 	}
+
+	// P7-33: macOS vm_stat parser computes (free + inactive + speculative) * pageSize.
+	sampleVMStat := `Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                   250000.
+Pages active:                                 800000.
+Pages inactive:                               750000.
+Pages speculative:                            100000.
+Pages wired down:                             300000.
+`
+	avail, ok := parseDarwinVMStat(sampleVMStat, 4096)
+	wantAvail := uint64(250000+750000+100000) * 16384
+	if !ok || avail != wantAvail {
+		t.Fatalf("parseDarwinVMStat = (%d, %v), want (%d, true)", avail, ok, wantAvail)
+	}
+	if _, ok := parseDarwinVMStat("garbage output", 0); ok {
+		t.Fatalf("parseDarwinVMStat(garbage) should return ok=false")
+	}
 }
 
 func TestWSPipelinedOverloadPreservesExactIDs(t *testing.T) {

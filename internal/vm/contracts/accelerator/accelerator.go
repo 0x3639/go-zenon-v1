@@ -990,7 +990,7 @@ func (m *UpdatePhaseMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *no
 	if err != nil {
 		return nil, err
 	}
-	if proj.Owner != sendBlock.Address || proj.Status != StatusActive {
+	if proj.Owner != sendBlock.Address {
 		return nil, vmerr.ErrPermissionDenied
 	}
 	if len(proj.PhaseIds) == 0 {

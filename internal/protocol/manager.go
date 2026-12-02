@@ -934,8 +934,12 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if amount > MaxHashFetch {
 			amount = MaxHashFetch
 		}
+		lookupAmount := amount
+		if q.Number == 0 && amount == 1 {
+			lookupAmount = MaxHashFetch
+		}
 		// P6-07: admit/pace lookup budget BEFORE performing store reads.
-		if err := pp.budget.AdmitOrPace(ctx, 1+amount, 0); err != nil {
+		if err := pp.budget.AdmitOrPace(ctx, 1+lookupAmount, 0); err != nil {
 			if errors.Is(err, ErrRequestBudgetExceeded) {
 				pm.quarantinePeer(pp.ID(), pp.RemoteAddr(), err.Error())
 				return p2p.DiscUselessPeer

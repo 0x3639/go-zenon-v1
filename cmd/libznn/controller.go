@@ -141,16 +141,19 @@ func (c *Controller) stopOnFatal(target *node.Node) {
 	if c.active != target {
 		return
 	}
+	cancel := c.cancel
+	defer func() {
+		c.active = nil
+		c.cancel = nil
+		c.watchTG = nil
+	}()
 	_, _ = fmt.Fprintf(c.stderr, "libznn: fatal runtime node error; stopping node: %v\n", target.FatalError())
-	if c.cancel != nil {
-		c.cancel()
+	if cancel != nil {
+		cancel()
 	}
 	if err := target.Stop(); err != nil {
 		_, _ = fmt.Fprintf(c.stderr, "libznn: node stop error after fatal error: %v\n", err)
 	}
-	c.active = nil
-	c.cancel = nil
-	c.watchTG = nil
 }
 
 // Stop blocks until full reverse-topological teardown completes and prints
@@ -159,52 +162,58 @@ func (c *Controller) stopOnFatal(target *node.Node) {
 // teardown and concurrent RunNodeWithConfig() calls cannot race against the
 // closing flock/listeners (spec/08 §4.2).
 func (c *Controller) Stop() {
+	var watchTG *common.TaskGroup
 	defer func() {
 		if r := recover(); r != nil {
 			_, _ = fmt.Fprintf(c.stderr, "libznn: recovered panic in StopNode: %v\n", r)
 		}
+		// Join the fatal-watcher TaskGroup strictly outside c.mu so a concurrent
+		// stopOnFatal(n) racing with Stop() can never deadlock, even after a
+		// recovered panic inside stopLocked (P7-24).
+		if watchTG != nil {
+			watchTG.Stop()
+		}
 	}()
 
+	c.stopLocked(&watchTG)
+}
+
+func (c *Controller) stopLocked(watchTGOut **common.TaskGroup) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if c.active == nil {
-		c.mu.Unlock()
 		return
 	}
 	n := c.active
 	cancel := c.cancel
-	watchTG := c.watchTG
+	*watchTGOut = c.watchTG
+	defer func() {
+		c.active = nil
+		c.cancel = nil
+		c.watchTG = nil
+	}()
+
 	if cancel != nil {
 		cancel()
 	}
 	if err := n.Stop(); err != nil {
 		_, _ = fmt.Fprintf(c.stderr, "libznn: node stop error: %v\n", err)
 	}
-	c.active = nil
-	c.cancel = nil
-	c.watchTG = nil
 	_, _ = fmt.Fprint(c.stdout, StoppedBanner)
-	c.mu.Unlock()
-
-	// Join the fatal-watcher TaskGroup strictly outside c.mu so a concurrent
-	// stopOnFatal(n) racing with Stop() can never deadlock.
-	if watchTG != nil {
-		watchTG.Stop()
-	}
 }
 
 // IsRunning reports whether an embedded node instance is currently running.
 func (c *Controller) IsRunning() bool {
 	c.mu.Lock()
-	running := c.active != nil
-	c.mu.Unlock()
-	return running
+	defer c.mu.Unlock()
+	return c.active != nil
 }
 
 func (c *Controller) activeNode() *node.Node {
 	c.mu.Lock()
-	n := c.active
-	c.mu.Unlock()
-	return n
+	defer c.mu.Unlock()
+	return c.active
 }
 
 // Go-level wrappers around defaultController used by both C exports and tests.

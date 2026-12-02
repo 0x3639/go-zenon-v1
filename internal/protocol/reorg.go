@@ -191,6 +191,7 @@ func isValidationRejection(err error) bool {
 		return false
 	}
 	if vmerr.IsValidationError(err) ||
+		vmerr.IsBodyDeliveryError(err) ||
 		errors.Is(err, engine.ErrMProducerInvalid) ||
 		errors.Is(err, ErrBatchNonContiguous) ||
 		errors.Is(err, ErrBatchRejectedCandidate) {
@@ -200,7 +201,12 @@ func isValidationRejection(err error) bool {
 }
 
 func (rm *ReorgManager) rejectOrigin(origin p2p.NodeID, hash types.Hash, height uint64, cause error) error {
-	if hash != types.ZeroHash {
+	// P4-04: Never blacklist a canonical momentum hash on uncommitted wire-body
+	// delivery defects (tampered AccountBlock body/signature/data/ChangesHash or
+	// body/content mismatch with intact Momentum.Header + Content headers). Still
+	// quarantine originPeer and return *SideChainRejected so an honest peer can
+	// deliver the canonical body!
+	if hash != types.ZeroHash && !vmerr.IsBodyDeliveryError(cause) {
 		rm.rejected.Add(hash)
 	}
 	var remoteAddr string

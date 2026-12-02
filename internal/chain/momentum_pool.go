@@ -419,6 +419,7 @@ func (mp *MomentumPool) GetFrontierMomentumStore() (*MomentumStore, func()) {
 	// concurrent Add/Pop mutations on live HotStateCache.
 	ms := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 	ms.SetChainCache(mp.chainCache)
+	ms.SetCanonicalStore(mp.nomStore)
 	return ms, view.Release
 }
 
@@ -443,6 +444,7 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 	if view.Height == hh.Height && view.Hash == hh.Hash {
 		ms := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 		ms.SetChainCache(mp.chainCache)
+		ms.SetCanonicalStore(mp.nomStore)
 		return ms, view.Release, nil
 	}
 
@@ -470,6 +472,8 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 	histMS := NewMomentumStoreReaderWithIndexes(&overlayKVReader{ov: ov}, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 	histMS.SetChainCache(mp.chainCache)
 	histMS.SetAnchorTip(types.HashHeight{Hash: view.Hash, Height: view.Height})
+	histMS.SetCanonicalStore(mp.nomStore)
+	histMS.SetPinnedView(view)
 	histID, err := histMS.Identifier()
 	if err != nil {
 		view.Release()
@@ -539,6 +543,7 @@ func (mp *MomentumPool) OpenHistoricalStepper(ms *MomentumStore) (*HistoricalSte
 
 	liveMS := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 	liveMS.SetChainCache(mp.chainCache)
+	liveMS.SetCanonicalStore(mp.nomStore)
 	return &HistoricalStepper{
 		mp:        mp,
 		originMS:  ms,
@@ -654,6 +659,8 @@ func (s *HistoricalStepper) StepTo(hh types.HashHeight) (*MomentumStore, error) 
 	histMS := NewMomentumStoreReaderWithIndexes(&overlayKVReader{ov: s.ov}, nil, s.mp.sporkIdx, s.mp.timeIdx, s.mp.delegIdx)
 	histMS.SetChainCache(s.mp.chainCache)
 	histMS.SetAnchorTip(types.HashHeight{Hash: s.view.Hash, Height: s.view.Height})
+	histMS.SetCanonicalStore(s.mp.nomStore)
+	histMS.SetPinnedView(s.view)
 	histID, err := histMS.Identifier()
 	if err != nil {
 		return nil, err
@@ -806,17 +813,27 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		return nil, ErrMomentumPoolClosed
 	}
 
-	if err := mp.nomStore.Add(m.Height, m.Hash, fullPatch); err != nil {
+	// P2-01/P2-16 Case A: advance SporkIndex BEFORE publishing to NomStore so
+	// concurrent lock-free readers NEVER observe a published frontier ahead of
+	// SporkIndex (readers still on curH hit recentHashes; readers on m.Height
+	// hit the new snapshot lock-free). Revert SporkIndex if NomStore.Add fails.
+	if err := mp.sporkIdx.ApplyPatch(m.Height, fullPatch); err != nil {
 		preView.Release()
 		mp.opMu.Unlock()
 		return nil, err
 	}
 
-	if err := mp.sporkIdx.ApplyPatch(m.Height, fullPatch); err != nil {
+	if err := mp.nomStore.Add(m.Height, m.Hash, fullPatch); err != nil {
+		rbSporkErr := mp.sporkIdx.RollbackToView(preView)
+		if rbSporkErr == nil && mp.chainCache != nil && !mp.sporkIdx.HasFullHistory() && curH > 0 {
+			rbSporkErr = mp.sporkIdx.PopulateActivatedHeightsFromCache(mp.chainCache)
+		}
 		preView.Release()
-		rbErr := mp.rollbackNomAndIndexesLocked(curH)
 		mp.opMu.Unlock()
-		return nil, joinRollbackErr(err, rbErr)
+		if rbSporkErr != nil {
+			return nil, errors.Join(ErrCanonicalStateUncertain, err, rbSporkErr)
+		}
+		return nil, err
 	}
 
 	if err := mp.delegIdx.ApplyPatchWithReader(m.Height, fullPatch, preView); err != nil {
@@ -943,9 +960,36 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		return nil, ErrMomentumPoolClosed
 	}
 
+	// P2-01/P2-16 Case A: advance SporkIndex BEFORE bc.Commit() publishes the
+	// batch frontier so concurrent lock-free readers NEVER observe a committed
+	// frontier ahead of SporkIndex. Revert SporkIndex cleanly on any failure.
+	for _, item := range items {
+		m := item.Detailed.Momentum
+		if err := mp.sporkIdx.ApplyPatch(m.Height, item.FullPatch); err != nil {
+			rbSporkErr := mp.sporkIdx.RollbackToView(preView)
+			if rbSporkErr == nil && mp.chainCache != nil && !mp.sporkIdx.HasFullHistory() && curFrontier.Height > 0 {
+				rbSporkErr = mp.sporkIdx.PopulateActivatedHeightsFromCache(mp.chainCache)
+			}
+			bc.Abort()
+			preView.Release()
+			mp.opMu.Unlock()
+			if rbSporkErr != nil {
+				return nil, errors.Join(ErrCanonicalStateUncertain, err, rbSporkErr)
+			}
+			return nil, err
+		}
+	}
+
 	if err := bc.Commit(); err != nil {
+		rbSporkErr := mp.sporkIdx.RollbackToView(preView)
+		if rbSporkErr == nil && mp.chainCache != nil && !mp.sporkIdx.HasFullHistory() && curFrontier.Height > 0 {
+			rbSporkErr = mp.sporkIdx.PopulateActivatedHeightsFromCache(mp.chainCache)
+		}
 		preView.Release()
 		mp.opMu.Unlock()
+		if rbSporkErr != nil {
+			return nil, errors.Join(ErrCanonicalStateUncertain, err, rbSporkErr)
+		}
 		return nil, err
 	}
 
@@ -973,11 +1017,6 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	lastH := items[len(items)-1].Detailed.Momentum.Height
 	for i, item := range items {
 		m := item.Detailed.Momentum
-		if err := mp.sporkIdx.ApplyPatch(m.Height, item.FullPatch); err != nil {
-			preView.Release()
-			mp.opMu.Unlock()
-			return nil, errors.Join(ErrCanonicalStateUncertain, err)
-		}
 		var delegReader storage.KVReader = preView
 		if batchZnn != nil {
 			delegReader = batchZnn

@@ -973,6 +973,7 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		collected []*p2p.Enode
 		seen      = make(map[p2p.NodeID]struct{})
 		gotReply  = make(chan struct{}, 1)
+		replied   bool
 	)
 	pr := d.registerPending(n.ID, PacketNeighbors, func(v any) bool {
 		nb, ok := v.(neighborsPacket)
@@ -984,6 +985,7 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		default:
 		}
 		colMu.Lock()
+		replied = true
 		for _, node := range nb.Nodes {
 			if node.ID == d.selfID {
 				continue
@@ -993,7 +995,9 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 				collected = append(collected, node)
 			}
 		}
-		done := len(collected) >= DiscV4BucketSize
+		done := len(collected) >= DiscV4BucketSize ||
+			len(nb.Nodes) == 0 ||
+			(len(collected) == 0 && len(nb.Nodes) < DiscV4MaxNeighbors)
 		colMu.Unlock()
 		return done
 	})
@@ -1036,11 +1040,12 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 	}
 
 	colMu.Lock()
+	gotAnyReply := replied
 	out := make([]*p2p.Enode, len(collected))
 	copy(out, collected)
 	colMu.Unlock()
 
-	if len(out) == 0 {
+	if !gotAnyReply {
 		_, _ = d.db.RecordFindFail(n.ID)
 		return nil, ErrDiscTimeout
 	}

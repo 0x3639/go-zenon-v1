@@ -12,6 +12,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
 // -----------------------------------------------------------------------------
@@ -107,6 +108,41 @@ func (b *B64Bytes) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// OptionalB64Bytes marshals a nil slice as JSON null and any non-nil slice
+// (including empty []byte{}) as a standard Base64 string ("" when empty).
+// Used for RPCAccountBlock.Data so normal blocks emit "" while genesis-receive
+// placeholder pairedAccountBlocks emit null (P7-31).
+type OptionalB64Bytes []byte
+
+func (b OptionalB64Bytes) MarshalJSON() ([]byte, error) {
+	if b == nil {
+		return []byte("null"), nil
+	}
+	return json.Marshal(base64.StdEncoding.EncodeToString(b))
+}
+
+func (b *OptionalB64Bytes) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		*b = nil
+		return nil
+	}
+	if string(trimmed) == `""` {
+		*b = []byte{}
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return fmt.Errorf("invalid base64 value: %s", sanitizeJSONErr(err))
+	}
+	dec, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return err
+	}
+	*b = dec
+	return nil
+}
+
 // -----------------------------------------------------------------------------
 // Ledger JSON Schemas (spec/08 §3.1–§3.2)
 // -----------------------------------------------------------------------------
@@ -146,9 +182,9 @@ type RPCMomentum struct {
 	ChangesHash     string             `json:"changesHash"`
 	PublicKey       NullableB64Bytes   `json:"publicKey"`
 	Signature       NullableB64Bytes   `json:"signature"`
-	Producer        string             `json:"producer"`
 	NextFusionPrice uint64             `json:"nextFusionPrice"`
 	NextWorkPrice   uint64             `json:"nextWorkPrice"`
+	Producer        string             `json:"producer"`
 }
 
 // ToRPCMomentum converts a domain *nom.Momentum into its exact JSON-RPC schema.
@@ -176,9 +212,9 @@ func ToRPCMomentum(m *nom.Momentum) *RPCMomentum {
 		ChangesHash:     m.ChangesHash.String(),
 		PublicKey:       NullableB64Bytes(m.PublicKey),
 		Signature:       NullableB64Bytes(m.Signature),
-		Producer:        types.PubKeyToAddress(m.PublicKey).String(),
 		NextFusionPrice: m.NextFusionPrice,
 		NextWorkPrice:   m.NextWorkPrice,
+		Producer:        types.PubKeyToAddress(m.PublicKey).String(),
 	}
 }
 
@@ -271,7 +307,7 @@ type RPCAccountBlock struct {
 	TokenStandard        string                 `json:"tokenStandard"`
 	FromBlockHash        string                 `json:"fromBlockHash"`
 	DescendantBlocks     []*RPCDescendantBlock  `json:"descendantBlocks"`
-	Data                 B64Bytes               `json:"data"`
+	Data                 OptionalB64Bytes       `json:"data"`
 	FusedPlasma          uint64                 `json:"fusedPlasma"`
 	Difficulty           uint64                 `json:"difficulty"`
 	Nonce                string                 `json:"nonce"`
@@ -350,21 +386,111 @@ func populateRPCDescendants(srcRoot *nom.AccountBlock) []*RPCDescendantBlock {
 	return topList
 }
 
-// ToRPCAccountBlock converts a domain *nom.AccountBlock into its enriched RPC
-// wrapper using an optional read-only MomentumStore (for token metadata,
-// confirmationDetail, and pairedAccountBlock). Iterative over descendants!
-func ToRPCAccountBlock(blk *nom.AccountBlock, ms *chain.MomentumStore, params *common.ProtocolParams, includePaired bool) *RPCAccountBlock {
-	if blk == nil {
-		return nil
+// accountBlockFormatCache memoizes per-call frontier height, token metadata,
+// and momentum confirmation details across multi-block RPC formatting calls
+// (e.g. getDetailedMomentumsByHeight, getAccountBlocksByHeight/Page) to avoid
+// redundant Pebble reads (P7-25).
+type accountBlockFormatCache struct {
+	ms          *chain.MomentumStore
+	params      *common.ProtocolParams
+	frontierH   uint64
+	tokCtx      *rpcVmContext
+	tokens      map[types.ZenonTokenStandard]*RPCToken
+	momConfs    map[uint64]*RPCConfirmationDetail
+	genesisConf *RPCConfirmationDetail
+	genesisDone bool
+}
+
+func newAccountBlockFormatCache(ms *chain.MomentumStore, params *common.ProtocolParams) *accountBlockFormatCache {
+	c := &accountBlockFormatCache{
+		ms:       ms,
+		params:   params,
+		tokens:   make(map[types.ZenonTokenStandard]*RPCToken, 4),
+		momConfs: make(map[uint64]*RPCConfirmationDetail, 8),
 	}
-	var frontierH uint64
 	if ms != nil {
 		if hh, err := ms.Identifier(); err == nil {
-			frontierH = hh.Height
+			c.frontierH = hh.Height
+		}
+		if vctx, err := newRPCVmContext(ms, types.TokenContract, params, nil); err == nil {
+			c.tokCtx = vctx
 		}
 	}
+	return c
+}
 
-	out := &RPCAccountBlock{
+func (c *accountBlockFormatCache) tokenFor(zts types.ZenonTokenStandard) *RPCToken {
+	if c == nil || c.tokCtx == nil || zts == types.ZeroTokenStandard {
+		return nil
+	}
+	if tok, ok := c.tokens[zts]; ok {
+		return tok
+	}
+	var rpcTok *RPCToken
+	if ti, tErr := token.GetTokenInfo(c.tokCtx, zts); tErr == nil && ti != nil {
+		rpcTok = toRPCToken(ti)
+	}
+	c.tokens[zts] = rpcTok
+	return rpcTok
+}
+
+func (c *accountBlockFormatCache) confirmationForMomentum(m *nom.Momentum) *RPCConfirmationDetail {
+	if c == nil || m == nil || m.Height == 0 {
+		return nil
+	}
+	if cd, ok := c.momConfs[m.Height]; ok {
+		return cd
+	}
+	numConf := uint64(1)
+	if c.frontierH >= m.Height {
+		numConf = c.frontierH - m.Height + 1
+	}
+	cd := &RPCConfirmationDetail{
+		NumConfirmations:  numConf,
+		MomentumHeight:    m.Height,
+		MomentumHash:      m.Hash.String(),
+		MomentumTimestamp: int64(m.TimestampUnix),
+	}
+	c.momConfs[m.Height] = cd
+	if m.Height == 1 {
+		c.genesisConf = cd
+		c.genesisDone = true
+	}
+	return cd
+}
+
+func (c *accountBlockFormatCache) confirmationForHeight(confH uint64) *RPCConfirmationDetail {
+	if c == nil || c.ms == nil || confH == 0 {
+		return nil
+	}
+	if cd, ok := c.momConfs[confH]; ok {
+		return cd
+	}
+	m, err := c.ms.ByHeight(confH)
+	if err != nil || m == nil {
+		c.momConfs[confH] = nil
+		return nil
+	}
+	return c.confirmationForMomentum(m)
+}
+
+func (c *accountBlockFormatCache) genesisConfirmationDetail() *RPCConfirmationDetail {
+	if c == nil || c.ms == nil {
+		return nil
+	}
+	if !c.genesisDone {
+		c.genesisConf = c.confirmationForHeight(1)
+		c.genesisDone = true
+	}
+	return c.genesisConf
+}
+
+func buildBaseRPCAccountBlock(blk *nom.AccountBlock) *RPCAccountBlock {
+	data := blk.Data
+	if data == nil {
+		data = []byte{}
+	}
+	return &RPCAccountBlock{
 		Version:              blk.Version,
 		ChainIdentifier:      blk.ChainIdentifier,
 		BlockType:            blk.BlockType,
@@ -378,7 +504,7 @@ func ToRPCAccountBlock(blk *nom.AccountBlock, ms *chain.MomentumStore, params *c
 		TokenStandard:        blk.TokenStandard.String(),
 		FromBlockHash:        blk.FromBlockHash.String(),
 		DescendantBlocks:     populateRPCDescendants(blk),
-		Data:                 B64Bytes(blk.Data),
+		Data:                 OptionalB64Bytes(data),
 		FusedPlasma:          blk.FusedPlasma,
 		Difficulty:           blk.Difficulty,
 		Nonce:                blk.Nonce.String(),
@@ -388,53 +514,111 @@ func ToRPCAccountBlock(blk *nom.AccountBlock, ms *chain.MomentumStore, params *c
 		PublicKey:            NullableB64Bytes(blk.PublicKey),
 		Signature:            NullableB64Bytes(blk.Signature),
 	}
-	if ms != nil {
-		if blk.TokenStandard != types.ZeroTokenStandard {
-			if vctx, err := newRPCVmContext(ms, types.TokenContract, params, nil); err == nil {
-				if ti, tErr := token.GetTokenInfo(vctx, blk.TokenStandard); tErr == nil && ti != nil {
-					out.Token = toRPCToken(ti)
-				}
-			}
+}
+
+func (c *accountBlockFormatCache) genesisPairedPlaceholder() *RPCAccountBlock {
+	// P7-31: canonical genesis-receive placeholder pairedAccountBlock carries
+	// blockType: 4 (BlockTypeContractSend), data: null, and momentum-1 confirmationDetail.
+	placeholder := buildBaseRPCAccountBlock(&nom.AccountBlock{
+		BlockType: nom.BlockTypeContractSend,
+	})
+	placeholder.Data = nil
+	if cd := c.genesisConfirmationDetail(); cd != nil {
+		cp := *cd
+		placeholder.ConfirmationDetail = &cp
+	}
+	return placeholder
+}
+
+func (c *accountBlockFormatCache) formatBlock(blk *nom.AccountBlock, precomputedConf *RPCConfirmationDetail, includePaired bool) *RPCAccountBlock {
+	if blk == nil {
+		return nil
+	}
+	out := buildBaseRPCAccountBlock(blk)
+	if c == nil || c.ms == nil {
+		return out
+	}
+	if blk.TokenStandard != types.ZeroTokenStandard {
+		out.Token = c.tokenFor(blk.TokenStandard)
+	}
+	if precomputedConf != nil {
+		cp := *precomputedConf
+		out.ConfirmationDetail = &cp
+	} else if confH, ok, err := c.ms.GetBlockConfirmationHeight(blk.Hash); err == nil && ok && confH > 0 {
+		if cd := c.confirmationForHeight(confH); cd != nil {
+			cp := *cd
+			out.ConfirmationDetail = &cp
 		}
-		if confH, ok, err := ms.GetBlockConfirmationHeight(blk.Hash); err == nil && ok && confH > 0 {
-			if m, mErr := ms.ByHeight(confH); mErr == nil && m != nil {
-				numConf := uint64(1)
-				if frontierH >= confH {
-					numConf = frontierH - confH + 1
+	}
+	if includePaired {
+		if blk.BlockType == nom.BlockTypeGenesisReceive {
+			out.PairedAccountBlock = c.genesisPairedPlaceholder()
+		} else {
+			var paired *nom.AccountBlock
+			if blk.FromBlockHash != types.ZeroHash {
+				if pb, err := c.ms.GetAccountBlockByHash(blk.FromBlockHash); err == nil && pb != nil {
+					paired = pb
 				}
-				out.ConfirmationDetail = &RPCConfirmationDetail{
-					NumConfirmations:  numConf,
-					MomentumHeight:    confH,
-					MomentumHash:      m.Hash.String(),
-					MomentumTimestamp: int64(m.TimestampUnix),
-				}
-			}
-		}
-		if includePaired {
-			if blk.BlockType == nom.BlockTypeGenesisReceive {
-				// Canonical Zenon emits a zero-valued pairedAccountBlock on
-				// height-1 genesis receive blocks (P7-19).
-				out.PairedAccountBlock = ToRPCAccountBlock(&nom.AccountBlock{}, nil, params, false)
-			} else {
-				var paired *nom.AccountBlock
-				if blk.FromBlockHash != types.ZeroHash {
-					if pb, err := ms.GetAccountBlockByHash(blk.FromBlockHash); err == nil && pb != nil {
+			} else if blk.BlockType == nom.BlockTypeUserSend || blk.BlockType == nom.BlockTypeContractSend {
+				if recvHdr, err := c.ms.GetAccountMailbox(blk.Address).GetReceivingBlock(blk.Hash); err == nil && recvHdr != nil {
+					if pb, err := c.ms.GetAccountStore(recvHdr.Address).ByHeight(recvHdr.Height); err == nil && pb != nil {
 						paired = pb
 					}
-				} else if blk.BlockType == nom.BlockTypeUserSend || blk.BlockType == nom.BlockTypeContractSend {
-					if recvHdr, err := ms.GetAccountMailbox(blk.Address).GetReceivingBlock(blk.Hash); err == nil && recvHdr != nil {
-						if pb, err := ms.GetAccountStore(recvHdr.Address).ByHeight(recvHdr.Height); err == nil && pb != nil {
-							paired = pb
-						}
-					}
 				}
-				if paired != nil {
-					out.PairedAccountBlock = ToRPCAccountBlock(paired, ms, params, false)
-				}
+			}
+			if paired != nil {
+				out.PairedAccountBlock = c.formatBlock(paired, nil, false)
 			}
 		}
 	}
 	return out
+}
+
+// ToRPCAccountBlock converts a domain *nom.AccountBlock into its enriched RPC
+// wrapper using an optional read-only MomentumStore (for token metadata,
+// confirmationDetail, and pairedAccountBlock). Iterative over descendants!
+func ToRPCAccountBlock(blk *nom.AccountBlock, ms *chain.MomentumStore, params *common.ProtocolParams, includePaired bool) *RPCAccountBlock {
+	if blk == nil {
+		return nil
+	}
+	if ms == nil {
+		return buildBaseRPCAccountBlock(blk)
+	}
+	cache := newAccountBlockFormatCache(ms, params)
+	return cache.formatBlock(blk, nil, includePaired)
+}
+
+func parseIncomingAmount(raw json.RawMessage) (common.Uint256, error) {
+	if isJSONNull(raw) {
+		return common.ZeroUint256(), nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	var s string
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return common.ZeroUint256(), &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid amount: %s", sanitizeJSONErr(err))}
+		}
+	} else if len(trimmed) > 0 && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')) {
+		s = string(trimmed)
+	} else {
+		return common.ZeroUint256(), &RPCError{Code: ErrCodeInvalidParams, Message: "invalid argument 0: invalid amount: amount must be a base-10 string"}
+	}
+	if err := jsonx.CheckAmountDigits(s); err != nil {
+		return common.ZeroUint256(), &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid amount: %v", err)}
+	}
+	if len(s) > 0 && s[0] == '-' {
+		for i := 1; i < len(s); i++ {
+			if s[i] != '0' {
+				return common.ZeroUint256(), &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABAmountNegative.Error()}
+			}
+		}
+		return common.ZeroUint256(), nil
+	}
+	u, err := jsonx.ParseAmountUint256(s)
+	if err != nil {
+		return common.ZeroUint256(), &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid amount: %v", err)}
+	}
+	return u, nil
 }
 
 // ParseIncomingAccountBlockJSON parses an incoming AccountBlock JSON parameter
@@ -530,11 +714,11 @@ func ParseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, erro
 			}
 		}
 		if !isJSONNull(w.Amount) {
-			var amt AmountJSON
-			if err := amt.UnmarshalJSON(w.Amount); err != nil {
-				return nil, nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid amount: %v", err)}
+			amt, err := parseIncomingAmount(w.Amount)
+			if err != nil {
+				return nil, nil, err
 			}
-			blk.Amount = common.Uint256(amt)
+			blk.Amount = amt
 		}
 		if w.TokenStandard != "" {
 			if blk.TokenStandard, err = types.ParseZTS(w.TokenStandard); err != nil {

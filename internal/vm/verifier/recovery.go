@@ -17,38 +17,21 @@ const sporkInfoStoragePrefix byte = 0x01
 var defaultAlphanetParams = common.AlphanetParams()
 
 // isSporkActiveAtHeight reports whether sporkID is active and enforced at
-// canonical momentum height h according to SporkContract storage in ms.
+// canonical momentum height h according to ms (requiring BOTH that the spork
+// activation landed at or before h AND EnforcementHeight <= h; Phase 2 Finding 3).
 //
 // Per spec/05 §1.2, sporks are NEVER active at height <= 1.
-// A spork is enforced at height h iff height > 1 && rec.Activated &&
-// rec.EnforcementHeight <= h (allowing EnforcementHeight == 0 when pre-activated
-// in genesis).
 func isSporkActiveAtHeight(ms *chain.MomentumStore, height uint64, sporkID types.Hash) (bool, error) {
 	if height <= 1 || ms == nil {
 		return false, nil
 	}
-	var key [1 + types.HashSize]byte
-	key[0] = sporkInfoStoragePrefix
-	copy(key[1:], sporkID[:])
-
-	raw, ok, err := ms.GetAccountStore(types.SporkContract).GetStorage(key[:])
-	if err != nil {
-		return false, err
-	}
-	if !ok {
-		return false, nil
-	}
-	rec, err := chain.DecodeSporkRecord(raw)
-	if err != nil {
-		return false, err
-	}
-	return chain.IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height), nil
+	return ms.IsSporkActiveAtHeight(sporkID, height)
 }
 
 // sporkMaskAtHeight computes the canonical 5-bit embedded contract variant mask
 // with downward closure at canonical momentum height h (spec/05 §1.2), routing
-// spork IDs through params instead of global variables. Always returns 0 when
-// height <= 1.
+// spork IDs through params and evaluating spork state as of height h (Phase 2
+// Finding 3). Always returns 0 when height <= 1.
 func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint8, error) {
 	if height <= 1 || ms == nil {
 		return 0, nil
@@ -56,28 +39,7 @@ func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.Pr
 	if params == nil {
 		params = defaultAlphanetParams
 	}
-	cfg := params.Config()
-	acc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.AcceleratorSporkID))
-	if err != nil {
-		return 0, err
-	}
-	bl, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.BridgeAndLiquiditySporkID))
-	if err != nil {
-		return 0, err
-	}
-	htlc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.HtlcSporkID))
-	if err != nil {
-		return 0, err
-	}
-	dp, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.DynamicPlasmaSporkID))
-	if err != nil {
-		return 0, err
-	}
-	ptlc, err := isSporkActiveAtHeight(ms, height, types.Hash(cfg.PtlcSporkID))
-	if err != nil {
-		return 0, err
-	}
-	return common.SporkVariantKey(acc, bl, htlc, dp, ptlc), nil
+	return ms.SporkMaskAtHeight(height, params)
 }
 
 // EmbeddedRefundRecoveryHeight performs a binary search over canonical momentum

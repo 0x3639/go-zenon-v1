@@ -32,6 +32,10 @@ func TestSubcommandsVersionLicenseHelp(t *testing.T) {
 		{[]string{"-h"}, 0, "Usage: znnd"},
 		{[]string{"bogus"}, 1, ""},
 		{[]string{"--unknown-flag"}, 1, ""},
+		{[]string{"version", "--nope"}, 1, ""},
+		{[]string{"version", "extra"}, 1, ""},
+		{[]string{"license", "--bad"}, 1, ""},
+		{[]string{"help", "--bad"}, 1, ""},
 	} {
 		var out, errBuf bytes.Buffer
 		rc := run(context.Background(), tc.args, &out, &errBuf)
@@ -40,6 +44,22 @@ func TestSubcommandsVersionLicenseHelp(t *testing.T) {
 		}
 		if tc.wantSub != "" && !strings.Contains(out.String(), tc.wantSub) {
 			t.Fatalf("args=%v: stdout %q missing %q", tc.args, out.String(), tc.wantSub)
+		}
+		if tc.wantRC == 1 && errBuf.Len() == 0 {
+			t.Fatalf("args=%v: expected error message on stderr for exit 1", tc.args)
+		}
+		// Reject extra arguments/flags after subcommands in buildConfigFromArgs as well (P7-33).
+		if len(tc.args) > 1 && (tc.args[0] == "version" || tc.args[0] == "license" || tc.args[0] == "help") {
+			if out.Len() != 0 {
+				t.Fatalf("args=%v: expected empty stdout on rejected subcommand args, got %q", tc.args, out.String())
+			}
+			if !strings.Contains(errBuf.String(), "unexpected argument") {
+				t.Fatalf("args=%v: expected 'unexpected argument' in stderr, got %q", tc.args, errBuf.String())
+			}
+			var buildErr bytes.Buffer
+			if _, _, _, err := buildConfigFromArgs(tc.args, &buildErr); err == nil {
+				t.Fatalf("buildConfigFromArgs(%v): expected error for unexpected subcommand arg", tc.args)
+			}
 		}
 		// Verify --help / -h prints usage ONCE to stdout and nothing to stderr (P7-21).
 		if len(tc.args) == 1 && (tc.args[0] == "--help" || tc.args[0] == "-h") {
@@ -111,6 +131,15 @@ func TestExplicitOnlyFlagOverlayPreservesConfigJSON(t *testing.T) {
 		cfg2.Net.ListenHost != "127.0.0.1" || cfg2.Net.ListenPort != 41113 ||
 		cfg2.Net.MaxPeers != 99 || cfg2.Net.MaxPendingPeers != 12 || cfg2.LogLevel != "debug" {
 		t.Fatalf("explicit overrides not applied: %+v", cfg2)
+	}
+
+	// Verify --loglevel trace is accepted (P7-33).
+	cfgTrace, _, _, err := buildConfigFromArgs([]string{"--config", cfgPath, "--loglevel", "trace"}, &stderr)
+	if err != nil {
+		t.Fatalf("buildConfigFromArgs --loglevel trace: %v", err)
+	}
+	if cfgTrace.LogLevel != "trace" {
+		t.Fatalf("LogLevel=%q, want trace", cfgTrace.LogLevel)
 	}
 }
 

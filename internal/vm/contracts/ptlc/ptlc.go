@@ -890,14 +890,14 @@ func (m *ReclaimMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Ac
 	if entry.TimeLocked != sendBlock.Address {
 		return nil, vmerr.ErrPermissionDenied
 	}
-	now := int64(frontier.TimestampUnix)
-	if now < entry.ExpirationTime {
-		return nil, vmerr.ReclaimNotDue
-	}
 	if _, hasReclaim, err := GetPtlcReclaimLock(ctx, id); err != nil {
 		return nil, err
 	} else if hasReclaim {
 		return nil, vmerr.ErrReclaimSignatureRequired
+	}
+	now := int64(frontier.TimestampUnix)
+	if now < entry.ExpirationTime {
+		return nil, vmerr.ReclaimNotDue
 	}
 
 	if err := DeletePtlcInfo(ctx, id); err != nil {
@@ -965,16 +965,16 @@ func (m *ReclaimWithSignatureMethod) ReceiveBlock(ctx abi_common.VmContext, send
 	if entry.TimeLocked != sendBlock.Address {
 		return nil, vmerr.ErrPermissionDenied
 	}
-	now := int64(frontier.TimestampUnix)
-	if now < entry.ExpirationTime {
-		return nil, vmerr.ReclaimNotDue
-	}
 	reclaimLock, hasReclaim, err := GetPtlcReclaimLock(ctx, param.Id)
 	if err != nil {
 		return nil, err
 	}
 	if !hasReclaim {
 		return nil, vmerr.ErrNoReclaimLock
+	}
+	now := int64(frontier.TimestampUnix)
+	if now < entry.ExpirationTime {
+		return nil, vmerr.ReclaimNotDue
 	}
 	if reclaimLock.PointType == PointTypeSecp256k1Point {
 		return nil, vmerr.ErrInvalidPointType

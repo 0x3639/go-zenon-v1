@@ -36,8 +36,7 @@ func (*DonateMethod) validateSend(block *nom.AccountBlock, repack bool) error {
 	if err := ABI().UnpackEmptyMethod("Donate", block.Data); err != nil {
 		return vmerr.ErrUnpackError
 	}
-	if block.Amount.IsZero() ||
-		(block.TokenStandard != types.ZnnTokenStandard && block.TokenStandard != types.QsrTokenStandard) {
+	if block.Amount.IsZero() || block.TokenStandard == types.ZeroTokenStandard {
 		return vmerr.ErrInvalidTokenOrAmount
 	}
 	if repack {
@@ -579,9 +578,6 @@ func (*UnlockLiquidityStakeEntriesMethod) validateSend(block *nom.AccountBlock, 
 	}
 	if !block.Amount.IsZero() {
 		return vmerr.ErrInvalidTokenOrAmount
-	}
-	if block.TokenStandard == types.ZeroTokenStandard {
-		return vmerr.ErrInvalidToken
 	}
 	if repack {
 		sel := SelectorUnlockLiquidityStakeEntries

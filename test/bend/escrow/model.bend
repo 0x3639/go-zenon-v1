@@ -1371,29 +1371,8 @@ def ptlc_reclaim_finish(
       EscOk{maker, amt, EState{hv, hs, pxy, Nat.sub(pv, amt), ptlcs_delete(ps, id), sv, ss, plv, fs, bs}}
 
 def ptlc_reclaim_step3(
-  with_sig: Bool,
-  has_rl: Bool,
-  st: EscrowState,
-  id: Nat,
-  maker: Nat,
-  amt: Nat,
-  sig_len: Nat,
-  sig_ok: Bool
-) -> EscrowRes:
-  match with_sig has_rl:
-    case False{} False{}:
-      ptlc_reclaim_finish(ptlc_reclaim_must_have_no_lock(False{}), EErrReclaimSignatureRequired{}, st, id, maker, amt)
-    case False{} True{}:
-      ptlc_reclaim_finish(ptlc_reclaim_must_have_no_lock(True{}), EErrReclaimSignatureRequired{}, st, id, maker, amt)
-    case True{} False{}:
-      EscErr{EErrNoReclaimLock{}, st}
-    case True{} True{}:
-      ptlc_reclaim_finish(Bool.and(Nat.is_eq(sig_len, 64n), sig_ok), EErrInvalidPointSignature{}, st, id, maker, amt)
-
-def ptlc_reclaim_step2(
   due: Bool,
   with_sig: Bool,
-  has_rl: Bool,
   st: EscrowState,
   id: Nat,
   maker: Nat,
@@ -1405,7 +1384,46 @@ def ptlc_reclaim_step2(
     case False{}:
       EscErr{EErrReclaimNotDue{}, st}
     case True{}:
-      ptlc_reclaim_step3(with_sig, has_rl, st, id, maker, amt, sig_len, sig_ok)
+      match with_sig:
+        case False{}:
+          ptlc_reclaim_finish(True{}, EErrReclaimSignatureRequired{}, st, id, maker, amt)
+        case True{}:
+          ptlc_reclaim_finish(Bool.and(Nat.is_eq(sig_len, 64n), sig_ok), EErrInvalidPointSignature{}, st, id, maker, amt)
+
+def ptlc_reclaim_step2_nolock(
+  no_lock_ok: Bool,
+  due: Bool,
+  st: EscrowState,
+  id: Nat,
+  maker: Nat,
+  amt: Nat
+) -> EscrowRes:
+  match no_lock_ok:
+    case False{}:
+      EscErr{EErrReclaimSignatureRequired{}, st}
+    case True{}:
+      ptlc_reclaim_step3(due, False{}, st, id, maker, amt, 0n, False{})
+
+def ptlc_reclaim_step2(
+  with_sig: Bool,
+  has_rl: Bool,
+  due: Bool,
+  st: EscrowState,
+  id: Nat,
+  maker: Nat,
+  amt: Nat,
+  sig_len: Nat,
+  sig_ok: Bool
+) -> EscrowRes:
+  match with_sig has_rl:
+    case False{} False{}:
+      ptlc_reclaim_step2_nolock(ptlc_reclaim_must_have_no_lock(False{}), due, st, id, maker, amt)
+    case False{} True{}:
+      ptlc_reclaim_step2_nolock(ptlc_reclaim_must_have_no_lock(True{}), due, st, id, maker, amt)
+    case True{} False{}:
+      EscErr{EErrNoReclaimLock{}, st}
+    case True{} True{}:
+      ptlc_reclaim_step3(due, True{}, st, id, maker, amt, sig_len, sig_ok)
 
 def ptlc_reclaim_step1(
   maker_ok: Bool,
@@ -1424,7 +1442,7 @@ def ptlc_reclaim_step1(
     case False{}:
       EscErr{EErrPermissionDenied{}, st}
     case True{}:
-      ptlc_reclaim_step2(ptlc_reclaim_window(now, expiry), with_sig, has_rl, st, id, maker, amt, sig_len, sig_ok)
+      ptlc_reclaim_step2(with_sig, has_rl, ptlc_reclaim_window(now, expiry), st, id, maker, amt, sig_len, sig_ok)
 
 def ptlc_reclaim_step0(
   found: Maybe<&2, PtlcEntry>,

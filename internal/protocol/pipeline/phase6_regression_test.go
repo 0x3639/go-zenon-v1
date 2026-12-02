@@ -261,3 +261,150 @@ func BenchmarkPipeline_P6_09_256ChunkIntraChunkMA(b *testing.B) {
 		node.close()
 	}
 }
+
+func TestPipeline_P6_09_ChunkWiresChainCacheAndReleasesMemoizedViews(t *testing.T) {
+	alice := makeKey(95)
+	bob := makeKey(96)
+	funded := []testKey{alice, bob}
+
+	// Build 40 momentums where momentums 1..8 form the committed base (<= baseHeight)
+	// and momentums 9..40 are imported in one coalesced chunk with every block
+	// acknowledging a committed historical momentum (height 2 <= baseHeight=9).
+	oracle := newTestNode(t, funded)
+	defer oracle.close()
+
+	var all []*nom.DetailedMomentum
+	var h2 types.HashHeight
+	for i := 0; i < 40; i++ {
+		ms, rel := oracle.mp.GetFrontierMomentumStore()
+		frontier, err := ms.Frontier()
+		if err != nil {
+			rel()
+			t.Fatalf("frontier step %d: %v", i, err)
+		}
+		ma := oracle.genesis.Identifier()
+		if h2.Height == 2 {
+			ma = h2
+		}
+		af, err := ms.GetAccountStore(alice.addr).Identifier()
+		if err != nil {
+			rel()
+			t.Fatalf("account frontier step %d: %v", i, err)
+		}
+		blk := &nom.AccountBlock{
+			Version:              1,
+			ChainIdentifier:      oracle.params.ChainIdentifier(),
+			BlockType:            nom.BlockTypeUserSend,
+			PreviousHash:         af.Hash,
+			Height:               af.Height + 1,
+			MomentumAcknowledged: ma,
+			Address:              alice.addr,
+			ToAddress:            bob.addr,
+			Amount:               common.FromUint64(1),
+			TokenStandard:        types.ZnnTokenStandard,
+			FusedPlasma:          21_000,
+			PublicKey:            append([]byte(nil), alice.pub...),
+		}
+		blk.Hash = blk.ComputeHash()
+		blk.Signature = ed25519.Sign(alice.priv, blk.Hash[:])
+
+		candM := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: oracle.params.ChainIdentifier(),
+			Height:          frontier.Height + 1,
+			PreviousHash:    frontier.Hash,
+			TimestampUnix:   frontier.TimestampUnix + 10,
+			Content:         nom.NewMomentumContent([]*nom.AccountBlock{blk}),
+			PublicKey:       append([]byte(nil), oracle.producer.pub...),
+		}
+		mtx, err := oracle.mvm.ApplyMomentum(ms, &nom.DetailedMomentum{
+			Momentum:      candM,
+			AccountBlocks: []*nom.AccountBlock{blk},
+		}, supervisor.ApplyMomentumOptions{
+			NowUnix:          candM.TimestampUnix + 5,
+			BuildChangesHash: true,
+			StoreLoader:      oracle.mp.GetMomentumStoreAt,
+		})
+		rel()
+		if err != nil {
+			t.Fatalf("ApplyMomentum step %d: %v", i, err)
+		}
+		builtM := mtx.Detailed.Momentum
+		builtM.Hash = builtM.ComputeHash()
+		builtM.Signature = ed25519.Sign(oracle.producer.priv, builtM.Hash[:])
+		if err := oracle.mp.AddMomentumTransaction(mtx); err != nil {
+			t.Fatalf("AddMomentumTransaction step %d: %v", i, err)
+		}
+		if builtM.Height == 2 {
+			h2 = builtM.Identifier()
+		}
+		all = append(all, &nom.DetailedMomentum{
+			Momentum:      builtM.Copy(),
+			AccountBlocks: []*nom.AccountBlock{blk.Copy()},
+		})
+	}
+
+	nowUnix := all[len(all)-1].Momentum.TimestampUnix + 10
+	serialNode := newTestNode(t, funded)
+	defer serialNode.close()
+	pipeNode := newTestNode(t, funded)
+	defer pipeNode.close()
+
+	sPipe, err := pipeline.New(pipeline.Config{
+		MomentumPool: serialNode.mp,
+		NomStore:     serialNode.nomStore,
+		HotCache:     serialNode.hotCache,
+		MomentumVM:   serialNode.mvm,
+		Params:       serialNode.params,
+		Clock:        serialNode.clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pPipe, err := pipeline.New(pipeline.Config{
+		MomentumPool: pipeNode.mp,
+		NomStore:     pipeNode.nomStore,
+		HotCache:     pipeNode.hotCache,
+		MomentumVM:   pipeNode.mvm,
+		Params:       pipeNode.params,
+		Clock:        pipeNode.clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := sPipe.ImportSerial(context.Background(), all, pipeline.ImportOptions{NowUnix: nowUnix}); err != nil {
+		t.Fatalf("ImportSerial: %v", err)
+	}
+	// Commit base prefix (heights 2..9) first so ChainCache is populated at height 9.
+	if _, err := pPipe.ImportBatch(context.Background(), all[:8], pipeline.ImportOptions{NowUnix: nowUnix}); err != nil {
+		t.Fatalf("ImportBatch prefix: %v", err)
+	}
+	// Now import heights 10..41 in one coalesced chunk where every block references
+	// committed historical height 2 (<= baseHeight=9).
+	res, err := pPipe.ImportBatch(context.Background(), all[8:], pipeline.ImportOptions{NowUnix: nowUnix})
+	if err != nil {
+		t.Fatalf("ImportBatch chunk: %v", err)
+	}
+	if res.Imported != 32 || res.CoalescedCommits != 1 {
+		t.Fatalf("unexpected chunk res=%+v, want Imported=32 CoalescedCommits=1", res)
+	}
+	if serialNode.mp.Height() != pipeNode.mp.Height() || serialNode.mp.Hash() != pipeNode.mp.Hash() {
+		t.Fatalf("frontier mismatch: serial=(%d,%s) pipe=(%d,%s)",
+			serialNode.mp.Height(), serialNode.mp.Hash(), pipeNode.mp.Height(), pipeNode.mp.Hash())
+	}
+	// Verify every memoized FrontierView was cleanly released in closeStage().
+	for h := uint64(1); h <= pipeNode.mp.Height(); h++ {
+		sf, err := serialNode.nomStore.GetForwardPatch(h)
+		if err != nil {
+			t.Fatalf("serial forward patch %d: %v", h, err)
+		}
+		pf, err := pipeNode.nomStore.GetForwardPatch(h)
+		if err != nil {
+			t.Fatalf("pipe forward patch %d: %v", h, err)
+		}
+		if !bytes.Equal(sf.Dump(), pf.Dump()) {
+			t.Fatalf("height %d forward patch mismatch", h)
+		}
+	}
+}

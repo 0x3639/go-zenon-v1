@@ -334,9 +334,13 @@ func (rb *RequestBudget) AdmitOrPace(ctx context.Context, lookupCost, estReplyBy
 }
 
 // SettlePostWork charges actual post-query miss penalties and reply bytes (P6-07).
-// Miss penalties (extraLookups > 0) are charged directly without pacing forgiveness
-// so miss-spam attackers still trigger ErrRequestBudgetExceeded + quarantine;
-// pure reply-byte bursts from honest peers pace up to MaxPaceWait instead of
+// Miss penalties (extraLookups > 0) are charged directly without per-call pacing
+// sleep so the full 8x lookup debt is recorded immediately (under production
+// MaxPaceWait > 0, subsequent AdmitOrPace calls pace sustained miss-spam down
+// cleanly to ~1/8th rate while still rejecting immediate floods/bursts that
+// exceed burst+maxDebt with ErrRequestBudgetExceeded + quarantine; under
+// MaxPaceWait == 0, every charge enforces the hard debt cap immediately). Pure
+// reply-byte bursts from honest peers pace up to MaxPaceWait instead of
 // disconnecting.
 func (rb *RequestBudget) SettlePostWork(ctx context.Context, extraLookups, replyBytes uint64) error {
 	if extraLookups == 0 && replyBytes == 0 {

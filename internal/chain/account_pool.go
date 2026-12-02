@@ -846,6 +846,9 @@ func (ap *AccountPool) AddAccountBlockTransaction(tx *AccountBlockTransaction, i
 		}
 		ms := NewMomentumStoreReader(view, nil, sporkIdx, nil)
 		ms.SetChainCache(cc)
+		if vs, ok := ap.stable.(*storage.VersionedStore); ok && (sporkIdx != nil || cc != nil) {
+			ms.SetCanonicalStore(vs)
+		}
 		req, reqErr := NewAcknowledgementRequirement(ms)
 		if reqErr != nil {
 			view.Release()

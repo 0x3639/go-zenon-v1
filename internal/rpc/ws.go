@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -642,6 +643,7 @@ type WSServer struct {
 	cfg        Config
 	dispatcher *Dispatcher
 	subs       *SubscriptionManager
+	lc         *rpcLifecycle
 	nextConnID atomic.Uint64
 
 	mu       sync.Mutex
@@ -660,9 +662,20 @@ func NewWSServer(cfg Config, dispatcher *Dispatcher, subs *SubscriptionManager) 
 		cfg:        cfg,
 		dispatcher: dispatcher,
 		subs:       subs,
+		lc:         newRPCLifecycle(),
 		conns:      make(map[uint64]*wsConn, 32),
 		perIP:      make(map[string]int, 32),
 	}
+}
+
+func (s *WSServer) attachLifecycle(lc *rpcLifecycle) {
+	if lc == nil {
+		return
+	}
+	if s.lc != nil && s.lc != lc {
+		s.lc.cancel()
+	}
+	s.lc = lc
 }
 
 // Addr returns the bound TCP address (host:port) after Start().
@@ -696,6 +709,7 @@ func (s *WSServer) Start(ctx context.Context) error {
 	limited := newLimitListener(ln, s.cfg.MaxWSConnections)
 	srv := &http.Server{
 		Handler:           http.HandlerFunc(s.handleUpgrade),
+		BaseContext:       func(net.Listener) context.Context { return s.lc.ctx },
 		ReadHeaderTimeout: HTTPReadTimeout,
 		IdleTimeout:       HTTPIdleTimeout,
 		MaxHeaderBytes:    1 << 20,
@@ -713,10 +727,18 @@ func (s *WSServer) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop gracefully closes the WebSocket listener, sends RFC 6455 Going Away
-// close frames to active clients, removes all subscriptions, and waits for
-// every connection TaskGroup to exit cleanly. Idempotent.
+// Stop gracefully closes the WebSocket listener, cancels active RPC handler
+// contexts, sends RFC 6455 Going Away close frames to active clients, removes
+// all subscriptions, and waits for every connection and RPC handler to exit
+// cleanly. Idempotent (P7-24).
 func (s *WSServer) Stop() error {
+	s.lc.beginStop()
+	err := s.stopNoWait()
+	s.lc.wait()
+	return err
+}
+
+func (s *WSServer) stopNoWait() error {
 	s.mu.Lock()
 	srv := s.srv
 	tg := s.tg
@@ -734,6 +756,9 @@ func (s *WSServer) Stop() error {
 		shutCtx, cancel := context.WithTimeout(context.Background(), ShutdownTimeout)
 		err = srv.Shutdown(shutCtx)
 		cancel()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = srv.Close()
+		}
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
@@ -763,26 +788,22 @@ func (s *WSServer) frameBodyTimeout() time.Duration {
 	return min(WSFrameReadTimeout, s.idleReadTimeout())
 }
 
-func isLoopbackOrigin(origin string) bool {
+// isDefaultAllowedWSOrigin enforces the P7-26 default WSOrigins policy when
+// WSOrigins is empty/absent: allow ONLY http://localhost[:port] or
+// http://<os.Hostname()>[:port] (case-insensitive host). Rejects https,
+// literal IPs (127.0.0.1, [::1]), Origin == r.Host (DNS rebinding), and
+// external origins.
+func isDefaultAllowedWSOrigin(origin string) bool {
 	u, err := url.Parse(origin)
 	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Host == "" {
 		return false
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if u.Scheme != "http" {
 		return false
 	}
 	host := u.Host
 	if strings.HasPrefix(host, "[") {
-		if !strings.HasSuffix(host, "]") {
-			h, portStr, err := net.SplitHostPort(host)
-			if err != nil || !isValidPort(portStr) {
-				return false
-			}
-			host = h
-		} else {
-			host = host[1 : len(host)-1]
-		}
-		return host == "::1"
+		return false
 	}
 	if strings.Contains(host, ":") {
 		h, portStr, err := net.SplitHostPort(host)
@@ -791,7 +812,16 @@ func isLoopbackOrigin(origin string) bool {
 		}
 		host = h
 	}
-	return strings.EqualFold(host, "localhost") || host == "127.0.0.1"
+	if host == "" || net.ParseIP(host) != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if hn, err := os.Hostname(); err == nil && hn != "" && strings.EqualFold(host, hn) {
+		return true
+	}
+	return false
 }
 
 func isValidPort(portStr string) bool {
@@ -837,23 +867,31 @@ func canonicalOriginHost(scheme, hostport string) (host, port string, ok bool) {
 	return strings.ToLower(host), port, true
 }
 
-func isSameOrigin(origin, hostHeader string) bool {
-	u, err := url.Parse(origin)
+// normalizeWSOrigin normalizes http/https origins by lowercasing scheme & host
+// and stripping default ports (:80 for http, :443 for https) (P7-26).
+func normalizeWSOrigin(origin string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(origin))
 	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Host == "" {
-		return false
+		return "", false
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return false
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
 	}
-	oh, op, ok1 := canonicalOriginHost(u.Scheme, u.Host)
-	hh, hp, ok2 := canonicalOriginHost(u.Scheme, hostHeader)
-	if !ok1 || !ok2 {
-		return false
+	host, port, ok := canonicalOriginHost(scheme, u.Host)
+	if !ok {
+		return "", false
 	}
-	return oh == hh && op == hp
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port, true
+	}
+	return scheme + "://" + host, true
 }
 
-func (s *WSServer) isAllowedOrigin(origin, hostHeader string) bool {
+func (s *WSServer) isAllowedOrigin(origin string) bool {
 	if origin == "" {
 		return true
 	}
@@ -862,8 +900,9 @@ func (s *WSServer) isAllowedOrigin(origin, hostHeader string) bool {
 		return false
 	}
 	if len(s.cfg.WSOrigins) == 0 {
-		return isLoopbackOrigin(trimmedOrigin) || isSameOrigin(trimmedOrigin, hostHeader)
+		return isDefaultAllowedWSOrigin(trimmedOrigin)
 	}
+	normIncoming, hasNormIncoming := normalizeWSOrigin(trimmedOrigin)
 	for _, allowed := range s.cfg.WSOrigins {
 		a := strings.TrimSpace(allowed)
 		if a == "" || strings.EqualFold(a, "none") {
@@ -871,6 +910,11 @@ func (s *WSServer) isAllowedOrigin(origin, hostHeader string) bool {
 		}
 		if a == "*" || strings.EqualFold(a, trimmedOrigin) {
 			return true
+		}
+		if hasNormIncoming {
+			if normAllowed, ok := normalizeWSOrigin(a); ok && normAllowed == normIncoming {
+				return true
+			}
 		}
 	}
 	return false
@@ -885,11 +929,27 @@ func extractRemoteIP(remoteAddr string) string {
 }
 
 func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
+	if !s.lc.tryEnter() {
+		http.Error(w, "websocket server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			s.lc.leave()
+		}
+	}()
+
+	// P7-33: upgrade request on non-root path -> HTTP 200 without upgrading.
+	if r.URL.Path != "/" && r.URL.Path != "" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.isAllowedOrigin(r.Header.Get("Origin"), r.Host) {
+	if !s.isAllowedOrigin(r.Header.Get("Origin")) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}
@@ -992,18 +1052,23 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 			wc.closeNow()
 			s.subs.RemoveConnection(connID)
 			releaseIP()
+			s.lc.leave()
 		}()
 		s.serveConn(srvCtx, wc)
 	})
 	s.mu.Unlock()
-	if !started {
+	if started {
+		transferred = true
+	} else {
 		_ = netConn.Close()
 		releaseIP()
 	}
 }
 
 func (s *WSServer) serveConn(srvCtx context.Context, wc *wsConn) {
-	connTG := common.NewTaskGroup(srvCtx)
+	connCtx, cancelConn := s.lc.deriveContext(srvCtx)
+	defer cancelConn()
+	connTG := common.NewTaskGroup(connCtx)
 	defer connTG.Stop()
 
 	// Dedicated writer + 60s ping loop owned by connTG.
@@ -1074,6 +1139,17 @@ func (s *WSServer) serveConn(srvCtx context.Context, wc *wsConn) {
 		}
 		if op != wsOpText && op != wsOpBinary {
 			continue
+		}
+
+		// P7-33: invalid JSON frame on WS closes the connection immediately.
+		trimmed := bytes.TrimSpace(payload)
+		if len(trimmed) == 0 {
+			wc.closeWithCode(wsCloseNormal)
+			return
+		}
+		if _, err := extractFirstJSONValue(trimmed, jsonx.MaxDescendantDepth); err != nil {
+			wc.closeWithCode(wsCloseNormal)
+			return
 		}
 
 		// Enforce 64 concurrent calls/connection with bounded backpressure (P7-12).

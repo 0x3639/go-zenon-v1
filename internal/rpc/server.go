@@ -67,6 +67,68 @@ func (c *limitConn) Close() error {
 	return err
 }
 
+// rpcLifecycle coordinates graceful RPC shutdown across HTTPServer and WSServer:
+// cancelling ctx aborts in-flight RPC loops promptly, stopMu+stopping prevents
+// new handlers from entering wg after shutdown starts, and wait() guarantees
+// every active HTTP/WS handler has released its MomentumStore / FrontierView /
+// Pebble snapshot before Server.Stop() returns (P7-24).
+type rpcLifecycle struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopMu   sync.RWMutex
+	stopping bool
+	wg       sync.WaitGroup
+}
+
+func newRPCLifecycle() *rpcLifecycle {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &rpcLifecycle{
+		ctx:    ctx,
+		cancel: cancel,
+	}
+}
+
+func (l *rpcLifecycle) tryEnter() bool {
+	l.stopMu.RLock()
+	if l.stopping {
+		l.stopMu.RUnlock()
+		return false
+	}
+	l.wg.Add(1)
+	l.stopMu.RUnlock()
+	return true
+}
+
+func (l *rpcLifecycle) leave() {
+	l.wg.Done()
+}
+
+func (l *rpcLifecycle) beginStop() {
+	l.cancel()
+	l.stopMu.Lock()
+	l.stopping = true
+	l.stopMu.Unlock()
+}
+
+func (l *rpcLifecycle) wait() {
+	l.wg.Wait()
+}
+
+// deriveContext derives a handler context canceled when EITHER reqCtx OR the
+// server's shutdown context is canceled, with zero goroutine overhead on the
+// happy path.
+func (l *rpcLifecycle) deriveContext(reqCtx context.Context) (context.Context, func()) {
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(reqCtx)
+	stopAfter := context.AfterFunc(l.ctx, cancel)
+	return ctx, func() {
+		stopAfter()
+		cancel()
+	}
+}
+
 // HTTPServer serves Zenon JSON-RPC 2.0 over HTTP with spec/08 §3.1 hardening:
 //   - ReadTimeout 30s, WriteTimeout 30s, IdleTimeout 120s
 //   - Atomic ConcurrencyGate (256 max concurrent requests) checked BEFORE body
@@ -77,11 +139,12 @@ func (c *limitConn) Close() error {
 //   - CORS headers + OPTIONS preflight
 //   - gzip response compression when Accept-Encoding includes gzip
 //   - Empty GET / -> 200 OK
-//   - 5s graceful shutdown via common.TaskGroup
+//   - Graceful shutdown drain via rpcLifecycle + common.TaskGroup (P7-24)
 type HTTPServer struct {
 	cfg        Config
 	dispatcher *Dispatcher
 	gate       *ConcurrencyGate
+	lc         *rpcLifecycle
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -97,7 +160,18 @@ func NewHTTPServer(cfg Config, dispatcher *Dispatcher) *HTTPServer {
 		cfg:        cfg,
 		dispatcher: dispatcher,
 		gate:       NewConcurrencyGate(cfg.MaxConcurrentHTTPRequest),
+		lc:         newRPCLifecycle(),
 	}
+}
+
+func (s *HTTPServer) attachLifecycle(lc *rpcLifecycle) {
+	if lc == nil {
+		return
+	}
+	if s.lc != nil && s.lc != lc {
+		s.lc.cancel()
+	}
+	s.lc = lc
 }
 
 // Gate returns the HTTPServer's atomic ConcurrencyGate.
@@ -130,6 +204,7 @@ func (s *HTTPServer) Start(ctx context.Context) error {
 	limited := newLimitListener(ln, s.cfg.MaxHTTPConnections)
 	srv := &http.Server{
 		Handler:        http.HandlerFunc(s.serveHTTP),
+		BaseContext:    func(net.Listener) context.Context { return s.lc.ctx },
 		ReadTimeout:    HTTPReadTimeout,
 		WriteTimeout:   HTTPWriteTimeout,
 		IdleTimeout:    HTTPIdleTimeout,
@@ -148,9 +223,17 @@ func (s *HTTPServer) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop gracefully drains in-flight HTTP requests (up to ShutdownTimeout = 5s)
-// and joins the server goroutine cleanly. Idempotent.
+// Stop gracefully drains in-flight HTTP requests (canceling handler contexts
+// immediately and waiting until every active handler releases its store views)
+// and joins the server goroutine cleanly. Idempotent (P7-24).
 func (s *HTTPServer) Stop() error {
+	s.lc.beginStop()
+	err := s.stopNoWait()
+	s.lc.wait()
+	return err
+}
+
+func (s *HTTPServer) stopNoWait() error {
 	s.mu.Lock()
 	srv := s.srv
 	tg := s.tg
@@ -164,6 +247,9 @@ func (s *HTTPServer) Stop() error {
 		shutCtx, cancel := context.WithTimeout(context.Background(), ShutdownTimeout)
 		err = srv.Shutdown(shutCtx)
 		cancel()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = srv.Close()
+		}
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
@@ -175,6 +261,12 @@ func (s *HTTPServer) Stop() error {
 }
 
 func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if !s.lc.tryEnter() {
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.lc.leave()
+
 	// 1. Virtual Host check (spec/08 §3.1: empty Host, "*", or literal IP always pass;
 	//    explicit empty HTTPVirtualHosts []string{} rejects non-IP hostnames, P7-18).
 	if !s.isAllowedVhost(r.Host) {
@@ -196,17 +288,21 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 4. Empty GET / health check -> 200 OK (spec/08 §3.1).
-	if r.Method == http.MethodGet && r.ContentLength <= 0 {
+	//    P7-33: allow GET/PATCH with JSON body (-> 200) and let HEAD fall through
+	//    to Content-Type validation (-> 415); reject PUT/DELETE/other with 405.
+	if r.Method == http.MethodGet && r.ContentLength == 0 {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	if r.Method != http.MethodPost {
+	switch r.Method {
+	case http.MethodPost, http.MethodGet, http.MethodPatch, http.MethodHead:
+	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
 	// 5. Concurrency Gate (256 max concurrent requests) checked STRICTLY BEFORE
-	//    reading r.Body -> HTTP 503 + JSON-RPC -32005 (spec/08 §3.1, spec/02 §7, spec/09 §3.8)!
+	//    Content-Type & reading r.Body -> HTTP 503 + JSON-RPC -32005 (spec/08 §3.1, spec/02 §7, spec/09 §3.8)!
 	if !s.gate.TryAcquire() {
 		payload := MarshalErrorResponse(nil, ErrCodeLimitExceeded, "too many concurrent requests")
 		s.writeJSONResponse(w, r, http.StatusServiceUnavailable, payload)
@@ -214,7 +310,7 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.gate.Release()
 
-	// 6. Strict Content-Type: application/json enforcement on all POST requests (P7-18).
+	// 6. Content-Type enforcement: application/json, application/json-rpc, application/jsonrequest (P7-29).
 	if !isJSONContentType(r.Header.Get("Content-Type")) {
 		http.Error(w, "unsupported media type: application/json required", http.StatusUnsupportedMediaType)
 		return
@@ -235,15 +331,17 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 8. Empty POST body -> empty 200 OK (P7-18).
+	// 8. Empty body -> empty 200 OK (P7-18).
 	if len(bytes.TrimSpace(body)) == 0 {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
-	// 9. Execute JSON-RPC 2.0 single or batch request (HTTP context has no wsConn
-	//    so ledger.subscribe / ledger.unsubscribe reject with -32000!).
-	respBytes, hasResp := s.dispatcher.HandlePayload(r.Context(), body)
+	// 9. Execute JSON-RPC 2.0 single or batch request under a context derived
+	//    from BOTH r.Context() and server shutdownCtx (P7-24).
+	callCtx, cancelCall := s.lc.deriveContext(r.Context())
+	defer cancelCall()
+	respBytes, hasResp := s.dispatcher.HandlePayload(callCtx, body)
 	if !hasResp {
 		w.WriteHeader(http.StatusOK)
 		return
@@ -253,17 +351,25 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) writeJSONResponse(w http.ResponseWriter, r *http.Request, status int, payload []byte) {
 	w.Header().Set("Content-Type", "application/json")
+	// P7-31: emit trailing newline on HTTP JSON responses (single, batch, and errors).
+	needsNL := len(payload) > 0 && payload[len(payload)-1] != '\n'
 	if acceptsGzip(r.Header.Get("Accept-Encoding")) {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Add("Vary", "Accept-Encoding")
 		w.WriteHeader(status)
 		gz := gzip.NewWriter(w)
 		_, _ = gz.Write(payload)
+		if needsNL {
+			_, _ = gz.Write([]byte{'\n'})
+		}
 		_ = gz.Close()
 		return
 	}
 	w.WriteHeader(status)
 	_, _ = w.Write(payload)
+	if needsNL {
+		_, _ = w.Write([]byte{'\n'})
+	}
 }
 
 func acceptsGzip(header string) bool {
@@ -309,7 +415,9 @@ func isJSONContentType(ct string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(mediaType, "application/json")
+	return strings.EqualFold(mediaType, "application/json") ||
+		strings.EqualFold(mediaType, "application/json-rpc") ||
+		strings.EqualFold(mediaType, "application/jsonrequest")
 }
 
 func (s *HTTPServer) applyCORS(w http.ResponseWriter, r *http.Request) bool {
@@ -339,12 +447,15 @@ func (s *HTTPServer) applyCORS(w http.ResponseWriter, r *http.Request) bool {
 // Server combines HTTPServer, WSServer, Dispatcher, and SubscriptionManager
 // into a single lifecycle-managed RPC stack for internal/node (OWNERSHIP.tsv).
 type Server struct {
-	cfg        Config
-	backend    Backend
-	dispatcher *Dispatcher
-	subs       *SubscriptionManager
-	httpSrv    *HTTPServer
-	wsSrv      *WSServer
+	cfg            Config
+	backend        Backend
+	dispatcher     *Dispatcher
+	subs           *SubscriptionManager
+	httpSrv        *HTTPServer
+	wsSrv          *WSServer
+	lc             *rpcLifecycle
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
 }
 
 // NewServer builds and registers all enabled JSON-RPC namespaces on Dispatcher,
@@ -353,21 +464,27 @@ func NewServer(cfg Config, backend Backend) *Server {
 	cfg = cfg.withDefaults()
 	disp := NewDispatcher(cfg.MaxBatchCalls, cfg.MaxBatchResponseBytes)
 	subs := NewSubscriptionManager(cfg.MaxSubscriptionsPerConn, cfg.MaxSubscriptions)
+	lc := newRPCLifecycle()
 
 	enabled := ParseEnabledNamespaces(cfg.Endpoints)
 	registerAllAPIs(disp, &backend, subs, enabled)
 
 	s := &Server{
-		cfg:        cfg,
-		backend:    backend,
-		dispatcher: disp,
-		subs:       subs,
+		cfg:            cfg,
+		backend:        backend,
+		dispatcher:     disp,
+		subs:           subs,
+		lc:             lc,
+		shutdownCtx:    lc.ctx,
+		shutdownCancel: lc.cancel,
 	}
 	if cfg.EnableHTTP {
 		s.httpSrv = NewHTTPServer(cfg, disp)
+		s.httpSrv.attachLifecycle(lc)
 	}
 	if cfg.EnableWS {
 		s.wsSrv = NewWSServer(cfg, disp, subs)
+		s.wsSrv.attachLifecycle(lc)
 	}
 	return s
 }
@@ -411,21 +528,25 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop gracefully shuts down HTTP and WS servers (5s timeout) and unregisters
-// chain listeners so no in-flight RPCs ever touch closed Pebble DBs.
+// Stop gracefully shuts down HTTP and WS servers, cancels the server shutdown
+// context so in-flight RPC loops abort immediately, unregisters chain listeners,
+// and waits for every active HTTP/WS handler to exit and release its Pebble
+// snapshots before returning (P7-24).
 func (s *Server) Stop() error {
+	s.lc.beginStop()
 	s.unregisterListeners()
 	var errs []error
 	if s.wsSrv != nil {
-		if err := s.wsSrv.Stop(); err != nil {
+		if err := s.wsSrv.stopNoWait(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	if s.httpSrv != nil {
-		if err := s.httpSrv.Stop(); err != nil {
+		if err := s.httpSrv.stopNoWait(); err != nil {
 			errs = append(errs, err)
 		}
 	}
+	s.lc.wait()
 	return errors.Join(errs...)
 }
 

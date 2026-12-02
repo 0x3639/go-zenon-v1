@@ -716,3 +716,50 @@ func TestP5_02_UpdatePreservesVotableHashAcrossAllTransitions(t *testing.T) {
 		t.Fatalf("UpdatePhase must save new phase [0x86], got (%v, %v)", vh, err)
 	}
 }
+
+// TestP5_16_UpdatePhaseDoesNotRequireProjectStatusActive verifies P5-16:
+// Accelerator.UpdatePhase follows spec/07 §1.2 check order (project exists ->
+// owner -> has phases -> current phase is Voting -> funds) without an extra
+// project.Status == StatusActive gate.
+func TestP5_16_UpdatePhaseDoesNotRequireProjectStatusActive(t *testing.T) {
+	t.Parallel()
+	const genesisTs = int64(1_700_000_000)
+	params := common.AlphanetParams().WithGenesis(genesisTs, types.DefaultSporkAddress)
+	c := accelerator.NewContract(params, true)
+	updatePhaseM, _ := c.GetMethod(accelerator.SelectorUpdatePhase)
+
+	var owner, other types.Address
+	owner[19], other[19] = 0x41, 0x42
+	ctx := newAccelTestCtx(100, uint64(genesisTs+500), params)
+
+	projID := types.Hash{0x61}
+	oldPhaseID := types.Hash{0x62}
+	// Project with Status != StatusActive (e.g., StatusClosed) but owned by sender with a Voting phase.
+	_ = accelerator.SaveProject(ctx, &accelerator.Project{
+		Id: projID, Owner: owner, Name: "NonActive", Description: "D", Url: "https://zenon.network",
+		ZnnFundsNeeded: common.FromUint64(100), QsrFundsNeeded: common.FromUint64(100),
+		CreationTimestamp: genesisTs + 100, LastUpdateTimestamp: genesisTs + 100,
+		Status: accelerator.StatusClosed, PhaseIds: []types.Hash{oldPhaseID},
+	})
+	_ = accelerator.SavePhase(ctx, &accelerator.Phase{
+		Id: oldPhaseID, ProjectId: projID, Name: "Ph1", Description: "D", Url: "https://zenon.network",
+		ZnnFundsNeeded: common.FromUint64(10), QsrFundsNeeded: common.FromUint64(20),
+		CreationTimestamp: genesisTs + 200, Status: accelerator.StatusVoting,
+	})
+	_ = abi_common.SaveVotableHash(ctx, oldPhaseID)
+
+	updData, _ := accelerator.ABI().PackMethod("UpdatePhase", projID, "Ph1New", "NewD", "https://zenon.network", common.FromUint64(10), common.FromUint64(20))
+	// Non-owner still rejected with ErrPermissionDenied.
+	if _, err := updatePhaseM.ReceiveBlock(ctx, &nom.AccountBlock{Hash: types.Hash{0x63}, Address: other, Data: updData}); !errors.Is(err, vmerr.ErrPermissionDenied) {
+		t.Fatalf("UpdatePhase non-owner: got %v, want ErrPermissionDenied", err)
+	}
+	// Owner succeeds even though project.Status != StatusActive!
+	newPhaseID := types.Hash{0x64}
+	if _, err := updatePhaseM.ReceiveBlock(ctx, &nom.AccountBlock{Hash: newPhaseID, Address: owner, Data: updData}); err != nil {
+		t.Fatalf("P5-16 UpdatePhase on non-Active project with Voting phase failed: %v", err)
+	}
+	gotProj, _ := accelerator.GetProject(ctx, projID)
+	if gotProj == nil || len(gotProj.PhaseIds) != 1 || gotProj.PhaseIds[0] != newPhaseID {
+		t.Fatalf("updated project phases = %+v, want [%s]", gotProj, newPhaseID)
+	}
+}

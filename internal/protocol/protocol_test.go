@@ -446,15 +446,23 @@ func TestWireQueryHelpers(t *testing.T) {
 		t.Fatalf("CollectBlockHashesFromNumber order mismatch: got %v", desc)
 	}
 
-	// P6-06: 0x18 with Number=0 MUST NOT coerce 0->1: (0, 5) -> 4 hashes [h4, h3, h2, h1]; (0, 1) -> empty!
+	// P6-06 + Phase 6 Finding 3: 0x18 with Number=0:
+	//   - (0, 5) does NOT coerce 0->1 -> 4 hashes [h4, h3, h2, h1].
+	//   - (0, 1) returns newest min(frontierHeight, 512) hashes newest-first -> [h11..h1].
 	descZero5, err := protocol.CollectBlockHashesFromNumber(ms, 0, 5)
 	if err != nil || len(descZero5) != 4 ||
 		descZero5[0] != chainHashes[3] || descZero5[1] != chainHashes[2] || descZero5[2] != chainHashes[1] || descZero5[3] != chainHashes[0] {
 		t.Fatalf("CollectBlockHashesFromNumber(0, 5) = (%v, %v), want [h4, h3, h2, h1]", descZero5, err)
 	}
 	descZero1, err := protocol.CollectBlockHashesFromNumber(ms, 0, 1)
-	if err != nil || len(descZero1) != 0 {
-		t.Fatalf("CollectBlockHashesFromNumber(0, 1) = (%v, %v), want empty", descZero1, err)
+	if err != nil || len(descZero1) != len(chainHashes) {
+		t.Fatalf("CollectBlockHashesFromNumber(0, 1) = (len=%d, err=%v), want len=%d", len(descZero1), err, len(chainHashes))
+	}
+	for i := range chainHashes {
+		want := chainHashes[len(chainHashes)-1-i]
+		if descZero1[i] != want {
+			t.Fatalf("CollectBlockHashesFromNumber(0, 1)[%d] = %s, want %s", i, descZero1[i], want)
+		}
 	}
 
 	// BuildBlocksResponse deduplication, miss counting, Genesis height-1 strip, and P6-13 stop-after-genesis.

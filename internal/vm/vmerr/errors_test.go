@@ -401,3 +401,58 @@ func TestMainnetHeightGatesAndParamsInjection(t *testing.T) {
 		t.Fatalf("custom CommunitySporkWindows not honored")
 	}
 }
+
+func TestUncommittedBodyErrorAndIsBodyDeliveryError(t *testing.T) {
+	t.Parallel()
+
+	if UncommittedBodyError(nil) != nil {
+		t.Fatalf("UncommittedBodyError(nil) must return nil")
+	}
+	if IsBodyDeliveryError(nil) {
+		t.Fatalf("IsBodyDeliveryError(nil) must be false")
+	}
+
+	// Wrapping a validation verdict preserves Error(), Unwrap(), and IsValidationError().
+	wrapped := UncommittedBodyError(ErrABSignatureInvalid)
+	if wrapped.Error() != ErrABSignatureInvalid.Error() {
+		t.Fatalf("Error() = %q, want %q", wrapped.Error(), ErrABSignatureInvalid.Error())
+	}
+	if !errors.Is(wrapped, ErrABSignatureInvalid) {
+		t.Fatalf("UncommittedBodyError must unwrap to cause")
+	}
+	if !IsValidationError(wrapped) {
+		t.Fatalf("IsValidationError(UncommittedBodyError(verdict)) must remain true")
+	}
+	if !IsBodyDeliveryError(wrapped) {
+		t.Fatalf("IsBodyDeliveryError(UncommittedBodyError(verdict)) must be true")
+	}
+	// Idempotent double-wrap.
+	if UncommittedBodyError(wrapped) != wrapped {
+		t.Fatalf("UncommittedBodyError should not double-wrap")
+	}
+
+	// Plain non-verdict body mismatch keeps IsValidationError == false and sets IsBodyDeliveryError == true.
+	plain := UncommittedBodyError(errors.New("detailed momentum content mismatch"))
+	if IsValidationError(plain) || !IsBodyDeliveryError(plain) {
+		t.Fatalf("plain body error: IsValidationError=%v IsBodyDeliveryError=%v, want false/true",
+			IsValidationError(plain), IsBodyDeliveryError(plain))
+	}
+
+	// Internal errors and AutoReceiveFailedGenerationMismatchError pass through unwrapped.
+	dbErr := InternalError(errors.New("pebble I/O fault"))
+	if got := UncommittedBodyError(dbErr); got != dbErr || IsBodyDeliveryError(got) || !IsInternalError(got) {
+		t.Fatalf("InternalError must not be marked body delivery: got=%v body=%v internal=%v",
+			got, IsBodyDeliveryError(got), IsInternalError(got))
+	}
+	genErr := NewAutoReceiveFailedGenerationMismatchError(ErrAutoReceiveHashMismatch, errors.New("io"))
+	if got := UncommittedBodyError(genErr); got != genErr || IsBodyDeliveryError(got) || IsValidationError(got) {
+		t.Fatalf("AutoReceiveFailedGenerationMismatchError must not be marked body delivery")
+	}
+
+	// Header-committed verdicts are NOT body delivery errors.
+	for _, hdrErr := range []error{ErrMVersionInvalid, ErrMSignatureInvalid, ErrMHashInvalid, ErrMChangesHashInvalid} {
+		if IsBodyDeliveryError(hdrErr) {
+			t.Fatalf("unwrapped header verdict %v must have IsBodyDeliveryError == false", hdrErr)
+		}
+	}
+}

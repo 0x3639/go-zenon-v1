@@ -539,3 +539,298 @@ func BenchmarkOversubscribedWriterVs64Readers(b *testing.B) {
 	b.Run("Procs4_16Readers_WAL", func(b *testing.B) { run(b, 4, 16, false) })
 	b.Run("Procs4_16Readers_NoWAL", func(b *testing.B) { run(b, 4, 16, true) })
 }
+
+// TestP109_BatchCommitterSnapshotLifecycleImmediate verifies P1-09 Repro A:
+// Snapshots.Count MUST return to 1 immediately (zero sleep, zero extra commit)
+// after BatchCommitter.Commit(), ErrHeightMismatch Commit(), and explicit Abort()
+// on an idle store.
+func TestP109_BatchCommitterSnapshotLifecycleImmediate(t *testing.T) {
+	shared := NewSharedCache(8 << 20)
+	defer shared.Unref()
+	cfg := DefaultConfig(shared)
+	cfg.MemTableSize = 4 << 20
+	db, err := Open(filepath.Join(t.TempDir(), "p109-bc"), cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+			t.Errorf("leaked Pebble snapshots after Close: %d", snaps)
+		}
+		if err := db.Close(); err != nil {
+			t.Errorf("db.Close: %v", err)
+		}
+	}()
+
+	store, err := storage.NewVersionedStore(db.AsKVEngine(), storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer store.Close()
+
+	if snaps := db.Metrics().Snapshots.Count; snaps != 1 {
+		t.Fatalf("initial Snapshots.Count = %d, want 1", snaps)
+	}
+
+	// 1. Successful multi-height BatchCommitter.Commit() -> Snapshots.Count == 1 immediately.
+	bc, err := store.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("NewBatchCommitter: %v", err)
+	}
+	for h := uint64(1); h <= 5; h++ {
+		p := storage.NewPatch()
+		p.Put([]byte{0x02, byte(h)}, []byte{byte(h)})
+		if err := bc.Stage(h, makeIntegrationHash('B', h), p); err != nil {
+			t.Fatalf("Stage(%d): %v", h, err)
+		}
+	}
+	if err := bc.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if snaps := db.Metrics().Snapshots.Count; snaps != 1 {
+		t.Fatalf("P1-09 Repro A: Snapshots.Count immediately after BatchCommitter.Commit() = %d, want 1", snaps)
+	}
+
+	// 2. Empty BatchCommitter.Commit() -> Snapshots.Count == 1 immediately.
+	bcEmpty, err := store.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("NewBatchCommitter(empty): %v", err)
+	}
+	if err := bcEmpty.Commit(); err != nil {
+		t.Fatalf("Commit(empty): %v", err)
+	}
+	if snaps := db.Metrics().Snapshots.Count; snaps != 1 {
+		t.Fatalf("Snapshots.Count after empty Commit() = %d, want 1", snaps)
+	}
+
+	// 3. Stale BatchCommitter.Commit() returning ErrHeightMismatch -> Snapshots.Count == 1 immediately.
+	bcStale, err := store.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("NewBatchCommitter(stale): %v", err)
+	}
+	pStage := storage.NewPatch()
+	pStage.Put([]byte{0x02, 0x99}, []byte{0x99})
+	if err := bcStale.Stage(6, makeIntegrationHash('S', 6), pStage); err != nil {
+		t.Fatalf("Stage(stale): %v", err)
+	}
+	pLive := storage.NewPatch()
+	pLive.Put([]byte{0x02, 0x06}, []byte{0x06})
+	if err := store.Add(6, makeIntegrationHash('L', 6), pLive); err != nil {
+		t.Fatalf("Add(6): %v", err)
+	}
+	if snaps := db.Metrics().Snapshots.Count; snaps != 2 {
+		t.Fatalf("expected 2 snapshots while stale BatchCommitter pins height 5, got %d", snaps)
+	}
+	if err := bcStale.Commit(); !errors.Is(err, storage.ErrHeightMismatch) {
+		t.Fatalf("stale Commit err = %v, want ErrHeightMismatch", err)
+	}
+	if snaps := db.Metrics().Snapshots.Count; snaps != 1 {
+		t.Fatalf("Snapshots.Count immediately after ErrHeightMismatch Commit() = %d, want 1", snaps)
+	}
+
+	// 4. Explicit Abort() after frontier advanced -> Snapshots.Count == 1 immediately.
+	bcAbort, err := store.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("NewBatchCommitter(abort): %v", err)
+	}
+	p7 := storage.NewPatch()
+	p7.Put([]byte{0x02, 0x07}, []byte{0x07})
+	if err := store.Add(7, makeIntegrationHash('L', 7), p7); err != nil {
+		t.Fatalf("Add(7): %v", err)
+	}
+	bcAbort.Abort()
+	if snaps := db.Metrics().Snapshots.Count; snaps != 1 {
+		t.Fatalf("Snapshots.Count immediately after Abort() = %d, want 1", snaps)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+	if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+		t.Fatalf("Snapshots.Count after store.Close() = %d, want 0", snaps)
+	}
+}
+
+// TestP109_200PinnedViewsDrainOnIdleStore verifies P1-09 Repro B:
+// 200 readers pinning 200 distinct views and releasing them on an idle store
+// must return Snapshots.Count back to 1 promptly without another commit or Close().
+func TestP109_200PinnedViewsDrainOnIdleStore(t *testing.T) {
+	shared := NewSharedCache(8 << 20)
+	defer shared.Unref()
+	cfg := DefaultConfig(shared)
+	cfg.MemTableSize = 4 << 20
+	db, err := Open(filepath.Join(t.TempDir(), "p109-200"), cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+			t.Errorf("leaked Pebble snapshots after Close: %d", snaps)
+		}
+		if err := db.Close(); err != nil {
+			t.Errorf("db.Close: %v", err)
+		}
+	}()
+
+	store, err := storage.NewVersionedStore(db.AsKVEngine(), storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer store.Close()
+
+	const numViews = 200
+	pinned := make([]*storage.FrontierView, numViews)
+	for i := 0; i < numViews; i++ {
+		pinned[i] = store.AcquireView()
+		h := uint64(i + 1)
+		p := storage.NewPatch()
+		var k [9]byte
+		k[0] = 0x02
+		binary.BigEndian.PutUint64(k[1:9], h)
+		p.Put(k[:], k[:])
+		if err := store.Add(h, makeIntegrationHash('V', h), p); err != nil {
+			t.Fatalf("Add(%d): %v", h, err)
+		}
+	}
+	if snaps := db.Metrics().Snapshots.Count; snaps != numViews+1 {
+		t.Fatalf("expected %d pinned+current snapshots, got %d", numViews+1, snaps)
+	}
+
+	// Release all 200 pinned views concurrently while the store remains completely idle.
+	var wg sync.WaitGroup
+	wg.Add(numViews)
+	for i := 0; i < numViews; i++ {
+		v := pinned[i]
+		go func() {
+			defer wg.Done()
+			v.Release()
+		}()
+	}
+	wg.Wait()
+
+	// Background closer must drain all 200 retired snapshots back to 1 with NO extra commit/Close.
+	deadline := time.Now().Add(2 * time.Second)
+	for db.Metrics().Snapshots.Count != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("P1-09 Repro B: idle store Snapshots.Count = %d after 200 releases, want 1",
+				db.Metrics().Snapshots.Count)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+	if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+		t.Fatalf("Snapshots.Count after Close = %d, want 0", snaps)
+	}
+}
+
+// TestP109_CloseUnderConcurrentCommitPopRetainAndReaders verifies deterministic
+// Snapshots.Count == 0 and zero races/goroutine leaks when Close() races against
+// concurrent Add, Pop, BatchCommitter, and AcquireView/Retain/Release hammers.
+func TestP109_CloseUnderConcurrentCommitPopRetainAndReaders(t *testing.T) {
+	rounds := 16
+	if raceDetectorEnabled {
+		rounds = 8
+	}
+	for round := 0; round < rounds; round++ {
+		shared := NewSharedCache(8 << 20)
+		cfg := DefaultConfig(shared)
+		cfg.MemTableSize = 4 << 20
+		cfg.DisableWAL = true
+		db, err := Open(filepath.Join(t.TempDir(), "p109-close"), cfg)
+		if err != nil {
+			shared.Unref()
+			t.Fatalf("round %d Open: %v", round, err)
+		}
+		store, err := storage.NewVersionedStore(db.AsKVEngine(), storage.DefaultVersionedOptions())
+		if err != nil {
+			_ = db.Close()
+			shared.Unref()
+			t.Fatalf("round %d NewVersionedStore: %v", round, err)
+		}
+
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+
+		// 12 hammering readers doing AcquireView + Retain + Get + Release + Release.
+		for r := 0; r < 12; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stop.Load() {
+					v := store.AcquireView()
+					if v == nil {
+						return
+					}
+					v.Retain()
+					v.Release()
+					v.Release()
+				}
+			}()
+		}
+
+		// Writer oscillating Add, Pop, and BatchCommitter.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var h uint64
+			for !stop.Load() {
+				h++
+				p := storage.NewPatch()
+				var k [9]byte
+				k[0] = 0x02
+				binary.BigEndian.PutUint64(k[1:9], h)
+				p.Put(k[:], k[:])
+				if err := store.Add(h, makeIntegrationHash('C', h), p); err != nil {
+					return
+				}
+				if h%5 == 0 {
+					if err := store.Pop(); err != nil {
+						return
+					}
+					h--
+				}
+				if h%7 == 0 {
+					bc, err := store.NewBatchCommitter()
+					if err != nil {
+						return
+					}
+					h++
+					p2 := storage.NewPatch()
+					p2.Put(k[:], k[:])
+					if err := bc.Stage(h, makeIntegrationHash('G', h), p2); err != nil {
+						bc.Abort()
+						return
+					}
+					if err := bc.Commit(); err != nil {
+						return
+					}
+				}
+			}
+		}()
+
+		time.Sleep(10 * time.Millisecond)
+		if err := store.Close(); err != nil {
+			stop.Store(true)
+			wg.Wait()
+			_ = db.Close()
+			shared.Unref()
+			t.Fatalf("round %d store.Close: %v", round, err)
+		}
+		stop.Store(true)
+		wg.Wait()
+
+		if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+			_ = db.Close()
+			shared.Unref()
+			t.Fatalf("round %d leaked Pebble snapshots after concurrent Close: %d", round, snaps)
+		}
+		if err := db.Close(); err != nil {
+			shared.Unref()
+			t.Fatalf("round %d db.Close: %v", round, err)
+		}
+		shared.Unref()
+	}
+}

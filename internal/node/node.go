@@ -228,7 +228,7 @@ func (n *Node) startLocked(ctx context.Context) error {
 	n.dirLock = lk
 
 	// 2. Initialize RingLogger and raise RLIMIT_NOFILE toward 2048 FDs.
-	lvl, err := common.ParseLogLevel(n.cfg.LogLevel)
+	lvl, err := parseNodeLogLevel(n.cfg.LogLevel)
 	if err != nil {
 		return err
 	}
@@ -236,12 +236,14 @@ func (n *Node) startLocked(ctx context.Context) error {
 	if logOut == nil {
 		logOut = os.Stderr
 	}
-	n.logger = common.NewRingLogger(logOut, lvl)
+	ringLog := common.NewRingLogger(logOut, lvl)
+	n.stateMu.Lock()
+	n.logger = ringLog
+	n.stateMu.Unlock()
 	_, _ = pebble.RaiseNoFileLimit(pebble.DefaultMaxOpenFiles)
-	n.logger.Info("starting zenon node", "name", n.cfg.Name, "dataPath", n.cfg.DataPath)
+	ringLog.Info("starting zenon node", "name", n.cfg.Name, "dataPath", n.cfg.DataPath)
 
 	// 3. Open Pebble v2 SharedCache + separately sized nom and auxiliary DBs (P7-16).
-	ringLog := n.logger
 	pebbleLogger := &pebble.FuncLogger{
 		Error: func(format string, args ...interface{}) {
 			if ringLog != nil {
@@ -1107,11 +1109,14 @@ func (n *Node) stopLocked() error {
 	}
 
 	// 8. RingLogger flush & close (last active goroutine!).
-	if n.logger != nil {
-		if err := n.logger.Close(); err != nil {
+	n.stateMu.Lock()
+	lg := n.logger
+	n.logger = nil
+	n.stateMu.Unlock()
+	if lg != nil {
+		if err := lg.Close(); err != nil {
 			errs = append(errs, err)
 		}
-		n.logger = nil
 	}
 
 	// 9. DataPath flock release (VERY LAST!).

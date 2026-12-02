@@ -968,31 +968,5 @@ func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.Pr
 	if height <= 1 || ms == nil {
 		return 0, nil
 	}
-	if params == nil {
-		params = common.AlphanetParams()
-	}
-	pCfg := params.Config()
-	enforced, err := ms.EnforcedSporks()
-	if err != nil {
-		return 0, err
-	}
-	var accel, bridgeLiq, htlc, dp, ptlc bool
-	for _, rec := range enforced {
-		if !chain.IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height) {
-			continue
-		}
-		switch rec.ID {
-		case types.Hash(pCfg.AcceleratorSporkID):
-			accel = true
-		case types.Hash(pCfg.BridgeAndLiquiditySporkID):
-			bridgeLiq = true
-		case types.Hash(pCfg.HtlcSporkID):
-			htlc = true
-		case types.Hash(pCfg.DynamicPlasmaSporkID):
-			dp = true
-		case types.Hash(pCfg.PtlcSporkID):
-			ptlc = true
-		}
-	}
-	return common.SporkVariantKey(accel, bridgeLiq, htlc, dp, ptlc), nil
+	return ms.SporkMaskAtHeight(height, params)
 }

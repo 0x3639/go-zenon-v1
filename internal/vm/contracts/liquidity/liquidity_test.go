@@ -514,7 +514,7 @@ func TestLiquidityErrInvalidRewardsPruningAndGovernance(t *testing.T) {
 	admin := types.InitialBridgeAdministrator
 	gs := seedGuardians(t, ctx)
 
-	// 1. Donate accepts ZNN/QSR > 0 and rejects 0 / other tokens.
+	// 1. Donate accepts any non-zero ZTS with Amount > 0 (P5-12) and rejects Amount == 0 or ZeroTokenStandard.
 	if _, err := execLiq(t, full, ctx, SelectorDonate, &nom.AccountBlock{
 		Address: liqAddr(50), TokenStandard: types.ZnnTokenStandard, Amount: common.FromUint64(500), Data: abi_common.PackDonate(),
 	}); err != nil {
@@ -522,8 +522,13 @@ func TestLiquidityErrInvalidRewardsPruningAndGovernance(t *testing.T) {
 	}
 	if _, err := execLiq(t, full, ctx, SelectorDonate, &nom.AccountBlock{
 		Address: liqAddr(50), TokenStandard: liqZTS(0x44), Amount: common.FromUint64(500), Data: abi_common.PackDonate(),
+	}); err != nil {
+		t.Fatalf("Donate(custom non-zero ZTS) err = %v, want nil (P5-12)", err)
+	}
+	if _, err := execLiq(t, full, ctx, SelectorDonate, &nom.AccountBlock{
+		Address: liqAddr(50), TokenStandard: types.ZeroTokenStandard, Amount: common.FromUint64(500), Data: abi_common.PackDonate(),
 	}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
-		t.Fatalf("Donate(non-ZNN/QSR) err = %v, want ErrInvalidTokenOrAmount", err)
+		t.Fatalf("Donate(ZeroTokenStandard) err = %v, want ErrInvalidTokenOrAmount", err)
 	}
 
 	// 2. Pre-DP wrapped percentages summing > 100% cause Update() to fail with ErrInvalidRewards!
@@ -933,5 +938,63 @@ func TestP5_11_SetTokenTupleRawParseZTSErrorAndP4_09CustomSpork(t *testing.T) {
 	ctx.sporks[customDP] = true // custom ID active -> must enforce strict post-DP 10,000 bps check!
 	if _, err := execLiq(t, c, ctx, SelectorSetTokenTuple, &nom.AccountBlock{Address: admin, Data: wrapSumData}); !errors.Is(err, vmerr.ErrInvalidPercentages) {
 		t.Fatalf("P4-09 custom DP spork active: got %v, want ErrInvalidPercentages", err)
+	}
+}
+
+// TestP5_12_P5_13_DonateAnyNonZeroZTSAndUnlockZeroZTS verifies P5-12 & P5-13:
+//   - Liquidity.Donate accepts any valid non-zero ZTS with Amount > 0 (rejecting
+//     Amount == 0 or ZeroTokenStandard).
+//   - Liquidity.UnlockLiquidityStakeEntries accepts ZeroTokenStandard with
+//     Amount == 0 on send (only requiring Amount == 0).
+func TestP5_12_P5_13_DonateAnyNonZeroZTSAndUnlockZeroZTS(t *testing.T) {
+	t.Parallel()
+	c := NewFullContract(nil)
+	ctx := newLiqVmCtx(100, 1_700_000_000, nil)
+	seedGuardians(t, ctx)
+	li, _ := GetLiquidityInfo(ctx)
+	admin := li.Administrator
+
+	donateM, _ := c.GetMethod(SelectorDonate)
+	customZTS := liqZTS(0xab)
+
+	// P5-12: Donate accepts custom non-zero ZTS > 0 on both ValidateSendBlock and ReceiveBlock.
+	customDonate := &nom.AccountBlock{
+		Address: liqAddr(9), TokenStandard: customZTS, Amount: common.FromUint64(1), Data: abi_common.PackDonate(),
+	}
+	if err := donateM.ValidateSendBlock(customDonate); err != nil {
+		t.Fatalf("P5-12 Donate ValidateSendBlock(custom ZTS): %v", err)
+	}
+	if _, err := donateM.ReceiveBlock(ctx, customDonate); err != nil {
+		t.Fatalf("P5-12 Donate ReceiveBlock(custom ZTS): %v", err)
+	}
+	// Donate still rejects Amount == 0 and ZeroTokenStandard.
+	if err := donateM.ValidateSendBlock(&nom.AccountBlock{
+		Address: liqAddr(9), TokenStandard: customZTS, Amount: common.ZeroUint256(), Data: abi_common.PackDonate(),
+	}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("Donate(Amount==0): got %v, want ErrInvalidTokenOrAmount", err)
+	}
+	if err := donateM.ValidateSendBlock(&nom.AccountBlock{
+		Address: liqAddr(9), TokenStandard: types.ZeroTokenStandard, Amount: common.FromUint64(1), Data: abi_common.PackDonate(),
+	}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("Donate(ZeroZTS): got %v, want ErrInvalidTokenOrAmount", err)
+	}
+
+	// P5-13: UnlockLiquidityStakeEntries accepts ZeroTokenStandard with Amount == 0 on send & receive!
+	unlockM, _ := c.GetMethod(SelectorUnlockLiquidityStakeEntries)
+	unlockData := SelectorUnlockLiquidityStakeEntries[:]
+	zeroZtsUnlock := &nom.AccountBlock{
+		Address: admin, TokenStandard: types.ZeroTokenStandard, Amount: common.ZeroUint256(), Data: unlockData,
+	}
+	if err := unlockM.ValidateSendBlock(zeroZtsUnlock); err != nil {
+		t.Fatalf("P5-13 UnlockLiquidityStakeEntries ValidateSendBlock(ZeroZTS, Amount=0): %v", err)
+	}
+	if _, err := unlockM.ReceiveBlock(ctx, zeroZtsUnlock); err != nil {
+		t.Fatalf("P5-13 UnlockLiquidityStakeEntries ReceiveBlock(ZeroZTS, Amount=0): %v", err)
+	}
+	// Non-zero Amount still fails ErrInvalidTokenOrAmount.
+	if err := unlockM.ValidateSendBlock(&nom.AccountBlock{
+		Address: admin, TokenStandard: types.ZnnTokenStandard, Amount: common.FromUint64(1), Data: unlockData,
+	}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("UnlockLiquidityStakeEntries(Amount>0): got %v, want ErrInvalidTokenOrAmount", err)
 	}
 }

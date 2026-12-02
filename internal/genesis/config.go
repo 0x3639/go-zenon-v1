@@ -67,7 +67,7 @@ type DelegationGenesisInfo struct {
 // LegacyPillarGenesisInfo matches PillarContract's LegacyPillarEntry ABI variable (spec/06 §3.1).
 type LegacyPillarGenesisInfo struct {
 	KeyIdHash   types.Hash `json:"KeyIdHash"`
-	PillarCount uint8      `json:"PillarCount"`
+	PillarCount uint8      `json:"pillarCount"`
 }
 
 // TokenGenesisConfig holds genesis TokenContract records.
@@ -198,8 +198,8 @@ func (pc *PillarGenesisConfig) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// UnmarshalJSON parses LegacyPillarGenesisInfo accepting both "PillarCount" and
-// Alphanet's "NumPillars" alias (case-insensitively, last-occurrence-wins).
+// UnmarshalJSON parses LegacyPillarGenesisInfo accepting both canonical
+// "pillarCount" and "NumPillars" aliases (case-insensitively, last-occurrence-wins).
 func (lp *LegacyPillarGenesisInfo) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -550,7 +550,7 @@ func formatGenesisAmount(u common.Uint256) (json.Number, error) {
 
 // MarshalGenesisJSON encodes a GenesisConfig into canonical indented JSON,
 // formatting every Uint256 amount as a validated <= 77-digit base-10 JSON
-// number, emitting canonical "LegacyEntries" / "NumPillars", "withdrawHeight" /
+// number, emitting canonical "LegacyEntries" / "pillarCount", "withdrawHeight" /
 // "beneficiaryAddress", and object-form "GenesisBlocks": {"Blocks": [...]},
 // and rejecting nil entries so ParseGenesisJSON and reference Zenon parsers
 // round-trip losslessly (P2-03).
@@ -572,8 +572,8 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 		PillarType                   uint8         `json:"PillarType"`
 	}
 	type jsonLegacyEntry struct {
-		KeyIdHash  types.Hash `json:"KeyIdHash"`
-		NumPillars uint8      `json:"NumPillars"`
+		KeyIdHash   types.Hash `json:"KeyIdHash"`
+		PillarCount uint8      `json:"pillarCount"`
 	}
 	type jsonPillarCfg struct {
 		Pillars       []jsonPillar             `json:"Pillars"`
@@ -664,8 +664,8 @@ func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
 					return nil, fmt.Errorf("%w at index %d", ErrInvalidLegacyPillar, i)
 				}
 				legacyEntries = append(legacyEntries, jsonLegacyEntry{
-					KeyIdHash:  lp.KeyIdHash,
-					NumPillars: lp.PillarCount,
+					KeyIdHash:   lp.KeyIdHash,
+					PillarCount: lp.PillarCount,
 				})
 			}
 		}

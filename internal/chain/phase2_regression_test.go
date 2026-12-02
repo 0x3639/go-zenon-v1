@@ -1420,3 +1420,657 @@ func BenchmarkPhase2_P201_P216_LargeGapRecencyCheck(b *testing.B) {
 		}
 	})
 }
+
+// TestPhase2_P201_P216_CaseA_ConcurrentCommitAndAddAccountBlockNoRefusals
+// verifies P2-01/P2-16 Case A: 4 concurrent reader/pool goroutines racing
+// 10,000+ momentum commits (single AddMomentumTransaction + CommitCoalescedBatch)
+// MUST observe ZERO ErrHistoricalSporkStateUnavailable refusals under -race.
+func TestPhase2_P201_P216_CaseA_ConcurrentCommitAndAddAccountBlockNoRefusals(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	ap := NewAccountPool(vs)
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:    vs,
+		AccountPool: ap,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	// Seed heights 1..25 with DP at h=5 and EmbeddedRefund landing at h=20 (EH=15).
+	var m19, m20 types.HashHeight
+	prevHash := types.ZeroHash
+	for h := uint64(1); h <= 25; h++ {
+		p := storage.NewPatch()
+		switch h {
+		case 5:
+			rawDP, _ := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 5}.EncodeABI()
+			kDP := NomSporkKey(types.DynamicPlasmaSpork)
+			p.Put(kDP[:], rawDP)
+		case 20:
+			rawRef, _ := SporkRecord{ID: types.EmbeddedRefundSpork, Name: "refund", Activated: true, EnforcementHeight: 15}.EncodeABI()
+			kRef := NomSporkKey(types.EmbeddedRefundSpork)
+			p.Put(kRef[:], rawRef)
+		}
+		m := makeMomentum(h, 1000+h*10, prevHash, p.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			t.Fatalf("seed commit(%d): %v", h, err)
+		}
+		if h == 19 {
+			m19 = m.Identifier()
+		} else if h == 20 {
+			m20 = m.Identifier()
+		}
+		prevHash = m.Hash
+	}
+
+	const totalCommits = 10_000
+	var done atomic.Bool
+	var unavailableErrs atomic.Int64
+	var otherErrs atomic.Int64
+	var readerChecks atomic.Int64
+	var poolAdds atomic.Int64
+	var firstErr atomic.Pointer[string]
+	recordErr := func(msg string) {
+		firstErr.CompareAndSwap(nil, &msg)
+	}
+
+	var wg sync.WaitGroup
+	// 2 concurrent GetFrontierMomentumStore readers checking recency + IsSporkActiveAtHeight + SporkMaskAtHeight.
+	for r := 0; r < 2; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			alice := testUserAddr(byte(0xA0 + id))
+			bob := testUserAddr(0xB0)
+			blkValid := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m20, 21_000, 0, 21_000, 21_000, uint64(id+1))
+			blkStale := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m19, 21_000, 0, 21_000, 21_000, uint64(id+10))
+			for !done.Load() {
+				ms, rel := mp.GetFrontierMomentumStore()
+				req, err := NewAcknowledgementRequirement(ms)
+				if err != nil {
+					rel()
+					otherErrs.Add(1)
+					recordErr(fmt.Sprintf("reader %d NewAcknowledgementRequirement: %v", id, err))
+					return
+				}
+				if err := req.Check(blkValid); err != nil {
+					rel()
+					if errors.Is(err, ErrHistoricalSporkStateUnavailable) {
+						unavailableErrs.Add(1)
+					} else {
+						otherErrs.Add(1)
+					}
+					recordErr(fmt.Sprintf("reader %d Check(m20): %v", id, err))
+					return
+				}
+				if err := req.Check(blkStale); !errors.Is(err, ErrABMAStale) {
+					rel()
+					if errors.Is(err, ErrHistoricalSporkStateUnavailable) {
+						unavailableErrs.Add(1)
+					} else {
+						otherErrs.Add(1)
+					}
+					recordErr(fmt.Sprintf("reader %d Check(m19) = %v, want ErrABMAStale", id, err))
+					return
+				}
+				act19, err := ms.IsSporkActiveAtHeight(types.EmbeddedRefundSpork, 19)
+				if err != nil || act19 {
+					rel()
+					if errors.Is(err, ErrHistoricalSporkStateUnavailable) {
+						unavailableErrs.Add(1)
+					} else {
+						otherErrs.Add(1)
+					}
+					recordErr(fmt.Sprintf("reader %d IsSporkActiveAtHeight(19)=(%v,%v)", id, act19, err))
+					return
+				}
+				act20, err := ms.IsSporkActiveAtHeight(types.EmbeddedRefundSpork, 20)
+				if err != nil || !act20 {
+					rel()
+					if errors.Is(err, ErrHistoricalSporkStateUnavailable) {
+						unavailableErrs.Add(1)
+					} else {
+						otherErrs.Add(1)
+					}
+					recordErr(fmt.Sprintf("reader %d IsSporkActiveAtHeight(20)=(%v,%v)", id, act20, err))
+					return
+				}
+				rel()
+				readerChecks.Add(1)
+			}
+		}(r)
+	}
+
+	// 2 concurrent AccountPool.AddAccountBlockTransaction writers racing commits.
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			recv := testUserAddr(0xD0)
+			var nonce uint64 = 1
+			for !done.Load() {
+				// Replace height-1 block with strictly higher plasma/price each iteration (or same height)
+				// by alternating unique sender addresses so we never hit the 500-block per-account cap.
+				var dynSender types.Address
+				dynSender[0] = types.UserAddrByte
+				dynSender[1] = byte(0xD0 + id)
+				dynSender[18] = byte(nonce >> 8)
+				dynSender[19] = byte(nonce)
+				blk := makePricedSendBlock(dynSender, recv, 1, types.ZeroHash, m20, 21_000, 0, 21_000, 21_000, nonce)
+				err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: blk}, true, 1000, 1000)
+				if err != nil {
+					if errors.Is(err, ErrHistoricalSporkStateUnavailable) {
+						unavailableErrs.Add(1)
+					} else {
+						otherErrs.Add(1)
+					}
+					recordErr(fmt.Sprintf("writer %d AddAccountBlockTransaction(nonce=%d): %v", id, nonce, err))
+					return
+				}
+				nonce++
+				poolAdds.Add(1)
+			}
+		}(w)
+	}
+
+	// Drive 10,000+ commits mixing single AddMomentumTransaction and CommitCoalescedBatch!
+	curH := uint64(25)
+	for curH < 25+totalCommits {
+		if (curH-25)%500 == 0 && curH+16 <= 25+totalCommits {
+			bc, err := vs.NewBatchCommitter()
+			if err != nil {
+				done.Store(true)
+				wg.Wait()
+				t.Fatalf("NewBatchCommitter at %d: %v", curH, err)
+			}
+			items := make([]CoalescedMomentumItem, 0, 16)
+			for j := 0; j < 16; j++ {
+				curH++
+				m := makeMomentum(curH, 1000+curH*10, prevHash, types.ZeroHash)
+				fullPatch, err := ensureMomentumFrontierPatch(m, storage.NewPatch())
+				if err != nil {
+					bc.Abort()
+					done.Store(true)
+					wg.Wait()
+					t.Fatalf("ensureMomentumFrontierPatch(%d): %v", curH, err)
+				}
+				if err := bc.Stage(m.Height, m.Hash, fullPatch); err != nil {
+					bc.Abort()
+					done.Store(true)
+					wg.Wait()
+					t.Fatalf("bc.Stage(%d): %v", curH, err)
+				}
+				items = append(items, CoalescedMomentumItem{
+					Detailed:  &nom.DetailedMomentum{Momentum: m},
+					FullPatch: fullPatch,
+				})
+				prevHash = m.Hash
+			}
+			ev, err := mp.CommitCoalescedBatch(bc, items)
+			if err != nil {
+				done.Store(true)
+				wg.Wait()
+				t.Fatalf("CommitCoalescedBatch(%d): %v", curH, err)
+			}
+			ev.Notify()
+			continue
+		}
+		curH++
+		m := makeMomentum(curH, 1000+curH*10, prevHash, types.ZeroHash)
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  storage.NewPatch(),
+		}); err != nil {
+			done.Store(true)
+			wg.Wait()
+			t.Fatalf("AddMomentumTransaction(%d): %v", curH, err)
+		}
+		prevHash = m.Hash
+	}
+
+	done.Store(true)
+	wg.Wait()
+
+	if unavailableErrs.Load() != 0 || otherErrs.Load() != 0 {
+		msg := ""
+		if p := firstErr.Load(); p != nil {
+			msg = *p
+		}
+		t.Fatalf("concurrent commit race failed: unavailable=%d other=%d checks=%d adds=%d first=%s",
+			unavailableErrs.Load(), otherErrs.Load(), readerChecks.Load(), poolAdds.Load(), msg)
+	}
+	if readerChecks.Load() == 0 || poolAdds.Load() == 0 {
+		t.Fatalf("expected concurrent activity: readerChecks=%d poolAdds=%d", readerChecks.Load(), poolAdds.Load())
+	}
+}
+
+// TestPhase2_P201_P216_CaseB_PinnedOver512BehindTip verifies P2-01/P2-16 Case B:
+// a real MomentumStore pinned >512 heights behind the canonical tip (outside
+// SporkIndex.recentHashes) proves canonicality in O(1) and resolves historical
+// spork checks with 0 errors (both with and without ChainCache), while a bare
+// read-only store still fails closed with ErrHistoricalSporkStateUnavailable.
+func TestPhase2_P201_P216_CaseB_PinnedOver512BehindTip(t *testing.T) {
+	for _, withCache := range []bool{true, false} {
+		name := "WithChainCache"
+		if !withCache {
+			name = "WithoutChainCache"
+		}
+		t.Run(name, func(t *testing.T) {
+			eng := storage.NewMemEngine()
+			defer eng.Close()
+			vs, _ := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+			defer vs.Close()
+
+			var cc *cache.ChainCache
+			if withCache {
+				ccEng := storage.NewMemEngine()
+				defer ccEng.Close()
+				var err error
+				cc, err = cache.NewChainCache(ccEng)
+				if err != nil {
+					t.Fatalf("NewChainCache: %v", err)
+				}
+				defer cc.Close()
+			}
+
+			mp, err := NewMomentumPool(MomentumPoolConfig{
+				NomStore:   vs,
+				ChainCache: cc,
+			})
+			if err != nil {
+				t.Fatalf("NewMomentumPool: %v", err)
+			}
+			defer mp.Close()
+
+			var moms []*nom.Momentum
+			prevHash := types.ZeroHash
+			commitUpTo := func(targetH uint64) {
+				for h := uint64(len(moms)) + 1; h <= targetH; h++ {
+					p := storage.NewPatch()
+					switch h {
+					case 5:
+						rawDP, _ := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 5}.EncodeABI()
+						kDP := NomSporkKey(types.DynamicPlasmaSpork)
+						p.Put(kDP[:], rawDP)
+					case 20:
+						rawRef, _ := SporkRecord{ID: types.EmbeddedRefundSpork, Name: "refund", Activated: true, EnforcementHeight: 15}.EncodeABI()
+						kRef := NomSporkKey(types.EmbeddedRefundSpork)
+						p.Put(kRef[:], rawRef)
+					}
+					m := makeMomentum(h, 1000+h*10, prevHash, p.PatchHash())
+					if err := mp.AddMomentumTransaction(&MomentumTransaction{
+						Detailed: &nom.DetailedMomentum{Momentum: m},
+						Changes:  p,
+					}); err != nil {
+						t.Fatalf("commit(%d): %v", h, err)
+					}
+					moms = append(moms, m)
+					prevHash = m.Hash
+				}
+			}
+
+			// Commit to height 100, pin BOTH frontier store (100) AND historical store (80).
+			commitUpTo(100)
+			pinnedTipMS, relPinnedTip := mp.GetFrontierMomentumStore()
+			defer relPinnedTip()
+			pinnedHistMS, relPinnedHist, err := mp.GetMomentumStoreAt(moms[79].Identifier())
+			if err != nil {
+				t.Fatalf("GetMomentumStoreAt(80): %v", err)
+			}
+			defer relPinnedHist()
+			vBare := vs.AcquireView()
+			defer vBare.Release()
+
+			// Advance canonical chain by 600 heights (> maxSporkRecentHashes=512) to height 700!
+			commitUpTo(700)
+			if mp.SporkIndex().BaseHeight() <= 100 {
+				t.Fatalf("expected SporkIndex.BaseHeight() > 100, got %d", mp.SporkIndex().BaseHeight())
+			}
+
+			alice := testUserAddr(0xB1)
+			bob := testUserAddr(0xB2)
+			blkM19 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[18].Identifier(), 21_000, 0, 21_000, 21_000, 19)
+			blkM20 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[19].Identifier(), 21_000, 0, 21_000, 21_000, 20)
+
+			for _, tc := range []struct {
+				label string
+				ms    *MomentumStore
+			}{
+				{"pinnedTip100", pinnedTipMS},
+				{"pinnedHist80", pinnedHistMS},
+			} {
+				req, err := NewAcknowledgementRequirement(tc.ms)
+				if err != nil {
+					t.Fatalf("[%s] NewAcknowledgementRequirement: %v", tc.label, err)
+				}
+				if err := req.Check(blkM19); !errors.Is(err, ErrABMAStale) {
+					t.Fatalf("[%s] M=19 err = %v, want ErrABMAStale", tc.label, err)
+				}
+				if err := req.Check(blkM20); err != nil {
+					t.Fatalf("[%s] M=20 err = %v, want nil", tc.label, err)
+				}
+				if act, err := tc.ms.IsSporkActiveAtHeight(types.EmbeddedRefundSpork, 19); err != nil || act {
+					t.Fatalf("[%s] IsSporkActiveAtHeight(19) = (%v, %v), want (false, nil)", tc.label, act, err)
+				}
+				if act, err := tc.ms.IsSporkActiveAtHeight(types.EmbeddedRefundSpork, 20); err != nil || !act {
+					t.Fatalf("[%s] IsSporkActiveAtHeight(20) = (%v, %v), want (true, nil)", tc.label, act, err)
+				}
+			}
+
+			// Bare read-only store MUST still fail closed with ErrHistoricalSporkStateUnavailable!
+			bareMS := NewMomentumStoreReader(vBare, nil, nil, nil)
+			bareReq, err := NewAcknowledgementRequirement(bareMS)
+			if err != nil {
+				t.Fatalf("bare NewAcknowledgementRequirement: %v", err)
+			}
+			if err := bareReq.Check(blkM20); !errors.Is(err, ErrHistoricalSporkStateUnavailable) {
+				t.Fatalf("bare M=20 err = %v, want ErrHistoricalSporkStateUnavailable", err)
+			}
+		})
+	}
+}
+
+// TestPhase2_P201_P216_CaseC_AbandonedReorgedBranchPinnedView verifies P2-01/P2-16
+// Case C: a real MomentumStore (frontier or historical) pinned on an abandoned
+// branch after rollback + re-extension on a divergent fork returns exact
+// fork-isolated verdicts via its own pinned rollback patches (0 errors, 0
+// cross-fork leakage), while a bare read-only store still fails closed.
+func TestPhase2_P201_P216_CaseC_AbandonedReorgedBranchPinnedView(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, _ := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	defer vs.Close()
+
+	ccEng := storage.NewMemEngine()
+	defer ccEng.Close()
+	cc, _ := cache.NewChainCache(ccEng)
+	defer cc.Close()
+
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:   vs,
+		ChainCache: cc,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	// Fork A (heights 1..25): DP at h=5, EmbeddedRefund lands at h=20 with EH=15.
+	momsA := make([]*nom.Momentum, 0, 25)
+	prevHash := types.ZeroHash
+	for h := uint64(1); h <= 25; h++ {
+		p := storage.NewPatch()
+		switch h {
+		case 5:
+			rawDP, _ := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 5}.EncodeABI()
+			kDP := NomSporkKey(types.DynamicPlasmaSpork)
+			p.Put(kDP[:], rawDP)
+		case 20:
+			rawRef, _ := SporkRecord{ID: types.EmbeddedRefundSpork, Name: "refund", Activated: true, EnforcementHeight: 15}.EncodeABI()
+			kRef := NomSporkKey(types.EmbeddedRefundSpork)
+			p.Put(kRef[:], rawRef)
+		}
+		m := makeMomentum(h, 1000+h*10, prevHash, p.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			t.Fatalf("Fork A commit(%d): %v", h, err)
+		}
+		momsA = append(momsA, m)
+		prevHash = m.Hash
+	}
+
+	// Pin Fork A frontier (h=25) and Fork A historical store (h=22) BEFORE rollback!
+	msForkA, relForkA := mp.GetFrontierMomentumStore()
+	defer relForkA()
+	histForkA, relHistForkA, err := mp.GetMomentumStoreAt(momsA[21].Identifier())
+	if err != nil {
+		t.Fatalf("GetMomentumStoreAt(Fork A 22): %v", err)
+	}
+	defer relHistForkA()
+	vBareA := vs.AcquireView()
+	defer vBareA.Release()
+
+	// Roll back to height 10 and extend divergent Fork B (heights 11..35) where
+	// EmbeddedRefund lands EARLY at h=16 with EH=15 (different from Fork A's h=20!).
+	if err := mp.RollbackTo(10); err != nil {
+		t.Fatalf("RollbackTo(10): %v", err)
+	}
+	momsB := make([]*nom.Momentum, 0, 35)
+	momsB = append(momsB, momsA[:10]...)
+	prevHash = momsA[9].Hash
+	for h := uint64(11); h <= 35; h++ {
+		p := storage.NewPatch()
+		if h == 16 {
+			rawRef, _ := SporkRecord{ID: types.EmbeddedRefundSpork, Name: "refund", Activated: true, EnforcementHeight: 15}.EncodeABI()
+			kRef := NomSporkKey(types.EmbeddedRefundSpork)
+			p.Put(kRef[:], rawRef)
+		}
+		// Distinct timestamps (+3s) so Fork B hashes diverge strictly from Fork A.
+		m := makeMomentum(h, 1003+h*10, prevHash, p.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			t.Fatalf("Fork B commit(%d): %v", h, err)
+		}
+		momsB = append(momsB, m)
+		prevHash = m.Hash
+	}
+
+	alice := testUserAddr(0xC1)
+	bob := testUserAddr(0xC2)
+
+	// Verify live Fork B (h=35): EmbeddedRefund landed at h=16 -> M=15 stale, M=16 valid!
+	msForkB, relForkB := mp.GetFrontierMomentumStore()
+	defer relForkB()
+	reqB, err := NewAcknowledgementRequirement(msForkB)
+	if err != nil {
+		t.Fatalf("Fork B NewAcknowledgementRequirement: %v", err)
+	}
+	if err := reqB.Check(makePricedSendBlock(alice, bob, 1, types.ZeroHash, momsB[14].Identifier(), 21_000, 0, 21_000, 21_000, 1)); !errors.Is(err, ErrABMAStale) {
+		t.Fatalf("Fork B M=15 err = %v, want ErrABMAStale", err)
+	}
+	if err := reqB.Check(makePricedSendBlock(alice, bob, 1, types.ZeroHash, momsB[15].Identifier(), 21_000, 0, 21_000, 21_000, 2)); err != nil {
+		t.Fatalf("Fork B M=16 err = %v, want nil", err)
+	}
+
+	// Verify abandoned Fork A frontier (h=25) AND historical (h=22):
+	// On Fork A, EmbeddedRefund landed at h=20 -> M=16..19 MUST fail ErrABMAStale
+	// (NO leakage from Fork B's h=16!) and M=20 MUST pass with 0 errors!
+	for _, tc := range []struct {
+		label string
+		ms    *MomentumStore
+	}{
+		{"abandonedForkA_frontier25", msForkA},
+		{"abandonedForkA_hist22", histForkA},
+	} {
+		reqA, err := NewAcknowledgementRequirement(tc.ms)
+		if err != nil {
+			t.Fatalf("[%s] NewAcknowledgementRequirement: %v", tc.label, err)
+		}
+		for mh := uint64(15); mh <= 19; mh++ {
+			blk := makePricedSendBlock(alice, bob, 1, types.ZeroHash, momsA[mh-1].Identifier(), 21_000, 0, 21_000, 21_000, mh)
+			if err := reqA.Check(blk); !errors.Is(err, ErrABMAStale) {
+				t.Fatalf("[%s] M=%d err = %v, want ErrABMAStale", tc.label, mh, err)
+			}
+			if act, err := tc.ms.IsSporkActiveAtHeight(types.EmbeddedRefundSpork, mh); err != nil || act {
+				t.Fatalf("[%s] IsSporkActiveAtHeight(%d) = (%v, %v), want (false, nil)", tc.label, mh, act, err)
+			}
+		}
+		blk20 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, momsA[19].Identifier(), 21_000, 0, 21_000, 21_000, 20)
+		if err := reqA.Check(blk20); err != nil {
+			t.Fatalf("[%s] M=20 err = %v, want nil", tc.label, err)
+		}
+		if act, err := tc.ms.IsSporkActiveAtHeight(types.EmbeddedRefundSpork, 20); err != nil || !act {
+			t.Fatalf("[%s] IsSporkActiveAtHeight(20) = (%v, %v), want (true, nil)", tc.label, act, err)
+		}
+	}
+
+	// Bare read-only store on Fork A still fails closed with ErrHistoricalSporkStateUnavailable.
+	bareReqA, err := NewAcknowledgementRequirement(NewMomentumStoreReader(vBareA, nil, nil, nil))
+	if err != nil {
+		t.Fatalf("bare Fork A NewAcknowledgementRequirement: %v", err)
+	}
+	if err := bareReqA.Check(makePricedSendBlock(alice, bob, 1, types.ZeroHash, momsA[19].Identifier(), 21_000, 0, 21_000, 21_000, 21)); !errors.Is(err, ErrHistoricalSporkStateUnavailable) {
+		t.Fatalf("bare Fork A M=20 err = %v, want ErrHistoricalSporkStateUnavailable", err)
+	}
+}
+
+// TestPhase2_Finding3_IsSporkActiveAtHeightAndSporkMaskAtHeight verifies Phase 2
+// Finding 3: a spork landing at activatedAt > EnforcementHeight (e.g. Accelerator
+// at h=20 with EH=15, Htlc at h=25 with EH=20) reports IsSporkActiveAtHeight == false
+// and SporkMaskAtHeight == 0 for h=15..19, and active/non-zero only at h >= activatedAt.
+func TestPhase2_Finding3_IsSporkActiveAtHeightAndSporkMaskAtHeight(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, _ := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	defer vs.Close()
+
+	ccEng := storage.NewMemEngine()
+	defer ccEng.Close()
+	cc, _ := cache.NewChainCache(ccEng)
+	defer cc.Close()
+
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:   vs,
+		ChainCache: cc,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	moms := make([]*nom.Momentum, 0, 30)
+	prevHash := types.ZeroHash
+	for h := uint64(1); h <= 30; h++ {
+		p := storage.NewPatch()
+		switch h {
+		case 20:
+			// Accelerator lands at h=20 with retroactive EnforcementHeight=15.
+			rawAcc, _ := SporkRecord{ID: types.AcceleratorSpork, Name: "accel", Activated: true, EnforcementHeight: 15}.EncodeABI()
+			kAcc := NomSporkKey(types.AcceleratorSpork)
+			p.Put(kAcc[:], rawAcc)
+		case 25:
+			// Htlc lands at h=25 with retroactive EnforcementHeight=20 (implies bits 0,1,2 -> mask 7).
+			rawHtlc, _ := SporkRecord{ID: types.HtlcSpork, Name: "htlc", Activated: true, EnforcementHeight: 20}.EncodeABI()
+			kHtlc := NomSporkKey(types.HtlcSpork)
+			p.Put(kHtlc[:], rawHtlc)
+		}
+		m := makeMomentum(h, 1000+h*10, prevHash, p.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			t.Fatalf("commit(%d): %v", h, err)
+		}
+		moms = append(moms, m)
+		prevHash = m.Hash
+	}
+
+	verifyFrontier := func(label string, ms *MomentumStore) {
+		t.Helper()
+		for _, h := range []uint64{0, 1, 14, 15, 16, 17, 18, 19} {
+			act, err := ms.IsSporkActiveAtHeight(types.AcceleratorSpork, h)
+			if err != nil || act {
+				t.Fatalf("[%s] Accel at h=%d = (%v, %v), want (false, nil)", label, h, act, err)
+			}
+			mask, err := ms.SporkMaskAtHeight(h, nil)
+			if err != nil || mask != 0 {
+				t.Fatalf("[%s] mask at h=%d = (%d, %v), want (0, nil)", label, h, mask, err)
+			}
+		}
+		for _, h := range []uint64{20, 21, 22, 23, 24} {
+			actAcc, err := ms.IsSporkActiveAtHeight(types.AcceleratorSpork, h)
+			if err != nil || !actAcc {
+				t.Fatalf("[%s] Accel at h=%d = (%v, %v), want (true, nil)", label, h, actAcc, err)
+			}
+			actHtlc, err := ms.IsSporkActiveAtHeight(types.HtlcSpork, h)
+			if err != nil || actHtlc {
+				t.Fatalf("[%s] Htlc at h=%d = (%v, %v), want (false, nil)", label, h, actHtlc, err)
+			}
+			mask, err := ms.SporkMaskAtHeight(h, nil)
+			if err != nil || mask != 1 {
+				t.Fatalf("[%s] mask at h=%d = (%d, %v), want (1, nil)", label, h, mask, err)
+			}
+		}
+		for _, h := range []uint64{25, 30, 31} {
+			actHtlc, err := ms.IsSporkActiveAtHeight(types.HtlcSpork, h)
+			if err != nil || !actHtlc {
+				t.Fatalf("[%s] Htlc at h=%d = (%v, %v), want (true, nil)", label, h, actHtlc, err)
+			}
+			mask, err := ms.SporkMaskAtHeight(h, nil)
+			if err != nil || mask != 7 {
+				t.Fatalf("[%s] mask at h=%d = (%d, %v), want (7, nil)", label, h, mask, err)
+			}
+		}
+	}
+
+	// 1. Live frontier store (O(1) SporkIndex fast path).
+	msLive, relLive := mp.GetFrontierMomentumStore()
+	verifyFrontier("live", msLive)
+	relLive()
+
+	// 2. Simulated restart (SporkIndex rebuilt + PopulateActivatedHeightsFromCache).
+	mpRestart, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs, ChainCache: cc})
+	if err != nil {
+		t.Fatalf("restart NewMomentumPool: %v", err)
+	}
+	msRestart, relRestart := mpRestart.GetFrontierMomentumStore()
+	verifyFrontier("restarted", msRestart)
+	relRestart()
+
+	// 3. Non-frontier historical store at P=18 MUST NOT leak Accelerator that lands later at h=20!
+	hist18, rel18, err := mp.GetMomentumStoreAt(moms[17].Identifier())
+	if err != nil {
+		t.Fatalf("GetMomentumStoreAt(18): %v", err)
+	}
+	if act, err := hist18.IsSporkActiveAtHeight(types.AcceleratorSpork, 20); err != nil || act {
+		rel18()
+		t.Fatalf("hist(18) IsSporkActiveAtHeight(Accel, 20) = (%v, %v), want (false, nil) (no future leak)", act, err)
+	}
+	if mask, err := hist18.SporkMaskAtHeight(20, nil); err != nil || mask != 0 {
+		rel18()
+		t.Fatalf("hist(18) SporkMaskAtHeight(20) = (%d, %v), want (0, nil) (no future leak)", mask, err)
+	}
+	rel18()
+
+	// 4. Bare read-only store fails closed on height < frontier with ErrHistoricalSporkStateUnavailable.
+	vBare := vs.AcquireView()
+	bareMS := NewMomentumStoreReader(vBare, nil, nil, nil)
+	if _, err := bareMS.IsSporkActiveAtHeight(types.AcceleratorSpork, 19); !errors.Is(err, ErrHistoricalSporkStateUnavailable) {
+		vBare.Release()
+		t.Fatalf("bare IsSporkActiveAtHeight(19) err = %v, want ErrHistoricalSporkStateUnavailable", err)
+	}
+	if _, err := bareMS.SporkMaskAtHeight(19, nil); !errors.Is(err, ErrHistoricalSporkStateUnavailable) {
+		vBare.Release()
+		t.Fatalf("bare SporkMaskAtHeight(19) err = %v, want ErrHistoricalSporkStateUnavailable", err)
+	}
+	vBare.Release()
+
+	// 5. Storage I/O errors fail closed.
+	ioErr := errors.New("injected spork io error")
+	vErr := vs.AcquireView()
+	errMS := NewMomentumStoreReader(&failingSporkKVReader{base: vErr, failErr: ioErr}, nil, nil, nil)
+	if _, err := errMS.IsSporkActiveAtHeight(types.AcceleratorSpork, 30); !errors.Is(err, ioErr) {
+		vErr.Release()
+		t.Fatalf("errMS IsSporkActiveAtHeight(30) err = %v, want %v", err, ioErr)
+	}
+	if _, err := errMS.SporkMaskAtHeight(30, nil); !errors.Is(err, ioErr) {
+		vErr.Release()
+		t.Fatalf("errMS SporkMaskAtHeight(30) err = %v, want %v", err, ioErr)
+	}
+	vErr.Release()
+}

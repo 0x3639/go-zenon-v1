@@ -740,9 +740,9 @@ func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMome
 					if rec.batchCap < MaxBlocksResponse {
 						rec.batchCap = min(MaxBlocksResponse, rec.batchCap+16)
 					}
-				} else if len(blocks) < len(req.hashes)/2 && len(blocks) >= 16 {
+				} else if len(blocks) < len(req.hashes)/2 && len(blocks) >= 1 {
 					// Peer hit SoftResponseLimit early; gently tune batchCap toward observed sweet spot.
-					rec.batchCap = max(32, (rec.batchCap+len(blocks))/2)
+					rec.batchCap = max(1, (rec.batchCap+len(blocks))/2)
 				}
 			}
 		}
@@ -1120,6 +1120,8 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 					sessionImported += res.outcome.Imported
 					d.originVerified = true
 					d.sessionProgress = d.clock.Now()
+				} else if res.err == nil {
+					d.sessionProgress = d.clock.Now()
 				}
 				d.mu.Unlock()
 				if res.outcome.Imported > 0 {
@@ -1202,6 +1204,12 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 		if d.originDisconnected && inFlightChunks == 0 && len(d.blockOrder) == 0 {
 			d.mu.Unlock()
 			return ErrSyncStalled
+		}
+		if inFlightChunks > 0 {
+			// Local Stage-2/3/4 import is actively processing downloaded chunks:
+			// pause the peer stall clock so local CPU/disk work never triggers
+			// ErrSyncStalled or penalizes an honest origin peer.
+			d.sessionProgress = now
 		}
 		if now.Sub(d.sessionProgress) >= StallTimeout {
 			// P6-11: Do not apply a 60s backoff when only 1 peer is available

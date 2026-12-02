@@ -1396,3 +1396,76 @@ func TestP5_11_BridgeValidationPrecedence(t *testing.T) {
 		t.Fatalf("ChangeTss bad key len with Amount>0: got %v, want ErrInvalidCompressedECDSAPubKeyLength", err)
 	}
 }
+
+// TestP5_14_P5_17_SetAllowKeyGenAndSetOrchestratorInfoOrder verifies P5-14 & P5-17:
+//   - P5-14: Bridge.SetAllowKeyGen checks security -> halt/unhalt -> orchestrator -> admin.
+//   - P5-17: Bridge.SetOrchestratorInfo validates all 4 non-zero params (ErrForbiddenParam)
+//     BEFORE checking Amount == 0 (ErrInvalidTokenOrAmount).
+func TestP5_14_P5_17_SetAllowKeyGenAndSetOrchestratorInfoOrder(t *testing.T) {
+	t.Parallel()
+	c := NewContract(nil)
+	ctx := newTestVmCtx(100, 1_700_000_000, nil)
+	nonAdmin := makeAddr(2)
+
+	// P5-14: Seed security initialized & unhalted bridge, but leave OrchestratorInfo uninitialized!
+	si := abi_common.DefaultSecurityInfo(ctx.Params())
+	si.Guardians = []types.Address{makeAddr(10), makeAddr(11), makeAddr(12), makeAddr(13), makeAddr(14)}
+	si.GuardiansVotes = make([]types.Address, 5)
+	if err := abi_common.SaveSecurityInfo(ctx, si); err != nil {
+		t.Fatalf("SaveSecurityInfo: %v", err)
+	}
+	bi := DefaultBridgeInfo(ctx.Params())
+	bi.Halted = false
+	bi.UnhaltedAt = 0
+	bi.UnhaltDurationInMomentums = 0
+	if err := SaveBridgeInfo(ctx, bi); err != nil {
+		t.Fatalf("SaveBridgeInfo: %v", err)
+	}
+
+	akgData, _ := ABI().PackMethod("SetAllowKeyGen", true)
+	if _, err := execMethod(t, c, ctx, SelectorSetAllowKeyGen, &nom.AccountBlock{Address: nonAdmin, Data: akgData}); !errors.Is(err, vmerr.ErrOrchestratorNotInitialized) {
+		t.Fatalf("P5-14 SetAllowKeyGen non-admin before orchestrator init: got %v, want ErrOrchestratorNotInitialized", err)
+	}
+	// Once OrchestratorInfo is initialized, non-admin hits ErrPermissionDenied!
+	if err := SaveOrchestratorInfo(ctx, &OrchestratorInfo{
+		WindowSize: 360, KeyGenThreshold: 15, ConfirmationsToFinality: 3, EstimatedMomentumTime: 10,
+	}); err != nil {
+		t.Fatalf("SaveOrchestratorInfo: %v", err)
+	}
+	if _, err := execMethod(t, c, ctx, SelectorSetAllowKeyGen, &nom.AccountBlock{Address: nonAdmin, Data: akgData}); !errors.Is(err, vmerr.ErrPermissionDenied) {
+		t.Fatalf("P5-14 SetAllowKeyGen non-admin after orchestrator init: got %v, want ErrPermissionDenied", err)
+	}
+
+	// P5-17: SetOrchestratorInfo validates all 4 non-zero params BEFORE Amount == 0!
+	orchM, _ := c.GetMethod(SelectorSetOrchestratorInfo)
+	zeroCases := []struct {
+		name string
+		w    uint64
+		k, f uint32
+		e    uint32
+	}{
+		{"zero_window", 0, 15, 3, 10},
+		{"zero_threshold", 360, 0, 3, 10},
+		{"zero_confirmations", 360, 15, 0, 10},
+		{"zero_momentum_time", 360, 15, 3, 0},
+	}
+	for _, tc := range zeroCases {
+		d, _ := ABI().PackMethod("SetOrchestratorInfo", tc.w, tc.k, tc.f, tc.e)
+		blk := &nom.AccountBlock{
+			Address: bi.Administrator, Amount: common.FromUint64(5), TokenStandard: types.ZnnTokenStandard, Data: d,
+		}
+		if err := orchM.ValidateSendBlock(blk); !errors.Is(err, vmerr.ErrForbiddenParam) {
+			t.Fatalf("P5-17 SetOrchestratorInfo(%s, Amount>0) ValidateSendBlock: got %v, want ErrForbiddenParam", tc.name, err)
+		}
+		if _, err := orchM.ReceiveBlock(ctx, blk); !errors.Is(err, vmerr.ErrForbiddenParam) {
+			t.Fatalf("P5-17 SetOrchestratorInfo(%s, Amount>0) ReceiveBlock: got %v, want ErrForbiddenParam", tc.name, err)
+		}
+	}
+	// With all 4 params valid and Amount > 0 -> ErrInvalidTokenOrAmount!
+	okParams, _ := ABI().PackMethod("SetOrchestratorInfo", uint64(360), uint32(15), uint32(3), uint32(10))
+	if err := orchM.ValidateSendBlock(&nom.AccountBlock{
+		Address: bi.Administrator, Amount: common.FromUint64(5), TokenStandard: types.ZnnTokenStandard, Data: okParams,
+	}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("SetOrchestratorInfo(valid params, Amount>0): got %v, want ErrInvalidTokenOrAmount", err)
+	}
+}

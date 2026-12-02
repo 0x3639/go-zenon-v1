@@ -293,12 +293,12 @@ func (m *RetrieveAssetsMethod) validateSend(block *nom.AccountBlock, repack bool
 	if err := ABI().UnpackMethod(param, "RetrieveAssets", block.Data); err != nil {
 		return nil, types.ZeroHash, vmerr.ErrUnpackError
 	}
-	if !block.Amount.IsZero() {
-		return nil, types.ZeroHash, vmerr.ErrInvalidTokenOrAmount
-	}
 	keyIdHash, err := CheckSwapSignature(SwapCodeRetrieveAssets, block.Address, param.PublicKey, param.Signature)
 	if err != nil {
 		return nil, types.ZeroHash, err
+	}
+	if !block.Amount.IsZero() {
+		return nil, types.ZeroHash, vmerr.ErrInvalidTokenOrAmount
 	}
 	if repack {
 		packed, err := ABI().PackMethod("RetrieveAssets", param.PublicKey, param.Signature)

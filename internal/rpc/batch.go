@@ -246,7 +246,14 @@ func (d *Dispatcher) HandlePayload(ctx context.Context, raw []byte) ([]byte, boo
 }
 
 func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RPCResponse, bool) {
-	var req RPCRequest
+	var req struct {
+		JSONRPC json.RawMessage `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id,omitempty"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params,omitempty"`
+		Result  json.RawMessage `json:"result,omitempty"`
+		Error   json.RawMessage `json:"error,omitempty"`
+	}
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return RPCResponse{
 			JSONRPC: "2.0",
@@ -254,9 +261,32 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RP
 			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: fmt.Sprintf("invalid request: %s", sanitizeJSONErr(err))},
 		}, true
 	}
+	// P7-33: accept string jsonrpc ("2.0", "1.0", ...) as well as numeric 2 / 2.0 / 1 / 1.0.
+	if !isJSONNull(req.JSONRPC) {
+		jv := bytes.TrimSpace(req.JSONRPC)
+		if jv[0] == '"' {
+			var vs string
+			if err := json.Unmarshal(jv, &vs); err != nil {
+				return RPCResponse{
+					JSONRPC: "2.0",
+					ID:      json.RawMessage("null"),
+					Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: fmt.Sprintf("invalid request: %s", sanitizeJSONErr(err))},
+				}, true
+			}
+		} else if !bytes.Equal(jv, []byte("2")) && !bytes.Equal(jv, []byte("2.0")) &&
+			!bytes.Equal(jv, []byte("1")) && !bytes.Equal(jv, []byte("1.0")) {
+			return RPCResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: "invalid request: invalid jsonrpc version"},
+			}, true
+		}
+	}
 	isNotification := len(bytes.TrimSpace(req.ID)) == 0
 	if req.Method == "" {
-		if isNotification {
+		// P7-33: response-shaped objects (carrying result or error with no method)
+		// produce no JSON-RPC error response (empty 200 OK on HTTP).
+		if isNotification || len(bytes.TrimSpace(req.Result)) > 0 || len(bytes.TrimSpace(req.Error)) > 0 {
 			return RPCResponse{}, false
 		}
 		return RPCResponse{

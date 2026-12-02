@@ -147,24 +147,24 @@ type PreverifiedDetailed struct {
 
 // ValidateStructuralCorrespondence verifies positional 1:1 correspondence
 // between Momentum.Content headers and DetailedMomentum.AccountBlocks (P4-04):
-// returns a plain non-verdict error on body/content size or order mismatch so
-// a peer sending a permuted body cannot poison a canonical momentum hash.
+// wraps mismatches with vmerr.UncommittedBodyError so ReorgManager quarantines
+// the bad peer WITHOUT blacklisting the canonical Momentum.Hash.
 func ValidateStructuralCorrespondence(dm *nom.DetailedMomentum) error {
 	if dm == nil || dm.Momentum == nil {
 		return vmerr.ErrMMissing
 	}
 	m := dm.Momentum
 	if len(m.Content) != len(dm.AccountBlocks) {
-		return fmt.Errorf("momentum content headers (%d) != account blocks (%d)",
-			len(m.Content), len(dm.AccountBlocks))
+		return vmerr.UncommittedBodyError(fmt.Errorf("momentum content headers (%d) != account blocks (%d)",
+			len(m.Content), len(dm.AccountBlocks)))
 	}
 	for i, hdr := range m.Content {
 		blk := dm.AccountBlocks[i]
 		if blk == nil {
-			return fmt.Errorf("nil account block at index %d", i)
+			return vmerr.UncommittedBodyError(fmt.Errorf("nil account block at index %d", i))
 		}
 		if blk.Header() != hdr {
-			return fmt.Errorf("account block %d header mismatch", i)
+			return vmerr.UncommittedBodyError(fmt.Errorf("account block %d header mismatch", i))
 		}
 	}
 	return nil
@@ -1328,7 +1328,20 @@ func (p *Pipeline) executeCoalescedChunk(
 			useReadAhead   = readAhead
 		)
 
+		const maxChunkMemoStores = 64
+		var (
+			memoStores   map[types.HashHeight]*chain.MomentumStore
+			memoReleases []func()
+		)
+
 		closeStage := func() {
+			for i := len(memoReleases) - 1; i >= 0; i-- {
+				if memoReleases[i] != nil {
+					memoReleases[i]()
+				}
+			}
+			memoReleases = nil
+			memoStores = nil
 			if bc != nil {
 				bc.Abort()
 				bc = nil
@@ -1449,18 +1462,39 @@ func (p *Pipeline) executeCoalescedChunk(
 			return origErr
 		}
 
+		cc := p.mp.ChainCache()
+
 		// storeLoader resolves historical MomentumStores both at committed
 		// heights (<= baseHeight) AND at heights already staged in this chunk
 		// in O(1) via stagedHistory (P6-09, eliminating O(k^2) patch replay!).
+		// Committed historical lookups (<= baseHeight) are memoized within the
+		// current chunk stage (released cleanly in closeStage) so repeated
+		// non-plasma historical lookups for the same HashHeight never recompute.
 		var storeLoader func(types.HashHeight) (*chain.MomentumStore, func(), error)
 		storeLoader = func(hh types.HashHeight) (*chain.MomentumStore, func(), error) {
 			if hh.Height == 0 || hh.Hash == types.ZeroHash {
 				return nil, func() {}, chain.ErrMomentumNotFound
 			}
 			if hh.Height <= baseHeight {
+				if memoStores != nil {
+					if cached, ok := memoStores[hh]; ok {
+						return cached, func() {}, nil
+					}
+				}
 				ms, rel, err := p.mp.GetMomentumStoreAt(hh)
 				if err == nil && ms != nil {
+					if cc != nil && ms.ChainCache() == nil {
+						ms.SetChainCache(cc)
+					}
 					ms.SetStoreLoader(storeLoader)
+					if len(memoStores) < maxChunkMemoStores {
+						if memoStores == nil {
+							memoStores = make(map[types.HashHeight]*chain.MomentumStore, 8)
+						}
+						memoStores[hh] = ms
+						memoReleases = append(memoReleases, rel)
+						return ms, func() {}, nil
+					}
 				}
 				return ms, rel, err
 			}
@@ -1471,6 +1505,9 @@ func (p *Pipeline) executeCoalescedChunk(
 			// Fast path: requesting the immediate staged tip reuses stagingOv directly.
 			if offset == len(staged)-1 {
 				ms := chain.NewMomentumStoreReader(&overlayKVReader{ov: stagingOv}, nil, stagedSporkIdx, nil)
+				if cc != nil {
+					ms.SetChainCache(cc)
+				}
 				ms.SetStoreLoader(storeLoader)
 				return ms, func() {}, nil
 			}
@@ -1480,6 +1517,9 @@ func (p *Pipeline) executeCoalescedChunk(
 				maxHeight: hh.Height,
 			}
 			ms := chain.NewMomentumStoreReader(snapReader, nil, nil, nil)
+			if cc != nil {
+				ms.SetChainCache(cc)
+			}
 			ms.SetStoreLoader(storeLoader)
 			return ms, func() {}, nil
 		}
@@ -1500,8 +1540,13 @@ func (p *Pipeline) executeCoalescedChunk(
 				pv = it.Preverified
 			}
 
-			// Build read-only view of current staged frontier (overlay over baseView).
+			// Build read-only view of current staged frontier (overlay over baseView),
+			// wiring ChainCache so O(log H) historical plasma lookups hit for EVERY
+			// momentum i=0..255 whenever ma.Height <= baseHeight (P6-09 residual).
 			parentMS := chain.NewMomentumStoreReader(&overlayKVReader{ov: stagingOv}, nil, stagedSporkIdx, nil)
+			if cc != nil {
+				parentMS.SetChainCache(cc)
+			}
 			parentMS.SetStoreLoader(storeLoader)
 			applyOpts := supervisor.ApplyMomentumOptions{
 				NowUnix:      nowUnix,

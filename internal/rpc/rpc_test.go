@@ -662,13 +662,14 @@ func TestAllLedgerAndStatsMethodsAndJSONQuirks(t *testing.T) {
 	}
 
 	// ledger.getAccountBlocksByHeight (ascending) & ledger.getAccountBlocksByPage (newest-first)
+	// P7-28: both include uncommitted send3 at height 3!
 	res, err = callRPC(t, d, "ledger.getAccountBlocksByHeight", []any{alice.addr.String(), 1, 10})
 	if err != nil {
 		t.Fatalf("getAccountBlocksByHeight: %v", err)
 	}
 	var byH rpc.RPCAccountBlockList
 	_ = json.Unmarshal(res, &byH)
-	if len(byH.List) != 2 || byH.List[0].Height != 1 || byH.List[1].Height != 2 {
+	if len(byH.List) != 3 || byH.Count != 3 || byH.List[0].Height != 1 || byH.List[1].Height != 2 || byH.List[2].Height != 3 {
 		t.Fatalf("getAccountBlocksByHeight order/count mismatch: %+v", byH)
 	}
 
@@ -678,7 +679,7 @@ func TestAllLedgerAndStatsMethodsAndJSONQuirks(t *testing.T) {
 	}
 	var byP rpc.RPCAccountBlockList
 	_ = json.Unmarshal(res, &byP)
-	if len(byP.List) != 1 || byP.List[0].Height != 2 || !byP.More || byP.Count != 2 {
+	if len(byP.List) != 1 || byP.List[0].Height != 3 || !byP.More || byP.Count != 3 {
 		t.Fatalf("getAccountBlocksByPage newest-first mismatch: %+v", byP)
 	}
 
@@ -2194,7 +2195,8 @@ func TestWebSocketOriginHardeningAndReadPongDeadlines(t *testing.T) {
 	env := newRPCTestEnv(t, nil, nil)
 	defer env.close()
 
-	// 1. Default WSOrigins (empty): allows empty Origin and loopback origins, rejects external!
+	// 1. Default WSOrigins (empty, P7-26): allows ONLY empty Origin, http://localhost[:port],
+	//    and http://<os.Hostname()>[:port]; rejects https://localhost, 127.0.0.1, [::1], and external!
 	cfgDefault := rpc.DefaultConfig()
 	cfgDefault.EnableHTTP = false
 	cfgDefault.WSPort = 0
@@ -2205,16 +2207,13 @@ func TestWebSocketOriginHardeningAndReadPongDeadlines(t *testing.T) {
 	defer func() { _ = srvDefault.Stop() }()
 	addrDef := srvDefault.WSServer().Addr()
 
-	for _, okOrigin := range []string{
+	okOrigins := []string{
 		"",
 		"http://localhost",
 		"http://localhost:5173",
-		"https://LOCALHOST:8443",
-		"http://127.0.0.1",
-		"http://127.0.0.1:3000",
-		"http://[::1]",
-		"https://[::1]:9443",
-	} {
+		"http://LOCALHOST:3000",
+	}
+	for _, okOrigin := range okOrigins {
 		c, status, err := dialTestWS(addrDef, okOrigin)
 		if err != nil || status != http.StatusSwitchingProtocols {
 			t.Fatalf("default WSOrigins rejected valid origin %q: status=%d err=%v", okOrigin, status, err)
@@ -2223,6 +2222,12 @@ func TestWebSocketOriginHardeningAndReadPongDeadlines(t *testing.T) {
 	}
 
 	for _, badOrigin := range []string{
+		"https://LOCALHOST:8443",
+		"https://localhost",
+		"http://127.0.0.1",
+		"http://127.0.0.1:3000",
+		"http://[::1]",
+		"https://[::1]:9443",
 		"https://evil.example",
 		"http://localhost.evil.example",
 		"http://127.0.0.2:8080",

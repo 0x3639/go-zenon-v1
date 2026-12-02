@@ -218,6 +218,7 @@ func (ar *AutoReceiver) generateNextForContract(contractAddr types.Address) (*no
 			ChainCache:       ar.mp.ChainCache(),
 			StoreLoader:      ar.storeLoader,
 		})
+		defer vmCtx.Release()
 		tx, fatalErr = ar.generateChainedSafe(vmCtx, frontHdr.Hash)
 	}
 	if fatalErr != nil || tx == nil || tx.Block == nil {

@@ -232,7 +232,7 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 
 	// Step 9: content.
 	if err := verifyMomentumContent(momentumStore, prevM, detailed, isDP, params); err != nil {
-		return err
+		return wrapIfBodyTampered(detailed.AccountBlocks, err)
 	}
 
 	// Step 10: acknowledgementRecency.
@@ -244,10 +244,10 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 		for _, blk := range detailed.AccountBlocks {
 			if err := req.Check(blk); err != nil {
 				if errors.Is(err, chain.ErrABMAStale) {
-					return vmerr.ErrMStaleAcknowledgement
+					return wrapIfBodyTampered(detailed.AccountBlocks, vmerr.ErrMStaleAcknowledgement)
 				}
 				if errors.Is(err, chain.ErrABMAMissing) {
-					return fmt.Errorf("%w: %w", vmerr.ErrMStaleAcknowledgement, vmerr.ErrABMAMissing)
+					return wrapIfBodyTampered(detailed.AccountBlocks, fmt.Errorf("%w: %w", vmerr.ErrMStaleAcknowledgement, vmerr.ErrABMAMissing))
 				}
 				return vmerr.InternalError(err)
 			}
@@ -287,28 +287,54 @@ func mapPowBasePlasmaErr(err error) error {
 // detailed.Momentum.Content and detailed.AccountBlocks (same length, non-nil
 // blocks, AccountBlocks[i].Header() == Content[i]).
 //
-// Any mismatch returns a plain non-verdict error (IsValidationError == false,
-// never wrapping ErrMHashInvalid or ErrMChangesHashInvalid) so a peer sending
-// a permuted or mismatched body cannot poison a canonical momentum hash.
+// Any mismatch returns a non-verdict body-delivery error
+// (IsValidationError == false, IsBodyDeliveryError == true, never wrapping
+// ErrMHashInvalid or ErrMChangesHashInvalid) so a peer sending a permuted or
+// mismatched body cannot poison a canonical momentum hash.
 func VerifyDetailedContentMatch(detailed *nom.DetailedMomentum) error {
 	if detailed == nil || detailed.Momentum == nil {
 		return vmerr.ErrMMissing
 	}
 	m := detailed.Momentum
 	if len(m.Content) != len(detailed.AccountBlocks) {
-		return fmt.Errorf("detailed momentum content size mismatch: headers=%d blocks=%d", len(m.Content), len(detailed.AccountBlocks))
+		return vmerr.UncommittedBodyError(fmt.Errorf("detailed momentum content size mismatch: headers=%d blocks=%d", len(m.Content), len(detailed.AccountBlocks)))
 	}
 	for i, hdr := range m.Content {
 		blk := detailed.AccountBlocks[i]
 		if blk == nil {
-			return fmt.Errorf("detailed momentum content block %d is nil", i)
+			return vmerr.UncommittedBodyError(fmt.Errorf("detailed momentum content block %d is nil", i))
 		}
 		if blk.Header() != hdr {
-			return fmt.Errorf("detailed momentum content mismatch at index %d: block=%s height=%d hash=%s, header=%s height=%d hash=%s",
-				i, blk.Address, blk.Height, blk.Hash, hdr.Address, hdr.Height, hdr.Hash)
+			return vmerr.UncommittedBodyError(fmt.Errorf("detailed momentum content mismatch at index %d: block=%s height=%d hash=%s, header=%s height=%d hash=%s",
+				i, blk.Address, blk.Height, blk.Hash, hdr.Address, hdr.Height, hdr.Hash))
 		}
 	}
 	return nil
+}
+
+// wrapIfBodyTampered marks a content/recency error with UncommittedBodyError
+// whenever any wire-delivered AccountBlock (or descendant) in blocks fails to
+// match its Content-committed Hash or carries oversized uncommitted signature /
+// public-key bytes, preventing peers from blacklisting a canonical momentum hash
+// by tampering with uncommitted body bytes (P4-04).
+func wrapIfBodyTampered(blocks []*nom.AccountBlock, err error) error {
+	if err == nil || vmerr.IsInternalError(err) || vmerr.IsBodyDeliveryError(err) {
+		return err
+	}
+	for _, blk := range blocks {
+		if blk == nil {
+			return vmerr.UncommittedBodyError(err)
+		}
+		if blk.ComputeHash() != blk.Hash || len(blk.PublicKey) > 32 || len(blk.Signature) > 64 {
+			return vmerr.UncommittedBodyError(err)
+		}
+		for _, d := range blk.DescendantBlocks {
+			if d == nil || d.ComputeHash() != d.Hash || len(d.PublicKey) > 32 || len(d.Signature) > 64 {
+				return vmerr.UncommittedBodyError(err)
+			}
+		}
+	}
+	return err
 }
 
 func verifyMomentumContent(
@@ -405,13 +431,13 @@ func verifyMomentumContent(
 			usedWork += bw
 		}
 
-		wantFusion := pow.NextResourcePrice(pF, usedFused, vars.FusedPlasmaTarget, vars)
-		if m.NextFusionPrice != wantFusion {
-			return fmt.Errorf("have %d, want %d: %w", m.NextFusionPrice, wantFusion, vmerr.ErrMFusionPriceMismatch)
+		computedFusion := pow.NextResourcePrice(pF, usedFused, vars.FusedPlasmaTarget, vars)
+		if m.NextFusionPrice != computedFusion {
+			return fmt.Errorf("have %d, want %d: %w", computedFusion, m.NextFusionPrice, vmerr.ErrMFusionPriceMismatch)
 		}
-		wantWork := pow.NextResourcePrice(pW, usedWork, vars.PowPlasmaTarget, vars)
-		if m.NextWorkPrice != wantWork {
-			return fmt.Errorf("have %d, want %d: %w", m.NextWorkPrice, wantWork, vmerr.ErrMWorkPriceMismatch)
+		computedWork := pow.NextResourcePrice(pW, usedWork, vars.PowPlasmaTarget, vars)
+		if m.NextWorkPrice != computedWork {
+			return fmt.Errorf("have %d, want %d: %w", computedWork, m.NextWorkPrice, vmerr.ErrMWorkPriceMismatch)
 		}
 	}
 

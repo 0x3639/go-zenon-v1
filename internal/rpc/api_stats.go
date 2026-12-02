@@ -112,6 +112,59 @@ func parseProcMeminfo(content string) (total, free uint64) {
 	return total, free
 }
 
+// parseDarwinVMStat parses macOS `vm_stat` output and returns available RAM
+// bytes computed from (Pages free + Pages inactive + Pages speculative) * pageSize
+// (P7-33). Pure stdlib, cross-platform testable.
+func parseDarwinVMStat(content string, fallbackPageSize uint64) (uint64, bool) {
+	pageSize := fallbackPageSize
+	var (
+		freePages        uint64
+		inactivePages    uint64
+		speculativePages uint64
+		foundAny         bool
+	)
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if idx := strings.Index(line, "page size of "); idx >= 0 {
+			rest := line[idx+len("page size of "):]
+			if fields := strings.Fields(rest); len(fields) > 0 {
+				if ps, err := strconv.ParseUint(fields[0], 10, 64); err == nil && ps > 0 {
+					pageSize = ps
+				}
+			}
+			continue
+		}
+		k, rest, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		valStr := strings.TrimSuffix(strings.TrimSpace(rest), ".")
+		pages, err := strconv.ParseUint(valStr, 10, 64)
+		if err != nil {
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "Pages free":
+			freePages = pages
+			foundAny = true
+		case "Pages inactive":
+			inactivePages = pages
+			foundAny = true
+		case "Pages speculative":
+			speculativePages = pages
+			foundAny = true
+		}
+	}
+	if !foundAny || pageSize == 0 {
+		return 0, false
+	}
+	availPages := freePages + inactivePages + speculativePages
+	return availPages * pageSize, true
+}
+
 // OSInfoResponse matches stats.osInfo (spec/08 §3.2).
 type OSInfoResponse struct {
 	OS              string `json:"os"`

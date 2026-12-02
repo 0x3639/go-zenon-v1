@@ -2,6 +2,7 @@ package verifier
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -337,7 +338,7 @@ func TestP4_07_CanonicalErrorMessagesAndWrapping(t *testing.T) {
 		t.Fatalf("descendant non-zero ChangesHash: got %v, want DescendantVerifyError with 'account-block changes-hash must be zero'", err)
 	}
 
-	// 5. Post-DP fusion/work price mismatch formatting: "have %d, want %d: %w".
+	// 5. Post-DP fusion/work price mismatch formatting: "have <locallyComputed>, want <momentumCarried>: %w" (P4-07).
 	m3 := h.commitNextMomentum(1_700_000_020, 2, 2_000, 1_500, nil, nil)
 	vars := pow.DefaultPlasmaVariables()
 	wantF := pow.NextResourcePrice(2_000, 0, vars.FusedPlasmaTarget, vars)
@@ -353,14 +354,16 @@ func TestP4_07_CanonicalErrorMessagesAndWrapping(t *testing.T) {
 		NextFusionPrice: wantF + 7,
 		NextWorkPrice:   wantW,
 	}
-	if err := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: mBadF}, 1_700_000_035); !errors.Is(err, vmerr.ErrMFusionPriceMismatch) || !strings.Contains(err.Error(), "have ") || !strings.Contains(err.Error(), "want ") {
-		t.Fatalf("post-DP fusion price mismatch: got %v, want 'have X, want Y: ErrMFusionPriceMismatch'", err)
+	wantFPrefix := fmt.Sprintf("have %d, want %d: %s", wantF, wantF+7, vmerr.ErrMFusionPriceMismatch.Error())
+	if err := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: mBadF}, 1_700_000_035); !errors.Is(err, vmerr.ErrMFusionPriceMismatch) || err.Error() != wantFPrefix {
+		t.Fatalf("post-DP fusion price mismatch: got %q, want %q", err, wantFPrefix)
 	}
 	mBadW := mBadF.Copy()
 	mBadW.NextFusionPrice = wantF
 	mBadW.NextWorkPrice = wantW + 9
-	if err := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: mBadW}, 1_700_000_035); !errors.Is(err, vmerr.ErrMWorkPriceMismatch) || !strings.Contains(err.Error(), "have ") || !strings.Contains(err.Error(), "want ") {
-		t.Fatalf("post-DP work price mismatch: got %v, want 'have X, want Y: ErrMWorkPriceMismatch'", err)
+	wantWPrefix := fmt.Sprintf("have %d, want %d: %s", wantW, wantW+9, vmerr.ErrMWorkPriceMismatch.Error())
+	if err := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: mBadW}, 1_700_000_035); !errors.Is(err, vmerr.ErrMWorkPriceMismatch) || err.Error() != wantWPrefix {
+		t.Fatalf("post-DP work price mismatch: got %q, want %q", err, wantWPrefix)
 	}
 
 	// 6. Non-canonical acknowledgement in post-DP VerifyMomentum wraps BOTH
@@ -466,5 +469,130 @@ func TestP4_09_CustomProtocolParamsSporkIDsInVerifier(t *testing.T) {
 	}
 	if err := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: m4v1}, 1_700_000_035); !errors.Is(err, vmerr.ErrMVersionInvalid) {
 		t.Fatalf("height 4 with customDP active and Version=1: got %v, want ErrMVersionInvalid", err)
+	}
+}
+
+// TestP4_04_VerifyMomentumBodyTamperMarkedBodyDeliveryError verifies P4-04
+// residual in VerifyMomentum: tampering with uncommitted AccountBlock fields
+// (while preserving Momentum.Header & Content headers) marks Step 9/10 errors
+// with UncommittedBodyError (IsBodyDeliveryError == true), whereas genuine
+// header-committed failures stay unmarked (IsBodyDeliveryError == false).
+func TestP4_04_VerifyMomentumBodyTamperMarkedBodyDeliveryError(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, nil)
+	h.commitNextMomentum(1_700_000_010, 1, 0, 0, nil, func(ms *chain.MomentumStore) {
+		writeSpork(t, ms, types.DynamicPlasmaSpork, "DynamicPlasma", true, 0)
+	})
+	m3 := h.commitNextMomentum(1_700_000_020, 2, pow.MinResourcePrice, pow.MinResourcePrice, nil, nil)
+
+	alice := makeKeypair(0xd1)
+	bob := makeKeypair(0xd2)
+	blk := makeUserSend(alice, bob.addr, 1, types.ZeroHash, m3.Identifier(), 10, types.ZnnTokenStandard, nil)
+	blk.FusedPlasma = pow.AccountBlockBasePlasma
+	signAccountBlock(blk, alice)
+
+	vars := pow.DefaultPlasmaVariables()
+	wantF := pow.NextResourcePrice(pow.MinResourcePrice, pow.AccountBlockBasePlasma, vars.FusedPlasmaTarget, vars)
+	wantW := pow.NextResourcePrice(pow.MinResourcePrice, 0, vars.PowPlasmaTarget, vars)
+
+	m4 := &nom.Momentum{
+		Version:         2,
+		ChainIdentifier: 1,
+		PreviousHash:    m3.Hash,
+		Height:          4,
+		TimestampUnix:   1_700_000_030,
+		Content:         nom.NewMomentumContent([]*nom.AccountBlock{blk}),
+		ChangesHash:     storage.NewPatch().PatchHash(),
+		NextFusionPrice: wantF,
+		NextWorkPrice:   wantW,
+	}
+	signMomentum(m4, h.producer)
+
+	// Tamper with blk.FusedPlasma WITHOUT re-computing blk.Hash (keeps Header() == Content[0]!).
+	tampered := blk.Copy()
+	tampered.FusedPlasma = 1 // triggers ErrMBlockPriceTooSmall inside Step 9!
+	err := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: m4, AccountBlocks: []*nom.AccountBlock{tampered}}, 1_700_000_035)
+	if !errors.Is(err, vmerr.ErrMBlockPriceTooSmall) || !vmerr.IsBodyDeliveryError(err) {
+		t.Fatalf("tampered wire FusedPlasma: got err=%v body=%v, want ErrMBlockPriceTooSmall + IsBodyDeliveryError=true",
+			err, vmerr.IsBodyDeliveryError(err))
+	}
+
+	// Contrast: genuinely invalid Momentum.NextFusionPrice with honest committed block body -> NOT body delivery!
+	badHdr := m4.Copy()
+	badHdr.NextFusionPrice = wantF + 1
+	errHdr := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: badHdr, AccountBlocks: []*nom.AccountBlock{blk}}, 1_700_000_035)
+	if !errors.Is(errHdr, vmerr.ErrMFusionPriceMismatch) || vmerr.IsBodyDeliveryError(errHdr) {
+		t.Fatalf("honest invalid NextFusionPrice: got err=%v body=%v, want ErrMFusionPriceMismatch + IsBodyDeliveryError=false",
+			errHdr, vmerr.IsBodyDeliveryError(errHdr))
+	}
+}
+
+// TestPhase2_Finding3_VerifierSporkAtAcknowledgedHeight verifies Phase 2
+// Finding 3 in verifier: when a spork activation lands at height 5 with
+// EnforcementHeight = 3, verifier lookups at acknowledged heights 3 and 4
+// treat the spork as INACTIVE (not retroactively active), and ACTIVE at >= 5.
+func TestPhase2_Finding3_VerifierSporkAtAcknowledgedHeight(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, nil)
+
+	h.commitNextMomentum(1_700_000_010, 1, 0, 0, nil, nil) // h=2
+	m3 := h.commitNextMomentum(1_700_000_020, 1, 0, 0, nil, nil)
+	m4 := h.commitNextMomentum(1_700_000_030, 1, 0, 0, nil, nil)
+	// Height 5: activate DynamicPlasmaSpork & EmbeddedRefundSpork with EnforcementHeight=3 (landed at 5!).
+	h.commitNextMomentum(1_700_000_040, 1, 0, 0, nil, func(ms *chain.MomentumStore) {
+		writeSpork(t, ms, types.DynamicPlasmaSpork, "DynamicPlasma", true, 3)
+		writeSpork(t, ms, types.EmbeddedRefundSpork, "EmbeddedRefund", true, 3)
+	})
+	_ = m3
+
+	ms5, rel := h.mp.GetFrontierMomentumStore()
+	defer rel()
+
+	for _, ht := range []uint64{2, 3, 4} {
+		active, err := isSporkActiveAtHeight(ms5, ht, types.DynamicPlasmaSpork)
+		if err != nil || active {
+			t.Fatalf("DP landed at 5 (enf=3) at h=%d: got (%v, %v), want (false, nil)", ht, active, err)
+		}
+		mask, err := sporkMaskAtHeight(ms5, ht, h.params)
+		if err != nil || mask != 0 {
+			t.Fatalf("sporkMask at h=%d (landed at 5): got (%d, %v), want (0, nil)", ht, mask, err)
+		}
+	}
+	if active5, err := isSporkActiveAtHeight(ms5, 5, types.DynamicPlasmaSpork); err != nil || !active5 {
+		t.Fatalf("DP landed at 5 (enf=3) at h=5: got (%v, %v), want (true, nil)", active5, err)
+	}
+	// EmbeddedRefundRecoveryHeight for send confirmed at h=2 must be 5 (NOT 3)!
+	recH, found, err := EmbeddedRefundRecoveryHeightWithParams(ms5, 2, h.params)
+	if err != nil || !found || recH != 5 {
+		t.Fatalf("EmbeddedRefundRecoveryHeightWithParams(landed=5, enf=3) = (%d, %v, %v), want (5, true, nil)", recH, found, err)
+	}
+
+	// VerifyAccountBlock receiveData (Step 12): UserReceive with non-empty Data acknowledging m4 (h=4 < 5)
+	// MUST NOT fail ErrABDataMustBeEmpty because DP had not landed yet at h=4!
+	alice := makeKeypair(0xe1)
+	bob := makeKeypair(0xe2)
+	sendBlk := makeUserSend(alice, bob.addr, 1, types.ZeroHash, m3.Identifier(), 10, types.ZnnTokenStandard, nil)
+	signAccountBlock(sendBlk, alice)
+	// Put confirmed send in h=6? Instead test Step 12 directly via accountBlockVerifier.receiveData!
+	abv := &accountBlockVerifier{
+		ac:     &accountBlockContext{frontierStore: ms5},
+		params: h.params,
+	}
+	recvAt4 := &nom.AccountBlock{
+		BlockType:            nom.BlockTypeUserReceive,
+		MomentumAcknowledged: m4.Identifier(),
+		Data:                 []byte{0x01, 0x02},
+	}
+	if err := abv.receiveData(recvAt4); err != nil {
+		t.Fatalf("UserReceive with Data acknowledging h=4 (before DP landed at 5) must pass, got: %v", err)
+	}
+	m5, _ := ms5.Frontier()
+	recvAt5 := &nom.AccountBlock{
+		BlockType:            nom.BlockTypeUserReceive,
+		MomentumAcknowledged: m5.Identifier(),
+		Data:                 []byte{0x01, 0x02},
+	}
+	if err := abv.receiveData(recvAt5); !errors.Is(err, vmerr.ErrABDataMustBeEmpty) {
+		t.Fatalf("UserReceive with Data acknowledging h=5 (after DP landed at 5): got %v, want ErrABDataMustBeEmpty", err)
 	}
 }

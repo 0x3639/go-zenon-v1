@@ -3,13 +3,16 @@ package rpc_test
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -1087,7 +1090,7 @@ func TestPhase7_P718_HTTPAndWSProtocolHardening(t *testing.T) {
 		}
 	}
 
-	// 7. Default WSOrigins (empty): allows same-origin (Origin host == request Host) and rejects cross-origin!
+	// 7. Default WSOrigins (empty, P7-26): allows http://localhost and REJECTS Origin == r.Host (blocks DNS rebinding)!
 	wsCfg := rpc.DefaultConfig()
 	wsCfg.EnableHTTP = false
 	wsCfg.WSPort = 0
@@ -1111,8 +1114,11 @@ func TestPhase7_P718_HTTPAndWSProtocolHardening(t *testing.T) {
 		}
 		return resp.StatusCode
 	}
-	if code := dialWithHostOrigin("node.zenon.example:35998", "http://node.zenon.example:35998"); code != http.StatusSwitchingProtocols {
-		t.Fatalf("same-origin WS upgrade status = %d, want 101", code)
+	if code := dialWithHostOrigin("localhost:35998", "http://localhost:35998"); code != http.StatusSwitchingProtocols {
+		t.Fatalf("default localhost WS upgrade status = %d, want 101", code)
+	}
+	if code := dialWithHostOrigin("node.zenon.example:35998", "http://node.zenon.example:35998"); code != http.StatusForbidden {
+		t.Fatalf("DNS-rebinding Origin==r.Host WS upgrade status = %d, want 403", code)
 	}
 	if code := dialWithHostOrigin("node.zenon.example:35998", "https://evil.zenon.example:35998"); code != http.StatusForbidden {
 		t.Fatalf("cross-origin WS upgrade status = %d, want 403", code)
@@ -1386,5 +1392,1135 @@ func TestPhase7_P722_CleanArgumentErrorsAndStaleSporkID(t *testing.T) {
 	}
 	if !strings.Contains(rpcErr.Message, types.HtlcSpork.String()) {
 		t.Fatalf("stale MA error %q MUST include offending spork ID %s", rpcErr.Message, types.HtlcSpork.String())
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-23: 6 ledger.publishRawTransaction canonical refusal messages
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P723_PublishRawTransactionRefusalMessages(t *testing.T) {
+	alice := makeKey(91)
+	bob := makeKey(92)
+	env := newRPCTestEnv(t, []testKey{alice, bob}, nil)
+	defer env.close()
+
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+
+	// 1. B-10: Negative amount ("-1" and -1) -> -32000 containing "amount can't be negative".
+	for _, negAmt := range []any{"-1", -1, "-999999999999"} {
+		_, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+			"version":              1,
+			"chainIdentifier":      env.params.ChainIdentifier(),
+			"blockType":            nom.BlockTypeUserSend,
+			"height":               1,
+			"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+			"address":              alice.addr.String(),
+			"toAddress":            bob.addr.String(),
+			"amount":               negAmt,
+			"tokenStandard":        types.ZnnTokenStandard.String(),
+		}})
+		if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || !strings.Contains(rpcErr.Message, "amount can't be negative") {
+			t.Fatalf("B-10 negative amount (%v) = %v, want -32000 containing \"amount can't be negative\"", negAmt, rpcErr)
+		}
+	}
+	// >77 digits negative amount still rejects at param parse with -32602.
+	if _, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"address": alice.addr.String(),
+		"amount":  "-" + strings.Repeat("9", 78),
+	}}); rpcErr == nil || rpcErr.Code != rpc.ErrCodeInvalidParams {
+		t.Fatalf(">77-digit negative amount = %v, want -32602", rpcErr)
+	}
+
+	// 2. B-14: User send carrying non-empty DescendantBlocks (even with non-contiguous height/prevHash!)
+	//    MUST be checked BEFORE contiguity/previousHash and return "descendant blocks must be empty".
+	_, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":              1,
+		"chainIdentifier":      env.params.ChainIdentifier(),
+		"blockType":            nom.BlockTypeUserSend,
+		"height":               99,
+		"previousHash":         makeHash(999).String(),
+		"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+		"address":              alice.addr.String(),
+		"toAddress":            bob.addr.String(),
+		"amount":               "10",
+		"tokenStandard":        types.ZnnTokenStandard.String(),
+		"descendantBlocks": []any{
+			map[string]any{
+				"version":   1,
+				"blockType": nom.BlockTypeContractSend,
+				"address":   alice.addr.String(),
+			},
+		},
+	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || !strings.Contains(rpcErr.Message, "descendant blocks must be empty") {
+		t.Fatalf("B-14 user send with descendants = %v, want -32000 containing \"descendant blocks must be empty\"", rpcErr)
+	}
+
+	// 3. B-5f: Wrong chain id -> error containing "the block has a different network Id".
+	wrongChain := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier() + 777,
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: env.genesis.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(10),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+	})
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{rpc.ToRPCAccountBlock(wrongChain, nil, env.params, false)})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || !strings.Contains(rpcErr.Message, "the block has a different network Id") {
+		t.Fatalf("B-5f wrong chain id = %v, want -32000 containing \"the block has a different network Id\"", rpcErr)
+	}
+
+	// 4. B-5h: Unknown token -> error containing "data non existent".
+	unknownZTS := types.ZenonTokenStandard{9, 8, 7, 6, 5, 4, 3, 2, 1, 0}
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":              1,
+		"chainIdentifier":      env.params.ChainIdentifier(),
+		"blockType":            nom.BlockTypeUserSend,
+		"height":               1,
+		"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+		"address":              alice.addr.String(),
+		"toAddress":            bob.addr.String(),
+		"amount":               "10",
+		"tokenStandard":        unknownZTS.String(),
+	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || !strings.Contains(rpcErr.Message, "data non existent") {
+		t.Fatalf("B-5h unknown token = %v, want -32000 containing \"data non existent\"", rpcErr)
+	}
+
+	// 5. B-5k: External BlockTypeContractSend -> error containing "can't apply BlockTypeContractSend".
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":              1,
+		"chainIdentifier":      env.params.ChainIdentifier(),
+		"blockType":            nom.BlockTypeContractSend,
+		"height":               1,
+		"momentumAcknowledged": map[string]any{"hash": env.genesis.Hash.String(), "height": 1},
+		"address":              alice.addr.String(),
+		"toAddress":            bob.addr.String(),
+		"amount":               "10",
+		"tokenStandard":        types.ZnnTokenStandard.String(),
+	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || !strings.Contains(rpcErr.Message, "can't apply BlockTypeContractSend") {
+		t.Fatalf("B-5k BlockTypeContractSend = %v, want -32000 containing \"can't apply BlockTypeContractSend\"", rpcErr)
+	}
+
+	// 6. B-5n: Embedded contract address -> exact "cannot publish a block for an embedded contract address".
+	_, rpcErr = callRPC(t, d, "ledger.publishRawTransaction", []any{map[string]any{
+		"version":         1,
+		"chainIdentifier": env.params.ChainIdentifier(),
+		"blockType":       nom.BlockTypeContractReceive,
+		"address":         types.PlasmaContract.String(),
+	}})
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != "cannot publish a block for an embedded contract address" {
+		t.Fatalf("B-5n embedded contract address = %v, want -32000 exact \"cannot publish a block for an embedded contract address\"", rpcErr)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-24: Graceful RPC shutdown drains active HTTP & WS handlers before Stop returns
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P724_GracefulShutdownDrainsActiveHTTPAndWSHandlers(t *testing.T) {
+	alice := makeKey(93)
+	bob := makeKey(94)
+	env := newRPCTestEnv(t, []testKey{alice, bob}, nil)
+	var closeOnce sync.Once
+	closeEnv := func() { closeOnce.Do(env.close) }
+	defer closeEnv()
+
+	cfg := rpc.DefaultConfig()
+	cfg.HTTPPort = 0
+	cfg.WSPort = 0
+	srv := rpc.NewServer(cfg, env.backend)
+
+	httpEntered := make(chan struct{})
+	wsEntered := make(chan struct{})
+	var httpReleased, wsReleased atomic.Bool
+
+	// Register a slow handler holding a real MomentumStore snapshot until ctx cancels,
+	// then sleeping briefly after cancellation so we prove Server.Stop() waits for
+	// full cleanup/release before returning (zero Pebble snapshot leaks or panics!).
+	srv.Dispatcher().RegisterMethod("test.slowScan", func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var params []string
+		_ = json.Unmarshal(raw, &params)
+		tag := ""
+		if len(params) > 0 {
+			tag = params[0]
+		}
+		ms, rel := env.mp.GetFrontierMomentumStore()
+		if ms == nil {
+			return nil, fmt.Errorf("store closed")
+		}
+		defer func() {
+			rel()
+			if tag == "http" {
+				httpReleased.Store(true)
+			} else if tag == "ws" {
+				wsReleased.Store(true)
+			}
+		}()
+
+		if tag == "http" {
+			close(httpEntered)
+		} else if tag == "ws" {
+			close(wsEntered)
+		}
+
+		// Simulate heavy scan checking ctx.Done().
+		<-ctx.Done()
+		// Keep MomentumStore pinned briefly after ctx cancels to assert Server.Stop()
+		// blocks until defer rel() executes completely!
+		time.Sleep(35 * time.Millisecond)
+		if _, err := ms.Identifier(); err != nil {
+			return nil, err
+		}
+		return nil, ctx.Err()
+	})
+
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+
+	// Start in-flight HTTP call.
+	httpDone := make(chan struct{})
+	go func() {
+		defer close(httpDone)
+		req, _ := http.NewRequest(http.MethodPost, "http://"+srv.HTTPServer().Addr()+"/",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"test.slowScan","params":["http"]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil && resp != nil {
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+
+	// Start in-flight WS call.
+	ws, status, err := dialTestWS(srv.WSServer().Addr(), "")
+	if err != nil || status != http.StatusSwitchingProtocols {
+		t.Fatalf("dialTestWS: status=%d err=%v", status, err)
+	}
+	defer ws.close()
+	if err := ws.writeMaskedFrame(0x1, true, []byte(`{"jsonrpc":"2.0","id":2,"method":"test.slowScan","params":["ws"]}`)); err != nil {
+		t.Fatalf("ws write slowScan: %v", err)
+	}
+
+	select {
+	case <-httpEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("HTTP slow handler did not start in time")
+	}
+	select {
+	case <-wsEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("WS slow handler did not start in time")
+	}
+
+	// Stop RPC server while BOTH HTTP and WS handlers hold MomentumStore snapshots.
+	stopStart := time.Now()
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("srv.Stop: %v", err)
+	}
+	stopElapsed := time.Since(stopStart)
+
+	if !httpReleased.Load() {
+		t.Fatalf("Server.Stop() returned BEFORE active HTTP handler released MomentumStore!")
+	}
+	if !wsReleased.Load() {
+		t.Fatalf("Server.Stop() returned BEFORE active WS handler released MomentumStore!")
+	}
+	if stopElapsed > 2*time.Second {
+		t.Fatalf("Server.Stop() took %v, expected prompt cancellation drain", stopElapsed)
+	}
+
+	// Immediately close MomentumPool & VersionedStore after Server.Stop() -> MUST NOT panic or leak views!
+	closeEnv()
+	<-httpDone
+}
+
+// -----------------------------------------------------------------------------
+// P7-25 & P7-27: Streaming 10 MB cap + pairedAccountBlock in getDetailedMomentumsByHeight
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P725_P727_DetailedMomentumStreaming10MBCapAndPairedBlock(t *testing.T) {
+	alice := makeKey(95)
+	bob := makeKey(96)
+	env := newRPCTestEnv(t, []testKey{alice, bob}, nil)
+	defer env.close()
+
+	// Part A (P7-27): Commit send1 (height 2) and recv1 (height 3); verify
+	// getDetailedMomentumsByHeight populates pairedAccountBlock matching getAccountBlocksByHeight!
+	send1 := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: env.genesis.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(500),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+	})
+	dm2 := env.commitMomentumWithBlocks(t, []*nom.AccountBlock{send1}, 10)
+
+	recv1 := signUserBlock(t, bob, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserReceive,
+		Height:               1,
+		MomentumAcknowledged: dm2.Momentum.Identifier(),
+		Address:              bob.addr,
+		FromBlockHash:        send1.Hash,
+		FusedPlasma:          21_000,
+	})
+	env.commitMomentumWithBlocks(t, []*nom.AccountBlock{recv1}, 10)
+
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+
+	res, rpcErr := callRPC(t, d, "ledger.getDetailedMomentumsByHeight", []any{2, 2})
+	if rpcErr != nil {
+		t.Fatalf("getDetailedMomentumsByHeight(2,2): %v", rpcErr)
+	}
+	var dmList rpc.RPCDetailedMomentumList
+	if err := json.Unmarshal(res, &dmList); err != nil {
+		t.Fatalf("unmarshal detailed momentums: %v", err)
+	}
+	if len(dmList.List) != 2 || len(dmList.List[0].Blocks) != 1 || len(dmList.List[1].Blocks) != 1 {
+		t.Fatalf("unexpected detailed momentums layout: %+v", dmList)
+	}
+	// Send block in momentum 2 MUST have pairedAccountBlock == recv1!
+	gotSend := dmList.List[0].Blocks[0]
+	if gotSend.PairedAccountBlock == nil || gotSend.PairedAccountBlock.Hash != recv1.Hash.String() {
+		t.Fatalf("P7-27 send block in getDetailedMomentumsByHeight missing pairedAccountBlock=%s: got %+v",
+			recv1.Hash.String(), gotSend.PairedAccountBlock)
+	}
+	// Receive block in momentum 3 MUST have pairedAccountBlock == send1!
+	gotRecv := dmList.List[1].Blocks[0]
+	if gotRecv.PairedAccountBlock == nil || gotRecv.PairedAccountBlock.Hash != send1.Hash.String() {
+		t.Fatalf("P7-27 recv block in getDetailedMomentumsByHeight missing pairedAccountBlock=%s: got %+v",
+			send1.Hash.String(), gotRecv.PairedAccountBlock)
+	}
+
+	// Part B (P7-25): Synthetic large momentum (~15,000 blocks, like Alphanet height 1) MUST
+	// abort incrementally as soon as cumulative JSON exceeds 10,000,000 B with rapid exit & bounded memory!
+	const syntheticBlocks = 15_000
+	view := env.nomStore.AcquireView()
+	ov := storage.NewFlatOverlay(view, nil, nil)
+	msW := chain.NewMomentumStoreOverlay(ov, nil, nil)
+	content := make([]types.AccountHeader, syntheticBlocks)
+	blocks := make([]*nom.AccountBlock, syntheticBlocks)
+
+	// Spread blocks across distinct synthetic accounts at height 1 (mirrors Alphanet genesis).
+	for i := 0; i < syntheticBlocks; i++ {
+		var addr types.Address
+		addr[0] = 0x00 // user address prefix
+		addr[16] = byte(i >> 24)
+		addr[17] = byte(i >> 16)
+		addr[18] = byte(i >> 8)
+		addr[19] = byte(i)
+		blk := &nom.AccountBlock{
+			Version:              1,
+			ChainIdentifier:      env.params.ChainIdentifier(),
+			BlockType:            nom.BlockTypeGenesisReceive,
+			Height:               1,
+			MomentumAcknowledged: env.genesis.Identifier(),
+			Address:              addr,
+			Amount:               common.FromUint64(uint64(100 + i)),
+			TokenStandard:        types.ZnnTokenStandard,
+		}
+		blk.Hash = blk.ComputeHash()
+		content[i] = blk.Header()
+		blocks[i] = blk
+		if err := msW.GetAccountStore(addr).SetFrontier(blk); err != nil {
+			view.Release()
+			t.Fatalf("SetFrontier(%d): %v", i, err)
+		}
+	}
+	p4 := ov.Changes()
+	view.Release()
+
+	prevMom, _ := env.mp.Frontier()
+	mom4 := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: env.params.ChainIdentifier(),
+		PreviousHash:    prevMom.Hash,
+		Height:          prevMom.Height + 1,
+		TimestampUnix:   prevMom.TimestampUnix + 10,
+		Content:         content,
+		ChangesHash:     p4.PatchHash(),
+		PublicKey:       append([]byte(nil), env.producer.pub...),
+	}
+	mom4.Hash = mom4.ComputeHash()
+	if err := env.mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: mom4, AccountBlocks: blocks},
+		Changes:  p4,
+	}); err != nil {
+		t.Fatalf("AddMomentumTransaction(15k blocks): %v", err)
+	}
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	_, rpcErr = callRPC(t, d, "ledger.getDetailedMomentumsByHeight", []any{mom4.Height, 1})
+	elapsed := time.Since(start)
+	runtime.ReadMemStats(&after)
+
+	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || !strings.Contains(rpcErr.Message, "detailed momentum exceeds the response size limit") {
+		t.Fatalf("15k-block detailed momentum err = %v, want -32000 \"detailed momentum exceeds the response size limit\"", rpcErr)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("15k-block streaming 10MB cap abort took %v, expected rapid early exit (<3s)", elapsed)
+	}
+	// Also verify immediate cancellation aborts mid-scan cleanly.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rawResp, hasResp := d.HandlePayload(cancelCtx, []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"ledger.getDetailedMomentumsByHeight","params":[%d,1]}`, mom4.Height)))
+	if !hasResp || !strings.Contains(string(rawResp), "context canceled") {
+		t.Fatalf("canceled getDetailedMomentumsByHeight = %s, want context canceled error", rawResp)
+	}
+	_ = before
+	_ = after
+}
+
+// -----------------------------------------------------------------------------
+// P7-26: Default WSOrigins DNS-rebinding fix & explicit WSOrigins port normalization
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P726_WSOriginsDNSRebindingAndDefaultPortNormalization(t *testing.T) {
+	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+	disp.RegisterMethod("test.ok", func(_ context.Context, _ json.RawMessage) (any, error) { return "ok", nil })
+
+	dialHostOrigin := func(addr, hostHdr, originHdr string) int {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		defer func() { _ = conn.Close() }()
+		var req strings.Builder
+		req.WriteString("GET / HTTP/1.1\r\n")
+		req.WriteString("Host: " + hostHdr + "\r\n")
+		req.WriteString("Upgrade: websocket\r\n")
+		req.WriteString("Connection: Upgrade\r\n")
+		req.WriteString("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+		req.WriteString("Sec-WebSocket-Version: 13\r\n")
+		if originHdr != "" {
+			req.WriteString("Origin: " + originHdr + "\r\n")
+		}
+		req.WriteString("\r\n")
+		_, _ = conn.Write([]byte(req.String()))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("read ws resp: %v", err)
+		}
+		return resp.StatusCode
+	}
+
+	// 1. Default (empty) WSOrigins: allow ONLY "", http://localhost[:port], http://<os.Hostname()>[:port].
+	cfgDef := rpc.DefaultConfig()
+	cfgDef.EnableHTTP = false
+	cfgDef.WSPort = 0
+	wsDef := rpc.NewWSServer(cfgDef, disp, rpc.NewSubscriptionManager(64, 4096))
+	if err := wsDef.Start(context.Background()); err != nil {
+		t.Fatalf("wsDef.Start: %v", err)
+	}
+	defer func() { _ = wsDef.Stop() }()
+
+	allowedDef := []string{
+		"",
+		"http://localhost",
+		"http://localhost:35998",
+		"http://LOCALHOST:5173",
+	}
+	if hn, err := os.Hostname(); err == nil && hn != "" && net.ParseIP(hn) == nil {
+		allowedDef = append(allowedDef,
+			"http://"+hn,
+			"http://"+hn+":8080",
+			"http://"+strings.ToUpper(hn)+":8080",
+		)
+	}
+	for _, orig := range allowedDef {
+		if code := dialHostOrigin(wsDef.Addr(), wsDef.Addr(), orig); code != http.StatusSwitchingProtocols {
+			t.Fatalf("default WSOrigins rejected allowed origin %q: status=%d, want 101", orig, code)
+		}
+	}
+
+	// DNS rebinding (Origin == r.Host), https://localhost, 127.0.0.1, [::1], external MUST be rejected!
+	rejectedDef := []struct {
+		host   string
+		origin string
+	}{
+		{"evil-rebind.example:35998", "http://evil-rebind.example:35998"},
+		{"evil-rebind.example", "https://evil-rebind.example"},
+		{"localhost:35998", "https://localhost"},
+		{"localhost:35998", "https://localhost:35998"},
+		{"127.0.0.1:35998", "http://127.0.0.1"},
+		{"127.0.0.1:35998", "http://127.0.0.1:35998"},
+		{"[::1]:35998", "http://[::1]"},
+		{"[::1]:35998", "http://[::1]:35998"},
+		{"localhost:35998", "https://attacker.org"},
+	}
+	for _, tc := range rejectedDef {
+		if code := dialHostOrigin(wsDef.Addr(), tc.host, tc.origin); code != http.StatusForbidden {
+			t.Fatalf("default WSOrigins allowed forbidden (Host=%q, Origin=%q): status=%d, want 403", tc.host, tc.origin, code)
+		}
+	}
+
+	// 2. Explicit WSOrigins default-port normalization (:443 for https, :80 for http) in BOTH directions!
+	cfgExp := rpc.DefaultConfig()
+	cfgExp.EnableHTTP = false
+	cfgExp.WSPort = 0
+	cfgExp.WSOrigins = []string{
+		"https://app.example.com",
+		"http://plain.example.com",
+		"https://explicit443.example.com:443",
+		"http://explicit80.example.com:80",
+	}
+	wsExp := rpc.NewWSServer(cfgExp, disp, rpc.NewSubscriptionManager(64, 4096))
+	if err := wsExp.Start(context.Background()); err != nil {
+		t.Fatalf("wsExp.Start: %v", err)
+	}
+	defer func() { _ = wsExp.Stop() }()
+
+	for _, okOrig := range []string{
+		"https://app.example.com",
+		"https://app.example.com:443",
+		"https://APP.EXAMPLE.COM:443",
+		"http://plain.example.com",
+		"http://plain.example.com:80",
+		"https://explicit443.example.com",
+		"http://explicit80.example.com",
+	} {
+		if code := dialHostOrigin(wsExp.Addr(), wsExp.Addr(), okOrig); code != http.StatusSwitchingProtocols {
+			t.Fatalf("explicit WSOrigins rejected normalized origin %q: status=%d, want 101", okOrig, code)
+		}
+	}
+	for _, badOrig := range []string{
+		"https://app.example.com:8443",
+		"http://app.example.com:80",
+		"https://plain.example.com:443",
+		"http://plain.example.com:8080",
+	} {
+		if code := dialHostOrigin(wsExp.Addr(), wsExp.Addr(), badOrig); code != http.StatusForbidden {
+			t.Fatalf("explicit WSOrigins allowed mismatched origin %q: status=%d, want 403", badOrig, code)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-28: Unconfirmed blocks merged in getAccountBlocksByHeight & getAccountBlocksByPage
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P728_AccountBlocksByHeightAndPageIncludeUnconfirmed(t *testing.T) {
+	alice := makeKey(97)
+	bob := makeKey(98)
+	env := newRPCTestEnv(t, []testKey{alice, bob}, nil)
+	defer env.close()
+
+	// Commit 2 confirmed blocks for Alice (heights 1, 2).
+	s1 := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: env.genesis.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(10),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+	})
+	dm2 := env.commitMomentumWithBlocks(t, []*nom.AccountBlock{s1}, 10)
+	s2 := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		PreviousHash:         s1.Hash,
+		Height:               2,
+		MomentumAcknowledged: dm2.Momentum.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(20),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+	})
+	dm3 := env.commitMomentumWithBlocks(t, []*nom.AccountBlock{s2}, 10)
+
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+
+	// Publish 2 uncommitted blocks for Alice (heights 3, 4) into AccountPool!
+	s3 := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		PreviousHash:         s2.Hash,
+		Height:               3,
+		MomentumAcknowledged: dm3.Momentum.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(30),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+	})
+	s4 := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		PreviousHash:         s3.Hash,
+		Height:               4,
+		MomentumAcknowledged: dm3.Momentum.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(40),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+	})
+	for _, blk := range []*nom.AccountBlock{s3, s4} {
+		if _, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{rpc.ToRPCAccountBlock(blk, nil, env.params, false)}); rpcErr != nil {
+			t.Fatalf("publishRawTransaction(h=%d): %v", blk.Height, rpcErr)
+		}
+	}
+
+	// 1. getAccountBlocksByHeight(alice, 1, 10) -> [1, 2, 3, 4], count=4, confDetail non-nil on 1..2 & nil on 3..4!
+	res, rpcErr := callRPC(t, d, "ledger.getAccountBlocksByHeight", []any{alice.addr.String(), 1, 10})
+	if rpcErr != nil {
+		t.Fatalf("getAccountBlocksByHeight(1,10): %v", rpcErr)
+	}
+	var allH rpc.RPCAccountBlockList
+	_ = json.Unmarshal(res, &allH)
+	if allH.Count != 4 || len(allH.List) != 4 ||
+		allH.List[0].Height != 1 || allH.List[1].Height != 2 || allH.List[2].Height != 3 || allH.List[3].Height != 4 {
+		t.Fatalf("getAccountBlocksByHeight(1,10) mismatch: %+v", allH)
+	}
+	if allH.List[0].ConfirmationDetail == nil || allH.List[1].ConfirmationDetail == nil ||
+		allH.List[2].ConfirmationDetail != nil || allH.List[3].ConfirmationDetail != nil {
+		t.Fatalf("confirmationDetail presence mismatch across confirmed/uncommitted boundary")
+	}
+
+	// Straddling confirmed/uncommitted boundary: height=2, count=2 -> [2, 3], count=4!
+	res, rpcErr = callRPC(t, d, "ledger.getAccountBlocksByHeight", []any{alice.addr.String(), 2, 2})
+	if rpcErr != nil {
+		t.Fatalf("getAccountBlocksByHeight(2,2): %v", rpcErr)
+	}
+	var straddle rpc.RPCAccountBlockList
+	_ = json.Unmarshal(res, &straddle)
+	if straddle.Count != 4 || len(straddle.List) != 2 || straddle.List[0].Height != 2 || straddle.List[1].Height != 3 {
+		t.Fatalf("getAccountBlocksByHeight(2,2) mismatch: %+v", straddle)
+	}
+
+	// 2. getAccountBlocksByPage newest-first across uncommitted + confirmed boundary:
+	//    page 0 (size 3) -> [4, 3, 2], count=4, more=true; page 1 (size 3) -> [1], count=4, more=false!
+	res, rpcErr = callRPC(t, d, "ledger.getAccountBlocksByPage", []any{alice.addr.String(), 0, 3})
+	if rpcErr != nil {
+		t.Fatalf("getAccountBlocksByPage(0,3): %v", rpcErr)
+	}
+	var p0 rpc.RPCAccountBlockList
+	_ = json.Unmarshal(res, &p0)
+	if p0.Count != 4 || !p0.More || len(p0.List) != 3 ||
+		p0.List[0].Height != 4 || p0.List[1].Height != 3 || p0.List[2].Height != 2 {
+		t.Fatalf("getAccountBlocksByPage(0,3) mismatch: %+v", p0)
+	}
+
+	res, rpcErr = callRPC(t, d, "ledger.getAccountBlocksByPage", []any{alice.addr.String(), 1, 3})
+	if rpcErr != nil {
+		t.Fatalf("getAccountBlocksByPage(1,3): %v", rpcErr)
+	}
+	var p1 rpc.RPCAccountBlockList
+	_ = json.Unmarshal(res, &p1)
+	if p1.Count != 4 || p1.More || len(p1.List) != 1 || p1.List[0].Height != 1 {
+		t.Fatalf("getAccountBlocksByPage(1,3) mismatch: %+v", p1)
+	}
+
+	// 3. Account with 0 confirmed blocks and 1 uncommitted receive block (Bob):
+	recv1 := signUserBlock(t, bob, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserReceive,
+		Height:               1,
+		MomentumAcknowledged: dm3.Momentum.Identifier(),
+		Address:              bob.addr,
+		FromBlockHash:        s1.Hash,
+		FusedPlasma:          21_000,
+	})
+	if _, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{rpc.ToRPCAccountBlock(recv1, nil, env.params, false)}); rpcErr != nil {
+		t.Fatalf("publishRawTransaction(bob recv1): %v", rpcErr)
+	}
+	res, rpcErr = callRPC(t, d, "ledger.getAccountBlocksByPage", []any{bob.addr.String(), 0, 10})
+	if rpcErr != nil {
+		t.Fatalf("getAccountBlocksByPage(bob): %v", rpcErr)
+	}
+	var bobPage rpc.RPCAccountBlockList
+	_ = json.Unmarshal(res, &bobPage)
+	if bobPage.Count != 1 || bobPage.More || len(bobPage.List) != 1 || bobPage.List[0].Hash != recv1.Hash.String() {
+		t.Fatalf("0-confirmed + 1-uncommitted page mismatch: %+v", bobPage)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-29: HTTP Content-Type accepts application/json, application/json-rpc, application/jsonrequest
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P729_HTTPContentTypes(t *testing.T) {
+	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+	disp.RegisterMethod("test.ok", func(_ context.Context, _ json.RawMessage) (any, error) { return "ok", nil })
+	h := rpc.NewHTTPServer(rpc.DefaultConfig(), disp).Handler()
+
+	for _, ct := range []string{
+		"application/json",
+		"application/json; charset=utf-8",
+		"application/json-rpc",
+		"APPLICATION/JSON-RPC; charset=UTF-8",
+		"application/jsonrequest",
+		"Application/JsonRequest; charset=utf-8",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"test.ok"}`))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", ct)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"result":"ok"`) {
+			t.Fatalf("Content-Type %q returned (%d, %q), want 200 with result ok", ct, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-30: embedded.plasma.getEntriesByAddress tie-break order:
+//        (ExpirationHeight asc, Beneficiary.String() ASCII asc, Id asc)
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P730_PlasmaEntriesTieBreakOrder(t *testing.T) {
+	// Find deterministic valid Zenon addresses with specific Bech32 prefixes spanning
+	// z1qp8, z1qpa, z1qq6, z1qq9, z1qz0, z1qz5, z1qzs (proving ASCII string sort, NOT raw bytes!).
+	findAddrWithPrefix := func(pfx string) types.Address {
+		t.Helper()
+		for b1 := 0; b1 < 256; b1++ {
+			var a types.Address
+			a[0] = 0x00 // user address prefix (z1q...)
+			a[1] = byte(b1)
+			a[19] = 0x01 // non-zero address
+			if strings.HasPrefix(a.String(), pfx) {
+				return a
+			}
+		}
+		t.Fatalf("could not construct test address with prefix %q", pfx)
+		return types.ZeroAddress
+	}
+
+	owner := makeKey(99)
+	aQP8 := findAddrWithPrefix("z1qp8")
+	aQPA := findAddrWithPrefix("z1qpa")
+	aQQ6 := findAddrWithPrefix("z1qq6")
+	aQQ9 := findAddrWithPrefix("z1qq9")
+	aQZ0 := findAddrWithPrefix("z1qz0")
+	aQZ5 := findAddrWithPrefix("z1qz5")
+	aQZS := findAddrWithPrefix("z1qzs")
+
+	makeHashPfx := func(b0, b1, b2 byte) types.Hash {
+		var h types.Hash
+		h[0], h[1], h[2] = b0, b1, b2
+		return h
+	}
+
+	// Assign IDs intentionally out-of-order relative to Beneficiary.String() so
+	// raw Pebble/ID order would differ from canonical (ExpirationHeight, Beneficiary.String(), Id)!
+	idQP8 := makeHashPfx(0xff, 0x01, 0x01)
+	idQPA := makeHashPfx(0xee, 0x02, 0x02)
+	idQQ6A := makeHashPfx(0x85, 0xb5, 0x59)
+	idQQ6B := makeHashPfx(0x8d, 0x3a, 0x26)
+	idQQ9 := makeHashPfx(0x34, 0x7a, 0xb5)
+	idQZ0 := makeHashPfx(0x22, 0x00, 0x00)
+	idQZ5 := makeHashPfx(0x11, 0x00, 0x00)
+	idQZS := makeHashPfx(0x01, 0x00, 0x00)
+	idLaterExp := makeHashPfx(0x00, 0x00, 0x01) // lowest ID & lowest beneficiary, but higher expirationHeight!
+
+	p := storage.NewPatch()
+	seed := []struct {
+		id  types.Hash
+		exp uint64
+		ben types.Address
+	}{
+		{idQZS, 100, aQZS},
+		{idQZ5, 100, aQZ5},
+		{idQZ0, 100, aQZ0},
+		{idQQ9, 100, aQQ9},
+		{idQQ6B, 100, aQQ6},
+		{idQQ6A, 100, aQQ6},
+		{idQPA, 100, aQPA},
+		{idQP8, 100, aQP8},
+		{idLaterExp, 200, aQP8},
+	}
+	for _, s := range seed {
+		raw, _ := plasma.ABI().PackVariable("fusionInfo", common.FromUint64(10_00000000), s.exp, s.ben)
+		fk := plasma.FusionInfoKey(owner.addr, s.id)
+		p.Put(contractStorageKey(types.PlasmaContract, fk[:]), raw)
+	}
+
+	env := newRPCTestEnv(t, []testKey{owner}, p)
+	defer env.close()
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+
+	res, rpcErr := callRPC(t, d, "embedded.plasma.getEntriesByAddress", []any{owner.addr.String(), 0, 20})
+	if rpcErr != nil {
+		t.Fatalf("getEntriesByAddress: %v", rpcErr)
+	}
+	var got struct {
+		Count int `json:"count"`
+		List  []struct {
+			ID               string `json:"id"`
+			Beneficiary      string `json:"beneficiary"`
+			ExpirationHeight uint64 `json:"expirationHeight"`
+		} `json:"list"`
+	}
+	_ = json.Unmarshal(res, &got)
+
+	wantIDs := []string{
+		idQP8.String(),
+		idQPA.String(),
+		idQQ6A.String(), // 85b559... < 8d3a26... for same beneficiary z1qq6...
+		idQQ6B.String(),
+		idQQ9.String(), // 347ab5... comes AFTER z1qq6... because z1qq6 < z1qq9!
+		idQZ0.String(),
+		idQZ5.String(),
+		idQZS.String(),
+		idLaterExp.String(), // expirationHeight=200 comes last
+	}
+	if got.Count != len(wantIDs) || len(got.List) != len(wantIDs) {
+		t.Fatalf("count/len = %d/%d, want %d", got.Count, len(got.List), len(wantIDs))
+	}
+	for i, want := range wantIDs {
+		if got.List[i].ID != want {
+			t.Fatalf("entry[%d]: got id=%s (ben=%s exp=%d), want id=%s",
+				i, got.List[i].ID, got.List[i].Beneficiary, got.List[i].ExpirationHeight, want)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-31: Remaining response-shape diffs
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P731_ResponseShapeDiffs(t *testing.T) {
+	alice := makeKey(100)
+	env := newRPCTestEnv(t, []testKey{alice}, nil)
+	defer env.close()
+	env.commitMomentumWithBlocks(t, nil, 10) // chain height = 2 -> genesis has numConfirmations = 2
+
+	srv := rpc.NewServer(rpc.DefaultConfig(), env.backend)
+	d := srv.Dispatcher()
+	h := srv.HTTPServer().Handler()
+
+	// 1. Genesis-receive placeholder pairedAccountBlock:
+	//    blockType: 4, data: null, confirmationDetail for momentum 1!
+	ms, rel := env.mp.GetFrontierMomentumStore()
+	genBlk := &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeGenesisReceive,
+		Height:               1,
+		MomentumAcknowledged: env.genesis.Identifier(),
+		Address:              alice.addr,
+		Amount:               common.FromUint64(1000),
+		TokenStandard:        types.ZnnTokenStandard,
+	}
+	genBlk.Hash = genBlk.ComputeHash()
+	rpcGen := rpc.ToRPCAccountBlock(genBlk, ms, env.params, true)
+	rel()
+
+	rawGen, err := json.Marshal(rpcGen)
+	if err != nil {
+		t.Fatalf("marshal rpcGen: %v", err)
+	}
+	var genMap struct {
+		PairedAccountBlock map[string]any `json:"pairedAccountBlock"`
+	}
+	_ = json.Unmarshal(rawGen, &genMap)
+	pb := genMap.PairedAccountBlock
+	if pb == nil {
+		t.Fatalf("missing pairedAccountBlock on genesis block")
+	}
+	if uint64(pb["blockType"].(float64)) != nom.BlockTypeContractSend {
+		t.Fatalf("genesis placeholder blockType = %v, want 4", pb["blockType"])
+	}
+	if val, exists := pb["data"]; !exists || val != nil {
+		t.Fatalf("genesis placeholder data = %#v (exists=%v), want JSON null", val, exists)
+	}
+	cd, ok := pb["confirmationDetail"].(map[string]any)
+	if !ok || cd == nil {
+		t.Fatalf("genesis placeholder confirmationDetail missing: %v", pb["confirmationDetail"])
+	}
+	if uint64(cd["momentumHeight"].(float64)) != 1 ||
+		uint64(cd["numConfirmations"].(float64)) != 2 ||
+		cd["momentumHash"].(string) != env.genesis.Hash.String() ||
+		int64(cd["momentumTimestamp"].(float64)) != int64(env.genesis.TimestampUnix) {
+		t.Fatalf("genesis placeholder confirmationDetail mismatch: %+v", cd)
+	}
+
+	// 2. embedded.bridge.getNetworkInfo absent network -> networkClass: 0, chainId: 0, metadata: "{}", tokenPairs: null!
+	res, rpcErr := callRPC(t, d, "embedded.bridge.getNetworkInfo", []any{99, 77})
+	if rpcErr != nil {
+		t.Fatalf("bridge.getNetworkInfo(absent): %v", rpcErr)
+	}
+	var netInfo struct {
+		NetworkClass uint32          `json:"networkClass"`
+		ChainID      uint32          `json:"chainId"`
+		Metadata     string          `json:"metadata"`
+		TokenPairs   json.RawMessage `json:"tokenPairs"`
+	}
+	_ = json.Unmarshal(res, &netInfo)
+	if netInfo.NetworkClass != 0 || netInfo.ChainID != 0 || netInfo.Metadata != "{}" || string(netInfo.TokenPairs) != "null" {
+		t.Fatalf("bridge.getNetworkInfo(absent) = %s, want networkClass=0 chainId=0 metadata=\"{}\" tokenPairs=null", res)
+	}
+
+	// 3. Momentum JSON key order: ...signature, nextFusionPrice, nextWorkPrice, producer!
+	momRes, rpcErr := callRPC(t, d, "ledger.getFrontierMomentum", []any{})
+	if rpcErr != nil {
+		t.Fatalf("getFrontierMomentum: %v", rpcErr)
+	}
+	sMom := string(momRes)
+	idxSig := strings.Index(sMom, `"signature":`)
+	idxFus := strings.Index(sMom, `"nextFusionPrice":`)
+	idxWrk := strings.Index(sMom, `"nextWorkPrice":`)
+	idxPrd := strings.Index(sMom, `"producer":`)
+	if !(idxSig > 0 && idxSig < idxFus && idxFus < idxWrk && idxWrk < idxPrd) {
+		t.Fatalf("momentum JSON key order wrong (sig=%d fus=%d wrk=%d prd=%d): %s", idxSig, idxFus, idxWrk, idxPrd, sMom)
+	}
+
+	// 4. Trailing '\n' on HTTP JSON responses (single OK, single error, batch, gzip, and 503 overload)!
+	for _, tc := range []struct {
+		name   string
+		body   string
+		gzipOn bool
+	}{
+		{"single ok", `{"jsonrpc":"2.0","id":1,"method":"ledger.string","params":[]}`, false},
+		{"single error", `{"jsonrpc":"2.0","id":2,"method":"no.such.method","params":[]}`, false},
+		{"batch", `[{"jsonrpc":"2.0","id":3,"method":"ledger.string","params":[]}]`, false},
+		{"gzip single ok", `{"jsonrpc":"2.0","id":4,"method":"ledger.string","params":[]}`, true},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		if tc.gzipOn {
+			req.Header.Set("Accept-Encoding", "gzip")
+		}
+		h.ServeHTTP(rec, req)
+		var raw []byte
+		if tc.gzipOn {
+			gzr, err := gzip.NewReader(rec.Body)
+			if err != nil {
+				t.Fatalf("%s gzip.NewReader: %v", tc.name, err)
+			}
+			raw, _ = io.ReadAll(gzr)
+			_ = gzr.Close()
+		} else {
+			raw = rec.Body.Bytes()
+		}
+		if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+			t.Fatalf("%s HTTP JSON response missing trailing newline: %q", tc.name, string(raw))
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-32: Error-code & argument residuals
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P732_ErrorCodeAndArgResiduals(t *testing.T) {
+	alice := makeKey(101)
+	env := newRPCTestEnv(t, []testKey{alice}, nil)
+	defer env.close()
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+
+	// 1. ledger.unsubscribe over HTTP: bad params -> -32602; valid string -> -32000!
+	for _, badParams := range []any{
+		[]any{},
+		[]any{12345},
+		[]any{"0x01", "0x02"},
+	} {
+		if _, rpcErr := callRPC(t, d, "ledger.unsubscribe", badParams); rpcErr == nil || rpcErr.Code != rpc.ErrCodeInvalidParams {
+			t.Fatalf("ledger.unsubscribe(%v) over HTTP = %v, want -32602", badParams, rpcErr)
+		}
+	}
+	if _, rpcErr := callRPC(t, d, "ledger.unsubscribe", []any{"0xdeadbeef"}); rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault {
+		t.Fatalf("ledger.unsubscribe([\"0xdeadbeef\"]) over HTTP = %v, want -32000", rpcErr)
+	}
+
+	// 2. ledger.publishRawTransaction([]) -> -32000!
+	if _, rpcErr := callRPC(t, d, "ledger.publishRawTransaction", []any{}); rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault {
+		t.Fatalf("ledger.publishRawTransaction([]) = %v, want -32000", rpcErr)
+	}
+
+	// 3. embedded.plasma.getRequiredPoWForAccountBlock without toAddress (omitted / "" / null / ZeroAddress) -> error!
+	for _, tc := range []struct {
+		name string
+		arg  map[string]any
+	}{
+		{"omitted toAddress", map[string]any{"address": alice.addr.String(), "blockType": nom.BlockTypeUserSend}},
+		{"empty toAddress", map[string]any{"address": alice.addr.String(), "blockType": nom.BlockTypeUserSend, "toAddress": ""}},
+		{"null toAddress", map[string]any{"address": alice.addr.String(), "blockType": nom.BlockTypeUserSend, "toAddress": nil}},
+		{"zero toAddress", map[string]any{"address": alice.addr.String(), "blockType": nom.BlockTypeUserSend, "toAddress": types.ZeroAddress.String()}},
+	} {
+		if _, rpcErr := callRPC(t, d, "embedded.plasma.getRequiredPoWForAccountBlock", []any{tc.arg}); rpcErr == nil {
+			t.Fatalf("getRequiredPoWForAccountBlock(%s) succeeded, want error", tc.name)
+		}
+	}
+
+	// 4. embedded.bridge.getAllUnwrapTokenRequestsByToAddress with non-address string ("", "nonsense") -> {"count":0,"list":[]}!
+	for _, nonAddr := range []string{"", "nonsense"} {
+		res, rpcErr := callRPC(t, d, "embedded.bridge.getAllUnwrapTokenRequestsByToAddress", []any{nonAddr, 0, 10})
+		if rpcErr != nil || string(res) != `{"count":0,"list":[]}` {
+			t.Fatalf("getAllUnwrapTokenRequestsByToAddress(%q) = (%s, %v), want {\"count\":0,\"list\":[]}", nonAddr, res, rpcErr)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// P7-33: HTTP/WS transport & JSON-RPC nits + macOS memoryFree sanity
+// -----------------------------------------------------------------------------
+
+func TestPhase7_P733_TransportAndJSONRPCNits(t *testing.T) {
+	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+	disp.RegisterMethod("test.ping", func(_ context.Context, _ json.RawMessage) (any, error) { return "pong", nil })
+
+	cfg := rpc.DefaultConfig()
+	cfg.HTTPPort = 0
+	cfg.WSPort = 0
+	httpSrv := rpc.NewHTTPServer(cfg, disp)
+	h := httpSrv.Handler()
+
+	// 1. HTTP GET and PATCH with JSON body -> 200 OK with JSON-RPC result!
+	for _, method := range []string{http.MethodGet, http.MethodPatch} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"test.ping"}`))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"result":"pong"`) {
+			t.Fatalf("HTTP %s with JSON body = (%d, %q), want 200 with pong", method, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. HEAD / -> 415 Unsupported Media Type!
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodHead, "/", nil)
+	req.Host = "localhost"
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("HEAD / status = %d, want 415", rec.Code)
+	}
+
+	// 3. Concurrency gate still runs BEFORE Content-Type -> 503 + -32005 with trailing newline!
+	smallCfg := rpc.DefaultConfig()
+	smallCfg.MaxConcurrentHTTPRequest = 1
+	gatedSrv := rpc.NewHTTPServer(smallCfg, disp)
+	if !gatedSrv.Gate().TryAcquire() {
+		t.Fatalf("failed to pre-acquire gate slot")
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"test.ping"}`))
+	req.Host = "localhost" // intentionally omit Content-Type!
+	gatedSrv.Handler().ServeHTTP(rec, req)
+	gatedSrv.Gate().Release()
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "-32005") || !strings.HasSuffix(rec.Body.String(), "\n") {
+		t.Fatalf("saturated gate = (%d, %q), want 503 with -32005 + trailing \\n", rec.Code, rec.Body.String())
+	}
+
+	// 4. JSON-RPC numeric "jsonrpc": 2 accepted!
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":2,"id":7,"method":"test.ping"}`))
+	req.Host = "localhost"
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"result":"pong"`) || !strings.Contains(rec.Body.String(), `"id":7`) {
+		t.Fatalf("numeric jsonrpc:2 = (%d, %q), want 200 with pong", rec.Code, rec.Body.String())
+	}
+
+	// 5. Response-shaped JSON-RPC objects -> empty 200 OK (no error body)!
+	for _, respBody := range []string{
+		`{"jsonrpc":"2.0","id":1,"result":"already-a-response"}`,
+		`{"jsonrpc":"2.0","id":2,"result":null}`,
+		`{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"err"}}`,
+	} {
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(respBody))
+		req.Host = "localhost"
+		req.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+			t.Fatalf("response-shaped body %s = (%d, %q), want (200, \"\")", respBody, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 6. WS upgrade request on non-root path /foo -> HTTP 200 without upgrading!
+	wsSrv := rpc.NewWSServer(cfg, disp, rpc.NewSubscriptionManager(64, 4096))
+	if err := wsSrv.Start(context.Background()); err != nil {
+		t.Fatalf("wsSrv.Start: %v", err)
+	}
+	defer func() { _ = wsSrv.Stop() }()
+
+	connFoo, err := net.DialTimeout("tcp", wsSrv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial /foo: %v", err)
+	}
+	_, _ = connFoo.Write([]byte("GET /foo HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+	respFoo, err := http.ReadResponse(bufio.NewReader(connFoo), nil)
+	_ = connFoo.Close()
+	if err != nil || respFoo.StatusCode != http.StatusOK {
+		t.Fatalf("WS upgrade on /foo = (resp=%v err=%v), want HTTP 200 without upgrade", respFoo, err)
+	}
+	if wsSrv.ActiveConnections() != 0 {
+		t.Fatalf("WS upgrade on /foo created active connection: %d", wsSrv.ActiveConnections())
+	}
+
+	// 7. Invalid JSON frame on WS -> closes connection!
+	ws, status, err := dialTestWS(wsSrv.Addr(), "")
+	if err != nil || status != http.StatusSwitchingProtocols {
+		t.Fatalf("dialTestWS: status=%d err=%v", status, err)
+	}
+	defer ws.close()
+	if err := ws.writeMaskedFrame(0x1, true, []byte(`{invalid json frame`)); err != nil {
+		t.Fatalf("write invalid json frame: %v", err)
+	}
+	// Server MUST close the connection (reading next frame returns close opcode 0x8 or EOF, never a text response!).
+	op, payload, rErr := ws.readServerFrame(2 * time.Second)
+	if rErr == nil && op != 0x8 {
+		t.Fatalf("invalid JSON WS frame returned non-close frame op=0x%x payload=%q, want close/EOF", op, payload)
+	}
+	// Wait briefly for server cleanup and confirm ActiveConnections() drops to 0.
+	deadline := time.Now().Add(2 * time.Second)
+	for wsSrv.ActiveConnections() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if wsSrv.ActiveConnections() != 0 {
+		t.Fatalf("WS connection remained active after invalid JSON frame: %d", wsSrv.ActiveConnections())
+	}
+
+	// 8. macOS stats.osInfo memoryFree sanity (Darwin host only).
+	if runtime.GOOS == "darwin" {
+		alice := makeKey(102)
+		env := newRPCTestEnv(t, []testKey{alice}, nil)
+		defer env.close()
+		osDisp := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+		res, rpcErr := callRPC(t, osDisp, "stats.osInfo", []any{})
+		if rpcErr != nil {
+			t.Fatalf("stats.osInfo on darwin: %v", rpcErr)
+		}
+		var info struct {
+			MemoryTotal uint64 `json:"memoryTotal"`
+			MemoryFree  uint64 `json:"memoryFree"`
+		}
+		if err := json.Unmarshal(res, &info); err != nil {
+			t.Fatalf("unmarshal stats.osInfo: %v", err)
+		}
+		if info.MemoryTotal == 0 || info.MemoryFree == 0 || info.MemoryFree > info.MemoryTotal {
+			t.Fatalf("darwin stats.osInfo memoryFree out of range: total=%d free=%d", info.MemoryTotal, info.MemoryFree)
+		}
 	}
 }

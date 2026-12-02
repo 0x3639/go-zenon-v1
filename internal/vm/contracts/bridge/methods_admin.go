@@ -838,7 +838,8 @@ func (m *SetAllowKeyGenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 	if err != nil {
 		return nil, err
 	}
-	// Run security & halt checks BEFORE administrator permission check (P5-11).
+	// Exact check order (P5-11, P5-14): security initialized -> halt/unhalt window ->
+	// orchestrator info initialized -> administrator.
 	if _, err := abi_common.CheckSecurityInitialized(ctx); err != nil {
 		return nil, err
 	}
@@ -847,12 +848,12 @@ func (m *SetAllowKeyGenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 		frontier.Height-bi.UnhaltedAt <= bi.UnhaltDurationInMomentums {
 		return nil, vmerr.ErrBridgeHalted
 	}
-	if bi.Administrator != sendBlock.Address {
-		return nil, vmerr.ErrPermissionDenied
-	}
 	oi, err := CheckOrchestratorInfoInitialized(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if bi.Administrator != sendBlock.Address {
+		return nil, vmerr.ErrPermissionDenied
 	}
 
 	bi.AllowKeyGen = allow
@@ -896,14 +897,14 @@ func (*SetOrchestratorInfoMethod) validateSend(block *nom.AccountBlock, repack b
 	if err := ABI().UnpackMethod(&p, "SetOrchestratorInfo", block.Data); err != nil {
 		return p, vmerr.ErrUnpackError
 	}
-	if !block.Amount.IsZero() {
-		return p, vmerr.ErrInvalidTokenOrAmount
-	}
 	if p.WindowSize == 0 ||
 		p.KeyGenThreshold == 0 ||
 		p.ConfirmationsToFinality == 0 ||
 		p.EstimatedMomentumTime == 0 {
 		return p, vmerr.ErrForbiddenParam
+	}
+	if !block.Amount.IsZero() {
+		return p, vmerr.ErrInvalidTokenOrAmount
 	}
 	if repack {
 		packed, err := ABI().PackMethod(
