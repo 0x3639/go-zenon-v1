@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -163,14 +164,41 @@ func printUsage(w io.Writer, fs *flag.FlagSet) {
 	fs.PrintDefaults()
 }
 
+func isAllowedPprofHost(hostHeader string) bool {
+	if hostHeader == "" {
+		return true
+	}
+	host := hostHeader
+	if h, _, err := net.SplitHostPort(hostHeader); err == nil {
+		host = h
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	return net.ParseIP(host) != nil
+}
+
+func pprofHostGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedPprofHost(r.Host) {
+			http.Error(w, "invalid host header", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func startPprofServer(ctx context.Context, addr string, port int) (stopFn func(), boundAddr string, err error) {
 	ln, err := net.Listen("tcp", net.JoinHostPort(addr, strconv.Itoa(port)))
 	if err != nil {
 		return nil, "", fmt.Errorf("pprof listen: %w", err)
 	}
 	srv := &http.Server{
-		Handler:           http.DefaultServeMux,
+		Handler:           pprofHostGuard(http.DefaultServeMux),
 		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	tg := common.NewTaskGroup(ctx)
 	tg.Go(func(_ context.Context) {
@@ -275,6 +303,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitCodeForError(err)
 	}
 
+	if cfg.Producer != nil && cfg.Producer.Password != "" {
+		cfgFile := parsedOpts.configPath
+		if cfgFile == "" {
+			cfgFile = filepath.Join(cfg.DataPath, node.DefaultConfigFilename)
+		} else {
+			cfgFile = node.ExpandPath(cfgFile)
+		}
+		if fi, statErr := os.Stat(cfgFile); statErr == nil && fi.Mode().Perm()&0o077 != 0 {
+			_, _ = fmt.Fprintf(stderr, "warning: config file %q containing Producer.Password has permissive mode %#o (recommend 0600)\n", cfgFile, fi.Mode().Perm())
+		}
+	}
+
 	var stopPprof func()
 	if parsedOpts.pprofEnable {
 		var bound string
@@ -301,11 +341,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitCodeForError(err)
 	}
 
-	<-ctx.Done()
+	var fatalErr error
+	select {
+	case <-ctx.Done():
+	case <-n.FatalDone():
+		fatalErr = n.FatalError()
+	}
 
-	if err := n.Stop(); err != nil {
-		_, _ = fmt.Fprintf(stderr, "shutdown error: %v\n", err)
-		return exitCodeForError(err)
+	stopErr := n.Stop()
+	if fatalErr != nil {
+		_, _ = fmt.Fprintf(stderr, "fatal runtime error: %v\n", fatalErr)
+		return exitCodeForError(fatalErr)
+	}
+	if stopErr != nil {
+		_, _ = fmt.Fprintf(stderr, "shutdown error: %v\n", stopErr)
+		return exitCodeForError(stopErr)
 	}
 	return 0
 }

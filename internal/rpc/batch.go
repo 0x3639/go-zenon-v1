@@ -273,6 +273,9 @@ func (d *Dispatcher) executeBatchRaw(ctx context.Context, raw []byte) ([]byte, b
 	truncated := false
 
 	for _, item := range rawItems {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
 		itemTrimmed := bytes.TrimSpace(item)
 		if len(itemTrimmed) == 0 || itemTrimmed[0] != '{' {
 			errBytes := MarshalErrorResponse(nil, ErrCodeInvalidRequest, "invalid batch element")

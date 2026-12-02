@@ -14,6 +14,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,9 +43,12 @@ const (
 	wsCloseProtoError uint16 = 1002
 	wsCloseTooBig     uint16 = 1009
 
-	wsOutboundQueueCap = 256
-	wsWriteTimeout     = 10 * time.Second
-	wsCloseWriteBudget = 200 * time.Millisecond
+	wsOutboundQueueCap       = 256
+	wsWriteTimeout           = 10 * time.Second
+	wsCloseWriteBudget       = 200 * time.Millisecond
+	wsReadGrace              = 15 * time.Second
+	wsInitialChunkBytes      = 64 * 1024
+	pushedUncommittedRingCap = 4096
 )
 
 // Subscription stream identifiers for ledger.subscribe (spec/08 §3.2).
@@ -93,9 +98,9 @@ type subEntry struct {
 // subscriptions across all connections with strict per-connection (64) and
 // global (4,096) caps (spec/08 §3.1, OWNERSHIP.tsv lock rank L2 rpcSubMu).
 //
-// Implements chain.ChainEventListener and chain.AccountEventListener with strict
-// Unlock-Before-Callback discipline: rpcSubMu is ALWAYS released before writing
-// to subscriber channels!
+// Implements chain.ChainEventListener, chain.DetailedChainEventListener, and
+// chain.AccountEventListener with strict Unlock-Before-Callback discipline:
+// rpcSubMu is ALWAYS released before writing to subscriber channels!
 type SubscriptionManager struct {
 	maxPerConn int
 	maxGlobal  int
@@ -107,12 +112,17 @@ type SubscriptionManager struct {
 	allBlkSubs map[string]*subEntry
 	addrSubs   map[types.Address]map[string]*subEntry
 	unrecvSubs map[types.Address]map[string]*subEntry
+
+	pushedRing []types.Hash
+	pushedSet  map[types.Hash]struct{}
+	pushedHead int
 }
 
 // Compile-time checks against chain listener interfaces.
 var (
-	_ chain.ChainEventListener   = (*SubscriptionManager)(nil)
-	_ chain.AccountEventListener = (*SubscriptionManager)(nil)
+	_ chain.ChainEventListener         = (*SubscriptionManager)(nil)
+	_ chain.DetailedChainEventListener = (*SubscriptionManager)(nil)
+	_ chain.AccountEventListener       = (*SubscriptionManager)(nil)
 )
 
 // NewSubscriptionManager creates a SubscriptionManager enforcing maxPerConn (64)
@@ -306,16 +316,118 @@ func (sm *SubscriptionManager) InsertMomentum(m *nom.Momentum) {
 // DeleteMomentum satisfies chain.ChainEventListener.
 func (sm *SubscriptionManager) DeleteMomentum(_ *nom.Momentum) {}
 
-// InsertAccountBlock pushes account-block notifications to matching subscribers
-// across "allAccountBlocks", "accountBlocksByAddress", and
-// "unreceivedAccountBlocksByAddress" strictly outside rpcSubMu.
+func (sm *SubscriptionManager) recordUncommittedLocked(h types.Hash) {
+	if h == types.ZeroHash {
+		return
+	}
+	if sm.pushedSet == nil {
+		sm.pushedSet = make(map[types.Hash]struct{}, 64)
+	}
+	if _, exists := sm.pushedSet[h]; exists {
+		return
+	}
+	if len(sm.pushedRing) < pushedUncommittedRingCap {
+		sm.pushedRing = append(sm.pushedRing, h)
+		sm.pushedSet[h] = struct{}{}
+		return
+	}
+	old := sm.pushedRing[sm.pushedHead]
+	delete(sm.pushedSet, old)
+	sm.pushedRing[sm.pushedHead] = h
+	sm.pushedSet[h] = struct{}{}
+	sm.pushedHead = (sm.pushedHead + 1) % pushedUncommittedRingCap
+}
+
+func (sm *SubscriptionManager) wasPushedUncommittedRLocked(h types.Hash) bool {
+	if h == types.ZeroHash || sm.pushedSet == nil {
+		return false
+	}
+	_, ok := sm.pushedSet[h]
+	return ok
+}
+
+func accountBlockEvent(blk *nom.AccountBlock) []SubAccountBlockEvent {
+	return []SubAccountBlockEvent{{
+		BlockType: blk.BlockType,
+		Hash:      blk.Hash.String(),
+		Height:    blk.Height,
+		Address:   blk.Address.String(),
+		ToAddress: blk.ToAddress.String(),
+		FromHash:  blk.FromBlockHash.String(),
+	}}
+}
+
+func emitSubAccountBlockTargets(targets []*subEntry, blk *nom.AccountBlock) {
+	if len(targets) == 0 || blk == nil {
+		return
+	}
+	ev := accountBlockEvent(blk)
+	for _, ent := range targets {
+		payload, err := json.Marshal(wsNotification{
+			JSONRPC: "2.0",
+			Method:  "ledger.subscription",
+			Params: wsNotificationEnvelope{
+				Subscription: ent.id,
+				Result:       ev,
+			},
+		})
+		if err == nil && ent.send != nil {
+			ent.send(payload)
+		}
+	}
+}
+
+func flattenCommittedBlocks(roots []*nom.AccountBlock) []*nom.AccountBlock {
+	if len(roots) == 0 {
+		return nil
+	}
+	type walkFrame struct {
+		blocks []*nom.AccountBlock
+		idx    int
+	}
+	out := make([]*nom.AccountBlock, 0, len(roots))
+	stack := []walkFrame{{blocks: roots, idx: 0}}
+	var seen map[types.Hash]struct{}
+	for len(stack) > 0 {
+		top := &stack[len(stack)-1]
+		if top.idx >= len(top.blocks) {
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		blk := top.blocks[top.idx]
+		top.idx++
+		if blk == nil {
+			continue
+		}
+		if blk.Hash != types.ZeroHash {
+			if seen == nil {
+				seen = make(map[types.Hash]struct{}, len(roots))
+			}
+			if _, dup := seen[blk.Hash]; dup {
+				continue
+			}
+			seen[blk.Hash] = struct{}{}
+		}
+		out = append(out, blk)
+		if len(blk.DescendantBlocks) > 0 && len(stack) <= nom.MaxDescendantDepth {
+			stack = append(stack, walkFrame{blocks: blk.DescendantBlocks, idx: 0})
+		}
+	}
+	return out
+}
+
+// InsertAccountBlock pushes uncommitted mempool account-block notifications to
+// matching subscribers across "allAccountBlocks" and "accountBlocksByAddress"
+// strictly outside rpcSubMu, recording blk.Hash in the bounded 4,096-entry ring
+// so confirmation does not re-emit it. NEVER fires "unreceivedAccountBlocksByAddress"
+// on unconfirmed blocks (preserving receive_only_when_confirmed).
 func (sm *SubscriptionManager) InsertAccountBlock(_ types.Address, blk *nom.AccountBlock) {
 	if blk == nil {
 		return
 	}
-	isSend := blk.BlockType == nom.BlockTypeUserSend || blk.BlockType == nom.BlockTypeContractSend
 
-	sm.mu.RLock()
+	sm.mu.Lock()
+	sm.recordUncommittedLocked(blk.Hash)
 	var targets []*subEntry
 	for _, ent := range sm.allBlkSubs {
 		targets = append(targets, ent)
@@ -332,38 +444,71 @@ func (sm *SubscriptionManager) InsertAccountBlock(_ types.Address, blk *nom.Acco
 			}
 		}
 	}
-	if isSend && blk.ToAddress != types.ZeroAddress {
-		if m := sm.unrecvSubs[blk.ToAddress]; len(m) > 0 {
-			for _, ent := range m {
+	sm.mu.Unlock()
+
+	emitSubAccountBlockTargets(targets, blk)
+}
+
+// InsertDetailedMomentum walks every committed block in dm.AccountBlocks and
+// recursively walks blk.DescendantBlocks (including BlockTypeContractSend payouts):
+//   - Fires "unreceivedAccountBlocksByAddress" (toAddress on UserSend and
+//     ContractSend) ONLY here on confirmed momentum blocks.
+//   - Emits "allAccountBlocks" and "accountBlocksByAddress" for any committed
+//     block (such as synced BlocksMsg/NewBlockMsg blocks and all ContractSend
+//     descendant blocks) that was not already pushed on AccountPool insertion.
+//
+// Strictly releases rpcSubMu BEFORE marshaling or writing to subscriber channels.
+func (sm *SubscriptionManager) InsertDetailedMomentum(dm *nom.DetailedMomentum) {
+	if dm == nil || len(dm.AccountBlocks) == 0 {
+		return
+	}
+	committed := flattenCommittedBlocks(dm.AccountBlocks)
+	if len(committed) == 0 {
+		return
+	}
+
+	type pendingBatch struct {
+		blk     *nom.AccountBlock
+		targets []*subEntry
+	}
+
+	sm.mu.RLock()
+	batches := make([]pendingBatch, 0, len(committed))
+	for _, blk := range committed {
+		var targets []*subEntry
+		if !sm.wasPushedUncommittedRLocked(blk.Hash) {
+			for _, ent := range sm.allBlkSubs {
 				targets = append(targets, ent)
 			}
+			if m := sm.addrSubs[blk.Address]; len(m) > 0 {
+				for _, ent := range m {
+					targets = append(targets, ent)
+				}
+			}
+			if blk.ToAddress != blk.Address && blk.ToAddress != types.ZeroAddress {
+				if m := sm.addrSubs[blk.ToAddress]; len(m) > 0 {
+					for _, ent := range m {
+						targets = append(targets, ent)
+					}
+				}
+			}
+		}
+		isSend := blk.BlockType == nom.BlockTypeUserSend || blk.BlockType == nom.BlockTypeContractSend
+		if isSend && blk.ToAddress != types.ZeroAddress {
+			if m := sm.unrecvSubs[blk.ToAddress]; len(m) > 0 {
+				for _, ent := range m {
+					targets = append(targets, ent)
+				}
+			}
+		}
+		if len(targets) > 0 {
+			batches = append(batches, pendingBatch{blk: blk, targets: targets})
 		}
 	}
 	sm.mu.RUnlock()
 
-	if len(targets) == 0 {
-		return
-	}
-	ev := []SubAccountBlockEvent{{
-		BlockType: blk.BlockType,
-		Hash:      blk.Hash.String(),
-		Height:    blk.Height,
-		Address:   blk.Address.String(),
-		ToAddress: blk.ToAddress.String(),
-		FromHash:  blk.FromBlockHash.String(),
-	}}
-	for _, ent := range targets {
-		payload, err := json.Marshal(wsNotification{
-			JSONRPC: "2.0",
-			Method:  "ledger.subscription",
-			Params: wsNotificationEnvelope{
-				Subscription: ent.id,
-				Result:       ev,
-			},
-		})
-		if err == nil && ent.send != nil {
-			ent.send(payload)
-		}
+	for _, b := range batches {
+		emitSubAccountBlockTargets(b.targets, b.blk)
 	}
 }
 
@@ -543,13 +688,78 @@ func (s *WSServer) Stop() error {
 	return err
 }
 
+func (s *WSServer) idleReadTimeout() time.Duration {
+	ping := s.cfg.WSPingInterval
+	if ping <= 0 {
+		ping = WSPingInterval
+	}
+	grace := min(ping, wsReadGrace)
+	return 2*ping + grace
+}
+
+func (s *WSServer) frameBodyTimeout() time.Duration {
+	if s.cfg.WSFrameReadTimeout > 0 {
+		return s.cfg.WSFrameReadTimeout
+	}
+	return min(WSFrameReadTimeout, s.idleReadTimeout())
+}
+
+func isLoopbackOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Host == "" {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	host := u.Host
+	if strings.HasPrefix(host, "[") {
+		if !strings.HasSuffix(host, "]") {
+			h, portStr, err := net.SplitHostPort(host)
+			if err != nil || !isValidPort(portStr) {
+				return false
+			}
+			host = h
+		} else {
+			host = host[1 : len(host)-1]
+		}
+		return host == "::1"
+	}
+	if strings.Contains(host, ":") {
+		h, portStr, err := net.SplitHostPort(host)
+		if err != nil || !isValidPort(portStr) {
+			return false
+		}
+		host = h
+	}
+	return strings.EqualFold(host, "localhost") || host == "127.0.0.1"
+}
+
+func isValidPort(portStr string) bool {
+	if portStr == "" {
+		return false
+	}
+	p, err := strconv.Atoi(portStr)
+	return err == nil && p >= 1 && p <= 65535
+}
+
 func (s *WSServer) isAllowedOrigin(origin string) bool {
-	if origin == "" || len(s.cfg.WSOrigins) == 0 {
+	if origin == "" {
 		return true
+	}
+	trimmedOrigin := strings.TrimSpace(origin)
+	if trimmedOrigin == "" {
+		return false
+	}
+	if len(s.cfg.WSOrigins) == 0 {
+		return isLoopbackOrigin(trimmedOrigin)
 	}
 	for _, allowed := range s.cfg.WSOrigins {
 		a := strings.TrimSpace(allowed)
-		if a == "*" || strings.EqualFold(a, origin) {
+		if a == "" || strings.EqualFold(a, "none") {
+			continue
+		}
+		if a == "*" || strings.EqualFold(a, trimmedOrigin) {
 			return true
 		}
 	}
@@ -642,7 +852,8 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		releaseIP()
 		return
 	}
-	_ = netConn.SetDeadline(time.Time{})
+	_ = netConn.SetWriteDeadline(time.Time{})
+	_ = netConn.SetReadDeadline(time.Now().Add(s.idleReadTimeout()))
 
 	wc := &wsConn{
 		id:         connID,
@@ -710,13 +921,24 @@ func (s *WSServer) serveConn(srvCtx context.Context, wc *wsConn) {
 	})
 
 	// Read loop: handles RFC 6455 framing, fragmentation, ping/pong/close, 15 MiB cap,
-	// and bounded 64-concurrent-calls-per-connection dispatch!
+	// rolling idle/pong & 30s frame-body deadlines, and bounded 64-concurrent-calls dispatch!
+	idleTimeout := s.idleReadTimeout()
+	frameTimeout := s.frameBodyTimeout()
+	setHeaderDeadline := func() {
+		_ = wc.conn.SetReadDeadline(time.Now().Add(idleTimeout))
+	}
+	setBodyDeadline := func() {
+		_ = wc.conn.SetReadDeadline(time.Now().Add(frameTimeout))
+	}
+
 	callCtx := withWSConn(connTG.Context(), wc)
 	for {
-		op, payload, err := readWSMessage(wc.br, MaxWSFrameSize, func(ctrlOp byte, ctrlPayload []byte) error {
+		op, payload, err := readWSMessageWithDeadlines(wc.br, MaxWSFrameSize, setHeaderDeadline, setBodyDeadline, func(ctrlOp byte, ctrlPayload []byte) error {
 			switch ctrlOp {
 			case wsOpPing:
 				return wc.writeFrame(wsOpPong, ctrlPayload)
+			case wsOpPong:
+				return nil
 			case wsOpClose:
 				wc.closeWithCode(wsCloseNormal)
 				return io.EOF
@@ -832,19 +1054,68 @@ func writeWSFrame(w io.Writer, opcode byte, payload []byte, masked bool) error {
 // readWSMessage reads a complete (possibly fragmented) client->server RFC 6455
 // message enforcing client masking and maxSize (15 MiB).
 func readWSMessage(r io.Reader, maxSize int, onControl func(op byte, payload []byte) error) (byte, []byte, error) {
-	return readWSMessageMode(r, maxSize, true, onControl)
+	return readWSMessageMode(r, maxSize, true, nil, nil, onControl)
 }
 
-func readWSMessageMode(r io.Reader, maxSize int, requireMask bool, onControl func(op byte, payload []byte) error) (byte, []byte, error) {
+func readWSMessageWithDeadlines(
+	r io.Reader,
+	maxSize int,
+	beforeHeader func(),
+	afterHeader func(),
+	onControl func(op byte, payload []byte) error,
+) (byte, []byte, error) {
+	return readWSMessageMode(r, maxSize, true, beforeHeader, afterHeader, onControl)
+}
+
+// readWSPayloadBounded reads exactly total bytes from r starting with at most
+// wsInitialChunkBytes (64 KiB) and doubling only after each buffer fills, so an
+// oversized 14-byte header declaring 15 MiB with 0 body bytes allocates <= 64 KiB.
+func readWSPayloadBounded(r io.Reader, total int) ([]byte, error) {
+	if total <= 0 {
+		return nil, nil
+	}
+	initCap := min(total, wsInitialChunkBytes)
+	buf := make([]byte, initCap)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	read := initCap
+	for read < total {
+		nextCap := min(len(buf)*2, total)
+		grown := make([]byte, nextCap)
+		copy(grown, buf)
+		buf = grown
+		if _, err := io.ReadFull(r, buf[read:nextCap]); err != nil {
+			return nil, err
+		}
+		read = nextCap
+	}
+	return buf, nil
+}
+
+func readWSMessageMode(
+	r io.Reader,
+	maxSize int,
+	requireMask bool,
+	beforeHeader func(),
+	afterHeader func(),
+	onControl func(op byte, payload []byte) error,
+) (byte, []byte, error) {
 	var (
 		msgOp      byte
 		msgBuf     []byte
 		inFragment bool
 	)
 	for {
+		if beforeHeader != nil {
+			beforeHeader()
+		}
 		var hdr [2]byte
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
 			return 0, nil, err
+		}
+		if afterHeader != nil {
+			afterHeader()
 		}
 		fin := (hdr[0] & 0x80) != 0
 		rsv := hdr[0] & 0x70
@@ -896,8 +1167,9 @@ func readWSMessageMode(r io.Reader, maxSize int, requireMask bool, onControl fun
 
 		var data []byte
 		if payloadLen > 0 {
-			data = make([]byte, int(payloadLen))
-			if _, err := io.ReadFull(r, data); err != nil {
+			var err error
+			data, err = readWSPayloadBounded(r, int(payloadLen))
+			if err != nil {
 				return 0, nil, err
 			}
 			if masked {

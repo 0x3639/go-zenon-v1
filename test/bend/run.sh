@@ -6,7 +6,7 @@
 #   BEND_BIN=/path/to/bend         Optional explicit native bend binary path
 #   IMAGE=go-zenon-bend:2.0.40     Docker image for BEND_MODE=docker
 #   VIMAGE=go-zenon-bend:2.0.40-verdict  Docker image for Step 2 Lean 4.34.0 verdict
-#   PHASE=0..7|all                 Build phase selector (default: all)
+#   PHASE=0..7|7-only|selector_rpc|all  Build phase selector (default: all)
 #   RULES="arith_abi ..."          Explicit suite list (overrides PHASE when set)
 #   VERDICT=1|0                    Run Step 2 Lean 4.34.0 --verdict (default: 1)
 #   MUTANTS=1|0                    Run Step 3 witnessed mutants (default: 1)
@@ -87,6 +87,20 @@ run_verdict() {
   docker run --rm --network none -v "${workdir}:/work:ro" "${VIMAGE}" "$@"
 }
 
+ALL_SUITES=(
+  arith_abi
+  storage_overlay
+  plasma
+  pool_recency
+  elections_index
+  ledger
+  rewards
+  escrow
+  bridge_swap
+  sync_reorg
+  selector_rpc
+)
+
 # Map PHASE to candidate suites.
 resolve_rules() {
   if [ -n "${RULES}" ]; then
@@ -102,11 +116,12 @@ resolve_rules() {
     4) echo "ledger rewards" ;;
     5) echo "escrow bridge_swap" ;;
     6) echo "sync_reorg" ;;
-    7) echo "selector_rpc" ;;
+    7) echo "${ALL_SUITES[@]}" ;;
+    7-only|selector_rpc) echo "selector_rpc" ;;
     all)
       local found=""
       local s
-      for s in arith_abi storage_overlay plasma pool_recency elections_index ledger rewards escrow bridge_swap sync_reorg selector_rpc; do
+      for s in "${ALL_SUITES[@]}"; do
         if [ -f "${ROOT}/test/bend/${s}/PROOF.bend" ]; then
           found="${found} ${s}"
         fi
@@ -117,7 +132,7 @@ resolve_rules() {
       printf '%s\n' "${found# }"
       ;;
     *)
-      die "unsupported PHASE='${PHASE}' (expected 0..7 or all)"
+      die "unsupported PHASE='${PHASE}' (expected 0..7, 7-only, selector_rpc, or all)"
       ;;
   esac
 }

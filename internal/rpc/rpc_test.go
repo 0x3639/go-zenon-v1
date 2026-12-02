@@ -1941,3 +1941,490 @@ func TestPlasmaDeltaAfterLifetimeConfirmedChainPlasmaAndHighPriceOverflowSafe(t 
 		t.Fatalf("extreme pF/pW MUST saturate cleanly at MaxUint64 without wraparound, got %+v", powResp)
 	}
 }
+
+func TestWebSocketConfirmedUnreceivedAndContractSendDescendants(t *testing.T) {
+	alice := makeKey(60)
+	bob := makeKey(61)
+	env := newRPCTestEnv(t, []testKey{alice, bob}, nil)
+	defer env.close()
+
+	cfg := rpc.DefaultConfig()
+	cfg.HTTPPort = 0
+	cfg.WSPort = 0
+	srv := rpc.NewServer(cfg, env.backend)
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer func() { _ = srv.Stop() }()
+
+	// Connect with empty Origin (CLI/SDK) -> 101 Switching Protocols.
+	ws, status, err := dialTestWS(srv.WSServer().Addr(), "")
+	if err != nil || status != http.StatusSwitchingProtocols {
+		t.Fatalf("dialTestWS: status=%d err=%v", status, err)
+	}
+	defer ws.close()
+
+	subscribe := func(id int, params ...any) string {
+		t.Helper()
+		rawReq, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "ledger.subscribe",
+			"params":  params,
+		})
+		if err := ws.writeMaskedFrame(0x1, true, rawReq); err != nil {
+			t.Fatalf("subscribe write %d: %v", id, err)
+		}
+		_, rawResp, err := ws.readServerFrame(2 * time.Second)
+		if err != nil {
+			t.Fatalf("subscribe read %d: %v", id, err)
+		}
+		var envResp struct {
+			Result string        `json:"result"`
+			Error  *rpc.RPCError `json:"error"`
+		}
+		if err := json.Unmarshal(rawResp, &envResp); err != nil || envResp.Error != nil {
+			t.Fatalf("subscribe %d failed: %s", id, rawResp)
+		}
+		return envResp.Result
+	}
+
+	subAll := subscribe(1, "allAccountBlocks")
+	subBobAddr := subscribe(2, "accountBlocksByAddress", bob.addr.String())
+	subBobUnrecv := subscribe(3, "unreceivedAccountBlocksByAddress", bob.addr.String())
+	subAliceAddr := subscribe(4, "accountBlocksByAddress", alice.addr.String())
+	subAliceUnrecv := subscribe(5, "unreceivedAccountBlocksByAddress", alice.addr.String())
+
+	type pushedEvent struct {
+		sub string
+		ev  rpc.SubAccountBlockEvent
+	}
+	readPush := func(timeout time.Duration) (pushedEvent, error) {
+		_, raw, err := ws.readServerFrame(timeout)
+		if err != nil {
+			return pushedEvent{}, err
+		}
+		var notif struct {
+			Method string `json:"method"`
+			Params struct {
+				Subscription string                     `json:"subscription"`
+				Result       []rpc.SubAccountBlockEvent `json:"result"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(raw, &notif); err != nil {
+			return pushedEvent{}, err
+		}
+		if notif.Method != "ledger.subscription" || len(notif.Params.Result) != 1 {
+			return pushedEvent{}, fmt.Errorf("unexpected push: %s", raw)
+		}
+		return pushedEvent{sub: notif.Params.Subscription, ev: notif.Params.Result[0]}, nil
+	}
+
+	// 1. Uncommitted UserSend (alice -> bob) enters AccountPool:
+	//    MUST emit allAccountBlocks + accountBlocksByAddress(alice & bob),
+	//    and MUST NOT emit unreceivedAccountBlocksByAddress(bob) before confirmation!
+	send1 := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: env.genesis.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Amount:               common.FromUint64(500),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+	})
+	if _, rpcErr := callRPC(t, srv.Dispatcher(), "ledger.publishRawTransaction", []any{rpc.ToRPCAccountBlock(send1, nil, env.params, false)}); rpcErr != nil {
+		t.Fatalf("publishRawTransaction(send1): %v", rpcErr)
+	}
+
+	gotUncommitted := make(map[string]rpc.SubAccountBlockEvent)
+	for i := 0; i < 3; i++ {
+		pe, err := readPush(2 * time.Second)
+		if err != nil {
+			t.Fatalf("expected 3 uncommitted notifications, failed at %d: %v", i, err)
+		}
+		gotUncommitted[pe.sub] = pe.ev
+	}
+	if gotUncommitted[subBobUnrecv].Hash != "" {
+		t.Fatalf("unreceivedAccountBlocksByAddress fired prematurely on unconfirmed block!")
+	}
+	for _, sid := range []string{subAll, subAliceAddr, subBobAddr} {
+		if gotUncommitted[sid].Hash != send1.Hash.String() {
+			t.Fatalf("missing uncommitted push on %s: %+v", sid, gotUncommitted[sid])
+		}
+	}
+	// Confirm zero extra unconfirmed frames are queued.
+	if pe, err := readPush(60 * time.Millisecond); err == nil {
+		t.Fatalf("unexpected extra unconfirmed notification: %+v", pe)
+	}
+
+	// 2. Commit send1 in Momentum 2:
+	//    MUST fire unreceivedAccountBlocksByAddress(bob) NOW, and MUST NOT duplicate
+	//    send1 on allAccountBlocks or accountBlocksByAddress!
+	m2 := env.commitMomentumWithBlocks(t, []*nom.AccountBlock{send1}, 10)
+	peConf, err := readPush(2 * time.Second)
+	if err != nil {
+		t.Fatalf("expected confirmed unreceived push for send1: %v", err)
+	}
+	if peConf.sub != subBobUnrecv || peConf.ev.Hash != send1.Hash.String() ||
+		peConf.ev.BlockType != nom.BlockTypeUserSend || peConf.ev.ToAddress != bob.addr.String() {
+		t.Fatalf("unexpected confirmed push for send1: %+v", peConf)
+	}
+	if pe, err := readPush(60 * time.Millisecond); err == nil {
+		t.Fatalf("duplicate notification emitted on confirmation of mempool block: %+v", pe)
+	}
+
+	// 3. Synced momentum block (bob -> alice) NEVER added to AccountPool, PLUS a
+	//    ContractReceive carrying a BlockTypeContractSend descendant payout -> alice!
+	syncedSend := signUserBlock(t, bob, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: m2.Momentum.Identifier(),
+		Address:              bob.addr,
+		ToAddress:            alice.addr,
+		Amount:               common.FromUint64(250),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+	})
+	m3 := env.commitMomentumWithBlocks(t, []*nom.AccountBlock{syncedSend}, 10)
+
+	gotSynced := make(map[string]rpc.SubAccountBlockEvent)
+	for i := 0; i < 4; i++ {
+		pe, err := readPush(2 * time.Second)
+		if err != nil {
+			t.Fatalf("expected 4 notifications for syncedSend, failed at %d: %v", i, err)
+		}
+		gotSynced[pe.sub] = pe.ev
+	}
+	for _, sid := range []string{subAll, subBobAddr, subAliceAddr, subAliceUnrecv} {
+		if gotSynced[sid].Hash != syncedSend.Hash.String() {
+			t.Fatalf("syncedSend missing push on %s: %+v", sid, gotSynced[sid])
+		}
+	}
+
+	// Verify InsertDetailedMomentum recursively walks DescendantBlocks (BlockTypeContractSend)!
+	contractSend := &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeContractSend,
+		Height:               1,
+		MomentumAcknowledged: m3.Momentum.Identifier(),
+		Address:              types.StakeContract,
+		ToAddress:            alice.addr,
+		Amount:               common.FromUint64(777),
+		TokenStandard:        types.ZnnTokenStandard,
+	}
+	contractSend.Hash = contractSend.ComputeHash()
+
+	contractRecv := &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeContractReceive,
+		PreviousHash:         contractSend.Hash,
+		Height:               2,
+		MomentumAcknowledged: m3.Momentum.Identifier(),
+		Address:              types.StakeContract,
+		FromBlockHash:        send1.Hash,
+		DescendantBlocks:     []*nom.AccountBlock{contractSend},
+	}
+	contractRecv.Hash = contractRecv.ComputeHash()
+
+	// Even if Pillar pre-pushed parent ContractReceive to AccountPool, the nested
+	// ContractSend descendant MUST still push to allAccountBlocks, accountBlocksByAddress(alice),
+	// AND unreceivedAccountBlocksByAddress(alice) on momentum confirmation!
+	srv.Subscriptions().InsertAccountBlock(types.StakeContract, contractRecv)
+	peParent, err := readPush(2 * time.Second)
+	if err != nil || peParent.sub != subAll || peParent.ev.Hash != contractRecv.Hash.String() {
+		t.Fatalf("expected parent ContractReceive on allAccountBlocks, got (%+v, %v)", peParent, err)
+	}
+
+	srv.Subscriptions().InsertDetailedMomentum(&nom.DetailedMomentum{
+		Momentum:      m3.Momentum,
+		AccountBlocks: []*nom.AccountBlock{contractRecv},
+	})
+
+	gotDesc := make(map[string]rpc.SubAccountBlockEvent)
+	for i := 0; i < 3; i++ {
+		pe, err := readPush(2 * time.Second)
+		if err != nil {
+			t.Fatalf("expected 3 descendant notifications for ContractSend, failed at %d: %v", i, err)
+		}
+		gotDesc[pe.sub] = pe.ev
+	}
+	for _, sid := range []string{subAll, subAliceAddr, subAliceUnrecv} {
+		ev := gotDesc[sid]
+		if ev.Hash != contractSend.Hash.String() ||
+			ev.BlockType != nom.BlockTypeContractSend ||
+			ev.Address != types.StakeContract.String() ||
+			ev.ToAddress != alice.addr.String() {
+			t.Fatalf("ContractSend descendant mismatch on %s: %+v", sid, ev)
+		}
+	}
+	if pe, err := readPush(60 * time.Millisecond); err == nil {
+		t.Fatalf("unexpected extra notification after ContractSend descendant: %+v", pe)
+	}
+}
+
+func TestWebSocketOriginHardeningAndReadPongDeadlines(t *testing.T) {
+	env := newRPCTestEnv(t, nil, nil)
+	defer env.close()
+
+	// 1. Default WSOrigins (empty): allows empty Origin and loopback origins, rejects external!
+	cfgDefault := rpc.DefaultConfig()
+	cfgDefault.EnableHTTP = false
+	cfgDefault.WSPort = 0
+	srvDefault := rpc.NewServer(cfgDefault, env.backend)
+	if err := srvDefault.Start(context.Background()); err != nil {
+		t.Fatalf("srvDefault.Start: %v", err)
+	}
+	defer func() { _ = srvDefault.Stop() }()
+	addrDef := srvDefault.WSServer().Addr()
+
+	for _, okOrigin := range []string{
+		"",
+		"http://localhost",
+		"http://localhost:5173",
+		"https://LOCALHOST:8443",
+		"http://127.0.0.1",
+		"http://127.0.0.1:3000",
+		"http://[::1]",
+		"https://[::1]:9443",
+	} {
+		c, status, err := dialTestWS(addrDef, okOrigin)
+		if err != nil || status != http.StatusSwitchingProtocols {
+			t.Fatalf("default WSOrigins rejected valid origin %q: status=%d err=%v", okOrigin, status, err)
+		}
+		c.close()
+	}
+
+	for _, badOrigin := range []string{
+		"https://evil.example",
+		"http://localhost.evil.example",
+		"http://127.0.0.2:8080",
+		"ws://localhost:8080",
+		"null",
+	} {
+		_, status, err := dialTestWS(addrDef, badOrigin)
+		if err != nil || status != http.StatusForbidden {
+			t.Fatalf("default WSOrigins allowed untrusted origin %q: status=%d err=%v", badOrigin, status, err)
+		}
+	}
+
+	// 2. WSOrigins: ["*"]: allows external origins.
+	cfgStar := rpc.DefaultConfig()
+	cfgStar.EnableHTTP = false
+	cfgStar.WSPort = 0
+	cfgStar.WSOrigins = []string{"*"}
+	srvStar := rpc.NewServer(cfgStar, env.backend)
+	if err := srvStar.Start(context.Background()); err != nil {
+		t.Fatalf("srvStar.Start: %v", err)
+	}
+	defer func() { _ = srvStar.Stop() }()
+	cStar, status, err := dialTestWS(srvStar.WSServer().Addr(), "https://evil.example")
+	if err != nil || status != http.StatusSwitchingProtocols {
+		t.Fatalf("WSOrigins=[\"*\"] rejected external origin: status=%d err=%v", status, err)
+	}
+	cStar.close()
+
+	// 3. WSOrigins: ["none"]: rejects even loopback browser origins while allowing empty Origin!
+	cfgNone := rpc.DefaultConfig()
+	cfgNone.EnableHTTP = false
+	cfgNone.WSPort = 0
+	cfgNone.WSOrigins = []string{"none"}
+	srvNone := rpc.NewServer(cfgNone, env.backend)
+	if err := srvNone.Start(context.Background()); err != nil {
+		t.Fatalf("srvNone.Start: %v", err)
+	}
+	defer func() { _ = srvNone.Stop() }()
+	cCLI, status, err := dialTestWS(srvNone.WSServer().Addr(), "")
+	if err != nil || status != http.StatusSwitchingProtocols {
+		t.Fatalf("WSOrigins=[\"none\"] rejected non-browser empty Origin: status=%d err=%v", status, err)
+	}
+	cCLI.close()
+	for _, blocked := range []string{"http://localhost:3000", "http://127.0.0.1", "none"} {
+		_, status, err := dialTestWS(srvNone.WSServer().Addr(), blocked)
+		if err != nil || status != http.StatusForbidden {
+			t.Fatalf("WSOrigins=[\"none\"] allowed browser origin %q: status=%d err=%v", blocked, status, err)
+		}
+	}
+
+	// 4. Rolling Read/Pong Deadline + Mid-Frame Completion Deadline:
+	cfgFast := rpc.DefaultConfig()
+	cfgFast.EnableHTTP = false
+	cfgFast.WSPort = 0
+	cfgFast.WSPingInterval = 30 * time.Millisecond
+	srvFast := rpc.NewServer(cfgFast, env.backend)
+	if err := srvFast.Start(context.Background()); err != nil {
+		t.Fatalf("srvFast.Start: %v", err)
+	}
+	defer func() { _ = srvFast.Stop() }()
+
+	// (a) Responsive client answering server pings with wsOpPong stays alive past 5 ping intervals!
+	cLive, status, err := dialTestWS(srvFast.WSServer().Addr(), "")
+	if err != nil || status != http.StatusSwitchingProtocols {
+		t.Fatalf("dial cLive: status=%d err=%v", status, err)
+	}
+	defer cLive.close()
+	deadline := time.Now().Add(160 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		op, body, rErr := cLive.readServerFrame(100 * time.Millisecond)
+		if rErr != nil {
+			t.Fatalf("live pong client closed prematurely: %v", rErr)
+		}
+		if op == 0x9 {
+			if wErr := cLive.writeMaskedFrame(0xA, true, body); wErr != nil {
+				t.Fatalf("write pong: %v", wErr)
+			}
+		}
+	}
+
+	// (b) Stalled client ignoring pings is disconnected cleanly by rolling read deadline!
+	cStalled, status, err := dialTestWS(srvFast.WSServer().Addr(), "")
+	if err != nil || status != http.StatusSwitchingProtocols {
+		t.Fatalf("dial cStalled: status=%d err=%v", status, err)
+	}
+	defer cStalled.close()
+	waitClosed := time.Now().Add(1 * time.Second)
+	for srvFast.WSServer().ActiveConnections() > 1 && time.Now().Before(waitClosed) {
+		// Keep cLive alive while cStalled ignores everything.
+		if op, body, rErr := cLive.readServerFrame(40 * time.Millisecond); rErr == nil && op == 0x9 {
+			_ = cLive.writeMaskedFrame(0xA, true, body)
+		}
+	}
+	if srvFast.WSServer().ActiveConnections() != 1 {
+		t.Fatalf("stalled WS client was not reaped by rolling read deadline; active=%d",
+			srvFast.WSServer().ActiveConnections())
+	}
+	cLive.close()
+
+	// (c) Mid-frame body completion deadline reaps a client stalling after sending a 14-byte header!
+	cfgBody := rpc.DefaultConfig()
+	cfgBody.EnableHTTP = false
+	cfgBody.WSPort = 0
+	cfgBody.WSPingInterval = 10 * time.Second
+	cfgBody.WSFrameReadTimeout = 40 * time.Millisecond
+	srvBody := rpc.NewServer(cfgBody, env.backend)
+	if err := srvBody.Start(context.Background()); err != nil {
+		t.Fatalf("srvBody.Start: %v", err)
+	}
+	defer func() { _ = srvBody.Stop() }()
+
+	cHalf, status, err := dialTestWS(srvBody.WSServer().Addr(), "")
+	if err != nil || status != http.StatusSwitchingProtocols {
+		t.Fatalf("dial cHalf: status=%d err=%v", status, err)
+	}
+	defer cHalf.close()
+	var halfHdr [14]byte
+	halfHdr[0] = 0x81
+	halfHdr[1] = 0x80 | 127
+	binary.BigEndian.PutUint64(halfHdr[2:10], uint64(rpc.MaxWSFrameSize))
+	_, _ = cHalf.conn.Write(halfHdr[:])
+
+	waitBody := time.Now().Add(1 * time.Second)
+	for srvBody.WSServer().ActiveConnections() > 0 && time.Now().Before(waitBody) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srvBody.WSServer().ActiveConnections() != 0 {
+		t.Fatalf("mid-frame stalled WS client was not reaped by frame-body deadline")
+	}
+}
+
+func TestHTTPCrossOriginCSRFGuardAndBatchContextCancellation(t *testing.T) {
+	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+	disp.RegisterModule("test")
+	disp.RegisterMethod("test.ping", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return "pong", nil
+	})
+
+	cfg := rpc.DefaultConfig()
+	cfg.HTTPVirtualHosts = []string{"localhost"}
+	cfg.HTTPCors = []string{"https://trusted.znn"}
+	httpSrv := rpc.NewHTTPServer(cfg, disp)
+	h := httpSrv.Handler()
+
+	bodyJSON := `{"jsonrpc":"2.0","id":1,"method":"test.ping"}`
+
+	// 1. Empty Origin (curl / Go SDK / httptest) with text/plain or empty Content-Type -> 200 OK!
+	for _, ct := range []string{"", "text/plain", "application/json"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(bodyJSON))
+		req.Host = "localhost"
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("empty Origin with Content-Type=%q returned %d, want 200", ct, rec.Code)
+		}
+	}
+
+	// 2. Untrusted cross-origin browser POST with simple CSRF Content-Type -> 415 Unsupported Media Type!
+	for _, ct := range []string{"", "text/plain", "text/plain; charset=utf-8", "application/x-www-form-urlencoded", "multipart/form-data; boundary=abc"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(bodyJSON))
+		req.Host = "localhost"
+		req.Header.Set("Origin", "https://evil.example")
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("cross-origin POST with Content-Type=%q returned %d, want 415", ct, rec.Code)
+		}
+	}
+
+	// 3. Cross-origin POST with application/json (non-simple, preflighted) or CORS-whitelisted Origin -> 200 OK!
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(bodyJSON))
+	req.Host = "localhost"
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("application/json POST returned %d, want 200", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(bodyJSON))
+	req.Host = "localhost"
+	req.Header.Set("Origin", "https://trusted.znn")
+	req.Header.Set("Content-Type", "text/plain")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("CORS-whitelisted Origin POST returned %d, want 200", rec.Code)
+	}
+
+	// 4. Batch loop checks ctx.Err() at the top of each iteration and aborts remaining calls promptly!
+	ctx, cancel := context.WithCancel(context.Background())
+	var executed atomic.Int64
+	disp.RegisterMethod("test.step", func(_ context.Context, _ json.RawMessage) (any, error) {
+		if executed.Add(1) == 2 {
+			cancel()
+		}
+		return "ok", nil
+	})
+	var batchReqs []map[string]any
+	for i := 0; i < 10; i++ {
+		batchReqs = append(batchReqs, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      i + 1,
+			"method":  "test.step",
+		})
+	}
+	rawBatch, _ := json.Marshal(batchReqs)
+	respBytes, hasResp := disp.HandlePayload(ctx, rawBatch)
+	if !hasResp {
+		t.Fatalf("expected partial batch response before cancellation")
+	}
+	if got := executed.Load(); got != 2 {
+		t.Fatalf("batch executed %d calls after cancellation at call 2, want 2", got)
+	}
+	var partial []map[string]any
+	if err := json.Unmarshal(respBytes, &partial); err != nil || len(partial) != 2 {
+		t.Fatalf("expected 2 valid JSON-RPC responses, got (%s, %v)", respBytes, err)
+	}
+}

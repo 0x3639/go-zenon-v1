@@ -9,16 +9,28 @@ FROM ${BASE_IMAGE}
 USER bend
 ENV HOME=/home/bend
 
-ARG ELAN_COMMIT=58e8d545e33641f66dbcbd22c4283109e71757be
-ARG ELAN_INIT_SHA256=4bacca9502cb89736fe63d2685abc2947cfbf34dc87673504f1bb4c43eda9264
+ARG ELAN_VERSION=v4.1.1
+ARG ELAN_TARBALL_SHA256_ARM64=8be2cbfd136a1e5d65503d313389b75756a715eb285c32d86f695183a4dbe551
+ARG ELAN_TARBALL_SHA256_X64=42e0f39575121526fbd7739f673cf6ab77f8ffd7e7c2a5fc2d05e76732b7e36b
+ARG ELAN_TARBALL_SHA256=""
 ARG LEAN_TOOLCHAIN=leanprover/lean4:v4.34.0
 
-RUN curl --proto '=https' --tlsv1.2 -fsSL \
-      "https://raw.githubusercontent.com/leanprover/elan/${ELAN_COMMIT}/elan-init.sh" \
-      -o /tmp/elan-init.sh \
-  && echo "${ELAN_INIT_SHA256}  /tmp/elan-init.sh" | sha256sum -c - \
-  && sh /tmp/elan-init.sh -y --default-toolchain "${LEAN_TOOLCHAIN}" \
-  && rm /tmp/elan-init.sh
+RUN set -eu; \
+  case "$(uname -m)" in \
+    aarch64|arm64) target="aarch64-unknown-linux-gnu"; sum="${ELAN_TARBALL_SHA256:-${ELAN_TARBALL_SHA256_ARM64}}";; \
+    x86_64|amd64)  target="x86_64-unknown-linux-gnu";  sum="${ELAN_TARBALL_SHA256:-${ELAN_TARBALL_SHA256_X64}}";; \
+    *) echo "unsupported CPU architecture: $(uname -m)" >&2; exit 1;; \
+  esac; \
+  tarball="/tmp/elan-${target}.tar.gz"; \
+  curl --proto '=https' --tlsv1.2 -fsSL \
+    "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-${target}.tar.gz" \
+    -o "${tarball}"; \
+  echo "${sum}  ${tarball}" | sha256sum -c -; \
+  mkdir -p /tmp/elan-extract; \
+  tar -xzf "${tarball}" -C /tmp/elan-extract; \
+  chmod +x /tmp/elan-extract/elan-init; \
+  /tmp/elan-extract/elan-init -y --default-toolchain "${LEAN_TOOLCHAIN}"; \
+  rm -rf "${tarball}" /tmp/elan-extract
 
 ENV PATH="/home/bend/.elan/bin:/opt/bend/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 

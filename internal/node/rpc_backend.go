@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"net"
+	"strings"
 
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
@@ -66,6 +67,15 @@ func (p *nodeNetworkProvider) NetworkInfo() rpc.NetworkInfoResponse {
 func extractPeerIP(remoteAddr string) string {
 	if remoteAddr == "" {
 		return ""
+	}
+	if strings.HasPrefix(remoteAddr, "/") {
+		parts := strings.Split(remoteAddr, "/")
+		for i := 1; i+1 < len(parts); i++ {
+			switch parts[i] {
+			case "ip4", "ip6", "dns", "dns4", "dns6":
+				return parts[i+1]
+			}
+		}
 	}
 	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
 		return host

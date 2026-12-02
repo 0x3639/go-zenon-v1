@@ -4,9 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"runtime"
+	"sync"
+	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
 )
+
+const osMemStatsCacheTTL = time.Second
+
+// readMemStats is overridable in package-internal tests to assert exact STW call counts.
+var readMemStats = runtime.ReadMemStats
 
 // OSInfoResponse matches stats.osInfo (spec/08 §3.2).
 type OSInfoResponse struct {
@@ -32,23 +39,43 @@ type SyncInfoResponse struct {
 func registerStatsAPI(d *Dispatcher, b *Backend) {
 	d.RegisterModule("stats")
 
+	var (
+		memMu        sync.Mutex
+		cachedTotal  uint64
+		cachedFree   uint64
+		cachedAt     time.Time
+		hasCachedMem bool
+	)
+
 	d.RegisterMethod("stats.osInfo", func(_ context.Context, raw json.RawMessage) (any, error) {
 		if _, err := decodeParams(raw, 0, 0); err != nil {
 			return nil, err
 		}
-		var ms runtime.MemStats
-		runtime.ReadMemStats(&ms)
-		memFree := uint64(0)
-		if ms.Sys > ms.Alloc {
-			memFree = ms.Sys - ms.Alloc
+		now := b.clock().Now()
+		memMu.Lock()
+		if !hasCachedMem || now.Before(cachedAt) || now.Sub(cachedAt) >= osMemStatsCacheTTL {
+			var ms runtime.MemStats
+			readMemStats(&ms)
+			cachedTotal = ms.Sys
+			if ms.Sys > ms.Alloc {
+				cachedFree = ms.Sys - ms.Alloc
+			} else {
+				cachedFree = 0
+			}
+			cachedAt = now
+			hasCachedMem = true
 		}
+		memTotal := cachedTotal
+		memFree := cachedFree
+		memMu.Unlock()
+
 		return OSInfoResponse{
 			OS:              runtime.GOOS,
 			Platform:        runtime.GOOS,
 			PlatformFamily:  runtime.GOARCH,
 			PlatformVersion: runtime.Version(),
 			KernelVersion:   runtime.GOARCH,
-			MemoryTotal:     ms.Sys,
+			MemoryTotal:     memTotal,
 			MemoryFree:      memFree,
 			NumCPU:          runtime.NumCPU(),
 			NumGoroutine:    runtime.NumGoroutine(),

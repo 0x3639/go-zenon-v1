@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/switcher"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
@@ -950,4 +951,154 @@ func callHTTPURL(url, method string, params any) (json.RawMessage, error) {
 		return nil, fmt.Errorf("rpc error %d: %s", env.Error.Code, env.Error.Message)
 	}
 	return env.Result, nil
+}
+
+// -----------------------------------------------------------------------------
+// 5. Genesis Reopen Mismatch, Auto-Discovery, 0700 DataPath, PeerIP & Fail-Stop
+// -----------------------------------------------------------------------------
+
+func TestReopenGenesisMismatchAndAutoDiscoverGenesisJSON(t *testing.T) {
+	baseDir := t.TempDir()
+	dataDir := filepath.Join(baseDir, "znn-data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	p1 := NewDeterministicKeyPair(0x31)
+	sporkKP := NewDeterministicKeyPair(0x32)
+	genCfg, err := BuildTestGenesis(321, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+	rawGen, err := MarshalGenesisJSON(genCfg)
+	if err != nil {
+		t.Fatalf("MarshalGenesisJSON: %v", err)
+	}
+	// Place genesis.json inside DataPath with neither GenesisConfig nor GenesisFile set.
+	if err := os.WriteFile(filepath.Join(dataDir, "genesis.json"), rawGen, 0o600); err != nil {
+		t.Fatalf("WriteFile genesis.json: %v", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.DataPath = dataDir
+	cfg.WalletPath = filepath.Join(dataDir, "wallet")
+	cfg.LogLevel = "error"
+	cfg.RPC.EnableHTTP = false
+	cfg.RPC.EnableWS = false
+	// Leave cfg.Net.PeerstoreDir == nil (default) to verify separate libp2p-peerstore DB creation.
+
+	if cfg.RPC.HTTPCors != nil || cfg.RPC.WSOrigins != nil {
+		t.Fatalf("DefaultConfig HTTPCors/WSOrigins = (%v, %v), want (nil, nil)", cfg.RPC.HTTPCors, cfg.RPC.WSOrigins)
+	}
+
+	n1, err := New(cfg, Options{
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+		DisableP2P:          true,
+		DisableDiscovery:    true,
+		DisableAutoSlotLoop: true,
+		LogWriter:           io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("New n1: %v", err)
+	}
+	if err := n1.Start(context.Background()); err != nil {
+		t.Fatalf("Start n1 (auto-discover <DataPath>/genesis.json): %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, statErr := os.Stat(dataDir); statErr != nil || fi.Mode().Perm() != 0o700 {
+			_ = n1.Stop()
+			t.Fatalf("DataPath mode = %v (err=%v), want 0700", fi.Mode().Perm(), statErr)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "network", "libp2p-peerstore")); statErr != nil {
+		_ = n1.Stop()
+		t.Fatalf("expected <DataPath>/network/libp2p-peerstore directory to exist: %v", statErr)
+	}
+	if err := n1.Stop(); err != nil {
+		t.Fatalf("Stop n1: %v", err)
+	}
+
+	// Reopening with a mismatched GenesisConfig MUST fail closed with ErrGenesisMismatch!
+	wrongGen, err := BuildTestGenesis(999, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis wrongGen: %v", err)
+	}
+	emptyPS := ""
+	cfg.Net.PeerstoreDir = &emptyPS
+	nBad, err := New(cfg, Options{
+		GenesisConfig:       wrongGen,
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+		DisableP2P:          true,
+		LogWriter:           io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("New nBad: %v", err)
+	}
+	if startErr := nBad.Start(context.Background()); !errors.Is(startErr, ErrGenesisMismatch) {
+		_ = nBad.Stop()
+		t.Fatalf("expected ErrGenesisMismatch on mismatched reopen, got %v", startErr)
+	}
+
+	// Reopening with the matching GenesisConfig succeeds cleanly.
+	nGood, err := New(cfg, Options{
+		GenesisConfig:       genCfg,
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+		DisableP2P:          true,
+		LogWriter:           io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("New nGood: %v", err)
+	}
+	if err := nGood.Start(context.Background()); err != nil {
+		t.Fatalf("Start nGood with matching GenesisConfig: %v", err)
+	}
+	_ = nGood.Stop()
+}
+
+func TestExtractPeerIPAndFatalErrorPropagation(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"203.0.113.5:35995", "203.0.113.5"},
+		{"[::1]:35995", "::1"},
+		{"/ip4/203.0.113.5/tcp/35995/p2p/12D3KooWExample", "203.0.113.5"},
+		{"/ip6/::1/tcp/35995", "::1"},
+		{"/dns4/pillar.example.org/tcp/35995/p2p/12D3KooWExample", "pillar.example.org"},
+	}
+	for _, tc := range cases {
+		if got := extractPeerIP(tc.in); got != tc.want {
+			t.Fatalf("extractPeerIP(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	if !IsFatalStateError(fmt.Errorf("wrap: %w", chain.ErrCanonicalStateUncertain)) {
+		t.Fatalf("expected ErrCanonicalStateUncertain to be fatal")
+	}
+	if !IsFatalStateError(fmt.Errorf("wrap: %w", chain.ErrUnknownActiveSpork)) {
+		t.Fatalf("expected ErrUnknownActiveSpork to be fatal")
+	}
+
+	n, err := New(DefaultConfig(), Options{DisableP2P: true, LogWriter: io.Discard})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	select {
+	case <-n.FatalDone():
+		t.Fatalf("FatalDone closed prematurely")
+	default:
+	}
+	n.recordFatalError(chain.ErrUnknownActiveSpork)
+	select {
+	case <-n.FatalDone():
+	default:
+		t.Fatalf("expected FatalDone closed after recordFatalError")
+	}
+	if !errors.Is(n.FatalError(), chain.ErrUnknownActiveSpork) {
+		t.Fatalf("FatalError = %v, want ErrUnknownActiveSpork", n.FatalError())
+	}
 }

@@ -30,7 +30,7 @@ func acquireDirLock(dir string) (*dirLock, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("%w: empty data path", ErrInvalidConfig)
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("node: create data dir %q: %w", dir, err)
 	}
 	lockPath := filepath.Join(dir, LockFilename)
@@ -46,6 +46,7 @@ func acquireDirLock(dir string) (*dirLock, error) {
 		}
 		return nil, fmt.Errorf("node: flock %q: %w", lockPath, err)
 	}
+	_ = os.Chmod(dir, 0o700)
 
 	return &dirLock{file: f, path: lockPath}, nil
 }

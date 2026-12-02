@@ -17,6 +17,8 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/node"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/p2p/libp2p"
+	"github.com/0x3639/go-zenon-v1/internal/rpc"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
@@ -292,7 +294,44 @@ func verifyGenesisFile(path string, stdout io.Writer) error {
 	return nil
 }
 
-func generateDevnet(outDir string, force bool, genesisTs int64, stdout io.Writer) error {
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-"+filepath.Base(path)+"-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func generateDevnet(outDir string, force bool, bindAllRPC bool, genesisTs int64, stdout io.Writer) error {
 	if outDir == "" {
 		outDir = "."
 	}
@@ -301,7 +340,11 @@ func generateDevnet(outDir string, force bool, genesisTs int64, stdout io.Writer
 	keyfilePath := filepath.Join(walletDir, DevnetKeyfileName)
 
 	if !force {
-		for _, check := range []string{genesisPath, keyfilePath} {
+		checks := []string{genesisPath, keyfilePath}
+		for _, spec := range DevnetTopology {
+			checks = append(checks, filepath.Join(outDir, "nodes", spec.Name, node.DefaultConfigFilename))
+		}
+		for _, check := range checks {
 			if _, err := os.Stat(check); err == nil {
 				return fmt.Errorf("output file %q already exists (re-run with -force to overwrite)", check)
 			}
@@ -339,26 +382,41 @@ func generateDevnet(outDir string, force bool, genesisTs int64, stdout io.Writer
 	if err != nil {
 		return fmt.Errorf("build devnet genesis: %w", err)
 	}
-	genJSON, err := node.MarshalGenesisJSON(genCfg)
+	genJSON, err := genesis.MarshalGenesisJSON(genCfg)
 	if err != nil {
 		return fmt.Errorf("marshal devnet genesis: %w", err)
 	}
-	if err := os.WriteFile(genesisPath, genJSON, 0o644); err != nil {
+	if err := writeFileAtomic(genesisPath, genJSON, 0o644); err != nil {
 		return fmt.Errorf("write genesis.json: %w", err)
 	}
 
-	// Deterministic seeder enode from primary pillar (172.30.0.10:35995).
+	// Deterministic seeder enode + libp2p bootstrap multiaddr from primary pillar (172.30.0.10:35995).
 	pillarNetKey, err := deterministicNetKey("pillar")
 	if err != nil {
 		return err
 	}
-	seederEnode := fmt.Sprintf("enode://%s@172.30.0.10:%d", pillarNetKey.NodeID().Hex(), p2p.DefaultListenPort)
+	pillarNodeID := pillarNetKey.NodeID()
+	pillarPeerID, err := libp2p.PeerIDFromNodeID(pillarNodeID)
 	pillarNetKey.Zeroize()
+	if err != nil {
+		return fmt.Errorf("derive pillar peer ID: %w", err)
+	}
+	seederEnode := fmt.Sprintf("enode://%s@172.30.0.10:%d", pillarNodeID.Hex(), p2p.DefaultListenPort)
+	seederMultiaddr := fmt.Sprintf("/ip4/172.30.0.10/tcp/%d/p2p/%s", p2p.DefaultListenPort, pillarPeerID.String())
+
+	rpcHost := rpc.DefaultHTTPHost
+	wsHost := rpc.DefaultWSHost
+	vhosts := []string{"localhost", "127.0.0.1"}
+	if bindAllRPC {
+		rpcHost = "0.0.0.0"
+		wsHost = "0.0.0.0"
+		vhosts = []string{"*"}
+	}
 
 	// Write per-node config.json and deterministic network-private-key for all 6 devnet nodes.
 	for _, spec := range DevnetTopology {
 		nodeDir := filepath.Join(outDir, "nodes", spec.Name)
-		if err := os.MkdirAll(nodeDir, 0o755); err != nil {
+		if err := os.MkdirAll(nodeDir, 0o700); err != nil {
 			return fmt.Errorf("create node dir %q: %w", nodeDir, err)
 		}
 
@@ -380,17 +438,19 @@ func generateDevnet(outDir string, force bool, genesisTs int64, stdout io.Writer
 		cfg.LogLevel = "info"
 		cfg.RPC.EnableHTTP = spec.EnableRPC
 		cfg.RPC.EnableWS = spec.EnableRPC
-		cfg.RPC.HTTPHost = "0.0.0.0"
-		cfg.RPC.WSHost = "0.0.0.0"
-		cfg.RPC.HTTPVirtualHosts = []string{"*"}
+		cfg.RPC.HTTPHost = rpcHost
+		cfg.RPC.WSHost = wsHost
+		cfg.RPC.HTTPVirtualHosts = append([]string(nil), vhosts...)
 		cfg.Net.ListenHost = "0.0.0.0"
 		cfg.Net.ListenPort = p2p.DefaultListenPort
 		cfg.Net.MinPeers = 1
 		cfg.Net.MinConnectedPeers = 1
 		if spec.Name == "pillar" {
 			cfg.Net.Seeders = []string{}
+			cfg.Net.BootstrapPeers = []string{}
 		} else {
 			cfg.Net.Seeders = []string{seederEnode}
+			cfg.Net.BootstrapPeers = []string{seederMultiaddr}
 		}
 
 		if spec.ProducerIndex >= 0 {
@@ -408,7 +468,7 @@ func generateDevnet(outDir string, force bool, genesisTs int64, stdout io.Writer
 			return err
 		}
 		rawCfg = append(rawCfg, '\n')
-		if err := os.WriteFile(filepath.Join(nodeDir, node.DefaultConfigFilename), rawCfg, 0o600); err != nil {
+		if err := writeFileAtomic(filepath.Join(nodeDir, node.DefaultConfigFilename), rawCfg, 0o600); err != nil {
 			return fmt.Errorf("write config for %s: %w", spec.Name, err)
 		}
 	}
@@ -426,6 +486,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	outDir := fs.String("out", ".", "output directory for devnet wallet, genesis.json, and node configs")
 	force := fs.Bool("force", false, "overwrite existing generated files")
+	bindAllRPC := fs.Bool("bind-all-rpc", false, "bind generated node RPC servers to 0.0.0.0 with wildcard vhosts (for isolated container bridges)")
 	verifyPath := fs.String("verify-genesis", "", "verify an existing genesis.json file and print its hash")
 	genesisTs := fs.Int64("timestamp", DevnetGenesisTs, "devnet genesis Unix timestamp (seconds)")
 
@@ -444,7 +505,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	if err := generateDevnet(*outDir, *force, *genesisTs, stdout); err != nil {
+	if err := generateDevnet(*outDir, *force, *bindAllRPC, *genesisTs, stdout); err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}

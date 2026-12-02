@@ -756,3 +756,146 @@ func TestBindGenesisSporkAddressIdempotentAndMismatch(t *testing.T) {
 		t.Fatalf("mismatch BindGenesisSporkAddress err = %v, want ErrSporkAddressMismatch", err)
 	}
 }
+
+func TestMarshalGenesisJSONRoundTripAndAlphanetCompatibility(t *testing.T) {
+	// 1. Lossless round-trip: MarshalGenesisJSON -> ParseGenesisJSON -> BuildGenesis!
+	orig := makeValidConfig(true)
+	customSpork := testUserAddr(0x77)
+	orig.SporkAddress = &customSpork
+
+	rawJSON, err := MarshalGenesisJSON(orig)
+	if err != nil {
+		t.Fatalf("MarshalGenesisJSON: %v", err)
+	}
+	parsed, err := ParseGenesisJSON(rawJSON)
+	if err != nil {
+		t.Fatalf("ParseGenesisJSON(MarshalGenesisJSON): %v", err)
+	}
+	if EffectiveSporkAddress(parsed) != customSpork {
+		t.Fatalf("round-trip SporkAddress = %s, want %s", EffectiveSporkAddress(parsed), customSpork)
+	}
+	resOrig, err := BuildGenesis(orig)
+	if err != nil {
+		t.Fatalf("BuildGenesis(orig): %v", err)
+	}
+	resParsed, err := BuildGenesis(parsed)
+	if err != nil {
+		t.Fatalf("BuildGenesis(parsed): %v", err)
+	}
+	if resOrig.GenesisHash != resParsed.GenesisHash ||
+		!bytes.Equal(resOrig.MomentumPatch.Dump(), resParsed.MomentumPatch.Dump()) {
+		t.Fatalf("MarshalGenesisJSON -> ParseGenesisJSON round-trip drifted GenesisHash (%s vs %s)",
+			resOrig.GenesisHash, resParsed.GenesisHash)
+	}
+
+	// Re-marshaling parsed config produces byte-identical canonical JSON when BalanceList has deterministic keys.
+	// Also verify nil config, nil slice entries, and >77-digit Uint256 amounts fail closed!
+	if _, err := MarshalGenesisJSON(nil); !errors.Is(err, ErrNilGenesisConfig) {
+		t.Fatalf("MarshalGenesisJSON(nil) err = %v, want ErrNilGenesisConfig", err)
+	}
+	nilEntryCfg := makeValidConfig(false)
+	nilEntryCfg.GenesisBlocks = append(nilEntryCfg.GenesisBlocks, nil)
+	if _, err := MarshalGenesisJSON(nilEntryCfg); !errors.Is(err, ErrNilGenesisBlock) {
+		t.Fatalf("MarshalGenesisJSON(nil block) err = %v, want ErrNilGenesisBlock", err)
+	}
+	hugeAmtCfg := makeValidConfig(false)
+	hugeAmtCfg.GenesisBlocks[3].BalanceList[types.ZnnTokenStandard] = common.MaxUint256() // 78 digits!
+	if _, err := MarshalGenesisJSON(hugeAmtCfg); !errors.Is(err, ErrInvalidAmount) {
+		t.Fatalf("MarshalGenesisJSON(78-digit MaxUint256) err = %v, want ErrInvalidAmount", err)
+	}
+
+	// 2. Alphanet compatibility:
+	//    - "NumPillars" / "numPillars" alias for "PillarCount" in LegacyPillarGenesisInfo
+	//    - Nested "SporkAddress" inside {"Blocks": [...], "SporkAddress": "..."} when top-level SporkAddress is nil
+	//    - Duplicate hex keys in SwapConfig.Entries map form deduplicated with last-occurrence-wins (spec/03 §3.3 #3)
+	znn := types.ZnnTokenStandard.String()
+	tokAddr := types.TokenContract.String()
+	pillarAddr := types.PillarContract.String()
+	plasmaAddr := types.PlasmaContract.String()
+	alice := testUserAddr(0xA1).String()
+	nestedSpork := testUserAddr(0xC3)
+	topSpork := testUserAddr(0xD4)
+	lpHash1 := testHash(0x31).String()
+	lpHash2 := testHash(0x32).String()
+	dupSwapLo := strings.ToLower(testHash(0x61).String())
+	dupSwapHi := strings.ToUpper(dupSwapLo)
+	otherSwap := testHash(0x62).String()
+
+	alphanetStyleJSON := `{
+		"ChainIdentifier": 1,
+		"ExtraData": "alphanet-compat",
+		"GenesisTimestampSec": 1637755200,
+		"PillarConfig": {
+			"Pillars": [],
+			"LegacyPillars": [
+				{"KeyIdHash": "` + lpHash1 + `", "NumPillars": 4},
+				{"keyIdHash": "` + lpHash2 + `", "numPillars": 7}
+			]
+		},
+		"TokenConfig": {
+			"Tokens": [
+				{"Owner":"` + tokAddr + `","TokenName":"ZNN","TokenSymbol":"ZNN","TokenDomain":"zenon.network","TotalSupply":"500","MaxSupply":"1000","Decimals":8,"IsMintable":true,"IsBurnable":true,"IsUtility":true,"TokenStandard":"` + znn + `"}
+			]
+		},
+		"SwapConfig": {
+			"Entries": {
+				"` + dupSwapLo + `": {"Znn": "111", "Qsr": "222"},
+				"` + otherSwap + `": {"Znn": "10", "Qsr": "20"},
+				"` + dupSwapHi + `": {"Znn": "999", "Qsr": "888"}
+			}
+		},
+		"GenesisBlocks": {
+			"SporkAddress": "` + nestedSpork.String() + `",
+			"Blocks": [
+				{"Address": "` + pillarAddr + `", "BalanceList": {}},
+				{"Address": "` + plasmaAddr + `", "BalanceList": {}},
+				{"Address": "` + alice + `", "BalanceList": {"` + znn + `": "500"}}
+			]
+		}
+	}`
+
+	compatCfg, err := ParseGenesisJSON([]byte(alphanetStyleJSON))
+	if err != nil {
+		t.Fatalf("ParseGenesisJSON(alphanetStyleJSON): %v", err)
+	}
+	if err := CheckGenesis(compatCfg); err != nil {
+		t.Fatalf("CheckGenesis(compatCfg): %v", err)
+	}
+
+	// Verify NumPillars alias populated PillarCount.
+	if len(compatCfg.PillarConfig.LegacyPillars) != 2 ||
+		compatCfg.PillarConfig.LegacyPillars[0].PillarCount != 4 ||
+		compatCfg.PillarConfig.LegacyPillars[1].PillarCount != 7 {
+		t.Fatalf("NumPillars alias mismatch: %+v", compatCfg.PillarConfig.LegacyPillars)
+	}
+
+	// Verify nested SporkAddress populated top-level SporkAddress when top-level was nil.
+	if compatCfg.SporkAddress == nil || *compatCfg.SporkAddress != nestedSpork {
+		t.Fatalf("nested SporkAddress = %v, want %s", compatCfg.SporkAddress, nestedSpork)
+	}
+
+	// Verify duplicate map keys deduplicated to 2 entries with last-occurrence-wins (999 / 888).
+	if len(compatCfg.SwapConfig.Entries) != 2 {
+		t.Fatalf("SwapConfig.Entries count = %d, want 2", len(compatCfg.SwapConfig.Entries))
+	}
+	var gotDup *SwapGenesisEntry
+	for _, e := range compatCfg.SwapConfig.Entries {
+		if e.KeyIdHash == testHash(0x61) {
+			gotDup = e
+		}
+	}
+	if gotDup == nil || gotDup.Znn.Cmp(common.FromUint64(999)) != 0 || gotDup.Qsr.Cmp(common.FromUint64(888)) != 0 {
+		t.Fatalf("duplicate swap key last-occurrence-wins mismatch: %+v", gotDup)
+	}
+
+	// Verify top-level SporkAddress still takes precedence when explicitly present alongside nested SporkAddress.
+	withTopJSON := `{"SporkAddress":"` + topSpork.String() + `",` + alphanetStyleJSON[1:]
+	topCfg, err := ParseGenesisJSON([]byte(withTopJSON))
+	if err != nil {
+		t.Fatalf("ParseGenesisJSON(withTopJSON): %v", err)
+	}
+	if EffectiveSporkAddress(topCfg) != topSpork {
+		t.Fatalf("top-level SporkAddress should win over nested: got %s, want %s",
+			EffectiveSporkAddress(topCfg), topSpork)
+	}
+}

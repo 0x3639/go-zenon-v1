@@ -117,7 +117,8 @@ func TestGenerateForceAndVerifyGenesis(t *testing.T) {
 		t.Fatalf("-verify-genesis must fail on invalid genesis")
 	}
 
-	// 6. All 6 generated node configs parse and validate via node.LoadConfig.
+	// 6. All 6 generated node configs parse and validate via node.LoadConfig,
+	// default to loopback RPC, and populate BootstrapPeers on non-pillar nodes.
 	for _, spec := range DevnetTopology {
 		cfgPath := filepath.Join(outDir, "nodes", spec.Name, node.DefaultConfigFilename)
 		cfg, err := node.LoadConfig(cfgPath, "")
@@ -130,5 +131,46 @@ func TestGenerateForceAndVerifyGenesis(t *testing.T) {
 		if spec.ProducerIndex < 0 && cfg.Producer != nil {
 			t.Fatalf("unexpected Producer configured for %s", spec.Name)
 		}
+		if cfg.RPC.HTTPHost != "127.0.0.1" || cfg.RPC.WSHost != "127.0.0.1" {
+			t.Fatalf("%s default RPC host = (%q, %q), want 127.0.0.1", spec.Name, cfg.RPC.HTTPHost, cfg.RPC.WSHost)
+		}
+		if spec.Name == "pillar" {
+			if len(cfg.Net.BootstrapPeers) != 0 {
+				t.Fatalf("pillar BootstrapPeers = %v, want empty", cfg.Net.BootstrapPeers)
+			}
+		} else {
+			if len(cfg.Net.BootstrapPeers) != 1 || !strings.HasPrefix(cfg.Net.BootstrapPeers[0], "/ip4/172.30.0.10/tcp/35995/p2p/") {
+				t.Fatalf("%s BootstrapPeers = %v, want /ip4/172.30.0.10/tcp/35995/p2p/...", spec.Name, cfg.Net.BootstrapPeers)
+			}
+		}
+	}
+
+	// 7. Pre-existing per-node config.json alone must block generation without -force.
+	partialDir := t.TempDir()
+	orphanCfg := filepath.Join(partialDir, "nodes", "pillar2", node.DefaultConfigFilename)
+	if err := os.MkdirAll(filepath.Dir(orphanCfg), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(orphanCfg, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile orphan config: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := run([]string{"-out", partialDir}, &stdout, &stderr); rc == 0 {
+		t.Fatalf("expected non-zero rc when nodes/pillar2/config.json already exists without -force")
+	}
+
+	// 8. -bind-all-rpc opts in to 0.0.0.0 RPC binding and wildcard vhosts.
+	stdout.Reset()
+	stderr.Reset()
+	if rc := run([]string{"-out", partialDir, "-force", "-bind-all-rpc"}, &stdout, &stderr); rc != 0 {
+		t.Fatalf("-bind-all-rpc failed rc=%d stderr=%s", rc, stderr.String())
+	}
+	rpcCfg, err := node.LoadConfig(filepath.Join(partialDir, "nodes", "rpc", node.DefaultConfigFilename), "")
+	if err != nil {
+		t.Fatalf("LoadConfig(rpc): %v", err)
+	}
+	if rpcCfg.RPC.HTTPHost != "0.0.0.0" || rpcCfg.RPC.WSHost != "0.0.0.0" {
+		t.Fatalf("-bind-all-rpc host = (%q, %q), want 0.0.0.0", rpcCfg.RPC.HTTPHost, rpcCfg.RPC.WSHost)
 	}
 }

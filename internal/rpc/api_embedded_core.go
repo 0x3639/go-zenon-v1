@@ -1249,7 +1249,7 @@ func registerEmbeddedStakeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		entries, err := stake.ListStakeEntries(vctx)
+		entries, err := stake.ListStakeEntriesByAddress(vctx, addr)
 		if err != nil {
 			return nil, err
 		}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"strings"
@@ -180,7 +181,7 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. CORS headers & preflight handling.
-	s.applyCORS(w, r)
+	corsMatched := s.applyCORS(w, r)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusOK)
 		return
@@ -193,6 +194,14 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// 3b. Cross-Origin Content-Type CSRF Guard: browser requests (Origin != "")
+	//     not explicitly permitted by HTTPCors MUST send Content-Type: application/json
+	//     (rejecting simple text/plain & form-urlencoded CSRF requests with 415).
+	if r.Header.Get("Origin") != "" && !corsMatched && !isJSONContentType(r.Header.Get("Content-Type")) {
+		http.Error(w, "unsupported media type: application/json required", http.StatusUnsupportedMediaType)
 		return
 	}
 
@@ -280,10 +289,21 @@ func (s *HTTPServer) isAllowedVhost(hostHeader string) bool {
 	return false
 }
 
-func (s *HTTPServer) applyCORS(w http.ResponseWriter, r *http.Request) {
-	origin := r.Header.Get("Origin")
+func isJSONContentType(ct string) bool {
+	if strings.TrimSpace(ct) == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "application/json")
+}
+
+func (s *HTTPServer) applyCORS(w http.ResponseWriter, r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" || len(s.cfg.HTTPCors) == 0 {
-		return
+		return false
 	}
 	for _, allowed := range s.cfg.HTTPCors {
 		a := strings.TrimSpace(allowed)
@@ -291,16 +311,17 @@ func (s *HTTPServer) applyCORS(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 			w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Origin")
-			return
+			return true
 		}
 		if strings.EqualFold(a, origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Origin")
-			return
+			return true
 		}
 	}
+	return false
 }
 
 // Server combines HTTPServer, WSServer, Dispatcher, and SubscriptionManager

@@ -44,6 +44,7 @@ var (
 	ErrNodeAlreadyRunning = errors.New("node: already running")
 	ErrNodeStopped        = errors.New("node: stopped")
 	ErrMissingGenesis     = errors.New("node: genesis config or GenesisFile required for fresh data directory")
+	ErrGenesisMismatch    = errors.New("node: supplied genesis config does not match persisted height-1 genesis")
 )
 
 // Options configures optional runtime overrides when constructing a Node.
@@ -109,14 +110,20 @@ type Node struct {
 	started     bool
 	stopped     bool
 
+	fatalOnce sync.Once
+	fatalCh   chan struct{}
+	fatalErr  error
+
 	// Owned subsystems in startup order:
 	dirLock       *dirLock
 	logger        *common.RingLogger
 	sharedCache   *pebble.SharedCache
+	hotCache      *storage.HotStateCache
 	nomDB         *pebble.DB
 	cacheDB       *pebble.DB
 	consensusDB   *pebble.DB
 	networkDB     *pebble.DB
+	peerstoreDB   *pebble.DB
 	nomStore      *storage.VersionedStore
 	chainCache    *cache.ChainCache
 	params        *common.ProtocolParams
@@ -176,6 +183,7 @@ func New(cfg *Config, opts Options) (*Node, error) {
 		clock:   clk,
 		version: ver,
 		commit:  commit,
+		fatalCh: make(chan struct{}),
 	}, nil
 }
 
@@ -236,6 +244,21 @@ func (n *Node) startLocked(ctx context.Context) error {
 	if n.opts.PebbleMemTableBytes > 0 {
 		pCfg.MemTableSize = n.opts.PebbleMemTableBytes
 	}
+	ringLog := n.logger
+	pCfg.Logger = &pebble.FuncLogger{
+		Error: func(format string, args ...interface{}) {
+			if ringLog != nil {
+				ringLog.Error("pebble error", "msg", fmt.Sprintf(format, args...))
+			}
+		},
+		Fatal: func(format string, args ...interface{}) {
+			msg := fmt.Sprintf(format, args...)
+			if ringLog != nil {
+				ringLog.Crit("pebble fatal", "msg", msg)
+			}
+			n.recordFatalError(fmt.Errorf("%w: pebble fatal: %s", chain.ErrCanonicalStateUncertain, msg))
+		},
+	}
 
 	n.nomDB, err = pebble.Open(filepath.Join(n.cfg.DataPath, "nom"), pCfg)
 	if err != nil {
@@ -255,10 +278,23 @@ func (n *Node) startLocked(ctx context.Context) error {
 			return fmt.Errorf("node: open network pebble DB: %w", err)
 		}
 	}
+	if lp2pDir := n.cfg.EffectiveLibp2pPeerstoreDir(); lp2pDir != "" {
+		n.peerstoreDB, err = pebble.Open(lp2pDir, pCfg)
+		if err != nil {
+			return fmt.Errorf("node: open libp2p-peerstore pebble DB: %w", err)
+		}
+	}
+
+	hotBytes := storage.DefaultHotCacheBytes
+	if n.opts.SharedCacheBytes > 0 && n.opts.SharedCacheBytes < hotBytes {
+		hotBytes = n.opts.SharedCacheBytes
+	}
+	n.hotCache = storage.NewHotStateCache(hotBytes)
 
 	nomOpts := storage.DefaultVersionedOptions()
 	nomOpts.FullDelete = true
 	nomOpts.StoreForwardPatches = true
+	nomOpts.HotCache = n.hotCache
 	nomStore, err := storage.NewVersionedStore(n.nomDB.AsKVEngine(), nomOpts)
 	if err != nil {
 		return fmt.Errorf("node: open nom VersionedStore: %w", err)
@@ -424,6 +460,7 @@ func (n *Node) startLocked(ctx context.Context) error {
 		GenesisHash:  genesisHash,
 		MinPeers:     n.cfg.Net.MinPeers,
 		Clock:        n.clock,
+		OnFatalError: n.recordFatalError,
 	})
 	if err != nil {
 		if ownsNetKey {
@@ -462,6 +499,7 @@ func (n *Node) startLocked(ctx context.Context) error {
 			TxBroadcaster:  pm,
 			ReadyToProduce: pm.ReadyToProduce,
 			Clock:          n.clock,
+			OnFatalError:   n.recordFatalError,
 		})
 		if err != nil {
 			return fmt.Errorf("node: init PillarWorker: %w", err)
@@ -501,6 +539,10 @@ func (n *Node) startP2PLocked(ctx context.Context) error {
 	if n.networkDB != nil {
 		netEngine = n.networkDB.AsKVEngine()
 	}
+	var peerDBEngine storage.KVEngine
+	if n.peerstoreDB != nil {
+		peerDBEngine = n.peerstoreDB.AsKVEngine()
+	}
 
 	protos := []p2p.Protocol{n.protoMgr.Protocol()}
 
@@ -513,6 +555,7 @@ func (n *Node) startP2PLocked(ctx context.Context) error {
 			ListenAddr:      listenAddr,
 			Protocols:       protos,
 			Seeders:         append([]string(nil), n.cfg.Net.Seeders...),
+			MinPeers:        n.cfg.Net.MinPeers,
 			MaxPeers:        n.cfg.Net.MaxPeers,
 			MaxPendingPeers: n.cfg.Net.MaxPendingPeers,
 			NodeDBEngine:    netEngine,
@@ -529,7 +572,7 @@ func (n *Node) startP2PLocked(ctx context.Context) error {
 			MinConnectedPeers: n.cfg.Net.MinConnectedPeers,
 			MaxPeers:          n.cfg.Net.MaxPeers,
 			NATPortMap:        n.cfg.Net.NATPortMap,
-			PeerDBEngine:      netEngine,
+			PeerDBEngine:      peerDBEngine,
 			DisableDHT:        n.opts.DisableDiscovery,
 			Clock:             n.clock,
 			Logger:            n.logger,
@@ -641,6 +684,11 @@ func (n *Node) loadGenesisConfig() (*genesis.GenesisConfig, error) {
 	if n.nomStore != nil && n.nomStore.Height() >= 1 {
 		return nil, nil
 	}
+	// On a fresh DataPath, check <DataPath>/genesis.json if present.
+	defaultGenPath := filepath.Join(n.cfg.DataPath, "genesis.json")
+	if _, err := os.Stat(defaultGenPath); err == nil {
+		return genesis.LoadGenesisFile(defaultGenPath)
+	}
 	return nil, ErrMissingGenesis
 }
 
@@ -682,10 +730,36 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 
 func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig) error {
 	if n.nomStore.Height() >= 1 {
-		// Existing chain: verify bound spork address when GenesisConfig is provided.
+		// Existing chain: fail closed if an explicit GenesisConfig/GenesisFile
+		// disagrees with persisted height-1 genesis hash, ChainIdentifier,
+		// GenesisTimestampSec, or bound SporkAddress.
 		if genCfg != nil {
 			if err := genesis.BindGenesisSporkAddress(n.nomStore, genesis.EffectiveSporkAddress(genCfg)); err != nil {
 				return err
+			}
+			if err := genesis.CheckGenesis(genCfg); err != nil {
+				return fmt.Errorf("%w: check genesis: %v", ErrGenesisMismatch, err)
+			}
+			res, err := genesis.BuildGenesis(genCfg)
+			if err != nil {
+				return fmt.Errorf("%w: build genesis: %v", ErrGenesisMismatch, err)
+			}
+			view := n.nomStore.AcquireView()
+			if view == nil {
+				return ErrNodeStopped
+			}
+			ms := chain.NewMomentumStoreReader(view, nil, nil, nil)
+			m1, m1Err := ms.ByHeight(1)
+			view.Release()
+			if m1Err != nil {
+				return fmt.Errorf("node: read persisted height-1 momentum: %w", m1Err)
+			}
+			if m1 == nil || m1.Hash != res.GenesisHash || m1.ChainIdentifier != genCfg.ChainIdentifier || int64(m1.TimestampUnix) != genCfg.GenesisTimestampSec {
+				var persistedHash types.Hash
+				if m1 != nil {
+					persistedHash = m1.Hash
+				}
+				return fmt.Errorf("%w: supplied=%s persisted=%s", ErrGenesisMismatch, res.GenesisHash, persistedHash)
 			}
 		}
 		return nil
@@ -895,7 +969,11 @@ func (n *Node) stopLocked() error {
 			errs = append(errs, err)
 		}
 	}
-	for _, dbPtr := range []**pebble.DB{&n.networkDB, &n.consensusDB, &n.cacheDB, &n.nomDB} {
+	if n.hotCache != nil {
+		n.hotCache.Clear()
+		n.hotCache = nil
+	}
+	for _, dbPtr := range []**pebble.DB{&n.peerstoreDB, &n.networkDB, &n.consensusDB, &n.cacheDB, &n.nomDB} {
 		if *dbPtr != nil {
 			if err := (*dbPtr).Close(); err != nil {
 				errs = append(errs, err)
@@ -1110,8 +1188,37 @@ func (n *Node) SelfDialAddr() string {
 	return n.SelfEnode()
 }
 
+func (n *Node) recordFatalError(err error) {
+	if err == nil {
+		return
+	}
+	n.fatalOnce.Do(func() {
+		n.stateMu.Lock()
+		n.fatalErr = err
+		lg := n.logger
+		n.stateMu.Unlock()
+		if lg != nil {
+			lg.Crit("fatal runtime node error; initiating fail-stop", "err", err)
+		}
+		close(n.fatalCh)
+	})
+}
+
+// FatalDone returns a channel closed when an unrecoverable runtime state or
+// unknown enforced spork error requires the host process to fail-stop.
+func (n *Node) FatalDone() <-chan struct{} {
+	return n.fatalCh
+}
+
+// FatalError returns the first fatal runtime error recorded on n, or nil.
+func (n *Node) FatalError() error {
+	n.stateMu.RLock()
+	defer n.stateMu.RUnlock()
+	return n.fatalErr
+}
+
 // IsFatalStateError reports whether err indicates an unrecoverable canonical
-// chain state failure requiring process exit code 2 (spec/02 §7).
+// chain state or unknown active spork failure requiring process exit code 2 (spec/02 §7).
 func IsFatalStateError(err error) bool {
-	return errors.Is(err, chain.ErrCanonicalStateUncertain)
+	return errors.Is(err, chain.ErrCanonicalStateUncertain) || errors.Is(err, chain.ErrUnknownActiveSpork)
 }

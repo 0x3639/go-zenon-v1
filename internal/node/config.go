@@ -228,8 +228,8 @@ func DefaultConfig() *Config {
 			WSHost:                    rpc.DefaultWSHost,
 			WSPort:                    rpc.DefaultWSPort,
 			HTTPVirtualHosts:          []string{"localhost"},
-			HTTPCors:                  []string{"*"},
-			WSOrigins:                 []string{"*"},
+			HTTPCors:                  nil,
+			WSOrigins:                 nil,
 			MaxSubscriptionsPerConn:   rpc.DefaultMaxSubsPerConn,
 			MaxSubscriptions:          rpc.DefaultMaxSubsGlobal,
 			MaxWSConnectionsPerIP:     0,
@@ -453,7 +453,7 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// EffectivePeerstoreDir returns the resolved network DB directory, or "" when
+// EffectivePeerstoreDir returns the resolved Legacy nodeDB directory, or "" when
 // disk peerstore persistence is explicitly disabled via PeerstoreDir == "".
 func (c *Config) EffectivePeerstoreDir() string {
 	if c == nil {
@@ -463,4 +463,15 @@ func (c *Config) EffectivePeerstoreDir() string {
 		return *c.Net.PeerstoreDir
 	}
 	return filepath.Join(c.DataPath, "network")
+}
+
+// EffectiveLibp2pPeerstoreDir returns the resolved libp2p peerDB directory
+// (<DataPath>/network/libp2p-peerstore by default per spec/08 §1.3), or "" when
+// disk peerstore persistence is explicitly disabled via PeerstoreDir == "".
+func (c *Config) EffectiveLibp2pPeerstoreDir() string {
+	base := c.EffectivePeerstoreDir()
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, "libp2p-peerstore")
 }

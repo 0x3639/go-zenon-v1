@@ -943,10 +943,18 @@ func listAllUnwrapRequests(vctx abi_common.VmContext) ([]rpcUnwrapTokenRequest, 
 		if len(sub) < 1+types.HashSize+4 || sub[0] != bridge.PrefixUnwrapRequest {
 			continue
 		}
+		val := it.Value()
+		if len(val) == 0 {
+			continue
+		}
 		var txHash types.Hash
 		copy(txHash[:], sub[1:1+types.HashSize])
 		logIdx := binary.BigEndian.Uint32(sub[1+types.HashSize : 1+types.HashSize+4])
-		if req, err := bridge.GetUnwrapTokenRequest(vctx, txHash, logIdx); err == nil && req != nil {
+		req := &bridge.UnwrapTokenRequest{
+			TransactionHash: txHash,
+			LogIndex:        logIdx,
+		}
+		if err := bridge.ABI().UnpackVariable(req, "unwrapRequest", val); err == nil {
 			all = append(all, toRPCUnwrapRequest(req))
 		}
 	}
@@ -1553,7 +1561,7 @@ func registerEmbeddedLiquidityAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		entries, err := liquidity.ListLiquidityStakeEntries(vctx)
+		entries, err := liquidity.ListLiquidityStakeEntriesByAddress(vctx, addr)
 		if err != nil {
 			return nil, err
 		}

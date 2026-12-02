@@ -171,6 +171,31 @@ func (a *jsonAmount) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+// UnmarshalJSON parses LegacyPillarGenesisInfo accepting both "PillarCount" and
+// Alphanet's "NumPillars" alias (case-insensitively, last-occurrence-wins).
+func (lp *LegacyPillarGenesisInfo) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var out LegacyPillarGenesisInfo
+	err := jsonx.IterObject(trimmed, maxGenesisJSONDepth, func(k string, rawVal []byte) error {
+		switch {
+		case jsonx.EqualFoldASCII(k, "KeyIdHash"):
+			return json.Unmarshal(rawVal, &out.KeyIdHash)
+		case jsonx.EqualFoldASCII(k, "PillarCount"), jsonx.EqualFoldASCII(k, "NumPillars"):
+			return json.Unmarshal(rawVal, &out.PillarCount)
+		default:
+			return nil
+		}
+	})
+	if err != nil {
+		return err
+	}
+	*lp = out
+	return nil
+}
+
 // UnmarshalJSON parses PillarGenesisInfo enforcing <= 77-digit decimal amount bounds.
 func (p *PillarGenesisInfo) UnmarshalJSON(data []byte) error {
 	var raw struct {
@@ -300,7 +325,7 @@ func (s *SwapGenesisConfig) UnmarshalJSON(data []byte) error {
 		s.Entries = list
 		return nil
 	case '{':
-		var entries []*SwapGenesisEntry
+		byHash := make(map[types.Hash]*SwapGenesisEntry)
 		err := jsonx.IterObject(trimmed, maxGenesisJSONDepth, func(k string, rawVal []byte) error {
 			h, err := types.ParseHash(k)
 			if err != nil {
@@ -313,15 +338,20 @@ func (s *SwapGenesisConfig) UnmarshalJSON(data []byte) error {
 			if err := json.Unmarshal(rawVal, &v); err != nil {
 				return err
 			}
-			entries = append(entries, &SwapGenesisEntry{
+			// Deduplicate duplicate hex keys with last-occurrence-wins (spec/03 §3.3 #3).
+			byHash[h] = &SwapGenesisEntry{
 				KeyIdHash: h,
 				Znn:       v.Znn.val,
 				Qsr:       v.Qsr.val,
-			})
+			}
 			return nil
 		})
 		if err != nil {
 			return err
+		}
+		entries := make([]*SwapGenesisEntry, 0, len(byHash))
+		for _, e := range byHash {
+			entries = append(entries, e)
 		}
 		slices.SortFunc(entries, func(a, b *SwapGenesisEntry) int {
 			return a.KeyIdHash.Cmp(b.KeyIdHash)
@@ -398,12 +428,16 @@ func (c *GenesisConfig) UnmarshalJSON(data []byte) error {
 			}
 		case '{':
 			var wrapper struct {
-				Blocks []*GenesisBlockConfig `json:"Blocks"`
+				Blocks       []*GenesisBlockConfig `json:"Blocks"`
+				SporkAddress *types.Address        `json:"SporkAddress,omitempty"`
 			}
 			if err := json.Unmarshal(trimmed, &wrapper); err != nil {
 				return err
 			}
 			blocks = wrapper.Blocks
+			if raw.SporkAddress == nil && wrapper.SporkAddress != nil {
+				raw.SporkAddress = wrapper.SporkAddress
+			}
 		default:
 			return fmt.Errorf("%w: GenesisBlocks must be array or object", ErrInvalidGenesisJSON)
 		}
@@ -461,4 +495,251 @@ func EffectiveSporkAddress(cfg *GenesisConfig) types.Address {
 		return *cfg.SporkAddress
 	}
 	return types.DefaultSporkAddress
+}
+
+func formatGenesisAmount(u common.Uint256) (string, error) {
+	s := u.String()
+	if err := jsonx.CheckAmountDigits(s); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidAmount, err)
+	}
+	return s, nil
+}
+
+// MarshalGenesisJSON encodes a GenesisConfig into canonical indented JSON,
+// formatting every Uint256 amount as a validated <= 77-digit base-10 decimal
+// string and rejecting nil entries so ParseGenesisJSON always round-trips losslessly.
+func MarshalGenesisJSON(cfg *GenesisConfig) ([]byte, error) {
+	if cfg == nil {
+		return nil, ErrNilGenesisConfig
+	}
+
+	type jsonPillar struct {
+		Name                         string        `json:"Name"`
+		BlockProducingAddress        types.Address `json:"BlockProducingAddress"`
+		RewardWithdrawAddress        types.Address `json:"RewardWithdrawAddress"`
+		StakeAddress                 types.Address `json:"StakeAddress"`
+		Amount                       string        `json:"Amount"`
+		RegistrationTime             int64         `json:"RegistrationTime"`
+		RevokeTime                   int64         `json:"RevokeTime"`
+		GiveBlockRewardPercentage    uint8         `json:"GiveBlockRewardPercentage"`
+		GiveDelegateRewardPercentage uint8         `json:"GiveDelegateRewardPercentage"`
+		PillarType                   uint8         `json:"PillarType"`
+	}
+	type jsonPillarCfg struct {
+		Pillars       []jsonPillar               `json:"Pillars"`
+		Delegations   []*DelegationGenesisInfo   `json:"Delegations,omitempty"`
+		LegacyPillars []*LegacyPillarGenesisInfo `json:"LegacyPillars,omitempty"`
+	}
+	type jsonToken struct {
+		Owner         types.Address            `json:"Owner"`
+		TokenName     string                   `json:"TokenName"`
+		TokenSymbol   string                   `json:"TokenSymbol"`
+		TokenDomain   string                   `json:"TokenDomain"`
+		TotalSupply   string                   `json:"TotalSupply"`
+		MaxSupply     string                   `json:"MaxSupply"`
+		Decimals      uint8                    `json:"Decimals"`
+		IsMintable    bool                     `json:"IsMintable"`
+		IsBurnable    bool                     `json:"IsBurnable"`
+		IsUtility     bool                     `json:"IsUtility"`
+		TokenStandard types.ZenonTokenStandard `json:"TokenStandard"`
+	}
+	type jsonTokenCfg struct {
+		Tokens []jsonToken `json:"Tokens"`
+	}
+	type jsonFusion struct {
+		Owner            types.Address `json:"Owner"`
+		Id               types.Hash    `json:"Id"`
+		Amount           string        `json:"Amount"`
+		ExpirationHeight uint64        `json:"ExpirationHeight"`
+		Beneficiary      types.Address `json:"Beneficiary"`
+	}
+	type jsonPlasmaCfg struct {
+		Fusions []jsonFusion `json:"Fusions"`
+	}
+	type jsonSwapEntry struct {
+		KeyIdHash types.Hash `json:"KeyIdHash"`
+		Znn       string     `json:"Znn"`
+		Qsr       string     `json:"Qsr"`
+	}
+	type jsonSwapCfg struct {
+		Entries []jsonSwapEntry `json:"Entries"`
+	}
+	type jsonBlock struct {
+		Address     types.Address     `json:"Address"`
+		BalanceList map[string]string `json:"BalanceList"`
+	}
+	type jsonGenesis struct {
+		ChainIdentifier     uint64              `json:"ChainIdentifier"`
+		ExtraData           string              `json:"ExtraData"`
+		GenesisTimestampSec int64               `json:"GenesisTimestampSec"`
+		SporkAddress        *types.Address      `json:"SporkAddress,omitempty"`
+		PillarConfig        *jsonPillarCfg      `json:"PillarConfig,omitempty"`
+		TokenConfig         *jsonTokenCfg       `json:"TokenConfig,omitempty"`
+		PlasmaConfig        *jsonPlasmaCfg      `json:"PlasmaConfig,omitempty"`
+		SwapConfig          *jsonSwapCfg        `json:"SwapConfig,omitempty"`
+		SporkConfig         *SporkGenesisConfig `json:"SporkConfig,omitempty"`
+		GenesisBlocks       []jsonBlock         `json:"GenesisBlocks"`
+	}
+
+	out := jsonGenesis{
+		ChainIdentifier:     cfg.ChainIdentifier,
+		ExtraData:           cfg.ExtraData,
+		GenesisTimestampSec: cfg.GenesisTimestampSec,
+		SporkAddress:        cfg.SporkAddress,
+	}
+
+	if cfg.SporkConfig != nil {
+		for i, sp := range cfg.SporkConfig.Sporks {
+			if sp == nil {
+				return nil, fmt.Errorf("%w: nil at index %d", ErrInvalidSpork, i)
+			}
+		}
+		out.SporkConfig = cfg.SporkConfig
+	}
+
+	if cfg.PillarConfig != nil {
+		for i, d := range cfg.PillarConfig.Delegations {
+			if d == nil {
+				return nil, fmt.Errorf("%w at index %d", ErrInvalidDelegation, i)
+			}
+		}
+		for i, lp := range cfg.PillarConfig.LegacyPillars {
+			if lp == nil {
+				return nil, fmt.Errorf("%w at index %d", ErrInvalidLegacyPillar, i)
+			}
+		}
+		pc := &jsonPillarCfg{
+			Pillars:       make([]jsonPillar, 0, len(cfg.PillarConfig.Pillars)),
+			Delegations:   cfg.PillarConfig.Delegations,
+			LegacyPillars: cfg.PillarConfig.LegacyPillars,
+		}
+		for i, p := range cfg.PillarConfig.Pillars {
+			if p == nil {
+				return nil, fmt.Errorf("%w: nil at index %d", ErrInvalidPillar, i)
+			}
+			amtStr, err := formatGenesisAmount(p.Amount)
+			if err != nil {
+				return nil, fmt.Errorf("pillar %q amount: %w", p.Name, err)
+			}
+			pc.Pillars = append(pc.Pillars, jsonPillar{
+				Name:                         p.Name,
+				BlockProducingAddress:        p.BlockProducingAddress,
+				RewardWithdrawAddress:        p.RewardWithdrawAddress,
+				StakeAddress:                 p.StakeAddress,
+				Amount:                       amtStr,
+				RegistrationTime:             p.RegistrationTime,
+				RevokeTime:                   p.RevokeTime,
+				GiveBlockRewardPercentage:    p.GiveBlockRewardPercentage,
+				GiveDelegateRewardPercentage: p.GiveDelegateRewardPercentage,
+				PillarType:                   p.PillarType,
+			})
+		}
+		out.PillarConfig = pc
+	}
+
+	if cfg.TokenConfig != nil {
+		tc := &jsonTokenCfg{
+			Tokens: make([]jsonToken, 0, len(cfg.TokenConfig.Tokens)),
+		}
+		for i, tk := range cfg.TokenConfig.Tokens {
+			if tk == nil {
+				return nil, fmt.Errorf("%w at index %d", ErrInvalidToken, i)
+			}
+			totStr, err := formatGenesisAmount(tk.TotalSupply)
+			if err != nil {
+				return nil, fmt.Errorf("token %s totalSupply: %w", tk.TokenStandard, err)
+			}
+			maxStr, err := formatGenesisAmount(tk.MaxSupply)
+			if err != nil {
+				return nil, fmt.Errorf("token %s maxSupply: %w", tk.TokenStandard, err)
+			}
+			tc.Tokens = append(tc.Tokens, jsonToken{
+				Owner:         tk.Owner,
+				TokenName:     tk.TokenName,
+				TokenSymbol:   tk.TokenSymbol,
+				TokenDomain:   tk.TokenDomain,
+				TotalSupply:   totStr,
+				MaxSupply:     maxStr,
+				Decimals:      tk.Decimals,
+				IsMintable:    tk.IsMintable,
+				IsBurnable:    tk.IsBurnable,
+				IsUtility:     tk.IsUtility,
+				TokenStandard: tk.TokenStandard,
+			})
+		}
+		out.TokenConfig = tc
+	}
+
+	if cfg.PlasmaConfig != nil {
+		plc := &jsonPlasmaCfg{
+			Fusions: make([]jsonFusion, 0, len(cfg.PlasmaConfig.Fusions)),
+		}
+		for i, f := range cfg.PlasmaConfig.Fusions {
+			if f == nil {
+				return nil, fmt.Errorf("%w: nil at index %d", ErrInvalidFusion, i)
+			}
+			amtStr, err := formatGenesisAmount(f.Amount)
+			if err != nil {
+				return nil, fmt.Errorf("fusion %s amount: %w", f.Id, err)
+			}
+			plc.Fusions = append(plc.Fusions, jsonFusion{
+				Owner:            f.Owner,
+				Id:               f.Id,
+				Amount:           amtStr,
+				ExpirationHeight: f.ExpirationHeight,
+				Beneficiary:      f.Beneficiary,
+			})
+		}
+		out.PlasmaConfig = plc
+	}
+
+	if cfg.SwapConfig != nil {
+		sc := &jsonSwapCfg{
+			Entries: make([]jsonSwapEntry, 0, len(cfg.SwapConfig.Entries)),
+		}
+		for i, e := range cfg.SwapConfig.Entries {
+			if e == nil {
+				return nil, fmt.Errorf("%w: nil at index %d", ErrInvalidSwapEntry, i)
+			}
+			znnStr, err := formatGenesisAmount(e.Znn)
+			if err != nil {
+				return nil, fmt.Errorf("swap %s znn: %w", e.KeyIdHash, err)
+			}
+			qsrStr, err := formatGenesisAmount(e.Qsr)
+			if err != nil {
+				return nil, fmt.Errorf("swap %s qsr: %w", e.KeyIdHash, err)
+			}
+			sc.Entries = append(sc.Entries, jsonSwapEntry{
+				KeyIdHash: e.KeyIdHash,
+				Znn:       znnStr,
+				Qsr:       qsrStr,
+			})
+		}
+		out.SwapConfig = sc
+	}
+
+	out.GenesisBlocks = make([]jsonBlock, 0, len(cfg.GenesisBlocks))
+	for i, b := range cfg.GenesisBlocks {
+		if b == nil {
+			return nil, fmt.Errorf("%w at index %d", ErrNilGenesisBlock, i)
+		}
+		bm := make(map[string]string, len(b.BalanceList))
+		for zts, amt := range b.BalanceList {
+			amtStr, err := formatGenesisAmount(amt)
+			if err != nil {
+				return nil, fmt.Errorf("genesis block %s balance %s: %w", b.Address, zts, err)
+			}
+			bm[zts.String()] = amtStr
+		}
+		out.GenesisBlocks = append(out.GenesisBlocks, jsonBlock{
+			Address:     b.Address,
+			BalanceList: bm,
+		})
+	}
+
+	raw, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
 }

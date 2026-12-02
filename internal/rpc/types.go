@@ -44,6 +44,7 @@ const (
 	MaxDetailedMomentumResponseBytes = 10_000_000       // 10 MB cap + more:true
 	MaxWSFrameSize                   = 15 * 1024 * 1024 // 15 MiB
 	WSPingInterval                   = 60 * time.Second
+	WSFrameReadTimeout               = 30 * time.Second
 	MaxWSCallsPerConn                = 64
 	DefaultMaxSubsPerConn            = 64
 	DefaultMaxSubsGlobal             = 4096
@@ -234,6 +235,7 @@ type Config struct {
 	MaxBatchCalls            int
 	MaxBatchResponseBytes    int
 	WSPingInterval           time.Duration
+	WSFrameReadTimeout       time.Duration
 }
 
 // DefaultConfig returns a Config populated with spec/08 §3.1 / §4.1 defaults.

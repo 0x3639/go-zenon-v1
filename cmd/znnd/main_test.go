@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -157,11 +160,70 @@ func TestExitCode2OnCanonicalStateUncertain(t *testing.T) {
 	if rc := exitCodeForError(fmt.Errorf("wrapped: %w", chain.ErrCanonicalStateUncertain)); rc != 2 {
 		t.Fatalf("exitCodeForError(ErrCanonicalStateUncertain) = %d, want 2", rc)
 	}
+	if rc := exitCodeForError(fmt.Errorf("wrapped: %w", chain.ErrUnknownActiveSpork)); rc != 2 {
+		t.Fatalf("exitCodeForError(ErrUnknownActiveSpork) = %d, want 2", rc)
+	}
 	if rc := exitCodeForError(fmt.Errorf("normal error")); rc != 1 {
 		t.Fatalf("exitCodeForError(normal) = %d, want 1", rc)
 	}
 	if rc := exitCodeForError(nil); rc != 0 {
 		t.Fatalf("exitCodeForError(nil) = %d, want 0", rc)
+	}
+}
+
+func TestPprofHostGuardRejectsDNSRebinding(t *testing.T) {
+	h := pprofHostGuard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, host := range []string{"localhost:6060", "127.0.0.1:6060", "[::1]:6060", "127.0.0.1"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:6060/debug/pprof/", nil)
+		req.Host = host
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("host %q rejected with %d, want 200", host, rr.Code)
+		}
+	}
+
+	for _, badHost := range []string{"evil.example:6060", "rebind.attacker.org", "localhost.evil.com:6060"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:6060/debug/pprof/", nil)
+		req.Host = badHost
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("bad host %q returned %d, want 403", badHost, rr.Code)
+		}
+	}
+}
+
+func TestPermissiveConfigPasswordWarning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits not applicable on Windows")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	// Missing genesis so run exits quickly after config check, while still exercising the permission warning.
+	cfgRaw := fmt.Sprintf(`{
+		"DataPath": %q,
+		"LogLevel": "error",
+		"Producer": {
+			"Address": "z1qqjnwjjpnue8xmmpanz6csze6tcmtzzdtfsww7",
+			"Index": 0,
+			"KeyFilePath": %q,
+			"Password": "secret-password"
+		},
+		"RPC": {"EnableHTTP": false, "EnableWS": false}
+	}`, dir, filepath.Join(dir, "missing-keyfile.json"))
+	if err := os.WriteFile(cfgPath, []byte(cfgRaw), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	_ = os.Chmod(cfgPath, 0o644)
+
+	var stdout, stderr bytes.Buffer
+	_ = run(context.Background(), []string{"--config", cfgPath}, &stdout, &stderr)
+	if !strings.Contains(stderr.String(), "warning: config file") {
+		t.Fatalf("expected permissive config mode warning in stderr, got %q", stderr.String())
 	}
 }
 
