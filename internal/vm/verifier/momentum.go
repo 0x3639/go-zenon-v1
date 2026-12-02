@@ -220,9 +220,12 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 	}
 
 	// Step 8: nextFusionPrice & nextWorkPrice.
-	if m.Version == 1 {
+	if m.Version < 2 {
 		if m.NextFusionPrice != 0 || m.NextWorkPrice != 0 {
-			return vmerr.ErrMDataMustBeZero
+			// For V1 momentums, NextFusionPrice and NextWorkPrice are outside
+			// Momentum.ComputeHash(), so mark as UncommittedBodyError to prevent
+			// peers from blacklisting a canonical V1 momentum hash.
+			return vmerr.UncommittedBodyError(vmerr.ErrMDataMustBeZero)
 		}
 	} else {
 		if m.NextFusionPrice < pow.MinResourcePrice || m.NextWorkPrice < pow.MinResourcePrice {

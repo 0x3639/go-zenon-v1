@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -163,11 +162,11 @@ func extractFirstJSONValue(trimmed []byte, maxDepth int) ([]byte, error) {
 		return nil, jsonx.ErrInvalidJSON
 	}
 	if trimmed[0] != '{' && trimmed[0] != '[' {
-		err := jsonx.CheckDepth(trimmed, maxDepth)
-		if err != nil && !errors.Is(err, jsonx.ErrTrailingTokens) {
+		var rawVal json.RawMessage
+		if err := json.NewDecoder(bytes.NewReader(trimmed)).Decode(&rawVal); err != nil {
 			return nil, err
 		}
-		return trimmed, nil
+		return rawVal, nil
 	}
 	inString := false
 	escaped := false
@@ -260,36 +259,40 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RP
 			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: fmt.Sprintf("invalid request: %s", sanitizeJSONErr(err))},
 		}, true
 	}
-	// P7-39: ignore "jsonrpc" field value entirely; only treat as silent/empty-200
-	// a genuine JSON-RPC response carrying a valid non-null id AND either non-null
-	// "result" or non-null "error" with no "method" field.
-	if len(bytes.TrimSpace(req.Method)) == 0 {
-		if isNonNullValidRPCID(req.ID) && (!isJSONNull(req.Result) || !isJSONNull(req.Error)) {
+	// P7-39 & P7-44: ignore "jsonrpc" field value completely; treat as a silent
+	// response (HTTP 200, empty body) iff ALL 3 hold:
+	//   1. "method" is absent, "", or null,
+	//   2. "id" key is present AND its value is NOT an object {...} or array [...],
+	//   3. "result" key is present with ANY value (including null) OR "error" key
+	//      is present and NOT null.
+	methodTrimmed := bytes.TrimSpace(req.Method)
+	var method string
+	methodAbsentEmptyOrNull := false
+	if len(methodTrimmed) == 0 || bytes.Equal(methodTrimmed, []byte("null")) {
+		methodAbsentEmptyOrNull = true
+	} else {
+		if err := json.Unmarshal(methodTrimmed, &method); err != nil {
+			respID := json.RawMessage("null")
+			if isValidRPCID(req.ID) {
+				respID = req.ID
+			}
+			return RPCResponse{
+				JSONRPC: "2.0",
+				ID:      respID,
+				Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: fmt.Sprintf("invalid request: %s", sanitizeJSONErr(err))},
+			}, true
+		}
+		if method == "" {
+			methodAbsentEmptyOrNull = true
+		}
+	}
+	if methodAbsentEmptyOrNull {
+		resultPresent := len(bytes.TrimSpace(req.Result)) > 0
+		errTrimmed := bytes.TrimSpace(req.Error)
+		errorPresentNonNull := len(errTrimmed) > 0 && !bytes.Equal(errTrimmed, []byte("null"))
+		if isValidRPCID(req.ID) && (resultPresent || errorPresentNonNull) {
 			return RPCResponse{}, false
 		}
-		respID := json.RawMessage("null")
-		if isValidRPCID(req.ID) {
-			respID = req.ID
-		}
-		return RPCResponse{
-			JSONRPC: "2.0",
-			ID:      respID,
-			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: "missing method"},
-		}, true
-	}
-	var method string
-	if err := json.Unmarshal(req.Method, &method); err != nil {
-		respID := json.RawMessage("null")
-		if isValidRPCID(req.ID) {
-			respID = req.ID
-		}
-		return RPCResponse{
-			JSONRPC: "2.0",
-			ID:      respID,
-			Error:   &RPCError{Code: ErrCodeInvalidRequest, Message: fmt.Sprintf("invalid request: %s", sanitizeJSONErr(err))},
-		}, true
-	}
-	if method == "" {
 		respID := json.RawMessage("null")
 		if isValidRPCID(req.ID) {
 			respID = req.ID
@@ -462,14 +465,6 @@ func isValidRPCID(raw json.RawMessage) bool {
 	default:
 		return false
 	}
-}
-
-func isNonNullValidRPCID(raw json.RawMessage) bool {
-	b := bytes.TrimSpace(raw)
-	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
-		return false
-	}
-	return isValidRPCID(b)
 }
 
 // ParseEnabledNamespaces resolves Config.Endpoints into a set of enabled

@@ -711,3 +711,209 @@ func TestP4_Finding3_PostDPMaxContentBytesMarkedBodyDeliveryError(t *testing.T) 
 			errHdr, vmerr.IsBodyDeliveryError(errHdr))
 	}
 }
+
+// TestP4_Iter4_Finding1_V1PriceFieldsMarkedBodyDeliveryError verifies Phase 4
+// Iter 4 Finding 1: on V1 momentums, NextFusionPrice and NextWorkPrice are
+// outside Momentum.ComputeHash(), so non-zero V1 price fields MUST return
+// vmerr.UncommittedBodyError(vmerr.ErrMDataMustBeZero) (IsValidationError=true,
+// IsBodyDeliveryError=true), while non-empty Data (which IS inside ComputeHash)
+// stays unwrapped (IsBodyDeliveryError=false).
+func TestP4_Iter4_Finding1_V1PriceFieldsMarkedBodyDeliveryError(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, nil)
+	m1, _ := h.mp.Frontier()
+
+	baseV1 := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: 1,
+		PreviousHash:    m1.Hash,
+		Height:          2,
+		TimestampUnix:   1_700_000_010,
+		ChangesHash:     storage.NewPatch().PatchHash(),
+	}
+	signMomentum(baseV1, h.producer)
+
+	// Baseline honest V1 momentum passes.
+	if err := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: baseV1}, 1_700_000_015); err != nil {
+		t.Fatalf("honest V1 momentum failed: %v", err)
+	}
+
+	// Non-zero V1 price fields keep baseV1.Hash == ComputeHash() untouched and MUST be marked body-delivery errors!
+	for _, tc := range []struct {
+		name string
+		f, w uint64
+	}{
+		{"fusion_only", 1, 0},
+		{"work_only", 0, 1},
+		{"both", 1000, 1000},
+	} {
+		tampered := baseV1.Copy()
+		tampered.NextFusionPrice = tc.f
+		tampered.NextWorkPrice = tc.w
+		if tampered.ComputeHash() != baseV1.Hash {
+			t.Fatalf("%s: V1 ComputeHash unexpectedly changed on price field mutation", tc.name)
+		}
+		err := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: tampered}, 1_700_000_015)
+		if !errors.Is(err, vmerr.ErrMDataMustBeZero) || !vmerr.IsValidationError(err) || !vmerr.IsBodyDeliveryError(err) {
+			t.Fatalf("%s: err=%v validation=%v body=%v, want ErrMDataMustBeZero + validation=true + body=true",
+				tc.name, err, vmerr.IsValidationError(err), vmerr.IsBodyDeliveryError(err))
+		}
+	}
+
+	// Contrast: V1 momentum with non-empty Data (committed to by ComputeHash) stays unmarked (IsBodyDeliveryError=false).
+	badData := baseV1.Copy()
+	badData.Data = []byte{0x01}
+	signMomentum(badData, h.producer)
+	if badData.Hash == baseV1.Hash {
+		t.Fatalf("non-empty Data must change V1 ComputeHash")
+	}
+	errData := VerifyMomentum(h.ctx(), &nom.DetailedMomentum{Momentum: badData}, 1_700_000_015)
+	if !errors.Is(errData, vmerr.ErrMDataMustBeZero) || !vmerr.IsValidationError(errData) || vmerr.IsBodyDeliveryError(errData) {
+		t.Fatalf("non-empty Data: err=%v validation=%v body=%v, want ErrMDataMustBeZero + validation=true + body=false",
+			errData, vmerr.IsValidationError(errData), vmerr.IsBodyDeliveryError(errData))
+	}
+}
+
+// TestP7_41_ChainedUserSendWithDescendantPrecedence verifies P7-41:
+//   - For ANY block type carrying DescendantBlocks (including BlockTypeUserSend),
+//     both getAccountBlockContext and previous()/momentumAcknowledged() anchor
+//     the previous-link lookup on block.DescendantBlocks[0].Previous().
+//   - A chained UserSend whose first descendant links onto the account frontier
+//     (both empty H=0 and non-empty H=1 accounts) passes VerifyAccountBlock and
+//     fails VerifyAccountBlockTransaction with ErrABDescendantMustBeZero (thus
+//     winning over downstream plasma & balance checks in Supervisor.ApplyBlock).
+//   - Earlier verifier checks (chainId=0, version, blockType, negative/MSB
+//     amount, missing MA, non-zero FromBlockHash, hash, pubkey, signature) STILL
+//     run before ErrABDescendantMustBeZero.
+//   - Unchained / zero-height / nil descendants return ErrABPreviousMissing
+//     without panicking.
+func TestP7_41_ChainedUserSendWithDescendantPrecedence(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, nil)
+	m1, _ := h.mp.Frontier()
+
+	alice := makeKeypair(0xc1)
+	bob := makeKeypair(0xc2)
+	carol := makeKeypair(0xc3)
+
+	// Commit height-1 block for Alice so Alice has frontier H=1 while Carol has empty frontier H=0.
+	aliceB1 := makeUserSend(alice, bob.addr, 1, types.ZeroHash, m1.Identifier(), 10, types.ZnnTokenStandard, nil)
+	m2 := h.commitNextMomentum(1_700_000_010, 1, 0, 0, []*nom.AccountBlock{aliceB1}, nil)
+
+	// Helper to build a chained UserSend with 1 descendant on top of prevHH (height prevH -> child prevH+1 -> head prevH+2).
+	makeChainedUserSend := func(sender testKeypair, prevHH types.HashHeight) *nom.AccountBlock {
+		child := makeUserSend(sender, bob.addr, prevHH.Height+1, prevHH.Hash, m2.Identifier(), 1, types.ZnnTokenStandard, nil)
+		// Head sits one height above child with huge amount (above balance!) and zero plasma.
+		head := &nom.AccountBlock{
+			Version:              1,
+			ChainIdentifier:      1,
+			BlockType:            nom.BlockTypeUserSend,
+			Address:              sender.addr,
+			ToAddress:            bob.addr,
+			Height:               prevHH.Height + 2,
+			PreviousHash:         child.Hash,
+			MomentumAcknowledged: m2.Identifier(),
+			Amount:               common.FromUint64(999_999_999_999),
+			TokenStandard:        types.ZnnTokenStandard,
+			DescendantBlocks:     []*nom.AccountBlock{child},
+		}
+		signAccountBlock(head, sender)
+		return head
+	}
+
+	// Verify full external precedence pipeline: VerifyAccountBlock followed by VerifyAccountBlockTransaction
+	// (matching Supervisor.ApplyBlock External=true BEFORE EnoughPlasma / ApplySend balance checks).
+	verifyExternal := func(blk *nom.AccountBlock) error {
+		if err := VerifyAccountBlock(h.ctx(), blk, true); err != nil {
+			return err
+		}
+		return VerifyAccountBlockTransaction(h.ctx(), &chain.AccountBlockTransaction{Block: blk}, true, true)
+	}
+
+	// 1. Both non-empty account (Alice, H=1 -> child H=2 -> head H=3) and empty account (Carol, H=0 -> child H=1 -> head H=2)
+	//    pass VerifyAccountBlock and return ErrABDescendantMustBeZero on VerifyAccountBlockTransaction!
+	for _, tc := range []struct {
+		name   string
+		sender testKeypair
+		prevHH types.HashHeight
+	}{
+		{"funded_H1_account", alice, aliceB1.Identifier()},
+		{"empty_H0_account", carol, types.ZeroHashHeight},
+	} {
+		head := makeChainedUserSend(tc.sender, tc.prevHH)
+		if err := VerifyAccountBlock(h.ctx(), head, true); err != nil {
+			t.Fatalf("%s VerifyAccountBlock(chained user send): got %v, want nil", tc.name, err)
+		}
+		if err := verifyExternal(head); !errors.Is(err, vmerr.ErrABDescendantMustBeZero) {
+			t.Fatalf("%s verifyExternal(chained user send): got %v, want ErrABDescendantMustBeZero", tc.name, err)
+		}
+	}
+
+	// 2. Fault precedence on chained UserSend (Alice H=1): every earlier fault MUST beat ErrABDescendantMustBeZero!
+	base := makeChainedUserSend(alice, aliceB1.Identifier())
+	precedenceCases := []struct {
+		name   string
+		mutate func(b *nom.AccountBlock)
+		want   error
+	}{
+		{"chainId_zero", func(b *nom.AccountBlock) { b.ChainIdentifier = 0; signAccountBlock(b, alice) }, vmerr.ErrMChainIdentifierMissing},
+		{"version_zero", func(b *nom.AccountBlock) { b.Version = 0; signAccountBlock(b, alice) }, vmerr.ErrABVersionMissing},
+		{"version_invalid", func(b *nom.AccountBlock) { b.Version = 9; signAccountBlock(b, alice) }, vmerr.ErrABVersionInvalid},
+		{"type_zero", func(b *nom.AccountBlock) { b.BlockType = 0; signAccountBlock(b, alice) }, vmerr.ErrABTypeMissing},
+		{"type_genesis", func(b *nom.AccountBlock) { b.BlockType = nom.BlockTypeGenesisReceive; signAccountBlock(b, alice) }, vmerr.ErrABTypeMustNotBeGenesis},
+		{"type_contract_on_user", func(b *nom.AccountBlock) { b.BlockType = nom.BlockTypeContractReceive; signAccountBlock(b, alice) }, vmerr.ErrABTypeMustBeUser},
+		{"amount_msb_negative_probe", func(b *nom.AccountBlock) {
+			b.Amount = common.Uint256{0, 0, 0, uint64(1) << 63}
+			signAccountBlock(b, alice)
+		}, vmerr.ErrABAmountTooBig},
+		{"missing_ma", func(b *nom.AccountBlock) {
+			b.MomentumAcknowledged = types.HashHeight{Hash: types.Hash{0x99}, Height: 99}
+			signAccountBlock(b, alice)
+		}, vmerr.ErrABMAMissing},
+		{"nonzero_from_hash", func(b *nom.AccountBlock) { b.FromBlockHash = types.Hash{0x77}; signAccountBlock(b, alice) }, vmerr.ErrABFromBlockHashMustBeZero},
+		{"zero_hash", func(b *nom.AccountBlock) { b.Hash = types.ZeroHash }, vmerr.ErrABHashMissing},
+		{"bad_hash", func(b *nom.AccountBlock) { b.Hash[0] ^= 0xff }, vmerr.ErrABHashInvalid},
+		{"missing_sig", func(b *nom.AccountBlock) { b.Signature = nil }, vmerr.ErrABSignatureMissing},
+		{"missing_pubkey", func(b *nom.AccountBlock) { b.PublicKey = nil }, vmerr.ErrABPublicKeyMissing},
+		{"bad_sig", func(b *nom.AccountBlock) { b.Signature[0] ^= 0xff }, vmerr.ErrABSignatureInvalid},
+		{"wrong_pubkey_owner", func(b *nom.AccountBlock) { signAccountBlock(b, bob) }, vmerr.ErrABPublicKeyWrongAddress},
+	}
+	for _, tc := range precedenceCases {
+		cand := base.Copy()
+		tc.mutate(cand)
+		err := verifyExternal(cand)
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("precedence %s: got %v, want %v", tc.name, err, tc.want)
+		}
+	}
+
+	// 3. Unchained, zero-height, and nil descendants MUST return ErrABPreviousMissing without panicking!
+	unchained := base.Copy()
+	unchained.DescendantBlocks[0].Height = 10
+	unchained.DescendantBlocks[0].PreviousHash = types.Hash{0xde, 0xad}
+	signAccountBlock(unchained, alice)
+	if err := verifyExternal(unchained); !errors.Is(err, vmerr.ErrABPreviousMissing) {
+		t.Fatalf("unchained descendant (H=10): got %v, want ErrABPreviousMissing", err)
+	}
+
+	wrongPrevSameHeight := base.Copy()
+	wrongPrevSameHeight.DescendantBlocks[0].PreviousHash = types.Hash{0xbe, 0xef}
+	signAccountBlock(wrongPrevSameHeight, alice)
+	if err := verifyExternal(wrongPrevSameHeight); !errors.Is(err, vmerr.ErrABPreviousMissing) {
+		t.Fatalf("unchained descendant (wrong prevHash at H=2): got %v, want ErrABPreviousMissing", err)
+	}
+
+	zeroHeightOnEmpty := makeChainedUserSend(carol, types.ZeroHashHeight)
+	zeroHeightOnEmpty.DescendantBlocks[0].Height = 0
+	zeroHeightOnEmpty.DescendantBlocks[0].PreviousHash = types.ZeroHash
+	signAccountBlock(zeroHeightOnEmpty, carol)
+	if err := verifyExternal(zeroHeightOnEmpty); !errors.Is(err, vmerr.ErrABPreviousMissing) {
+		t.Fatalf("zero-height descendant on empty account: got %v, want ErrABPreviousMissing", err)
+	}
+
+	nilDesc := base.Copy()
+	nilDesc.DescendantBlocks = []*nom.AccountBlock{nil}
+	if err := verifyExternal(nilDesc); !errors.Is(err, vmerr.ErrABPreviousMissing) {
+		t.Fatalf("nil descendant element: got %v, want ErrABPreviousMissing", err)
+	}
+}

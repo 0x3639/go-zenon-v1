@@ -1067,3 +1067,134 @@ func TestP109_CloseUnderConcurrentCommitPopRetainAndReaders(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+type p111ObservingEngine struct {
+	storage.KVEngine
+	inSlowCommit           atomic.Bool
+	blockCommitCh          chan struct{}
+	commitStartedCh        chan struct{}
+	closedDuringSlowCommit atomic.Int64
+}
+
+type p111ObservingBatch struct {
+	storage.KVBatch
+	eng *p111ObservingEngine
+}
+
+type p111ObservingSnap struct {
+	storage.KVSnapshot
+	eng *p111ObservingEngine
+}
+
+func (e *p111ObservingEngine) NewBatch() storage.KVBatch {
+	return &p111ObservingBatch{KVBatch: e.KVEngine.NewBatch(), eng: e}
+}
+
+func (e *p111ObservingEngine) NewSnapshot() storage.KVSnapshot {
+	return &p111ObservingSnap{KVSnapshot: e.KVEngine.NewSnapshot(), eng: e}
+}
+
+func (b *p111ObservingBatch) Commit(sync bool) error {
+	if b.eng.blockCommitCh != nil && b.eng.inSlowCommit.Load() {
+		select {
+		case b.eng.commitStartedCh <- struct{}{}:
+		default:
+		}
+		<-b.eng.blockCommitCh
+	}
+	return b.KVBatch.Commit(sync)
+}
+
+func (s *p111ObservingSnap) Close() error {
+	if s.eng.inSlowCommit.Load() {
+		s.eng.closedDuringSlowCommit.Add(1)
+	}
+	return s.KVSnapshot.Close()
+}
+
+// TestP111_ZeroIdleDrainsWhileWriterContinuouslyActive verifies P1-11's
+// activeWriters guard: even when a writer stalls inside a slow WAL/batch Commit
+// longer than idleCloserQuietPeriod (100ms) while readers push retired views to
+// readyClose, zero idle closer snap.Close() calls fire until the writer finishes
+// and the store actually goes quiet.
+func TestP111_ZeroIdleDrainsWhileWriterContinuouslyActive(t *testing.T) {
+	shared := NewSharedCache(8 << 20)
+	defer shared.Unref()
+	cfg := DefaultConfig(shared)
+	cfg.MemTableSize = 4 << 20
+	db, err := Open(filepath.Join(t.TempDir(), "p111-active-writer"), cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+			t.Errorf("leaked Pebble snapshots after Close: %d", snaps)
+		}
+		if err := db.Close(); err != nil {
+			t.Errorf("db.Close: %v", err)
+		}
+	}()
+
+	obs := &p111ObservingEngine{
+		KVEngine:        db.AsKVEngine(),
+		blockCommitCh:   make(chan struct{}),
+		commitStartedCh: make(chan struct{}, 1),
+	}
+	store, err := storage.NewVersionedStore(obs, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer store.Close()
+
+	// Pin views at heights 0..4, then advance to height 5 so views 0..4 are retired.
+	pinned := make([]*storage.FrontierView, 5)
+	for i := 0; i < 5; i++ {
+		pinned[i] = store.AcquireView()
+		h := uint64(i + 1)
+		p := storage.NewPatch()
+		p.Put([]byte{0x02, byte(h)}, []byte{byte(h)})
+		if err := store.Add(h, makeIntegrationHash('W', h), p); err != nil {
+			t.Fatalf("Add(%d): %v", h, err)
+		}
+	}
+
+	// Start a slow commit at height 6 that stays inside Add() for >180ms (>100ms quiet period).
+	obs.inSlowCommit.Store(true)
+	commitDone := make(chan error, 1)
+	go func() {
+		p := storage.NewPatch()
+		p.Put([]byte{0x02, 6}, []byte{6})
+		commitDone <- store.Add(6, makeIntegrationHash('W', 6), p)
+	}()
+	<-obs.commitStartedCh
+
+	// While the writer is actively inside Add(), release all 5 pinned retired views
+	// into readyClose and wait >180ms (past the 100ms quiet period + backoff ticks).
+	for _, v := range pinned {
+		v.Release()
+	}
+	time.Sleep(180 * time.Millisecond)
+
+	if got := obs.closedDuringSlowCommit.Load(); got != 0 {
+		close(obs.blockCommitCh)
+		<-commitDone
+		t.Fatalf("P1-11 regression: idle closer closed %d snapshots while writer was active", got)
+	}
+
+	// Unblock the writer; publishViewLocked drains readyClose and closes snapshots cleanly.
+	obs.inSlowCommit.Store(false)
+	close(obs.blockCommitCh)
+	if err := <-commitDone; err != nil {
+		t.Fatalf("slow Add(6): %v", err)
+	}
+	if snaps := db.Metrics().Snapshots.Count; snaps != 1 {
+		t.Fatalf("Snapshots.Count after slow commit completed = %d, want 1", snaps)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+	if snaps := db.Metrics().Snapshots.Count; snaps != 0 {
+		t.Fatalf("Snapshots.Count after Close = %d, want 0", snaps)
+	}
+}

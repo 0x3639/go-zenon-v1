@@ -1441,6 +1441,10 @@ type testWSClient struct {
 }
 
 func dialTestWS(addr, origin string) (*testWSClient, int, error) {
+	return dialTestWSWithHeader(addr, origin != "", origin)
+}
+
+func dialTestWSWithHeader(addr string, sendOrigin bool, origin string) (*testWSClient, int, error) {
 	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		return nil, 0, err
@@ -1456,7 +1460,7 @@ func dialTestWS(addr, origin string) (*testWSClient, int, error) {
 	req.WriteString("Connection: Upgrade\r\n")
 	req.WriteString("Sec-WebSocket-Version: 13\r\n")
 	req.WriteString("Sec-WebSocket-Key: " + wsKey + "\r\n")
-	if origin != "" {
+	if sendOrigin {
 		req.WriteString("Origin: " + origin + "\r\n")
 	}
 	req.WriteString("\r\n")
@@ -2256,7 +2260,9 @@ func TestWebSocketOriginHardeningAndReadPongDeadlines(t *testing.T) {
 	}
 	cStar.close()
 
-	// 3. WSOrigins: ["none"]: explicit non-empty WSOrigins without "*" rejects ALL origins including empty Origin (P7-38)!
+	// 3. WSOrigins: ["none"]: absent Origin header (non-browser SDK/CLI) is ALWAYS
+	//    accepted (P7-43), while present-but-empty Origin: and all other explicit
+	//    Origin values are rejected with 403!
 	cfgNone := rpc.DefaultConfig()
 	cfgNone.EnableHTTP = false
 	cfgNone.WSPort = 0
@@ -2266,10 +2272,15 @@ func TestWebSocketOriginHardeningAndReadPongDeadlines(t *testing.T) {
 		t.Fatalf("srvNone.Start: %v", err)
 	}
 	defer func() { _ = srvNone.Stop() }()
+	cNoOrig, status, err := dialTestWSWithHeader(srvNone.WSServer().Addr(), false, "")
+	if err != nil || status != http.StatusSwitchingProtocols {
+		t.Fatalf("WSOrigins=[\"none\"] rejected absent Origin header: status=%d err=%v", status, err)
+	}
+	cNoOrig.close()
 	for _, blocked := range []string{"", "http://localhost:3000", "http://127.0.0.1", "none"} {
-		_, status, err := dialTestWS(srvNone.WSServer().Addr(), blocked)
+		_, status, err := dialTestWSWithHeader(srvNone.WSServer().Addr(), true, blocked)
 		if err != nil || status != http.StatusForbidden {
-			t.Fatalf("WSOrigins=[\"none\"] allowed origin %q: status=%d err=%v", blocked, status, err)
+			t.Fatalf("WSOrigins=[\"none\"] allowed present origin %q: status=%d err=%v", blocked, status, err)
 		}
 	}
 

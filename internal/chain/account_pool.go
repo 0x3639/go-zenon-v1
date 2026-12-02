@@ -154,8 +154,9 @@ type cachedViewRelease struct {
 }
 
 type accountPoolMomentumHelpers struct {
-	sporkIdx   *SporkIndex
-	chainCache *cache.ChainCache
+	sporkIdx    *SporkIndex
+	chainCache  *cache.ChainCache
+	rollbackSeq *atomic.Uint64
 }
 
 func noopRelease() {}
@@ -198,12 +199,17 @@ func (ap *AccountPool) consumeForceAddDirty() bool {
 // attachMomentumHelpers wires MomentumPool's SporkIndex and ChainCache into ap
 // so non-forced AddAccountBlockTransaction recency checks stay lock-free/O(1).
 func (ap *AccountPool) attachMomentumHelpers(sporkIdx *SporkIndex, cc *cache.ChainCache) {
+	ap.attachMomentumHelpersWithRollbackSeq(sporkIdx, cc, nil)
+}
+
+func (ap *AccountPool) attachMomentumHelpersWithRollbackSeq(sporkIdx *SporkIndex, cc *cache.ChainCache, rollbackSeq *atomic.Uint64) {
 	if ap == nil {
 		return
 	}
 	ap.momHelpers.Store(&accountPoolMomentumHelpers{
-		sporkIdx:   sporkIdx,
-		chainCache: cc,
+		sporkIdx:    sporkIdx,
+		chainCache:  cc,
+		rollbackSeq: rollbackSeq,
 	})
 }
 
@@ -840,12 +846,15 @@ func (ap *AccountPool) AddAccountBlockTransaction(tx *AccountBlockTransaction, i
 	if view != nil && view.Height > 1 && !types.IsEmbeddedAddress(addr) {
 		var sporkIdx *SporkIndex
 		var cc *cache.ChainCache
+		var rollbackSeq *atomic.Uint64
 		if h := ap.momHelpers.Load(); h != nil {
 			sporkIdx = h.sporkIdx
 			cc = h.chainCache
+			rollbackSeq = h.rollbackSeq
 		}
 		ms := NewMomentumStoreReader(view, nil, sporkIdx, nil)
 		ms.SetChainCache(cc)
+		ms.SetRollbackSeq(rollbackSeq)
 		if vs, ok := ap.stable.(*storage.VersionedStore); ok && (sporkIdx != nil || cc != nil) {
 			ms.SetCanonicalStore(vs)
 		}

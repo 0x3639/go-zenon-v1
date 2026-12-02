@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
@@ -70,6 +71,14 @@ func (b *NullableB64Bytes) UnmarshalJSON(data []byte) error {
 		*b = nil
 		return nil
 	}
+	if trimmed[0] == '[' {
+		var raw []byte
+		if err := json.Unmarshal(trimmed, &raw); err != nil {
+			return fmt.Errorf("invalid base64 value: %s", sanitizeJSONErr(err))
+		}
+		*b = raw
+		return nil
+	}
 	var s string
 	if err := json.Unmarshal(trimmed, &s); err != nil {
 		return fmt.Errorf("invalid base64 value: %s", sanitizeJSONErr(err))
@@ -94,6 +103,14 @@ func (b *B64Bytes) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || string(trimmed) == "null" || string(trimmed) == `""` {
 		*b = nil
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var raw []byte
+		if err := json.Unmarshal(trimmed, &raw); err != nil {
+			return fmt.Errorf("invalid base64 value: %s", sanitizeJSONErr(err))
+		}
+		*b = raw
 		return nil
 	}
 	var s string
@@ -588,36 +605,62 @@ func ToRPCAccountBlock(blk *nom.AccountBlock, ms *chain.MomentumStore, params *c
 	return cache.formatBlock(blk, nil, includePaired)
 }
 
-func parseIncomingAmount(raw json.RawMessage) (common.Uint256, bool, error) {
-	if isJSONNull(raw) {
-		return common.ZeroUint256(), false, nil
+// incomingAmount decodes an incoming AccountBlock amount field with strict
+// per-occurrence JSON validation (P7-36, P7-46):
+//   - Bare JSON numbers (including earlier duplicate "amount" keys like
+//     {"amount": 5, "amount": "1"}) fail immediately with -32602.
+//   - >77-digit decimal strings fail with -32602.
+//   - Non-decimal strings ("", "abc", "1.5", "1e3", " 5", "0x5") parse as 0
+//     and continue to the verifier.
+//   - Negative decimal strings (e.g. "-1") set negative=true for canonical
+//     verifier precedence.
+type incomingAmount struct {
+	val      common.Uint256
+	negative bool
+}
+
+func (a *incomingAmount) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		a.val = common.ZeroUint256()
+		a.negative = false
+		return nil
 	}
-	trimmed := bytes.TrimSpace(raw)
-	// P7-36: ONLY JSON strings (or null) are permitted for AccountBlock amount;
-	// bare JSON numbers (e.g. "amount": 5 or -1) must return -32602.
-	if len(trimmed) == 0 || trimmed[0] != '"' {
-		return common.ZeroUint256(), false, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid argument 0: invalid amount: amount must be a base-10 string"}
+	if trimmed[0] != '"' {
+		return &RPCError{Code: ErrCodeInvalidParams, Message: "invalid argument 0: invalid amount: amount must be a base-10 string"}
 	}
 	var s string
 	if err := json.Unmarshal(trimmed, &s); err != nil {
-		return common.ZeroUint256(), false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid amount: %s", sanitizeJSONErr(err))}
+		return &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid amount: %s", sanitizeJSONErr(err))}
 	}
 	if err := jsonx.CheckAmountDigits(s); err != nil {
-		return common.ZeroUint256(), false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid amount: %v", err)}
+		if errors.Is(err, jsonx.ErrAmountTooManyDigits) {
+			return &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid amount: %v", err)}
+		}
+		// Non-decimal strings ("", "abc", "1.5", "1e3", " 5", "0x5") -> zero (0).
+		a.val = common.ZeroUint256()
+		a.negative = false
+		return nil
 	}
 	if len(s) > 0 && s[0] == '-' {
 		for i := 1; i < len(s); i++ {
 			if s[i] != '0' {
-				return common.ZeroUint256(), true, nil
+				a.val = common.ZeroUint256()
+				a.negative = true
+				return nil
 			}
 		}
-		return common.ZeroUint256(), false, nil
+		a.val = common.ZeroUint256()
+		a.negative = false
+		return nil
 	}
 	u, err := jsonx.ParseAmountUint256(s)
 	if err != nil {
-		return common.ZeroUint256(), false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid amount: %v", err)}
+		return &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid amount: %v", err)}
 	}
-	return u, false, nil
+	a.val = u
+	a.negative = false
+	return nil
 }
 
 // ParseIncomingAccountBlockJSON parses an incoming AccountBlock JSON parameter
@@ -638,7 +681,7 @@ func ParseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, erro
 // parseIncomingAccountBlockJSON parses an incoming AccountBlock JSON payload
 // while deferring non-zero negative amount strings via negativeAmount so
 // publishRawTransaction can apply canonical pre-verifier and verifier refusal
-// precedence before reporting ErrABAmountNegative (P7-36).
+// precedence before reporting ErrABAmountNegative (P7-36, P7-46).
 func parseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, bool, error) {
 	if isJSONNull(raw) {
 		// P7-13: publishRawTransaction([null]) decodes nil *AccountBlock and
@@ -649,102 +692,73 @@ func parseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, bool
 		return nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: account block JSON invalid or exceeds max depth: %v", err)}
 	}
 
+	type wireHashHeight struct {
+		Hash   types.Hash `json:"hash"`
+		Height uint64     `json:"height"`
+	}
+
 	type wireBlock struct {
-		Version              uint64            `json:"version"`
-		ChainIdentifier      uint64            `json:"chainIdentifier"`
-		BlockType            uint64            `json:"blockType"`
-		Hash                 string            `json:"hash"`
-		PreviousHash         string            `json:"previousHash"`
-		Height               uint64            `json:"height"`
-		MomentumAcknowledged *RPCHashHeight    `json:"momentumAcknowledged"`
-		Address              string            `json:"address"`
-		ToAddress            string            `json:"toAddress"`
-		Amount               json.RawMessage   `json:"amount"`
-		TokenStandard        string            `json:"tokenStandard"`
-		FromBlockHash        string            `json:"fromBlockHash"`
-		DescendantBlocks     []json.RawMessage `json:"descendantBlocks"`
-		Data                 B64Bytes          `json:"data"`
-		FusedPlasma          uint64            `json:"fusedPlasma"`
-		Difficulty           uint64            `json:"difficulty"`
-		Nonce                string            `json:"nonce"`
-		BasePlasma           uint64            `json:"basePlasma"`
-		UsedPlasma           uint64            `json:"usedPlasma"`
-		TotalPlasma          uint64            `json:"totalPlasma"`
-		ChangesHash          string            `json:"changesHash"`
-		PublicKey            NullableB64Bytes  `json:"publicKey"`
-		Signature            NullableB64Bytes  `json:"signature"`
+		Version              uint64                   `json:"version"`
+		ChainIdentifier      uint64                   `json:"chainIdentifier"`
+		BlockType            uint64                   `json:"blockType"`
+		Hash                 types.Hash               `json:"hash"`
+		PreviousHash         types.Hash               `json:"previousHash"`
+		Height               uint64                   `json:"height"`
+		MomentumAcknowledged *wireHashHeight          `json:"momentumAcknowledged"`
+		Address              types.Address            `json:"address"`
+		ToAddress            types.Address            `json:"toAddress"`
+		Amount               incomingAmount           `json:"amount"`
+		TokenStandard        types.ZenonTokenStandard `json:"tokenStandard"`
+		FromBlockHash        types.Hash               `json:"fromBlockHash"`
+		DescendantBlocks     []json.RawMessage        `json:"descendantBlocks"`
+		Data                 B64Bytes                 `json:"data"`
+		FusedPlasma          uint64                   `json:"fusedPlasma"`
+		Difficulty           uint64                   `json:"difficulty"`
+		Nonce                string                   `json:"nonce"`
+		BasePlasma           uint64                   `json:"basePlasma"`
+		UsedPlasma           uint64                   `json:"usedPlasma"`
+		TotalPlasma          uint64                   `json:"totalPlasma"`
+		ChangesHash          types.Hash               `json:"changesHash"`
+		PublicKey            NullableB64Bytes         `json:"publicKey"`
+		Signature            NullableB64Bytes         `json:"signature"`
 	}
 
 	parseOne := func(rawItem json.RawMessage) (*nom.AccountBlock, []json.RawMessage, bool, error) {
 		var w wireBlock
 		if err := json.Unmarshal(rawItem, &w); err != nil {
+			var re *RPCError
+			if errors.As(err, &re) {
+				return nil, nil, false, re
+			}
 			return nil, nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: %s", sanitizeJSONErr(err))}
 		}
 		blk := &nom.AccountBlock{
 			Version:         w.Version,
 			ChainIdentifier: w.ChainIdentifier,
 			BlockType:       w.BlockType,
+			Hash:            w.Hash,
+			PreviousHash:    w.PreviousHash,
 			Height:          w.Height,
+			Address:         w.Address,
+			ToAddress:       w.ToAddress,
+			Amount:          w.Amount.val,
+			TokenStandard:   w.TokenStandard,
+			FromBlockHash:   w.FromBlockHash,
 			Data:            []byte(w.Data),
 			FusedPlasma:     w.FusedPlasma,
 			Difficulty:      w.Difficulty,
 			BasePlasma:      w.BasePlasma,
 			TotalPlasma:     w.UsedPlasma,
+			ChangesHash:     w.ChangesHash,
 			PublicKey:       []byte(w.PublicKey),
 			Signature:       []byte(w.Signature),
 		}
 		if blk.TotalPlasma == 0 && w.TotalPlasma != 0 {
 			blk.TotalPlasma = w.TotalPlasma
 		}
-		var err error
-		if w.Hash != "" {
-			if blk.Hash, err = types.HexToHash(w.Hash); err != nil {
-				return nil, nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid hash: %v", err)}
-			}
-		}
-		if w.PreviousHash != "" {
-			if blk.PreviousHash, err = types.HexToHash(w.PreviousHash); err != nil {
-				return nil, nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid previousHash: %v", err)}
-			}
-		}
 		if w.MomentumAcknowledged != nil {
-			if w.MomentumAcknowledged.Hash != "" {
-				h, err := types.HexToHash(w.MomentumAcknowledged.Hash)
-				if err != nil {
-					return nil, nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid momentumAcknowledged.hash: %v", err)}
-				}
-				blk.MomentumAcknowledged.Hash = h
-			}
+			blk.MomentumAcknowledged.Hash = w.MomentumAcknowledged.Hash
 			blk.MomentumAcknowledged.Height = w.MomentumAcknowledged.Height
-		}
-		if w.Address != "" {
-			if blk.Address, err = types.ParseAddress(w.Address); err != nil {
-				return nil, nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid address: %v", err)}
-			}
-		}
-		if w.ToAddress != "" {
-			if blk.ToAddress, err = types.ParseAddress(w.ToAddress); err != nil {
-				return nil, nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid toAddress: %v", err)}
-			}
-		}
-		var negAmt bool
-		if !isJSONNull(w.Amount) {
-			amt, neg, err := parseIncomingAmount(w.Amount)
-			if err != nil {
-				return nil, nil, false, err
-			}
-			blk.Amount = amt
-			negAmt = neg
-		}
-		if w.TokenStandard != "" {
-			if blk.TokenStandard, err = types.ParseZTS(w.TokenStandard); err != nil {
-				return nil, nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid tokenStandard: %v", err)}
-			}
-		}
-		if w.FromBlockHash != "" {
-			if blk.FromBlockHash, err = types.HexToHash(w.FromBlockHash); err != nil {
-				return nil, nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid fromBlockHash: %v", err)}
-			}
 		}
 		if w.Nonce != "" {
 			// P7-36: tolerate non-hex nonce strings by zeroing so verifier runs cleanly.
@@ -752,12 +766,7 @@ func parseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, bool
 				blk.Nonce = parsedNonce
 			}
 		}
-		if w.ChangesHash != "" {
-			if blk.ChangesHash, err = types.HexToHash(w.ChangesHash); err != nil {
-				return nil, nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: invalid changesHash: %v", err)}
-			}
-		}
-		return blk, w.DescendantBlocks, negAmt, nil
+		return blk, w.DescendantBlocks, w.Amount.negative, nil
 	}
 
 	root, rootDescs, rootNeg, err := parseOne(raw)
@@ -783,12 +792,14 @@ func parseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, bool
 		top.parent.DescendantBlocks = make([]*nom.AccountBlock, 0, len(top.descs))
 		for _, rawDesc := range top.descs {
 			if isJSONNull(rawDesc) {
-				top.parent.DescendantBlocks = append(top.parent.DescendantBlocks, nil)
-				continue
+				return nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid argument 0: descendant block must not be null"}
 			}
 			child, grandDescs, _, err := parseOne(rawDesc)
 			if err != nil {
 				return nil, false, err
+			}
+			if child.Address == types.ZeroAddress && child.Hash == types.ZeroHash && child.BlockType == 0 && child.Height == 0 && child.Version == 0 {
+				return nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid argument 0: descendant block must not be empty"}
 			}
 			top.parent.DescendantBlocks = append(top.parent.DescendantBlocks, child)
 			if len(grandDescs) > 0 {

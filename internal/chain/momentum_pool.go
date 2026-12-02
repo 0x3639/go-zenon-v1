@@ -189,10 +189,6 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		}
 	}
 
-	if cfg.AccountPool != nil {
-		cfg.AccountPool.attachMomentumHelpers(sporkIdx, cfg.ChainCache)
-	}
-
 	mp := &MomentumPool{
 		nomStore:    cfg.NomStore,
 		chainCache:  cfg.ChainCache,
@@ -201,6 +197,9 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		delegIdx:    delegIdx,
 		accountPool: cfg.AccountPool,
 		params:      params,
+	}
+	if cfg.AccountPool != nil {
+		cfg.AccountPool.attachMomentumHelpersWithRollbackSeq(sporkIdx, cfg.ChainCache, &mp.rollbackSeq)
 	}
 	if cfg.AccountPool != nil && cfg.AccountPool.UncommittedBlockCount() > 0 {
 		mp.accountPoolNeedsPrune.Store(true)

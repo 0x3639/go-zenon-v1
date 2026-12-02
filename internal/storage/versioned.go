@@ -32,8 +32,9 @@ const (
 	pendingDrainHardLimit  = 512
 	pendingMaxYieldAttempt = 4
 
-	idleCloserQuietPeriod = 100 * time.Millisecond
-	idleCloserRetryPeriod = 25 * time.Millisecond
+	idleCloserQuietPeriod    = 100 * time.Millisecond
+	idleCloserRetryPeriod    = 25 * time.Millisecond
+	idleCloserMaxRetryPeriod = 100 * time.Millisecond
 )
 
 // Internal metadata keys live under [PrefixMetadata, 0x00, ...] so they never
@@ -582,11 +583,12 @@ type VersionedStore struct {
 	// idle stores drain both pending QSBR views and readyClose promptly.
 	readyClose      atomic.Pointer[FrontierView]
 	lastPublishNano atomic.Int64 // monotonic ns since startTime (0 = no publish yet)
+	activeWriters   atomic.Int32 // >0 while Add/Pop/PopTo/Commit is in flight
 	hasPending      atomic.Bool  // true iff pending[0] or pending[1] non-empty
 	startTime       time.Time
 	closerTG        *common.TaskGroup
 	closeNotify     chan struct{} // buffered(1), non-blocking wakeup for idleCloserLoop
-	_               [16]byte
+	_               [12]byte
 
 	// Per-P cache-line-padded two-phase reader acquire-section counters.
 	slots [viewStripeCount]viewAcquireSlot
@@ -790,6 +792,24 @@ func (s *VersionedStore) signalCloser() {
 	}
 }
 
+func (s *VersionedStore) stampWriterActivity() {
+	now := int64(time.Since(s.startTime))
+	if now <= 0 {
+		now = 1
+	}
+	s.lastPublishNano.Store(now)
+}
+
+func (s *VersionedStore) beginWriter() {
+	s.activeWriters.Add(1)
+	s.stampWriterActivity()
+}
+
+func (s *VersionedStore) endWriter() {
+	s.stampWriterActivity()
+	s.activeWriters.Add(-1)
+}
+
 func (s *VersionedStore) quietRemaining() time.Duration {
 	last := s.lastPublishNano.Load()
 	if last == 0 {
@@ -803,24 +823,26 @@ func (s *VersionedStore) quietRemaining() time.Duration {
 }
 
 // drainIdleOnce performs one non-blocking idle reclamation pass: proves no
-// writer is actively committing via commitMu.TryLock() + quietRemaining(),
-// steps quiescent QSBR pending views under commitMu (retiring them outside
-// commitMu), and drains readyClose. Returns true if more deferred work remains
-// and another idle tick should be scheduled.
-func (s *VersionedStore) drainIdleOnce() bool {
+// writer is actively committing via activeWriters + commitMu.TryLock() +
+// quietRemaining(), steps quiescent QSBR pending views under commitMu (retiring
+// them outside commitMu), and drains readyClose. Returns (moreWork, contended).
+func (s *VersionedStore) drainIdleOnce() (moreWork, contended bool) {
 	if s.closedFlag.Load() {
-		return false
+		return false, false
+	}
+	if s.activeWriters.Load() > 0 {
+		return true, true
 	}
 	if !s.commitMu.TryLock() {
-		return true
+		return true, true
 	}
 	if s.closed {
 		s.commitMu.Unlock()
-		return false
+		return false, false
 	}
-	if s.quietRemaining() > 0 {
+	if s.activeWriters.Load() > 0 || s.quietRemaining() > 0 {
 		s.commitMu.Unlock()
-		return true
+		return true, true
 	}
 
 	var buf [8]*FrontierView
@@ -838,15 +860,17 @@ func (s *VersionedStore) drainIdleOnce() bool {
 		v.retire()
 	}
 	s.drainReadyClose()
-	return stillPending || s.hasPending.Load() || s.readyClose.Load() != nil
+	return stillPending || s.hasPending.Load() || s.readyClose.Load() != nil, false
 }
 
 // idleCloserLoop runs under s.closerTG (common.TaskGroup) and reclaims deferred
-// readyClose/pending snapshots ONLY after the store has been quiet for at least
-// idleCloserQuietPeriod, avoiding Pebble DB mutex contention during active commits.
+// readyClose/pending snapshots ONLY when no writer is active and the store has
+// been quiet for at least idleCloserQuietPeriod, backing off (25ms -> 50ms ->
+// 100ms) while writers are active so it never contends on Pebble's DB mutex.
 func (s *VersionedStore) idleCloserLoop(ctx context.Context) {
 	var timer *time.Timer
 	var timerC <-chan time.Time
+	retryDelay := idleCloserRetryPeriod
 	stopTimer := func() {
 		if timer != nil {
 			if !timer.Stop() {
@@ -872,6 +896,16 @@ func (s *VersionedStore) idleCloserLoop(ctx context.Context) {
 		}
 		timerC = timer.C
 	}
+	nextBackoff := func() time.Duration {
+		d := retryDelay
+		if retryDelay < idleCloserMaxRetryPeriod {
+			retryDelay *= 2
+			if retryDelay > idleCloserMaxRetryPeriod {
+				retryDelay = idleCloserMaxRetryPeriod
+			}
+		}
+		return d
+	}
 	defer stopTimer()
 
 	for {
@@ -880,10 +914,20 @@ func (s *VersionedStore) idleCloserLoop(ctx context.Context) {
 			return
 		case <-s.closeNotify:
 			if timerC == nil {
+				if s.activeWriters.Load() > 0 {
+					armTimer(nextBackoff())
+					continue
+				}
 				rem := s.quietRemaining()
 				if rem <= 0 {
-					if s.drainIdleOnce() {
-						armTimer(idleCloserRetryPeriod)
+					more, contended := s.drainIdleOnce()
+					if contended {
+						armTimer(nextBackoff())
+					} else {
+						retryDelay = idleCloserRetryPeriod
+						if more {
+							armTimer(retryDelay)
+						}
 					}
 				} else {
 					armTimer(rem)
@@ -891,13 +935,23 @@ func (s *VersionedStore) idleCloserLoop(ctx context.Context) {
 			}
 		case <-timerC:
 			timerC = nil
+			if s.activeWriters.Load() > 0 {
+				armTimer(nextBackoff())
+				continue
+			}
 			rem := s.quietRemaining()
 			if rem > 0 {
 				armTimer(rem)
 				continue
 			}
-			if s.drainIdleOnce() {
-				armTimer(idleCloserRetryPeriod)
+			more, contended := s.drainIdleOnce()
+			if contended {
+				armTimer(nextBackoff())
+			} else {
+				retryDelay = idleCloserRetryPeriod
+				if more {
+					armTimer(retryDelay)
+				}
 			}
 		}
 	}
@@ -927,11 +981,7 @@ func (s *VersionedStore) drainReadyClose() {
 }
 
 func (s *VersionedStore) publishViewLocked(height uint64, hash types.Hash, epoch uint64) {
-	now := int64(time.Since(s.startTime))
-	if now <= 0 {
-		now = 1
-	}
-	s.lastPublishNano.Store(now)
+	s.stampWriterActivity()
 
 	s.drainReadyClose()
 	newView := newFrontierView(s, height, hash, epoch, s.engine.NewSnapshot(), s.opts.PreserveEmptyValues, s.opts.FullDelete)
@@ -1093,6 +1143,9 @@ func (s *VersionedStore) lookupFrontierLocked(logicalKey []byte) ([]byte, bool, 
 // storing the exact inverse rollback patch [0x77], optional forward patch [0x66],
 // updating HotStateCache deterministically, and publishing a new FrontierView.
 func (s *VersionedStore) Add(height uint64, hash types.Hash, patch *Patch) error {
+	s.beginWriter()
+	defer s.endWriter()
+
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
 
@@ -1179,6 +1232,9 @@ func (s *VersionedStore) Add(height uint64, hash types.Hash, patch *Patch) error
 // rollback patch [0x77], deletes [0x66] and [0x77] for the reverted height,
 // updates HotStateCache deterministically, and publishes the rolled-back view.
 func (s *VersionedStore) Pop() error {
+	s.beginWriter()
+	defer s.endWriter()
+
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
 
@@ -1192,6 +1248,9 @@ func (s *VersionedStore) Pop() error {
 // and single FrontierView publication, atomically verifying FinalityWatermark
 // and decoding every required rollback patch before mutating any state.
 func (s *VersionedStore) PopTo(targetHeight uint64) error {
+	s.beginWriter()
+	defer s.endWriter()
+
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
 
@@ -1936,6 +1995,9 @@ func (bc *BatchCommitter) Commit() error {
 	}
 
 	s := bc.store
+	s.beginWriter()
+	defer s.endWriter()
+
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
 

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
@@ -169,21 +170,40 @@ type rpcDetailedMomentumListRaw struct {
 	More  bool                     `json:"more,omitempty"`
 }
 
-const maxOversizedMomentumCacheEntries = 64
+const (
+	maxOversizedMomentumCacheEntries = 64
+	detailedMomentumEnvelopeOverhead = 64 // envelope overhead: {"list":[],"count":...,"more":true}
+)
+
+// detailedMomentumScanHook is an optional test-only callback invoked once per
+// uncached momentum scan in ledger.getDetailedMomentumsByHeight (P7-49).
+var detailedMomentumScanHook atomic.Pointer[func(height uint64, hash types.Hash)]
 
 type oversizedMomentumEntry struct {
 	height uint64
 	hash   types.Hash
 }
 
-// oversizedMomentumCache is a small bounded LRU cache of confirmed momentums
-// whose individual JSON encoding exceeded MaxDetailedMomentumResponseBytes
-// (10,000,000 B). Every lookup validates against the live canonical m.Hash at
-// m.Height and evicts stale entries on hash mismatch (reorg safety) (P7-40).
+type detailedMomentumFlight struct {
+	done      chan struct{}
+	frontier  types.HashHeight
+	item      rpcDetailedMomentumRaw
+	itemSize  int
+	oversized bool
+	canceled  bool
+	err       error
+}
+
+// oversizedMomentumCache is a small bounded LRU cache + per-(height, hash)
+// single-flight deduplicator for confirmed momentums whose individual JSON
+// encoding exceeds MaxDetailedMomentumResponseBytes (10,000,000 B). Every
+// lookup validates against the live canonical m.Hash at m.Height and evicts
+// stale entries on hash mismatch (reorg safety) (P7-40, P7-49).
 type oversizedMomentumCache struct {
-	mu      sync.Mutex
-	maxCap  int
-	entries []oversizedMomentumEntry
+	mu       sync.Mutex
+	maxCap   int
+	entries  []oversizedMomentumEntry
+	inFlight map[types.HashHeight]*detailedMomentumFlight
 }
 
 func newOversizedMomentumCache(maxCap int) *oversizedMomentumCache {
@@ -191,14 +211,13 @@ func newOversizedMomentumCache(maxCap int) *oversizedMomentumCache {
 		maxCap = maxOversizedMomentumCacheEntries
 	}
 	return &oversizedMomentumCache{
-		maxCap:  maxCap,
-		entries: make([]oversizedMomentumEntry, 0, maxCap),
+		maxCap:   maxCap,
+		entries:  make([]oversizedMomentumEntry, 0, maxCap),
+		inFlight: make(map[types.HashHeight]*detailedMomentumFlight, 4),
 	}
 }
 
-func (c *oversizedMomentumCache) Contains(height uint64, hash types.Hash) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *oversizedMomentumCache) containsLocked(height uint64, hash types.Hash) bool {
 	for i, e := range c.entries {
 		if e.height != height {
 			continue
@@ -218,9 +237,7 @@ func (c *oversizedMomentumCache) Contains(height uint64, hash types.Hash) bool {
 	return false
 }
 
-func (c *oversizedMomentumCache) Record(height uint64, hash types.Hash) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *oversizedMomentumCache) recordLocked(height uint64, hash types.Hash) {
 	for i, e := range c.entries {
 		if e.height == height {
 			e.hash = hash
@@ -236,6 +253,182 @@ func (c *oversizedMomentumCache) Record(height uint64, hash types.Hash) {
 	}
 	copy(c.entries[1:], c.entries[:len(c.entries)-1])
 	c.entries[0] = oversizedMomentumEntry{height: height, hash: hash}
+}
+
+func (c *oversizedMomentumCache) Contains(height uint64, hash types.Hash) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.containsLocked(height, hash)
+}
+
+func (c *oversizedMomentumCache) Record(height uint64, hash types.Hash) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.recordLocked(height, hash)
+}
+
+func (c *oversizedMomentumCache) runLeader(
+	ctx context.Context,
+	key types.HashHeight,
+	fl *detailedMomentumFlight,
+	scanFn func() (rpcDetailedMomentumRaw, int, bool, error),
+) (rpcDetailedMomentumRaw, int, bool, bool, error) {
+	completed := false
+	defer func() {
+		if !completed {
+			c.mu.Lock()
+			delete(c.inFlight, key)
+			fl.canceled = true
+			close(fl.done)
+			c.mu.Unlock()
+		}
+	}()
+
+	if hook := detailedMomentumScanHook.Load(); hook != nil {
+		(*hook)(key.Height, key.Hash)
+	}
+	resItem, resSize, resOversized, resErr := scanFn()
+
+	c.mu.Lock()
+	delete(c.inFlight, key)
+	if resErr != nil && ctx != nil && ctx.Err() != nil && errors.Is(resErr, ctx.Err()) {
+		fl.canceled = true
+		fl.err = resErr
+	} else {
+		fl.item = resItem
+		fl.itemSize = resSize
+		fl.oversized = resOversized
+		fl.err = resErr
+		if resErr == nil && resOversized {
+			c.recordLocked(key.Height, key.Hash)
+		}
+	}
+	completed = true
+	close(fl.done)
+	c.mu.Unlock()
+
+	return resItem, resSize, resOversized, true, resErr
+}
+
+// getOrScan returns cached oversized status or deduplicates concurrent cold
+// scans for the same canonical (height, hash) momentum. Waiters respect
+// ctx.Done() without aborting the shared leader scan; if a leader stops due
+// to its own cancelled context, live waiters transparently retry (P7-49).
+func (c *oversizedMomentumCache) getOrScan(
+	ctx context.Context,
+	m *nom.Momentum,
+	frontier types.HashHeight,
+	scanFn func() (rpcDetailedMomentumRaw, int, bool, error),
+) (rpcDetailedMomentumRaw, int, bool, bool, error) {
+	key := types.HashHeight{Height: m.Height, Hash: m.Hash}
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return rpcDetailedMomentumRaw{}, 0, false, false, ctx.Err()
+		}
+
+		c.mu.Lock()
+		if c.containsLocked(m.Height, m.Hash) {
+			c.mu.Unlock()
+			return rpcDetailedMomentumRaw{}, 0, true, true, nil
+		}
+		if fl, ok := c.inFlight[key]; ok {
+			c.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-fl.done:
+				case <-ctx.Done():
+					return rpcDetailedMomentumRaw{}, 0, false, false, ctx.Err()
+				}
+			} else {
+				<-fl.done
+			}
+			if fl.canceled {
+				continue
+			}
+			if fl.err != nil {
+				return rpcDetailedMomentumRaw{}, 0, false, false, fl.err
+			}
+			if fl.oversized {
+				return rpcDetailedMomentumRaw{}, 0, true, true, nil
+			}
+			if fl.frontier == frontier {
+				return fl.item, fl.itemSize, false, true, nil
+			}
+			return rpcDetailedMomentumRaw{}, 0, false, false, nil
+		}
+
+		fl := &detailedMomentumFlight{
+			done:     make(chan struct{}),
+			frontier: frontier,
+		}
+		c.inFlight[key] = fl
+		c.mu.Unlock()
+
+		return c.runLeader(ctx, key, fl, scanFn)
+	}
+}
+
+func encodeDetailedMomentum(
+	ctx context.Context,
+	ms *chain.MomentumStore,
+	fmtCache *accountBlockFormatCache,
+	m *nom.Momentum,
+	baseUsedBytes int,
+) (rpcDetailedMomentumRaw, int, bool, error) {
+	const (
+		dmPrefix = `{"blocks":[`
+		dmMid    = `],"momentum":`
+		dmSuffix = `}`
+	)
+	if ctx != nil && ctx.Err() != nil {
+		return rpcDetailedMomentumRaw{}, 0, false, ctx.Err()
+	}
+	momJSON, err := json.Marshal(ToRPCMomentum(m))
+	if err != nil {
+		return rpcDetailedMomentumRaw{}, 0, false, err
+	}
+	momConf := fmtCache.confirmationForMomentum(m)
+
+	itemOverhead := len(dmPrefix) + len(dmMid) + len(momJSON) + len(dmSuffix)
+	if baseUsedBytes+itemOverhead > MaxDetailedMomentumResponseBytes {
+		return rpcDetailedMomentumRaw{}, 0, true, nil
+	}
+
+	// Keep per-block JSON slices (capped small initial capacity) rather than
+	// a single doubling bytes.Buffer so aborting at 10 MB never spikes past ~11 MB!
+	blocksJSON := make([]json.RawMessage, 0, min(len(m.Content), 64))
+	blocksBytes := 0
+	for idx, hdr := range m.Content {
+		if ctx != nil && ctx.Err() != nil {
+			return rpcDetailedMomentumRaw{}, 0, false, ctx.Err()
+		}
+		blk, err := ms.GetAccountStore(hdr.Address).ByHeight(hdr.Height)
+		if err != nil {
+			return rpcDetailedMomentumRaw{}, 0, false, err
+		}
+		if blk == nil || blk.Hash != hdr.Hash {
+			return rpcDetailedMomentumRaw{}, 0, false, fmt.Errorf("rpc: missing confirmed account block %s@%d (%s)", hdr.Address, hdr.Height, hdr.Hash)
+		}
+		rpcBlk := fmtCache.formatBlock(blk, momConf, true)
+		blkJSON, err := json.Marshal(rpcBlk)
+		if err != nil {
+			return rpcDetailedMomentumRaw{}, 0, false, err
+		}
+		blkComma := 0
+		if idx > 0 {
+			blkComma = 1
+		}
+		if baseUsedBytes+itemOverhead+blocksBytes+blkComma+len(blkJSON) > MaxDetailedMomentumResponseBytes {
+			return rpcDetailedMomentumRaw{}, 0, true, nil
+		}
+		blocksJSON = append(blocksJSON, json.RawMessage(blkJSON))
+		blocksBytes += blkComma + len(blkJSON)
+	}
+
+	return rpcDetailedMomentumRaw{
+		Blocks:   blocksJSON,
+		Momentum: json.RawMessage(momJSON),
+	}, itemOverhead + blocksBytes, false, nil
 }
 
 func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
@@ -314,26 +507,21 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		if blk.BlockType == nom.BlockTypeContractSend {
 			return nil, &RPCError{Code: ErrCodeDefault, Message: "can't apply BlockTypeContractSend"}
 		}
-		//   5. Verifier stage: handle deferred negative amount (P7-36 B-10) after
-		//      earlier verifier checks (height/previous, MA!=0, version, chainId==0,
-		//      blockType, descendants) run in canonical verifier order.
+		//   5. Verifier stage: handle deferred negative amount (P7-36 B-10, P7-41) after
+		//      earlier verifier checks (height/previous incl. first-descendant anchor,
+		//      MA!=0, version, chainId==0, blockType) run in canonical verifier order,
+		//      with negative amount winning over ErrABDescendantMustBeZero.
 		if negativeAmount {
 			if b != nil && b.MomentumPool != nil {
 				probe := blk.Copy()
 				probe.Amount = common.Uint256{0, 0, 0, uint64(1) << 63}
 				vctx := verifier.NewPoolContext(b.MomentumPool, b.AccountPool, b.params())
 				if err := verifier.VerifyAccountBlock(vctx, probe, true); err != nil {
-					if errors.Is(err, vmerr.ErrABAmountTooBig) {
-						if probe.BlockType != nom.BlockTypeContractReceive && len(probe.DescendantBlocks) > 0 {
-							return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABDescendantMustBeZero.Error()}
-						}
+					if errors.Is(err, vmerr.ErrABAmountTooBig) || errors.Is(err, vmerr.ErrABDescendantMustBeZero) {
 						return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABAmountNegative.Error()}
 					}
 					return nil, formatPublishTxError(b, blk, err)
 				}
-			}
-			if blk.BlockType != nom.BlockTypeContractReceive && len(blk.DescendantBlocks) > 0 {
-				return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABDescendantMustBeZero.Error()}
 			}
 			return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABAmountNegative.Error()}
 		}
@@ -1041,14 +1229,8 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 
 		fmtCache := newAccountBlockFormatCache(ms, b.params())
 		encodedItems := make([]rpcDetailedMomentumRaw, 0, min(count, 64))
-		usedBytes := 64 // envelope overhead: {"list":[],"count":...,"more":true}
+		usedBytes := detailedMomentumEnvelopeOverhead
 		more := false
-
-		const (
-			dmPrefix = `{"blocks":[`
-			dmMid    = `],"momentum":`
-			dmSuffix = `}`
-		)
 
 		for i := uint64(0); i < count && height+i <= frontier.Height; i++ {
 			if ctx != nil && ctx.Err() != nil {
@@ -1061,32 +1243,21 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 			if m == nil {
 				break
 			}
-			// P7-40: fast-reject confirmed momentums previously confirmed to exceed
-			// 10,000,000 B on their own (validated against live canonical m.Hash).
-			if oversizedMomCache.Contains(m.Height, m.Hash) {
-				if len(encodedItems) == 0 {
-					return nil, &RPCError{
-						Code:    ErrCodeDefault,
-						Message: "detailed momentum exceeds the response size limit",
-					}
-				}
-				more = true
-				break
-			}
-			momJSON, err := json.Marshal(ToRPCMomentum(m))
-			if err != nil {
-				return nil, err
-			}
-			momConf := fmtCache.confirmationForMomentum(m)
-
 			listComma := 0
 			if len(encodedItems) > 0 {
 				listComma = 1
 			}
-			itemOverhead := len(dmPrefix) + len(dmMid) + len(momJSON) + len(dmSuffix)
-			if usedBytes+listComma+itemOverhead > MaxDetailedMomentumResponseBytes {
+			// P7-40 & P7-49: single-flight deduplicated scan + bounded LRU cache
+			// keyed by canonical (m.Height, m.Hash) so a cold 256-concurrent burst
+			// scans an oversized momentum only once.
+			item, itemSize, oversized, reusable, err := oversizedMomCache.getOrScan(ctx, m, frontier, func() (rpcDetailedMomentumRaw, int, bool, error) {
+				return encodeDetailedMomentum(ctx, ms, fmtCache, m, detailedMomentumEnvelopeOverhead)
+			})
+			if err != nil {
+				return nil, err
+			}
+			if oversized {
 				if len(encodedItems) == 0 {
-					oversizedMomCache.Record(m.Height, m.Hash)
 					return nil, &RPCError{
 						Code:    ErrCodeDefault,
 						Message: "detailed momentum exceeds the response size limit",
@@ -1095,58 +1266,30 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 				more = true
 				break
 			}
-
-			// Keep per-block JSON slices (capped small initial capacity) rather than
-			// a single doubling bytes.Buffer so aborting at 10 MB never spikes past ~11 MB!
-			blocksJSON := make([]json.RawMessage, 0, min(len(m.Content), 64))
-			exceeded := false
-			blocksBytes := 0
-
-			for idx, hdr := range m.Content {
-				if ctx != nil && ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				blk, err := ms.GetAccountStore(hdr.Address).ByHeight(hdr.Height)
+			if !reusable {
+				var exceeded bool
+				item, itemSize, exceeded, err = encodeDetailedMomentum(ctx, ms, fmtCache, m, usedBytes+listComma)
 				if err != nil {
 					return nil, err
 				}
-				if blk == nil || blk.Hash != hdr.Hash {
-					return nil, fmt.Errorf("rpc: missing confirmed account block %s@%d (%s)", hdr.Address, hdr.Height, hdr.Hash)
-				}
-				rpcBlk := fmtCache.formatBlock(blk, momConf, true)
-				blkJSON, err := json.Marshal(rpcBlk)
-				if err != nil {
-					return nil, err
-				}
-				blkComma := 0
-				if idx > 0 {
-					blkComma = 1
-				}
-				if usedBytes+listComma+itemOverhead+blocksBytes+blkComma+len(blkJSON) > MaxDetailedMomentumResponseBytes {
-					exceeded = true
+				if exceeded {
+					if len(encodedItems) == 0 {
+						oversizedMomCache.Record(m.Height, m.Hash)
+						return nil, &RPCError{
+							Code:    ErrCodeDefault,
+							Message: "detailed momentum exceeds the response size limit",
+						}
+					}
+					more = true
 					break
 				}
-				blocksJSON = append(blocksJSON, json.RawMessage(blkJSON))
-				blocksBytes += blkComma + len(blkJSON)
-			}
-
-			if exceeded {
-				if len(encodedItems) == 0 {
-					oversizedMomCache.Record(m.Height, m.Hash)
-					return nil, &RPCError{
-						Code:    ErrCodeDefault,
-						Message: "detailed momentum exceeds the response size limit",
-					}
-				}
+			} else if usedBytes+listComma+itemSize > MaxDetailedMomentumResponseBytes {
 				more = true
 				break
 			}
 
-			encodedItems = append(encodedItems, rpcDetailedMomentumRaw{
-				Blocks:   blocksJSON,
-				Momentum: json.RawMessage(momJSON),
-			})
-			usedBytes += listComma + itemOverhead + blocksBytes
+			encodedItems = append(encodedItems, item)
+			usedBytes += listComma + itemSize
 		}
 		return rpcDetailedMomentumListRaw{
 			List:  encodedItems,

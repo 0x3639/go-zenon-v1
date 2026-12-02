@@ -414,24 +414,30 @@ func getAccountBlockContext(ctx *Context, block *nom.AccountBlock) (*accountBloc
 		}
 	}
 
-	// For a ContractReceive carrying DescendantBlocks (d_0 .. d_{k-1} at heights
-	// prevHeight+1 .. prevHeight+k and parent at prevHeight+k+1; spec/05 §4 #6),
-	// always anchor AccountStoreAt strictly at d_0.Previous() so a forged parent
-	// spoofing block.Previous() == frontier cannot bypass descendant linkage.
+	// For any block carrying DescendantBlocks (d_0 .. d_{k-1} at heights
+	// prevHeight+1 .. prevHeight+k and parent at prevHeight+k+1; spec/05 §4 #6,
+	// P7-41), always anchor AccountStoreAt strictly at d_0.Previous() so both
+	// ContractReceive linkage and chained non-ContractReceive descendant blocks
+	// resolve against the first descendant's predecessor without panicking on nil.
 	linkPrevHH := block.Previous()
-	if block.BlockType == nom.BlockTypeContractReceive && len(block.DescendantBlocks) > 0 {
+	if len(block.DescendantBlocks) > 0 {
 		first := block.DescendantBlocks[0]
-		if first == nil || first.Height == 0 {
+		if block.BlockType == nom.BlockTypeContractReceive {
+			if first == nil || first.Height == 0 {
+				ac.release()
+				return nil, vmerr.DescendantVerifyError(vmerr.ErrABMHeightMissing)
+			}
+			if first.Height == 1 && first.PreviousHash != types.ZeroHash {
+				ac.release()
+				return nil, vmerr.DescendantVerifyError(vmerr.ErrABPrevHashMustBeZero)
+			}
+			if first.Height != 1 && first.PreviousHash == types.ZeroHash {
+				ac.release()
+				return nil, vmerr.DescendantVerifyError(vmerr.ErrABPrevHashMissing)
+			}
+		} else if first == nil || first.Height == 0 {
 			ac.release()
-			return nil, vmerr.DescendantVerifyError(vmerr.ErrABMHeightMissing)
-		}
-		if first.Height == 1 && first.PreviousHash != types.ZeroHash {
-			ac.release()
-			return nil, vmerr.DescendantVerifyError(vmerr.ErrABPrevHashMustBeZero)
-		}
-		if first.Height != 1 && first.PreviousHash == types.ZeroHash {
-			ac.release()
-			return nil, vmerr.DescendantVerifyError(vmerr.ErrABPrevHashMissing)
+			return nil, vmerr.ErrABPreviousMissing
 		}
 		linkPrevHH = first.Previous()
 	}
@@ -769,13 +775,22 @@ func (v *accountBlockVerifier) previous(block *nom.AccountBlock) error {
 	if block.Height != 1 && block.PreviousHash == types.ZeroHash {
 		return vmerr.ErrABPrevHashMissing
 	}
-	if !types.IsEmbeddedAddress(block.Address) && block.Height > 1 {
-		prevBlock, err := v.ac.accountStore.Frontier()
-		if err != nil {
-			return vmerr.InternalError(err)
+	if !types.IsEmbeddedAddress(block.Address) {
+		link := block
+		if len(block.DescendantBlocks) > 0 {
+			if block.DescendantBlocks[0] == nil || block.DescendantBlocks[0].Height == 0 {
+				return vmerr.ErrABPreviousMissing
+			}
+			link = block.DescendantBlocks[0]
 		}
-		if prevBlock == nil || prevBlock.Identifier() != block.Previous() {
-			return vmerr.ErrABPreviousMissing
+		if link.Height > 1 {
+			prevBlock, err := v.ac.accountStore.Frontier()
+			if err != nil {
+				return vmerr.InternalError(err)
+			}
+			if prevBlock == nil || prevBlock.Identifier() != link.Previous() {
+				return vmerr.ErrABPreviousMissing
+			}
 		}
 	}
 	return v.verifyDescendantContiguity(block)
@@ -817,16 +832,22 @@ func (v *accountBlockVerifier) momentumAcknowledged(block *nom.AccountBlock) err
 		return nil
 	}
 
-	if !types.IsEmbeddedAddress(block.Address) && block.Height > 1 {
-		prevBlock, err := v.ac.accountStore.Frontier()
-		if err != nil {
-			return vmerr.InternalError(err)
+	if !types.IsEmbeddedAddress(block.Address) {
+		link := block
+		if len(block.DescendantBlocks) > 0 && block.DescendantBlocks[0] != nil {
+			link = block.DescendantBlocks[0]
 		}
-		if prevBlock == nil {
-			return vmerr.ErrABPreviousMissing
-		}
-		if prevBlock.MomentumAcknowledged.Height > block.MomentumAcknowledged.Height {
-			return vmerr.ErrABMAGap
+		if link.Height > 1 {
+			prevBlock, err := v.ac.accountStore.Frontier()
+			if err != nil {
+				return vmerr.InternalError(err)
+			}
+			if prevBlock == nil {
+				return vmerr.ErrABPreviousMissing
+			}
+			if prevBlock.MomentumAcknowledged.Height > block.MomentumAcknowledged.Height {
+				return vmerr.ErrABMAGap
+			}
 		}
 	}
 	return nil

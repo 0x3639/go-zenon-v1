@@ -1075,6 +1075,13 @@ func (ms *MomentumStore) evalSporksAtHistoricalHeight(
 
 	// Path 3: Canonical verification + O(1) SporkIndex / O(log H) ChainCache.
 	if ms.overlay == nil {
+		// Only consult shared ChainCache when protected by rollbackSeq OR when
+		// no pinned FrontierView exists for Path 4 fallback. Hand-built stores
+		// carrying a pinned FrontierView without rollbackSeq skip directly to
+		// Path 4 (evalSporksFromPinnedRollback) so even identical-branch ABA
+		// cannot produce a torn ChainCache read.
+		canUseChainCache := ms.chainCache != nil && (ms.rollbackSeq != nil || ms.resolvePinnedView() == nil)
+
 		// Path 3a: Verify anchor canonicality in owning VersionedStore (O(1) point lookup),
 		// unlocking O(1) SporkIndex landing heights and O(log H) ChainCache even for views
 		// pinned >512 heights behind tip (P2-01/P2-16 Case B).
@@ -1121,7 +1128,7 @@ func (ms *MomentumStore) evalSporksAtHistoricalHeight(
 						return out, true, nil
 					}
 				}
-				if ms.chainCache == nil {
+				if !canUseChainCache {
 					liveView.Release()
 					break
 				}
@@ -1151,11 +1158,11 @@ func (ms *MomentumStore) evalSporksAtHistoricalHeight(
 					break
 				}
 			}
-		} else if ms.canonStore == nil && ms.chainCache != nil && anchor.Height > 0 && anchor.Hash != types.ZeroHash {
+		} else if ms.canonStore == nil && canUseChainCache && anchor.Height > 0 && anchor.Hash != types.ZeroHash {
 			// Path 3b: Direct ChainCache canonical match strictly when canonStore is
-			// unset (standalone store with ChainCache attached). Re-validates tip
-			// stability before and after reads so concurrent pops never return torn
-			// results.
+			// unset and either rollbackSeq is attached (ABA-safe) or no pinned
+			// FrontierView exists. Re-validates rollbackSeq and tip stability before
+			// and after reads so concurrent rollbacks never return torn results.
 			for attempt := 0; attempt < 2; attempt++ {
 				var seqBefore uint64
 				if ms.rollbackSeq != nil {
@@ -1252,6 +1259,9 @@ func (ms *MomentumStore) evalSporksFromChainCacheValidated(
 ) ([]bool, bool, error) {
 	cc := ms.chainCache
 	if cc == nil {
+		return nil, false, nil
+	}
+	if ms.rollbackSeq == nil && ms.resolvePinnedView() != nil {
 		return nil, false, nil
 	}
 	if ms.rollbackSeq != nil {

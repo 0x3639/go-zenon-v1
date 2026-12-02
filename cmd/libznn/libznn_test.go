@@ -64,8 +64,11 @@ func TestControllerRejectsEmptyBadJSONAndDoubleStart(t *testing.T) {
 	if rc := ctrl.RunWithConfigJSON("{not-json"); rc != 1 {
 		t.Fatalf("malformed JSON rc=%d, want 1", rc)
 	}
-	if rc := ctrl.RunWithConfigJSON(`{"LogLevel": "invalid-level"}`); rc != 1 {
-		t.Fatalf("invalid config rc=%d, want 1", rc)
+	// Genuinely invalid config (HTTPPort < 0) in isolated TempDir with Seeders=[] returns 1.
+	badDir := t.TempDir()
+	badCfgJSON := fmt.Sprintf(`{"DataPath": %q, "RPC": {"HTTPPort": -1}, "Net": {"Seeders": [], "PeerstoreDir": ""}}`, badDir)
+	if rc := ctrl.RunWithConfigJSON(badCfgJSON); rc != 1 {
+		t.Fatalf("invalid config (HTTPPort=-1) rc=%d, want 1", rc)
 	}
 	if ctrl.IsRunning() {
 		t.Fatalf("controller should not be running after failed starts")
@@ -118,6 +121,28 @@ func TestControllerRejectsEmptyBadJSONAndDoubleStart(t *testing.T) {
 	}
 	if stdout.String() != StoppedBanner {
 		t.Fatalf("Stop stdout = %q, want %q", stdout.String(), StoppedBanner)
+	}
+
+	// Unknown LogLevel ("invalid-level") defaults gracefully to "info" (P7-39 / P7-42)
+	// and starts/stops cleanly in an isolated TempDir without touching $HOME or public seeders.
+	unknownLogDir := t.TempDir()
+	unknownLogCfgJSON := fmt.Sprintf(`{
+		"DataPath": %q,
+		"GenesisFile": %q,
+		"LogLevel": "invalid-level",
+		"RPC": {"EnableHTTP": true, "HTTPHost": "127.0.0.1", "HTTPPort": 0, "EnableWS": false},
+		"Net": {"ListenHost": "127.0.0.1", "ListenPort": 0, "Seeders": [], "PeerstoreDir": ""}
+	}`, unknownLogDir, genPath)
+	stderr.Reset()
+	if rc := ctrl.RunWithConfigJSON(unknownLogCfgJSON); rc != 0 {
+		t.Fatalf("unknown LogLevel RunWithConfigJSON rc=%d, want 0 (stderr=%s)", rc, stderr.String())
+	}
+	if !ctrl.IsRunning() {
+		t.Fatalf("expected controller running for unknown LogLevel fallback")
+	}
+	ctrl.Stop()
+	if ctrl.IsRunning() {
+		t.Fatalf("expected controller stopped after unknown LogLevel test")
 	}
 
 	// Second Stop is an idempotent no-op (does not print banner again).

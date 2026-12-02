@@ -2367,3 +2367,267 @@ func TestPhase2_P201_P216_ChainCacheRollbackRaceZeroWrongAnswers(t *testing.T) {
 		t.Fatal("expected >0 concurrent reader checks during 450 rollback cycles")
 	}
 }
+
+// TestPhase2_P201_P216_IdenticalBranchABA_AccountPoolAndHandBuiltStores verifies
+// identical-branch ABA rollback+recommit safety across:
+//  1. AccountPool-shaped stores carrying SporkIndex+ChainCache+canonStore+rollbackSeq.
+//  2. Real AccountPool.AddAccountBlockTransaction racing identical-branch RollbackTo(30)+recommit.
+//  3. Hand-built NewMomentumStoreReader + SetChainCache + SetPinnedView (and implicit
+//     FrontierView reader) WITHOUT SetRollbackSeq -> skips shared ChainCache straight
+//     to immutable pinned Path 4, yielding 0 wrong answers under -race.
+func TestPhase2_P201_P216_IdenticalBranchABA_AccountPoolAndHandBuiltStores(t *testing.T) {
+	nomEng := storage.NewMemEngine()
+	defer nomEng.Close()
+	vs, err := storage.NewVersionedStore(nomEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	ccEng := storage.NewMemEngine()
+	defer ccEng.Close()
+	cc, err := cache.NewChainCache(ccEng)
+	if err != nil {
+		t.Fatalf("NewChainCache: %v", err)
+	}
+	defer cc.Close()
+
+	ap := NewAccountPool(vs)
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:    vs,
+		ChainCache:  cc,
+		AccountPool: ap,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	// Verify NewMomentumPool wired rollbackSeq into AccountPool helpers.
+	if h := ap.momHelpers.Load(); h == nil || h.rollbackSeq != &mp.rollbackSeq {
+		t.Fatalf("AccountPool momHelpers.rollbackSeq not wired to MomentumPool.rollbackSeq: %+v", h)
+	}
+
+	prefixMoms := make([]*nom.Momentum, 0, 30)
+	prevHash := types.ZeroHash
+	for h := uint64(1); h <= 30; h++ {
+		p := storage.NewPatch()
+		if h == 2 {
+			rawDP, _ := SporkRecord{
+				ID:                types.DynamicPlasmaSpork,
+				Name:              "dp",
+				Activated:         true,
+				EnforcementHeight: 2,
+			}.EncodeABI()
+			kDP := NomSporkKey(types.DynamicPlasmaSpork)
+			p.Put(kDP[:], rawDP)
+		}
+		m := makeMomentum(h, 1000+h*10, prevHash, p.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			t.Fatalf("prefix commit(%d): %v", h, err)
+		}
+		prefixMoms = append(prefixMoms, m)
+		prevHash = m.Hash
+	}
+
+	rawAcc, _ := SporkRecord{
+		ID:                types.AcceleratorSpork,
+		Name:              "accel",
+		Activated:         true,
+		EnforcementHeight: 15,
+	}.EncodeABI()
+	kAcc := NomSporkKey(types.AcceleratorSpork)
+
+	commitIdenticalBranchA := func() (m31, m32, m33 *nom.Momentum) {
+		prev := prefixMoms[29].Hash
+		for h := uint64(31); h <= 33; h++ {
+			p := storage.NewPatch()
+			if h == 31 {
+				p.Put(kAcc[:], rawAcc)
+			}
+			m := makeMomentum(h, 1000+h*10, prev, p.PatchHash())
+			if err := mp.AddMomentumTransaction(&MomentumTransaction{
+				Detailed: &nom.DetailedMomentum{Momentum: m},
+				Changes:  p,
+			}); err != nil {
+				t.Fatalf("commitIdenticalBranchA(%d): %v", h, err)
+			}
+			switch h {
+			case 31:
+				m31 = m
+			case 32:
+				m32 = m
+			case 33:
+				m33 = m
+			}
+			prev = m.Hash
+		}
+		return m31, m32, m33
+	}
+
+	m31A, m32A, _ := commitIdenticalBranchA()
+	m30ID := prefixMoms[29].Identifier()
+	m31ID := m31A.Identifier()
+	m32ID := m32A.Identifier()
+
+	// Pin all 3 store shapes on Branch A (height 33):
+	// 1. AccountPool-shaped store (with rollbackSeq, mirroring account_pool.go:847-852)
+	vAP := vs.AcquireView()
+	defer vAP.Release()
+	apShapedMS := NewMomentumStoreReader(vAP, nil, mp.SporkIndex(), nil)
+	apShapedMS.SetChainCache(cc)
+	apShapedMS.SetCanonicalStore(vs)
+	apShapedMS.SetRollbackSeq(&mp.rollbackSeq)
+
+	// 2. Hand-built NewMomentumStoreReader + SetChainCache + SetPinnedView WITHOUT SetRollbackSeq
+	vHandExplicit := vs.AcquireView()
+	defer vHandExplicit.Release()
+	handExplicitMS := NewMomentumStoreReader(vHandExplicit, nil, nil, mp.TimestampIndex())
+	handExplicitMS.SetChainCache(cc)
+	handExplicitMS.SetPinnedView(vHandExplicit)
+
+	// 3. Hand-built NewMomentumStoreReader(view) + SetChainCache WITHOUT SetPinnedView OR SetRollbackSeq
+	vHandImplicit := vs.AcquireView()
+	defer vHandImplicit.Release()
+	handImplicitMS := NewMomentumStoreReader(vHandImplicit, nil, nil, mp.TimestampIndex())
+	handImplicitMS.SetChainCache(cc)
+
+	const wantMask30 = uint8(8)
+	const wantMask32 = uint8(9)
+
+	var stop atomic.Bool
+	var wrongAnswers atomic.Int64
+	var totalChecks atomic.Int64
+	var poolAdds atomic.Int64
+	var firstFailure atomic.Pointer[string]
+	failOnce := func(msg string) {
+		wrongAnswers.Add(1)
+		firstFailure.CompareAndSwap(nil, &msg)
+	}
+
+	stores := []struct {
+		name string
+		ms   *MomentumStore
+	}{
+		{"AccountPoolShaped", apShapedMS},
+		{"HandBuiltExplicitPinnedNoSeq", handExplicitMS},
+		{"HandBuiltImplicitPinnedNoSeq", handImplicitMS},
+	}
+
+	var wg sync.WaitGroup
+	for idx, st := range stores {
+		wg.Add(1)
+		go func(id int, label string, ms *MomentumStore) {
+			defer wg.Done()
+			alice := testUserAddr(byte(0x50 + id))
+			bob := testUserAddr(0x60)
+			blkM30 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m30ID, 21_000, 0, 21_000, 21_000, 30)
+			blkM31 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m31ID, 21_000, 0, 21_000, 21_000, 31)
+			blkM32 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m32ID, 21_000, 0, 21_000, 21_000, 32)
+			for !stop.Load() {
+				req, err := NewAcknowledgementRequirement(ms)
+				if err != nil {
+					failOnce(fmt.Sprintf("%s NewAcknowledgementRequirement: %v", label, err))
+					return
+				}
+				if err := req.Check(blkM30); !errors.Is(err, ErrABMAStale) {
+					failOnce(fmt.Sprintf("%s Check(M=30) = %v, want ErrABMAStale", label, err))
+					return
+				}
+				if err := req.Check(blkM31); err != nil {
+					failOnce(fmt.Sprintf("%s Check(M=31) = %v, want nil", label, err))
+					return
+				}
+				if err := req.Check(blkM32); err != nil {
+					failOnce(fmt.Sprintf("%s Check(M=32) = %v, want nil", label, err))
+					return
+				}
+				if mask, err := ms.SporkMaskAtHeight(30, nil); err != nil || mask != wantMask30 {
+					failOnce(fmt.Sprintf("%s SporkMaskAtHeight(30) = (%d, %v), want (%d, nil)", label, mask, err, wantMask30))
+					return
+				}
+				if mask, err := ms.SporkMaskAtHeight(32, nil); err != nil || mask != wantMask32 {
+					failOnce(fmt.Sprintf("%s SporkMaskAtHeight(32) = (%d, %v), want (%d, nil)", label, mask, err, wantMask32))
+					return
+				}
+				if act, err := ms.IsSporkActiveAtHeight(types.AcceleratorSpork, 30); err != nil || act {
+					failOnce(fmt.Sprintf("%s IsSporkActiveAtHeight(30) = (%v, %v), want (false, nil)", label, act, err))
+					return
+				}
+				if act, err := ms.IsSporkActiveAtHeight(types.AcceleratorSpork, 31); err != nil || !act {
+					failOnce(fmt.Sprintf("%s IsSporkActiveAtHeight(31) = (%v, %v), want (true, nil)", label, act, err))
+					return
+				}
+				if act, err := ms.IsSporkActiveAtHeight(types.AcceleratorSpork, 32); err != nil || !act {
+					failOnce(fmt.Sprintf("%s IsSporkActiveAtHeight(32) = (%v, %v), want (true, nil)", label, act, err))
+					return
+				}
+				totalChecks.Add(1)
+			}
+		}(idx, st.name, st.ms)
+	}
+
+	// Real AccountPool.AddAccountBlockTransaction goroutine racing identical-branch ABA!
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		recv := testUserAddr(0x69)
+		var nonce uint64 = 1
+		for !stop.Load() {
+			var sender types.Address
+			sender[0] = types.UserAddrByte
+			sender[1] = 0x68
+			sender[18] = byte(nonce >> 8)
+			sender[19] = byte(nonce)
+			// Block acknowledging m31ID: valid on h=31..33 (nil), missing on h=30 (ErrABMAMissing),
+			// NEVER ErrABMAStale or ErrHistoricalSporkStateUnavailable!
+			blk31 := makePricedSendBlock(sender, recv, 1, types.ZeroHash, m31ID, 21_000, 0, 21_000, 21_000, nonce)
+			if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: blk31}, true, 1000, 1000); err != nil && !errors.Is(err, ErrABMAMissing) {
+				failOnce(fmt.Sprintf("real AccountPool Add(M=31) unexpected err = %v", err))
+				return
+			}
+			// Block acknowledging m30ID: valid on h=30 (nil), stale on h=31..33 (ErrABMAStale),
+			// NEVER ErrHistoricalSporkStateUnavailable!
+			var sender2 types.Address
+			sender2[0] = types.UserAddrByte
+			sender2[1] = 0x67
+			sender2[18] = byte(nonce >> 8)
+			sender2[19] = byte(nonce)
+			blk30 := makePricedSendBlock(sender2, recv, 1, types.ZeroHash, m30ID, 21_000, 0, 21_000, 21_000, nonce)
+			if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: blk30}, true, 1000, 1000); err != nil && !errors.Is(err, ErrABMAStale) {
+				failOnce(fmt.Sprintf("real AccountPool Add(M=30) unexpected err = %v", err))
+				return
+			}
+			nonce++
+			poolAdds.Add(1)
+		}
+	}()
+
+	// Drive 400 tight identical-branch ABA cycles: RollbackTo(30) -> immediate identical Branch A re-commit!
+	for cycle := 0; cycle < 400; cycle++ {
+		if err := mp.RollbackTo(30); err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("cycle %d RollbackTo(30): %v", cycle, err)
+		}
+		commitIdenticalBranchA()
+	}
+
+	stop.Store(true)
+	wg.Wait()
+
+	if wrongAnswers.Load() != 0 {
+		msg := ""
+		if p := firstFailure.Load(); p != nil {
+			msg = *p
+		}
+		t.Fatalf("identical-branch ABA test failed: wrongAnswers=%d checks=%d poolAdds=%d first=%s",
+			wrongAnswers.Load(), totalChecks.Load(), poolAdds.Load(), msg)
+	}
+	if totalChecks.Load() == 0 || poolAdds.Load() == 0 {
+		t.Fatalf("expected concurrent activity: checks=%d poolAdds=%d", totalChecks.Load(), poolAdds.Load())
+	}
+}

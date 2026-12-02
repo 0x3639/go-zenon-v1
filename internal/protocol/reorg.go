@@ -200,36 +200,48 @@ func isValidationRejection(err error) bool {
 	return false
 }
 
-// shouldBlacklistMomentumHash reports whether err is a header-committed
-// validation verdict whose candidate momentum hash may safely be recorded in
-// rm.rejected (P4-04 residual-2):
-//   - NEVER blacklist on uncommitted wire-body delivery errors
-//     (vmerr.IsBodyDeliveryError)
-//   - NEVER blacklist on hash-mismatch / missing-hash verdicts
-//     (ErrMHashInvalid, ErrMMissing)
-//   - NEVER blacklist on signature / public-key / producer verdicts
-//     (ErrMSignatureMissing, ErrMSignatureInvalid, ErrMPublicKeyMissing,
-//     ErrMProducerInvalid, engine.ErrMProducerInvalid)
-//   - NEVER blacklist on batch-shape defects (ErrBatchNonContiguous)
-//   - NEVER re-add / refresh 1h TTL on already-rejected hits
-//     (ErrBatchRejectedCandidate)
-//   - ONLY blacklist for other header-committed validation verdicts when
-//     m.ComputeHash() == m.Hash, proving m.Hash genuinely commits to the
-//     failing header fields.
+// isPureHashCommittedHeaderVerdict reports whether err is on the strict
+// explicit allow-list of pure, timeless header verdicts committed to by
+// Momentum.ComputeHash() == Momentum.Hash (Phase 4 P4-04 final allow-list).
+// Clock-dependent verdicts (ErrMTimestampInTheFuture), fields outside the
+// version's hash preimage (e.g. V1 NextFusionPrice/NextWorkPrice wrapped via
+// UncommittedBodyError), hash/signature/pubkey/producer verdicts, batch-shape
+// errors, already-rejected hits, and uncommitted body-delivery errors are
+// strictly excluded.
+func isPureHashCommittedHeaderVerdict(err error) bool {
+	return errors.Is(err, vmerr.ErrMVersionMissing) ||
+		errors.Is(err, vmerr.ErrMVersionInvalid) ||
+		errors.Is(err, vmerr.ErrMChainIdentifierMissing) ||
+		errors.Is(err, vmerr.ErrMChainIdentifierMismatch) ||
+		errors.Is(err, vmerr.ErrABChainIdentifierMissing) ||
+		errors.Is(err, vmerr.ErrABChainIdentifierMismatch) ||
+		errors.Is(err, vmerr.ErrMDataMustBeZero) ||
+		errors.Is(err, vmerr.ErrMContentTooBig) ||
+		errors.Is(err, vmerr.ErrMTimestampMissing) ||
+		errors.Is(err, vmerr.ErrMTimestampNotIncreasing) ||
+		errors.Is(err, vmerr.ErrMPrevHashMissing) ||
+		errors.Is(err, vmerr.ErrMNotGenesis) ||
+		errors.Is(err, vmerr.ErrMPreviousMissing) ||
+		errors.Is(err, vmerr.ErrMMinimumValueInvalid) ||
+		errors.Is(err, vmerr.ErrMFusionPriceMismatch) ||
+		errors.Is(err, vmerr.ErrMWorkPriceMismatch) ||
+		errors.Is(err, vmerr.ErrMChangesHashInvalid) ||
+		errors.Is(err, vmerr.ErrMStaleAcknowledgement)
+}
+
+// shouldBlacklistMomentumHash enforces the strict three-part invariant before
+// recording a momentum hash in rm.rejected:
+//  1. !vmerr.IsBodyDeliveryError(err)
+//  2. isPureHashCommittedHeaderVerdict(err)
+//  3. m.ComputeHash() == m.Hash
 func shouldBlacklistMomentumHash(m *nom.Momentum, err error) bool {
 	if m == nil || m.Hash == types.ZeroHash || err == nil {
 		return false
 	}
-	if vmerr.IsBodyDeliveryError(err) ||
-		errors.Is(err, vmerr.ErrMHashInvalid) ||
-		errors.Is(err, vmerr.ErrMMissing) ||
-		errors.Is(err, vmerr.ErrMSignatureMissing) ||
-		errors.Is(err, vmerr.ErrMSignatureInvalid) ||
-		errors.Is(err, vmerr.ErrMPublicKeyMissing) ||
-		errors.Is(err, vmerr.ErrMProducerInvalid) ||
-		errors.Is(err, engine.ErrMProducerInvalid) ||
-		errors.Is(err, ErrBatchNonContiguous) ||
-		errors.Is(err, ErrBatchRejectedCandidate) {
+	if vmerr.IsBodyDeliveryError(err) {
+		return false
+	}
+	if !isPureHashCommittedHeaderVerdict(err) {
 		return false
 	}
 	return m.ComputeHash() == m.Hash

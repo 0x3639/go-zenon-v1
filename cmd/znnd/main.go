@@ -55,6 +55,7 @@ SOFTWARE.
 
 type cliOptions struct {
 	showVersion     bool
+	showHelp        bool
 	configPath      string
 	pprofEnable     bool
 	pprofAddr       string
@@ -79,6 +80,8 @@ type cliOptions struct {
 func bindFlags(fs *flag.FlagSet, opts *cliOptions) {
 	fs.BoolVar(&opts.showVersion, "version", false, "print version and exit")
 	fs.BoolVar(&opts.showVersion, "v", false, "print version and exit")
+	fs.BoolVar(&opts.showHelp, "help", false, "show help and exit")
+	fs.BoolVar(&opts.showHelp, "h", false, "show help and exit")
 	fs.StringVar(&opts.configPath, "config", "", "path to config.json")
 	fs.BoolVar(&opts.pprofEnable, "pprof", false, "enable HTTP pprof server")
 	fs.StringVar(&opts.pprofAddr, "pprof.addr", "127.0.0.1", "pprof HTTP listen address")
@@ -242,6 +245,12 @@ func buildConfigFromArgs(args []string, stderr io.Writer) (*node.Config, *cliOpt
 		return nil, nil, "", err
 	}
 
+	if opts.showHelp {
+		if fs.NArg() > 0 {
+			return nil, nil, "", fmt.Errorf("unexpected argument %q after --help", fs.Arg(0))
+		}
+		return nil, &opts, "help", nil
+	}
 	if opts.showVersion {
 		return nil, &opts, "version", nil
 	}
@@ -250,19 +259,22 @@ func buildConfigFromArgs(args []string, stderr io.Writer) (*node.Config, *cliOpt
 	if fs.NArg() > 0 {
 		subcmd = fs.Arg(0)
 	}
-	if subcmd == "version" || subcmd == "license" || subcmd == "help" {
+	if subcmd == "version" || subcmd == "license" || subcmd == "help" || subcmd == "h" {
 		subFS := flag.NewFlagSet(subcmd, flag.ContinueOnError)
 		subFS.SetOutput(stderr)
 		subFS.Usage = func() {}
 		if err := subFS.Parse(fs.Args()[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 			return nil, nil, "", err
 		}
-		if subcmd == "help" && subFS.NArg() > 0 {
+		if (subcmd == "help" || subcmd == "h") && subFS.NArg() > 0 {
 			switch subFS.Arg(0) {
-			case "version", "license", "help":
+			case "version", "license", "help", "h":
 			default:
 				return nil, nil, "", fmt.Errorf("unknown help topic %q", subFS.Arg(0))
 			}
+		}
+		if subcmd == "h" {
+			subcmd = "help"
 		}
 		return nil, &opts, subcmd, nil
 	}
@@ -316,6 +328,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	if opts.showHelp {
+		if fs.NArg() > 0 {
+			_, _ = fmt.Fprintf(stderr, "error: unexpected argument %q after --help\n", fs.Arg(0))
+			printUsage(stderr, fs)
+			return 1
+		}
+		printUsage(stdout, fs)
+		return 0
+	}
+
 	if opts.showVersion {
 		_, _ = fmt.Fprintf(stdout, "znnd version %s (commit %s)\n", Version, Commit)
 		return 0
@@ -324,7 +346,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() > 0 {
 		subcmd := fs.Arg(0)
 		switch subcmd {
-		case "version", "license", "help":
+		case "version", "license", "help", "h":
 			subFS := flag.NewFlagSet(subcmd, flag.ContinueOnError)
 			subFS.SetOutput(stderr)
 			subFS.Usage = func() {}
@@ -341,11 +363,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				_, _ = fmt.Fprintf(stdout, "znnd version %s (commit %s)\n", Version, Commit)
 			case "license":
 				_, _ = fmt.Fprint(stdout, licenseText)
-			case "help":
+			case "help", "h":
 				if subFS.NArg() > 0 {
 					topic := subFS.Arg(0)
 					switch topic {
-					case "version", "license", "help":
+					case "version", "license", "help", "h":
 						printSubcommandHelp(stdout, fs, topic)
 						return 0
 					default:

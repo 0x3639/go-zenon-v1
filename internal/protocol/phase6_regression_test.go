@@ -1214,3 +1214,98 @@ func TestPhase4_P4_04_Residual2_MomentumTamperBatchShapeAndTTLNonRefresh(t *test
 		t.Fatalf("ErrBatchRejectedCandidate MUST NOT refresh/extend 1h rm.Rejected() TTL")
 	}
 }
+
+func TestPhase4_P4_04_StrictAllowList_V1PriceAndFutureTimestampNotBlacklisted(t *testing.T) {
+	env := newProtoTestEnv(t, nil)
+	defer env.close()
+
+	validH2 := buildForkChain(t, env.producer, env.params.ChainIdentifier(), env.genesis, 1, 10)[0]
+	// Set local clock to 20s BEFORE validH2.TimestampUnix so validH2 triggers ErrMTimestampInTheFuture!
+	env.clock.Set(time.Unix(int64(validH2.Momentum.TimestampUnix)-20, 0).UTC())
+
+	rm, err := protocol.NewReorgManager(protocol.ReorgConfig{
+		MomentumPool: env.mp,
+		NomStore:     env.nomStore,
+		MomentumVM:   env.mvm,
+		SealVerifier: &staticAndProducerSealVerifier{expectedPub: env.producer.pub},
+		Params:       env.params,
+		Clock:        env.clock,
+	})
+	if err != nil {
+		t.Fatalf("NewReorgManager: %v", err)
+	}
+
+	// (a) Clock-dependent ErrMTimestampInTheFuture delivered >10s early MUST
+	// quarantine the delivering peer WITHOUT recording canonical Hash in rm.Rejected()!
+	earlyPeer := makeNodeID(8501)
+	_, err = rm.ApplyBatch(context.Background(), earlyPeer, []*nom.DetailedMomentum{validH2})
+	var scr *protocol.SideChainRejected
+	if !errors.As(err, &scr) {
+		t.Fatalf("early future timestamp err = %v, want *SideChainRejected", err)
+	}
+	if !rm.Quarantine().IsQuarantined(earlyPeer) {
+		t.Fatalf("expected earlyPeer to be quarantined")
+	}
+	if rm.Rejected().Contains(validH2.Momentum.Hash) {
+		t.Fatalf("clock-dependent ErrMTimestampInTheFuture MUST NOT blacklist canonical hash %s", validH2.Momentum.Hash)
+	}
+
+	// Advance clock so validH2 is now on-time (not future).
+	env.clock.Set(time.Unix(int64(validH2.Momentum.TimestampUnix)+5, 0).UTC())
+
+	// (b) V1 momentum (Version == 1 < 2) carrying non-zero NextFusionPrice or NextWorkPrice
+	// (fields OUTSIDE V1 ComputeHash!) keeps ComputeHash() == Hash yet MUST NOT blacklist Hash!
+	for i, mutate := range []func(*nom.Momentum){
+		func(m *nom.Momentum) { m.NextFusionPrice = 1 },
+		func(m *nom.Momentum) { m.NextWorkPrice = 1 },
+	} {
+		tamperedV1 := validH2.Momentum.Copy()
+		mutate(tamperedV1)
+		// Sanity check: V1 ComputeHash ignores NextFusionPrice/NextWorkPrice!
+		if tamperedV1.ComputeHash() != validH2.Momentum.Hash {
+			t.Fatalf("expected V1 ComputeHash to remain unchanged for case %d", i)
+		}
+		badPeer := makeNodeID(uint64(8510 + i))
+		_, err := rm.ApplyBatch(context.Background(), badPeer, []*nom.DetailedMomentum{{Momentum: tamperedV1}})
+		scr = nil
+		if !errors.As(err, &scr) {
+			t.Fatalf("V1 price tamper #%d err = %v, want *SideChainRejected", i, err)
+		}
+		if !rm.Quarantine().IsQuarantined(badPeer) {
+			t.Fatalf("V1 price tamper #%d: expected badPeer quarantined", i)
+		}
+		if rm.Rejected().Contains(validH2.Momentum.Hash) {
+			t.Fatalf("V1 price tamper #%d MUST NOT blacklist canonical hash %s", i, validH2.Momentum.Hash)
+		}
+	}
+
+	// Honest on-time delivery of canonical validH2 MUST now import cleanly!
+	honestPeer := makeNodeID(8520)
+	outcome, err := rm.ApplyBatch(context.Background(), honestPeer, []*nom.DetailedMomentum{validH2})
+	if err != nil {
+		t.Fatalf("honest on-time delivery failed: %v", err)
+	}
+	if outcome.Imported != 1 || env.mp.Height() != 2 || env.mp.Hash() != validH2.Momentum.Hash {
+		t.Fatalf("unexpected honest outcome=%+v height=%d", outcome, env.mp.Height())
+	}
+
+	// (c) Control: re-hashed genuinely invalid header fields (non-empty Data & invalid Version)
+	// MUST STILL record their own hashes in rm.Rejected()!
+	for i, mutate := range []func(*nom.Momentum){
+		func(m *nom.Momentum) { m.Data = []byte{0x99} },
+		func(m *nom.Momentum) { m.Version = 99 },
+	} {
+		badHdr := buildForkChain(t, env.producer, env.params.ChainIdentifier(), validH2.Momentum, 1, 10)[0]
+		mutate(badHdr.Momentum)
+		badHdr.Momentum.Hash = badHdr.Momentum.ComputeHash()
+		badHdr.Momentum.Signature = ed25519.Sign(env.producer.priv, badHdr.Momentum.Hash[:])
+
+		peerBad := makeNodeID(uint64(8530 + i))
+		if _, err := rm.ApplyBatch(context.Background(), peerBad, []*nom.DetailedMomentum{badHdr}); err == nil {
+			t.Fatalf("control badHdr #%d: expected rejection", i)
+		}
+		if !rm.Rejected().Contains(badHdr.Momentum.Hash) {
+			t.Fatalf("control badHdr #%d: genuinely invalid header MUST be recorded in rm.Rejected()", i)
+		}
+	}
+}
