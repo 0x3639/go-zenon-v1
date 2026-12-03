@@ -1,0 +1,47 @@
+---
+id: p2p-sporks-and-consensus
+title: P2P, Sporks & Consensus Seam
+sidebar_position: 4
+---
+
+# P2P Transports, Spork Ladder & Consensus Seam
+
+## Dual-Transport P2P Stack (`internal/p2p`)
+
+`go-zenon-v1` supports both legacy DevP2P and modern libp2p behind a unified `SwitcherServer`, speaking the canonical `"eth"/61` wire protocol (`0x10..0x18`):
+
+| Transport | Stack | Capabilities |
+|---|---|---|
+| **Legacy DevP2P** (`internal/p2p/legacy`) | Discovery v4 + pre-EIP-8 RLPx | Genesis/pre-spork peering, `maxPeers = 60`, `maxPending = 10`, `16` active dials, `64` inbound bonds |
+| **Modern libp2p** (`internal/p2p/libp2p`) | `/znn/eth/1` + Kademlia DHT `/znn/kad/1.0.0` | `maxPeers = 60`, `reservedOut = 16`, `maxInPerOrigin = 11`, `peerDB <= 2,000` records, Noise + Yamux |
+| **Live Switcher** (`internal/p2p/switcher`) | `SwitcherServer` | Polls `SporkIndex` every `1s`; when `Libp2pSpork` activates, stops legacy DevP2P outside `mu`, migrates peers, and binds libp2p on port `35995` cleanly without restarting the node |
+
+### Peer Quarantine & Wire Hardening (`internal/protocol`)
+
+- Enforces strict per-peer lookup (`8,192/s`) and reply (`16 MiB/s`) token buckets and `1,024`-message / `16 MiB` broadcast queues.
+- Immediately rejects and disconnects/quarantines peers serving invalid Ed25519 pubkey lengths (PR #350), tampered `ChangesHash`, invalid side-chains (PR #83/#175/#244), oversized `GetBlocksMsg` (PR #84/#129), or corrupted protobuf frames (PR #141/#154).
+- Supports clean canonical rollbacks and competing-fork reorgs up to the `30`-block reorg window (`ChainCache` retains `100` heights of undo history).
+
+## All 8 Implemented Sporks
+
+| Spork | Behavior Enabled at `EnforcementHeight` |
+|---|---|
+| `AcceleratorSpork` | Enables Accelerator-Z project/phase funding and Pillar voting |
+| `HtlcSpork` | Enables SHA3-256 & SHA-256 Hash Time-Locked Contracts |
+| `BridgeAndLiquiditySpork` | Enables Bridge (20 methods) and Liquidity (15 methods) embedded contracts |
+| `Libp2pSpork` | Triggers live DevP2P → libp2p transport cutover on port `35995` |
+| `DynamicPlasmaSpork` | Transitions `Momentum` `v1 → v2` (`NextFusionPrice`, `NextWorkPrice`), S-7 acknowledgment recency, PR #179 receive-with-data refusal, PR #339 canonical ABI re-pack |
+| `PTLCSpork` | Enables Point Time-Locked Contracts (Ed25519, BIP-340 Schnorr, secp256k1, PR #216 `ReclaimLock`) |
+| `EmbeddedRefundSpork` | Enables deterministic refunds of failed embedded contract calls |
+| `EpochRewardTermsSpork` | Activates updated Pillar epoch reward-share term rules |
+
+:::info Unknown Spork Fail-Stop (`spec/02 §7`)
+If an activated spork unknown to this binary reaches `EnforcementHeight`, `MomentumPool` returns `ErrUnknownActiveSpork` and `Node` initiates a clean fail-stop (`exit code 2`) without persisting or advancing onto the unimplemented height.
+:::
+
+## Pluggable Consensus Seam (Narwhal & Tusk Ready)
+
+`internal/consensus` decouples `LegacyDposV1` (`GoRandV1` with all 607 `RNG_COOKED` constants, `ElectionStore`, `PointStore`, `DelegationIndex`) behind explicit interfaces (`ConsensusEngine`, `ConsensusSwitcher`, `FinalityWatermark`):
+
+- Today, `ConsensusSwitcher` runs `LegacyDposV1` with 100% bit-for-bit Alphanet election & producer-slot parity.
+- At a future spork height, a DAG-based mempool + asynchronous BFT ordering engine (such as **Narwhal & Tusk**) can activate cleanly behind `ConsensusSwitcher`, synthesizing canonical `DetailedMomentum` commits without modifying the VM, embedded contracts, Pebble storage engine, or JSON-RPC layer.

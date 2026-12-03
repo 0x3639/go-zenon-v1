@@ -1,0 +1,107 @@
+name: Bend laws
+
+# Checks all 11 formal Bend 2.0.40 protocol suites in test/bend/
+# (arith_abi, storage_overlay, plasma, pool_recency, elections_index, ledger,
+# rewards, escrow, bridge_swap, sync_reorg, selector_rpc — 300 universal laws,
+# 1,662 proofs/lemmas, 195 witnessed mutants, and 48 Go -overlay fault-injection
+# checks; see spec/09-BEND-FORMAL-VERIFICATION.md).
+#
+# Pull requests targeting `develop` or `dev` intentionally do NOT trigger this
+# workflow.
+on:
+  pull_request:
+    branches:
+      - main
+      - "release/**"
+  push:
+    branches:
+      - main
+      - "release/**"
+  workflow_dispatch:
+    inputs:
+      depth:
+        description: "Step 6: exhaustive sequence length (0 skips on fast runs; 2 on PRs; 4 takes ~45-60 min)"
+        default: "2"
+        required: true
+      shards:
+        description: "Step 6: parallel shard processes"
+        default: "4"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  harden_security:
+    name: Harden Security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Ensure SHA pinned actions
+        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@99589360fda82ecfac331cc6bfc9d7d74487359c # v2
+
+  bend:
+    name: Bend laws (300 laws, 195 mutants, 48 Go faults)
+    needs: harden_security
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 300 || 120 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Did the Bend files change
+        id: changed
+        # Step 2 (Lean 4.34.0 --verdict) builds a large Lean container image.
+        # A Bend proof can only stop checking when files under test/bend change,
+        # so run Step 2 whenever test/bend or this workflow changes (and always
+        # on manual workflow_dispatch or pushes to main/release). Steps 0–1 and
+        # 3–6 (version pin, proofs, 195 mutants, Go -tags bendrules differential
+        # traces, 48 -overlay faults, and exhaustive traces) run unconditionally.
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && git diff --quiet HEAD^1 HEAD -- test/bend .github/workflows/bend.yml; then
+            echo "verdict=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "verdict=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build pinned Bend 2.0.40 runtime image
+        run: docker build -t go-zenon-bend:2.0.40 -f test/bend/Dockerfile test/bend
+      - name: Build pinned Lean 4.34.0 verdict image
+        if: steps.changed.outputs.verdict == '1'
+        run: docker build -t go-zenon-bend:2.0.40-verdict -f test/bend/Dockerfile.verdict test/bend
+      - name: Proofs, Lean verdict, mutants, Go differential, faults & exhaustive traces
+        env:
+          BEND_MODE: docker
+          VERDICT: ${{ steps.changed.outputs.verdict }}
+          DEPTH_INPUT: ${{ inputs.depth }}
+          SHARDS_INPUT: ${{ inputs.shards }}
+        run: |
+          set -euo pipefail
+          DEPTH="${DEPTH_INPUT:-0}"
+          SHARDS="${SHARDS_INPUT:-1}"
+          for v in "$DEPTH" "$SHARDS"; do
+            case "$v" in
+              ""|*[!0-9]*|???*|0?*)
+                echo "depth and shards must be whole numbers below 100 without a leading zero (got '$v')"
+                exit 1
+                ;;
+            esac
+          done
+          if [ "$DEPTH" != 0 ] && [ "$SHARDS" -lt 1 ]; then
+            echo "shards must be at least 1 when depth > 0"
+            exit 1
+          fi
+          DEPTH="$DEPTH" SHARDS="$SHARDS" test/bend/run.sh

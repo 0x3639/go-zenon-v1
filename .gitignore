@@ -1,5 +1,8 @@
 .DS_Store
 test/bend/.scratch/
 scratchpad/
+website/node_modules/
+website/build/
+website/.docusaurus/
 *.test
 *.out

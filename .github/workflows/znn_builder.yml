@@ -1,0 +1,295 @@
+name: Build and release znnd and libznn (Early Beta)
+
+# Builds cross-platform early-beta testing binaries (znnd + libznn) across
+# Linux (amd64/arm64), macOS (amd64/arm64 + universal lipo), and Windows (amd64)
+# with SHA256CHECKSUMS.txt, mirroring zenon-rs and go-zenon's znn_builder.yml.
+#
+# Pull requests (including PRs targeting develop/dev) and regular branch pushes
+# NEVER trigger this workflow. Builds run explicitly on `v*` tag pushes or
+# manual `workflow_dispatch` from the Actions tab.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Early Beta pre-release (false = upload Actions artifacts only)"
+        type: boolean
+        default: true
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  harden_security:
+    name: Harden Security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Ensure SHA pinned actions
+        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@99589360fda82ecfac331cc6bfc9d7d74487359c # v2
+
+  version:
+    name: Determine version
+    needs: harden_security
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release_name: ${{ steps.version.outputs.release_name }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          PUBLISH_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.publish_release) || '' }}
+        run: bash .github/scripts/determine-version.sh
+
+  test:
+    name: Test & lint gate
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Format & vet check
+        run: |
+          set -euo pipefail
+          test -z "$(gofmt -l .)"
+          go vet ./...
+      - name: Run full test suite
+        run: go test -count=1 ./...
+
+  vulnerability:
+    name: Vulnerability scan (govulncheck)
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check Go vulnerability advisories
+        continue-on-error: true
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: [version, test, vulnerability]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-amd64
+            os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            znnd_out: znnd-linux-amd64
+            lib_out: libznn-linux-amd64.so
+            cgo_flags: ""
+            smoke: "true"
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            znnd_out: znnd-linux-arm64
+            lib_out: libznn-linux-arm64.so
+            cgo_flags: ""
+            smoke: "true"
+          - label: darwin-arm64
+            os: macos-latest
+            goos: darwin
+            goarch: arm64
+            znnd_out: znnd-darwin-arm64
+            lib_out: libznn-darwin-arm64.dylib
+            cgo_flags: ""
+            smoke: "true"
+          - label: darwin-amd64
+            os: macos-latest
+            goos: darwin
+            goarch: amd64
+            znnd_out: znnd-darwin-amd64
+            lib_out: libznn-darwin-amd64.dylib
+            cgo_flags: "-arch x86_64"
+            smoke: "false"
+          - label: windows-amd64
+            os: windows-latest
+            goos: windows
+            goarch: amd64
+            znnd_out: znnd-windows-amd64.exe
+            lib_out: libznn-windows-amd64.dll
+            cgo_flags: ""
+            smoke: "true"
+    runs-on: ${{ matrix.os }}
+    env:
+      ZENON_VERSION: ${{ needs.version.outputs.version }}
+      ZENON_GIT_COMMIT: ${{ github.sha }}
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build release znnd & libznn
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # Build pure-Go znnd binary (CGO_ENABLED=0).
+          CGO_ENABLED=0 GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" \
+            go build -trimpath -buildvcs=false \
+              -ldflags "-s -w -X main.Version=${ZENON_VERSION} -X main.Commit=${ZENON_GIT_COMMIT}" \
+              -o "dist/${{ matrix.znnd_out }}" ./cmd/znnd
+
+          # Build C-ABI shared library libznn (-buildmode=c-shared).
+          if [ -n "${{ matrix.cgo_flags }}" ]; then
+            CGO_ENABLED=1 GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" \
+              CGO_CFLAGS="${{ matrix.cgo_flags }}" CGO_LDFLAGS="${{ matrix.cgo_flags }}" \
+              go build -trimpath -buildvcs=false -buildmode=c-shared \
+                -ldflags "-s -w" \
+                -o "dist/${{ matrix.lib_out }}" ./cmd/libznn
+          else
+            CGO_ENABLED=1 GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" \
+              go build -trimpath -buildvcs=false -buildmode=c-shared \
+                -ldflags "-s -w" \
+                -o "dist/${{ matrix.lib_out }}" ./cmd/libznn
+          fi
+          rm -f dist/*.h
+
+          if [ "${{ matrix.goos }}" != "windows" ]; then
+            chmod +x "dist/${{ matrix.znnd_out }}"
+          fi
+      - name: Smoke test built znnd binary
+        if: matrix.smoke == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "./dist/${{ matrix.znnd_out }}" version
+          "./dist/${{ matrix.znnd_out }}" version | grep -F "znnd version ${ZENON_VERSION} (commit ${ZENON_GIT_COMMIT})"
+      - name: Upload built slice
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: slice-${{ matrix.label }}
+          path: dist/*
+
+  package_and_release:
+    name: Create universal Darwin, package, checksum & release
+    needs: [version, build]
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all built slices
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: slice-*
+          path: raw
+          merge-multiple: true
+      - name: Create universal Darwin binaries with lipo
+        run: |
+          set -euo pipefail
+          lipo -create \
+            raw/znnd-darwin-amd64 \
+            raw/znnd-darwin-arm64 \
+            -output raw/znnd-darwin-universal
+          lipo -create \
+            raw/libznn-darwin-amd64.dylib \
+            raw/libznn-darwin-arm64.dylib \
+            -output raw/libznn-darwin-universal.dylib
+          chmod +x raw/znnd-darwin-* raw/libznn-darwin-*.dylib raw/znnd-linux-* raw/libznn-linux-*.so
+      - name: Archive binaries & libraries
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          for bin in znnd-linux-amd64 znnd-linux-arm64 znnd-darwin-amd64 znnd-darwin-arm64 znnd-darwin-universal; do
+            tar -czf "release-assets/${bin}.tar.gz" -C raw "${bin}"
+          done
+          for lib in libznn-linux-amd64.so libznn-linux-arm64.so libznn-darwin-amd64.dylib libznn-darwin-arm64.dylib libznn-darwin-universal.dylib; do
+            base="${lib%.*}"
+            tar -czf "release-assets/${base}.tar.gz" -C raw "${lib}"
+          done
+          (cd raw && zip -q "../release-assets/znnd-windows-amd64.zip" znnd-windows-amd64.exe)
+          (cd raw && zip -q "../release-assets/libznn-windows-amd64.zip" libznn-windows-amd64.dll)
+      - name: Generate and verify SHA256CHECKSUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          LC_ALL=C shasum -a 256 *.tar.gz *.zip > SHA256CHECKSUMS.txt
+          shasum -a 256 -c SHA256CHECKSUMS.txt
+          cat SHA256CHECKSUMS.txt
+      - name: Upload packaged testing artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: go-zenon-v1-${{ needs.version.outputs.version }}
+          path: release-assets/*
+      - name: Generate release notes
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          GIT_SHA: ${{ github.sha }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          cat > release-notes.md <<EOF
+          > **Early Beta Testing Release**
+          >
+          > \`go-zenon-v1\` (\`${VERSION}\`, commit \`${GIT_SHA}\`) is an **early beta** clean-room modern-Go (\`Go 1.26\`) full-node and Pillar validator implementation of the Zenon Network of Momentum (\`Alphanet\`, \`chainId = 1\`).
+          >
+          > These binaries are published for **testing, syncing, and verification**. Do not run production Pillar keys without independent review and verified cold backups.
+          >
+          > **Storage note:** \`go-zenon-v1\` uses CockroachDB \`pebble/v2\` (with \`SyncWrites: true\` crash durability) rather than \`goleveldb\`. Always point \`znnd --data <dir>\` at a fresh data directory separate from \`go-zenon\`.
+
+          ### Artifacts Included
+          - \`znnd-linux-amd64.tar.gz\`, \`znnd-linux-arm64.tar.gz\`
+          - \`znnd-darwin-amd64.tar.gz\`, \`znnd-darwin-arm64.tar.gz\`, \`znnd-darwin-universal.tar.gz\`
+          - \`znnd-windows-amd64.zip\`
+          - \`libznn-*\` C-ABI shared libraries for all targets above
+          - \`SHA256CHECKSUMS.txt\`
+
+          ### Verify Checksums
+          \`\`\`sh
+          shasum -a 256 -c SHA256CHECKSUMS.txt --ignore-missing
+          \`\`\`
+          EOF
+      - name: Publish GitHub Release
+        if: needs.version.outputs.publish == 'true'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ needs.version.outputs.release_tag }}
+          name: ${{ needs.version.outputs.release_name }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+          body_path: release-notes.md
+          files: release-assets/*
+          make_latest: ${{ needs.version.outputs.prerelease == 'true' && 'false' || 'true' }}

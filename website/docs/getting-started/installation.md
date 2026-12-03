@@ -1,0 +1,69 @@
+---
+id: installation
+title: Installation
+sidebar_position: 1
+---
+
+# Installation
+
+`go-zenon-v1` builds cleanly from source with **Go 1.26.0+** and ships cross-platform Early Beta release binaries via GitHub Releases.
+
+## Prerequisites
+
+- **Go `1.26.0` or newer** (`go version`)
+- **C compiler (`gcc` / `clang`)** — only required if building the `libznn` C-ABI shared library (`-buildmode=c-shared`) or running `-race` tests. The primary `znnd` validator binary builds with **`CGO_ENABLED=0`** (100% pure Go).
+
+## Build from Source
+
+```bash
+git clone https://github.com/0x3639/go-zenon-v1.git
+cd go-zenon-v1
+
+# Pure-Go full node & Pillar validator binary
+CGO_ENABLED=0 go build -trimpath -o ./bin/znnd ./cmd/znnd
+
+# Helper utilities & adversarial fuzzer
+go build -trimpath -o ./bin/devnet-keygen ./cmd/devnet-keygen
+go build -trimpath -o ./bin/genesishash ./cmd/genesishash
+go build -trimpath -o ./bin/mixed-testnet-fuzzer ./cmd/mixed-testnet-fuzzer
+```
+
+Verify the build:
+
+```bash
+./bin/znnd version
+```
+
+### Building the `libznn` C-ABI Shared Library
+
+`cmd/libznn` exports the `go-zenon`-compatible C FFI (`RunNode`, `RunNodeWithConfig`, `StopNode`):
+
+```bash
+# Linux
+CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o ./bin/libznn.so ./cmd/libznn
+
+# macOS (native architecture)
+CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o ./bin/libznn.dylib ./cmd/libznn
+
+# Windows (MinGW-w64)
+CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o ./bin/libznn.dll ./cmd/libznn
+```
+
+## Pre-Built Release Artifacts
+
+Tagged releases (`v*`) and Early Beta builds publish platform archives and a `SHA256CHECKSUMS.txt` manifest on [GitHub Releases](https://github.com/0x3639/go-zenon-v1/releases):
+
+| Target | Daemon Archive | Shared Library Archive |
+|---|---|---|
+| Linux `amd64` | `znnd-linux-amd64.tar.gz` | `libznn-linux-amd64.tar.gz` |
+| Linux `arm64` | `znnd-linux-arm64.tar.gz` | `libznn-linux-arm64.tar.gz` |
+| macOS `arm64` | `znnd-darwin-arm64.tar.gz` | `libznn-darwin-arm64.tar.gz` |
+| macOS `amd64` | `znnd-darwin-amd64.tar.gz` | `libznn-darwin-amd64.tar.gz` |
+| macOS Universal (`lipo`) | `znnd-darwin-universal.tar.gz` | `libznn-darwin-universal.tar.gz` |
+| Windows `amd64` | `znnd-windows-amd64.zip` | `libznn-windows-amd64.zip` |
+
+Always verify downloaded archives against `SHA256CHECKSUMS.txt` before executing:
+
+```bash
+shasum -a 256 -c SHA256CHECKSUMS.txt --ignore-missing
+```

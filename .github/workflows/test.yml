@@ -1,0 +1,142 @@
+name: Test
+
+# Runs Go format, vet, acyclic package DAG, build, full & race test suite,
+# govulncheck vulnerability audit, and release version-script checks.
+#
+# NOTE: Pull requests targeting `develop` or `dev` intentionally do NOT trigger
+# builds. Only PRs and pushes to `main`, `testnet`, and `release/**` (plus
+# manual workflow_dispatch) trigger CI.
+on:
+  pull_request:
+    branches:
+      - main
+      - testnet
+      - "release/**"
+  push:
+    branches:
+      - main
+      - testnet
+      - "release/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Cancel superseded PR runs; never cancel push runs on protected branches.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  harden_security:
+    name: Harden Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Ensure SHA pinned actions
+        uses: zgosalvez/github-actions-ensure-sha-pinned-actions@99589360fda82ecfac331cc6bfc9d7d74487359c # v2
+
+  lint:
+    name: Format, Vet, DAG & Build
+    needs: harden_security
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check gofmt formatting
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Run go vet
+        run: go vet ./...
+      - name: Verify acyclic package DAG
+        run: go test -count=1 ./test/dag/...
+      - name: Build all commands & packages
+        run: |
+          set -euo pipefail
+          go build ./...
+          CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/libznn-check.so ./cmd/libznn
+          rm -f /tmp/libznn-check.so /tmp/libznn-check.h
+          go test -tags bendrules -c -o /tmp/bendrules.test ./test/bend
+          rm -f /tmp/bendrules.test
+
+  test:
+    name: Full & Race Test Suite
+    needs: harden_security
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run full package test suite
+        run: go test -count=1 ./...
+      - name: Run race detector on concurrent & stateful packages
+        run: |
+          go test -race -count=1 \
+            ./internal/storage/... \
+            ./internal/chain/... \
+            ./internal/consensus/... \
+            ./internal/p2p/... \
+            ./internal/protocol/... \
+            ./internal/pillar/... \
+            ./internal/rpc/... \
+            ./internal/node/... \
+            ./cmd/mixed-testnet-fuzzer/...
+
+  security_audit:
+    name: Go Vulnerability Audit (govulncheck)
+    needs: harden_security
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run govulncheck
+        continue-on-error: true
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
+  version_script_test:
+    name: Verify release version calculation
+    needs: harden_security
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run version calculation tests
+        run: bash .github/scripts/determine-version.test.sh
