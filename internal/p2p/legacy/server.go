@@ -95,6 +95,13 @@ type legacyDialState struct {
 	nextRetry time.Time
 }
 
+const maxRecentLegacyPeers = 64
+
+type recentLegacyPeer struct {
+	info   p2p.PeerInfo
+	seenAt time.Time
+}
+
 // ServerConfig configures a LegacyServer (DevP2P Discovery v4 + RLPx TCP).
 type ServerConfig struct {
 	Key                  *p2p.PrivateKey
@@ -133,6 +140,7 @@ type LegacyServer struct {
 	nodeDB          *NodeDB
 	parsedSeeds     []*p2p.Enode
 	peers           map[p2p.NodeID]*legacyPeer
+	recentPeers     map[p2p.NodeID]recentLegacyPeer
 	inboundCount    int
 	inboundIPCounts map[string]int
 	dialing         map[p2p.NodeID]struct{}
@@ -198,6 +206,7 @@ func NewServer(cfg ServerConfig) (*LegacyServer, error) {
 		pendingSem:      make(chan struct{}, cfg.MaxPendingPeers),
 		dialSem:         make(chan struct{}, cfg.MaxActiveDials),
 		peers:           make(map[p2p.NodeID]*legacyPeer),
+		recentPeers:     make(map[p2p.NodeID]recentLegacyPeer),
 		inboundIPCounts: make(map[string]int),
 		dialing:         make(map[p2p.NodeID]struct{}),
 		dialState:       make(map[p2p.NodeID]legacyDialState),
@@ -411,6 +420,48 @@ func (s *LegacyServer) Peers() []p2p.PeerInfo {
 		out = append(out, p.info())
 	}
 	return out
+}
+
+// RecentPeers returns recently connected peers seen within maxAge (excluding
+// peers dropped for protocol/uselessness errors) so simultaneous Libp2pSpork
+// cutovers retain peer hints even when remote peers disconnect milliseconds
+// before the local spork watcher fires.
+func (s *LegacyServer) RecentPeers(maxAge time.Duration) []p2p.PeerInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.recentPeers) == 0 {
+		return nil
+	}
+	now := s.clock.Now()
+	out := make([]p2p.PeerInfo, 0, len(s.recentPeers))
+	for _, rec := range s.recentPeers {
+		if maxAge > 0 && now.Sub(rec.seenAt) > maxAge {
+			continue
+		}
+		out = append(out, rec.info)
+	}
+	return out
+}
+
+func (s *LegacyServer) recordRecentPeerLocked(info p2p.PeerInfo, now time.Time) {
+	if _, exists := s.recentPeers[info.ID]; !exists && len(s.recentPeers) >= maxRecentLegacyPeers {
+		var (
+			oldestID   p2p.NodeID
+			oldestTime time.Time
+			hasOldest  bool
+		)
+		for id, rec := range s.recentPeers {
+			if !hasOldest || rec.seenAt.Before(oldestTime) {
+				oldestID = id
+				oldestTime = rec.seenAt
+				hasOldest = true
+			}
+		}
+		if hasOldest {
+			delete(s.recentPeers, oldestID)
+		}
+	}
+	s.recentPeers[info.ID] = recentLegacyPeer{info: info, seenAt: now}
 }
 
 // PeerCount returns the number of currently connected peers.
@@ -864,6 +915,7 @@ func (s *LegacyServer) setupConn(ctx context.Context, conn net.Conn, dialTarget 
 	}
 	s.recordDialAdmittedLocked(remoteHS.ID)
 	s.peers[remoteHS.ID] = peer
+	s.recordRecentPeerLocked(peer.info(), s.clock.Now())
 	s.peerWG.Add(1)
 	s.mu.Unlock()
 
@@ -881,7 +933,13 @@ func (s *LegacyServer) setupConn(ctx context.Context, conn net.Conn, dialTarget 
 				}
 			}
 		}
-		if !s.stopped && isBadLegacyDiscReason(p2p.DiscReason(peer.discReason.Load())) {
+		badDisc := isBadLegacyDiscReason(p2p.DiscReason(peer.discReason.Load()))
+		if badDisc {
+			delete(s.recentPeers, remoteHS.ID)
+		} else {
+			s.recordRecentPeerLocked(peer.info(), s.clock.Now())
+		}
+		if !s.stopped && badDisc {
 			s.recordDialFailureLocked(remoteHS.ID, s.clock.Now())
 		}
 		s.mu.Unlock()

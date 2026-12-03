@@ -373,6 +373,7 @@ func (s *SwitcherServer) swap(ctx context.Context) {
 		peerSnap := oldSrv.Peers()
 		var discNodes []*p2p.Enode
 		if legSrv, ok := oldSrv.(*legacy.LegacyServer); ok {
+			peerSnap = append(peerSnap, legSrv.RecentPeers(2*time.Minute)...)
 			if disc := legSrv.Discovery(); disc != nil {
 				discNodes = disc.Closest(s.selfID.KeccakHash(), legacy.DiscV4BucketSize)
 			}
