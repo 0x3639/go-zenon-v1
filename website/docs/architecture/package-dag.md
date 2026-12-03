@@ -1,6 +1,7 @@
 ---
 id: package-dag
 title: Acyclic Package DAG
+description: Strictly acyclic L0-L9 Go package layering enforced by test/dag/dag_test.go, with only 4 direct module dependencies and hand-rolled pure-Go cryptography.
 sidebar_position: 1
 ---
 

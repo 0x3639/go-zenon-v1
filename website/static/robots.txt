@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://0x3639.com/go-zenon-v1/sitemap.xml
+
+# LLM-friendly documentation index and full single-file Markdown corpus (llmstxt.org)
+# Index: https://0x3639.com/go-zenon-v1/llms.txt
+# Full corpus: https://0x3639.com/go-zenon-v1/llms-full.txt

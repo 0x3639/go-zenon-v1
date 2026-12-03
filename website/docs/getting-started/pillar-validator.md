@@ -1,6 +1,7 @@
 ---
 id: pillar-validator
 title: Pillar Validator
+description: Configure a Pillar producer keyfile, verify producer selection and election schedules, and operate a go-zenon-v1 Alphanet Pillar validator safely.
 sidebar_position: 3
 ---
 

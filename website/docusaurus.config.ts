@@ -1,6 +1,7 @@
 import {themes as prismThemes} from 'prism-react-renderer';
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
+import llmsTxtPlugin from './plugins/llms-txt';
 
 const config: Config = {
   title: 'go-zenon-v1',
@@ -8,7 +9,7 @@ const config: Config = {
     'Clean-room modern-Go full node and Pillar validator for the Zenon Network of Momentum.',
   favicon: 'img/favicon.svg',
 
-  url: 'https://0x3639.github.io',
+  url: 'https://0x3639.com',
   baseUrl: '/go-zenon-v1/',
 
   organizationName: '0x3639',
@@ -16,6 +17,27 @@ const config: Config = {
 
   onBrokenLinks: 'throw',
   onBrokenAnchors: 'warn',
+
+  headTags: [
+    {
+      tagName: 'link',
+      attributes: {
+        rel: 'alternate',
+        type: 'text/plain',
+        title: 'LLM Documentation Index (llms.txt)',
+        href: 'https://0x3639.com/go-zenon-v1/llms.txt',
+      },
+    },
+    {
+      tagName: 'link',
+      attributes: {
+        rel: 'alternate',
+        type: 'text/plain',
+        title: 'Full LLM Documentation Corpus (llms-full.txt)',
+        href: 'https://0x3639.com/go-zenon-v1/llms-full.txt',
+      },
+    },
+  ],
 
   markdown: {
     mermaid: true,
@@ -37,6 +59,8 @@ const config: Config = {
   ],
 
   themes: ['@docusaurus/theme-mermaid'],
+
+  plugins: [llmsTxtPlugin],
 
   presets: [
     [
@@ -98,6 +122,11 @@ const config: Config = {
           position: 'left',
         },
         {
+          to: 'pathname:///llms.txt',
+          label: 'llms.txt',
+          position: 'right',
+        },
+        {
           href: 'https://github.com/0x3639/go-zenon-v1',
           label: 'GitHub',
           position: 'right',
@@ -127,7 +156,7 @@ const config: Config = {
           ],
         },
         {
-          title: 'Verification & Source',
+          title: 'Verification, LLM & Source',
           items: [
             {
               label: 'Bend 2.0.40 Proofs',
@@ -136,6 +165,14 @@ const config: Config = {
             {
               label: 'Mixed-Validator Fuzzing',
               to: '/docs/verification/mixed-testnet-fuzzing',
+            },
+            {
+              label: 'llms.txt (LLM Index)',
+              to: 'pathname:///llms.txt',
+            },
+            {
+              label: 'llms-full.txt (Full Markdown)',
+              to: 'pathname:///llms-full.txt',
             },
             {
               label: '0x3639/go-zenon-v1',

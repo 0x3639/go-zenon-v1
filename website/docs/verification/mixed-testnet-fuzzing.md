@@ -1,6 +1,7 @@
 ---
 id: mixed-testnet-fuzzing
 title: Mixed-Validator & Native Fuzzing
+description: 10-phase 6-node mixed-validator adversarial testbed (2-way and 3-way with go-zenon and zenon-rs) plus 52.67M+ native Go fuzz executions with zero chain splits.
 sidebar_position: 2
 ---
 

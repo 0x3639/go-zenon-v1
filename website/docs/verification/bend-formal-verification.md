@@ -1,6 +1,7 @@
 ---
 id: bend-formal-verification
 title: Bend 2.0.40 Formal Verification
+description: Six-step Bend 2.0.40 and Lean 4.34.0 formal verification pipeline covering 11 protocol suites, 300 universal laws, 1,662 proofs/lemmas, 195 witnessed mutants, and 48 Go overlay fault checks.
 sidebar_position: 1
 ---
 

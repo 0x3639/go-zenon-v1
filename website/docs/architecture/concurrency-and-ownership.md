@@ -1,6 +1,7 @@
 ---
 id: concurrency-and-ownership
 title: Concurrency & Ownership
+description: Strict L0-L5 lock ordering hierarchy, TaskGroup goroutine lifecycle ownership (OWNERSHIP.tsv), and deterministic reverse-order shutdown.
 sidebar_position: 3
 ---
 

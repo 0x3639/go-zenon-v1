@@ -1,6 +1,7 @@
 ---
 id: json-rpc-api
 title: JSON-RPC & WebSocket API
+description: Complete HTTP (35997) and WebSocket (35998) JSON-RPC 2.0 API reference across all 15 namespaces, 78 methods, subscriptions, and DoS limits.
 sidebar_position: 1
 ---
 

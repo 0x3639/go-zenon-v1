@@ -1,6 +1,7 @@
 ---
 id: go-zenon-v1-vs-zenon-rs-architecture
 title: Why go-zenon-v1 Is 4.5×–7× Faster Than zenon-rs (LLM Refactoring Blueprint)
+description: Executive TL;DR and concrete 8-stage LLM refactoring blueprint detailing why go-zenon-v1 syncs 4.5x-7x faster than zenon-rs, with exact file paths, crate targets, and consensus safety invariants.
 sidebar_label: Architecture vs zenon-rs (Perf Blueprint)
 sidebar_position: 1
 ---

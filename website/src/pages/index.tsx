@@ -103,6 +103,11 @@ export default function Home(): ReactNode {
                 </Link>
                 <Link
                   className={styles.btnSecondary}
+                  to="pathname:///llms.txt">
+                  llms.txt ↗
+                </Link>
+                <Link
+                  className={styles.btnSecondary}
                   href="https://github.com/0x3639/go-zenon-v1">
                   GitHub ↗
                 </Link>

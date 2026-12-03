@@ -1,6 +1,7 @@
 ---
 id: p2p-sporks-and-consensus
 title: P2P, Sporks & Consensus Seam
+description: Dual-stack Legacy DevP2P and libp2p networking with atomic transport switching, all 8 Alphanet protocol spork gates, and the ConsensusEngine seam.
 sidebar_position: 4
 ---
 

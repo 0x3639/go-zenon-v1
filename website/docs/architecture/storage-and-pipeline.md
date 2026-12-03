@@ -1,6 +1,7 @@
 ---
 id: storage-and-pipeline
 title: Pebble v2 & Sync Pipeline
+description: Crash-durable Pebble v2 VersionedStore, lock-free MVCC FrontierView snapshots, pooled FlatOverlay, HotStateCache, 256-momentum BatchCommitter coalescing, and 4-stage parallel sync pipeline.
 sidebar_position: 2
 ---
 

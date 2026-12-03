@@ -1,6 +1,7 @@
 ---
 id: cli-and-config
 title: CLI, Config & libznn FFI
+description: Complete znnd CLI flags, config.json schema, environment isolation rules, and libznn C-ABI shared library functions for Dart and Syrius integration.
 sidebar_position: 3
 ---
 

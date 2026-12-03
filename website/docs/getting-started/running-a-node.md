@@ -1,6 +1,7 @@
 ---
 id: running-a-node
 title: Running a Node
+description: Run a go-zenon-v1 Alphanet full node in an isolated Pebble v2 data directory, verify JSON-RPC and WebSocket sync status, and manage graceful SIGINT/SIGTERM shutdown.
 sidebar_position: 2
 ---
 

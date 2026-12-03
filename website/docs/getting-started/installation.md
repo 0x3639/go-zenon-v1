@@ -1,6 +1,7 @@
 ---
 id: installation
 title: Installation
+description: Build znnd, libznn C-ABI shared library, devnet-keygen, genesishash, and mixed-testnet-fuzzer from source with Go 1.26+, or download pre-built release binaries.
 sidebar_position: 1
 ---
 

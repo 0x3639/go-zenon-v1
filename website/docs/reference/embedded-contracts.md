@@ -1,6 +1,7 @@
 ---
 id: embedded-contracts
 title: Embedded Contracts
+description: Complete reference for all 12 embedded Network of Momentum smart contracts, deterministic VM execution, and consensus quirks.
 sidebar_position: 2
 ---
 

@@ -1,6 +1,7 @@
 ---
 id: intro
 title: Overview
+description: Architecture, verification scorecard, repository layout, and safety guarantees for go-zenon-v1, a clean-room Go 1.26 Zenon Network of Momentum full node and Pillar validator.
 sidebar_position: 1
 ---
 
