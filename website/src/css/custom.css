@@ -278,20 +278,33 @@ body {
 }
 
 /* Tables styled like Syrius .motion / data tables */
+.markdown,
+.theme-doc-markdown {
+  min-width: 0;
+}
+
 .markdown table {
-  display: table;
+  display: block;
   width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   border-collapse: collapse;
-  background: var(--znn-card);
-  border: 1px solid var(--znn-line);
-  border-radius: var(--r);
-  overflow: hidden;
-  font-size: 13.5px;
+  background: transparent;
+  border: 0;
+  font-size: 13px;
 }
 
 .markdown table thead tr {
   background: var(--znn-bg);
-  border-bottom: 1px solid var(--znn-line);
+}
+
+.markdown table tbody tr {
+  background: var(--znn-card);
+}
+
+.markdown table tr:nth-child(2n) {
+  background: color-mix(in srgb, var(--znn-card2) 45%, var(--znn-card));
 }
 
 .markdown table th {
@@ -302,16 +315,24 @@ body {
   text-transform: uppercase;
   color: var(--znn-faint);
   text-align: left;
-  border: 0;
-  padding: 10px 14px;
+  border: 1px solid var(--znn-line);
+  padding: 10px 12px;
+  white-space: normal;
 }
 
 .markdown table td {
-  border: 0;
-  border-top: 1px solid var(--znn-line);
-  padding: 9px 14px;
+  border: 1px solid var(--znn-line);
+  padding: 9px 12px;
   color: var(--znn-dim);
   vertical-align: top;
+  overflow-wrap: break-word;
+}
+
+.markdown table td code,
+.markdown table th code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: 12px;
 }
 
 .markdown table td:first-child {
