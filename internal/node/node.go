@@ -294,6 +294,10 @@ func (n *Node) startLocked(ctx context.Context) error {
 	nomOpts := storage.DefaultVersionedOptions()
 	nomOpts.FullDelete = true
 	nomOpts.StoreForwardPatches = true
+	// Flush & fsync every canonical nom commit out of Pebble v2's 32 KiB
+	// LogWriter partial-block buffer so confirmed momentums survive SIGKILL,
+	// OOM kill, forced exit, and sudden power loss without rolling back.
+	nomOpts.SyncWrites = true
 	nomOpts.HotCache = n.hotCache
 	nomStore, err := storage.NewVersionedStore(n.nomDB.AsKVEngine(), nomOpts)
 	if err != nil {

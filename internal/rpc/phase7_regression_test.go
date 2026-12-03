@@ -4240,3 +4240,150 @@ func TestPhase7_P749_SingleFlightColdOversizedHeight1Momentum(t *testing.T) {
 		t.Fatalf("leader-cancel retry scanCount = %d, want 2 (1 cancelled leader + 1 retrying waiter)", got)
 	}
 }
+
+func TestLiveTipRPCParityFixes(t *testing.T) {
+	// 1. embedded.swap.getAssets applies epoch decay matching getAssetsByKeyIdHash.
+	// 2. embedded.accelerator.getAll sorts by lastUpdateTimestamp DESC (tie-break id ASC)
+	//    and wraps each project phase in {"phase": ..., "votes": ...}.
+	// 3. ledger.getAccountInfoByAddress omits ZeroTokenStandard while keeping real 0-balance ZTS.
+	alice := makeKey(201)
+	patch := storage.NewPatch()
+
+	swapKey := makeHash(9101)
+	projOldID := makeHash(9201)
+	projNewA := makeHash(9202)
+	projNewB := makeHash(9203)
+	if projNewA.String() > projNewB.String() {
+		projNewA, projNewB = projNewB, projNewA
+	}
+	phaseID := makeHash(9301)
+
+	// Store swap entry: 1000 ZNN / 2000 QSR
+	swapVal, err := swap.ABI().PackVariable("swapEntry", common.FromUint64(1000), common.FromUint64(2000))
+	if err != nil {
+		t.Fatalf("PackVariable swapEntry: %v", err)
+	}
+	sk := swap.SwapEntryKey(swapKey)
+	patch.Put(contractStorageKey(types.SwapContract, sk[:]), swapVal)
+
+	// Store 3 accelerator projects (one older, two tied at newer LastUpdateTimestamp) + 1 phase + 1 vote.
+	putProj := func(id types.Hash, name string, createTS, updTS int64, phaseIDs []types.Hash) {
+		val, pErr := accelerator.ABI().PackVariable("project",
+			id, alice.addr, name, "desc", "https://zenon.network",
+			common.FromUint64(10), common.FromUint64(20), createTS, updTS, uint8(0), phaseIDs)
+		if pErr != nil {
+			t.Fatalf("PackVariable project: %v", pErr)
+		}
+		k := accelerator.ProjectKey(id)
+		patch.Put(contractStorageKey(types.AcceleratorContract, k[:]), val)
+	}
+	putProj(projOldID, "OldProj", 1000, 1000, nil)
+	putProj(projNewB, "NewProjB", 2000, 5000, nil)
+	putProj(projNewA, "NewProjA", 1500, 5000, []types.Hash{phaseID})
+
+	phVal, err := accelerator.ABI().PackVariable("phase",
+		phaseID, projNewA, "Phase1", "pdesc", "https://zenon.network/p1",
+		common.FromUint64(5), common.FromUint64(10), int64(2500), int64(0), uint8(0))
+	if err != nil {
+		t.Fatalf("PackVariable phase: %v", err)
+	}
+	pk := accelerator.PhaseKey(phaseID)
+	patch.Put(contractStorageKey(types.AcceleratorContract, pk[:]), phVal)
+
+	voteVal, err := abi_common.CommonABI().PackVariable("pillarVote", phaseID, "p1", uint8(accelerator.VoteYes))
+	if err != nil {
+		t.Fatalf("PackVariable pillarVote: %v", err)
+	}
+	vk := abi_common.PillarVoteKey(phaseID, "p1")
+	patch.Put(contractStorageKey(types.AcceleratorContract, vk[:]), voteVal)
+
+	// Store both a real 0-balance QSR entry AND a ZeroTokenStandard 0-balance entry on alice.
+	zeroBytes := common.ZeroUint256().ToBytes32()
+	for _, zts := range []types.ZenonTokenStandard{types.QsrTokenStandard, types.ZeroTokenStandard} {
+		k := make([]byte, 1+types.AddressSize+1+types.ZTSSize)
+		k[0] = chain.PrefixMomentumAccountStore
+		copy(k[1:], alice.addr[:])
+		k[1+types.AddressSize] = chain.PrefixAccountBalance
+		copy(k[1+types.AddressSize+1:], zts[:])
+		patch.Put(k, zeroBytes[:])
+	}
+
+	env := newRPCTestEnv(t, []testKey{alice}, patch)
+	defer env.close()
+
+	// Advance frontier to epoch 149 (where SwapAssetDecay keeps 80%: 1000->800, 2000->1600).
+	env.commitMomentumWithBlocks(t, nil, 149*86_400)
+
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+
+	// Check 1: embedded.swap.getAssets applies decay (800/1600 at epoch 149)
+	res, rpcErr := callRPC(t, d, "embedded.swap.getAssets", []any{})
+	if rpcErr != nil {
+		t.Fatalf("swap.getAssets: %v", rpcErr)
+	}
+	var swapMap map[string]struct {
+		Znn string `json:"znn"`
+		Qsr string `json:"qsr"`
+	}
+	if err := json.Unmarshal(res, &swapMap); err != nil {
+		t.Fatalf("unmarshal swap.getAssets: %v", err)
+	}
+	ent, ok := swapMap[swapKey.String()]
+	if !ok || ent.Znn != "800" || ent.Qsr != "1600" {
+		t.Fatalf("swap.getAssets[%s] = (%+v, ok=%v), want 800/1600 decayed", swapKey, ent, ok)
+	}
+
+	// Check 2: embedded.accelerator.getAll sort order (LastUpdateTimestamp DESC, ID ASC) + wrapped phases
+	res, rpcErr = callRPC(t, d, "embedded.accelerator.getAll", []any{0, 10})
+	if rpcErr != nil {
+		t.Fatalf("accelerator.getAll: %v", rpcErr)
+	}
+	var projList struct {
+		Count int `json:"count"`
+		List  []struct {
+			ID     string `json:"id"`
+			Phases []struct {
+				Phase struct {
+					ID        string `json:"id"`
+					ProjectID string `json:"projectID"`
+				} `json:"phase"`
+				Votes struct {
+					Total uint32 `json:"total"`
+					Yes   uint32 `json:"yes"`
+				} `json:"votes"`
+			} `json:"phases"`
+		} `json:"list"`
+	}
+	if err := json.Unmarshal(res, &projList); err != nil {
+		t.Fatalf("unmarshal accelerator.getAll: %v", err)
+	}
+	if projList.Count != 3 || len(projList.List) != 3 {
+		t.Fatalf("accelerator.getAll count=%d len=%d, want 3", projList.Count, len(projList.List))
+	}
+	if projList.List[0].ID != projNewA.String() || projList.List[1].ID != projNewB.String() || projList.List[2].ID != projOldID.String() {
+		t.Fatalf("accelerator.getAll order = [%s, %s, %s], want [%s, %s, %s]",
+			projList.List[0].ID, projList.List[1].ID, projList.List[2].ID, projNewA, projNewB, projOldID)
+	}
+	if len(projList.List[0].Phases) != 1 ||
+		projList.List[0].Phases[0].Phase.ID != phaseID.String() ||
+		projList.List[0].Phases[0].Phase.ProjectID != projNewA.String() ||
+		projList.List[0].Phases[0].Votes.Yes != 1 {
+		t.Fatalf("accelerator wrapped phase mismatch: %+v", projList.List[0].Phases)
+	}
+
+	// Check 3: ledger.getAccountInfoByAddress omits ZeroTokenStandard, keeps real QSR
+	res, rpcErr = callRPC(t, d, "ledger.getAccountInfoByAddress", []any{alice.addr.String()})
+	if rpcErr != nil {
+		t.Fatalf("getAccountInfoByAddress: %v", rpcErr)
+	}
+	var acctInfo rpc.RPCAccountInfo
+	if err := json.Unmarshal(res, &acctInfo); err != nil {
+		t.Fatalf("unmarshal getAccountInfoByAddress: %v", err)
+	}
+	if _, leaked := acctInfo.BalanceInfo[types.ZeroTokenStandard.String()]; leaked {
+		t.Fatalf("getAccountInfoByAddress MUST omit ZeroTokenStandard, got %s", res)
+	}
+	if qsrEnt := acctInfo.BalanceInfo[types.QsrTokenStandard.String()]; qsrEnt == nil || common.Uint256(qsrEnt.Balance).String() != "0" {
+		t.Fatalf("getAccountInfoByAddress MUST keep real zero-balance QSR entry, got %s", res)
+	}
+}

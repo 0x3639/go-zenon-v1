@@ -1,0 +1,177 @@
+package node
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+)
+
+// TestNodeNomStoreCrashDurabilityUnderSIGKILL verifies that small committed
+// momentums (~3 KiB total — well below Pebble v2's 32 KiB LogWriter block size)
+// are flushed and fsynced to disk immediately via nomOpts.SyncWrites = true,
+// surviving an abrupt SIGKILL with zero rolled-back momentums and clean
+// ChainCache startup alignment.
+func TestNodeNomStoreCrashDurabilityUnderSIGKILL(t *testing.T) {
+	const envDir = "GO_ZENON_SIGKILL_TEST_DIR"
+	if dataDir := os.Getenv(envDir); dataDir != "" {
+		runSIGKILLDurabilityChild(t, dataDir)
+		return
+	}
+
+	dataDir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNodeNomStoreCrashDurabilityUnderSIGKILL$")
+	cmd.Env = append(os.Environ(), envDir+"="+dataDir)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+
+	var committedHash types.Hash
+	gotLine := make(chan error, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "COMMITTED ") {
+				h, pErr := types.ParseHash(strings.TrimSpace(strings.TrimPrefix(line, "COMMITTED ")))
+				if pErr != nil {
+					gotLine <- pErr
+					return
+				}
+				committedHash = h
+				gotLine <- nil
+				return
+			}
+		}
+		if sErr := sc.Err(); sErr != nil {
+			gotLine <- sErr
+			return
+		}
+		gotLine <- io.EOF
+	}()
+
+	select {
+	case err := <-gotLine:
+		if err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("child failed before commit signal: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("timed out waiting for child commit")
+	}
+
+	// Abruptly SIGKILL the child process without calling Node.Stop().
+	if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatalf("SIGKILL child: %v", err)
+	}
+	_ = cmd.Wait()
+
+	// Reopen the exact same DataPath and assert ZERO momentums were lost.
+	cfg := DefaultConfig()
+	cfg.DataPath = dataDir
+	cfg.RPC.EnableHTTP = false
+	cfg.RPC.EnableWS = false
+	cfg.Net.PeerstoreDir = new(string)
+
+	reopened, err := New(cfg, Options{
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+		DisableP2P:          true,
+		LogWriter:           io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("reopen New: %v", err)
+	}
+	if err := reopened.Start(context.Background()); err != nil {
+		t.Fatalf("reopen Start: %v", err)
+	}
+	defer func() { _ = reopened.Stop() }()
+
+	if gotH := reopened.MomentumPool().Height(); gotH != 4 {
+		t.Fatalf("reopened MomentumPool.Height() = %d, want 4 (Pebble WAL lost committed momentums on SIGKILL!)", gotH)
+	}
+	if gotHash := reopened.MomentumPool().Hash(); gotHash != committedHash {
+		t.Fatalf("reopened MomentumPool.Hash() = %s, want %s", gotHash, committedHash)
+	}
+	if ccH := reopened.ChainCache().Height(); ccH != 4 {
+		t.Fatalf("reopened ChainCache.Height() = %d, want 4", ccH)
+	}
+	if ccHash := reopened.ChainCache().Hash(); ccHash != committedHash {
+		t.Fatalf("reopened ChainCache.Hash() = %s, want %s", ccHash, committedHash)
+	}
+}
+
+func runSIGKILLDurabilityChild(t *testing.T, dataDir string) {
+	cfg := DefaultConfig()
+	cfg.DataPath = dataDir
+	cfg.RPC.EnableHTTP = false
+	cfg.RPC.EnableWS = false
+	cfg.Net.PeerstoreDir = new(string)
+
+	n, err := New(cfg, Options{
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+		DisableP2P:          true,
+		LogWriter:           io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("child New: %v", err)
+	}
+	if err := n.Start(context.Background()); err != nil {
+		t.Fatalf("child Start: %v", err)
+	}
+
+	mp := n.MomentumPool()
+	prevHash := mp.Hash()
+	var prevTS uint64 = 1700000000
+	if ms, rel := mp.GetFrontierMomentumStore(); ms != nil {
+		if m1, err := ms.ByHeight(1); err == nil && m1 != nil {
+			prevTS = m1.TimestampUnix
+		}
+		rel()
+	}
+
+	var lastHash types.Hash
+	for h := uint64(2); h <= 4; h++ {
+		m := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: n.Params().ChainIdentifier(),
+			PreviousHash:    prevHash,
+			Height:          h,
+			TimestampUnix:   prevTS + (h-1)*10,
+		}
+		m.Hash = m.ComputeHash()
+		if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  storage.NewPatch(),
+		}); err != nil {
+			t.Fatalf("child AddMomentumTransaction(h=%d): %v", h, err)
+		}
+		prevHash = m.Hash
+		lastHash = m.Hash
+	}
+
+	// Signal parent and intentionally block WITHOUT calling n.Stop() so parent sends SIGKILL.
+	fmt.Printf("COMMITTED %s\n", lastHash)
+	_ = os.Stdout.Sync()
+	select {}
+}

@@ -872,6 +872,9 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		}
 		infoMap := make(map[string]*RPCBalanceInfoEntry, len(balMap))
 		for zts, bal := range balMap {
+			if zts == types.ZeroTokenStandard {
+				continue
+			}
 			var rpcTok *RPCToken
 			if ti, tErr := token.GetTokenInfo(tokCtx, zts); tErr == nil && ti != nil {
 				rpcTok = toRPCToken(ti)

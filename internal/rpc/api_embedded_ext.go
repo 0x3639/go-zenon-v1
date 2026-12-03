@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -126,6 +127,11 @@ func registerEmbeddedSwapAPI(d *Dispatcher, b *Backend) {
 		}
 		defer it.Close()
 
+		var curEpoch uint64
+		if f := vctx.FrontierMomentum(); f != nil {
+			et := abi_common.NewEpochTickerFromParams(b.params())
+			curEpoch = et.ToTickUnix(int64(f.TimestampUnix))
+		}
 		out := make(map[string]rpcSwapAssetAmounts)
 		for it.First(); it.Valid(); it.Next() {
 			if ctx != nil && ctx.Err() != nil {
@@ -144,9 +150,10 @@ func registerEmbeddedSwapAPI(d *Dispatcher, b *Backend) {
 			if err := swap.ABI().UnpackVariable(&se, "swapEntry", it.Value()); err != nil {
 				continue
 			}
+			znnOut, qsrOut := swap.ApplyDecay(curEpoch, se.Znn, se.Qsr, b.params())
 			out[keyIDHash.String()] = rpcSwapAssetAmounts{
-				Znn: AmountJSON(se.Znn),
-				Qsr: AmountJSON(se.Qsr),
+				Znn: AmountJSON(znnOut),
+				Qsr: AmountJSON(qsrOut),
 			}
 		}
 		if err := it.Error(); err != nil {
@@ -229,19 +236,19 @@ type rpcPhaseWithVotes struct {
 }
 
 type rpcProject struct {
-	ID                  string           `json:"id"`
-	Owner               string           `json:"owner"`
-	Name                string           `json:"name"`
-	Description         string           `json:"description"`
-	URL                 string           `json:"url"`
-	ZnnFundsNeeded      AmountJSON       `json:"znnFundsNeeded"`
-	QsrFundsNeeded      AmountJSON       `json:"qsrFundsNeeded"`
-	CreationTimestamp   int64            `json:"creationTimestamp"`
-	LastUpdateTimestamp int64            `json:"lastUpdateTimestamp"`
-	Status              uint8            `json:"status"`
-	PhaseIDs            []string         `json:"phaseIds"`
-	Votes               rpcVoteBreakdown `json:"votes"`
-	Phases              []rpcPhase       `json:"phases"`
+	ID                  string              `json:"id"`
+	Owner               string              `json:"owner"`
+	Name                string              `json:"name"`
+	Description         string              `json:"description"`
+	URL                 string              `json:"url"`
+	ZnnFundsNeeded      AmountJSON          `json:"znnFundsNeeded"`
+	QsrFundsNeeded      AmountJSON          `json:"qsrFundsNeeded"`
+	CreationTimestamp   int64               `json:"creationTimestamp"`
+	LastUpdateTimestamp int64               `json:"lastUpdateTimestamp"`
+	Status              uint8               `json:"status"`
+	PhaseIDs            []string            `json:"phaseIds"`
+	Votes               rpcVoteBreakdown    `json:"votes"`
+	Phases              []rpcPhaseWithVotes `json:"phases"`
 }
 
 type rpcProjectList struct {
@@ -304,11 +311,18 @@ func toRPCProject(vctx abi_common.VmContext, p *accelerator.Project) (rpcProject
 		return rpcProject{}, err
 	}
 	phaseIDs := make([]string, len(p.PhaseIds))
-	phases := make([]rpcPhase, 0, len(p.PhaseIds))
+	phases := make([]rpcPhaseWithVotes, 0, len(p.PhaseIds))
 	for i, pid := range p.PhaseIds {
 		phaseIDs[i] = pid.String()
 		if ph, pErr := accelerator.GetPhase(vctx, pid); pErr == nil && ph != nil {
-			phases = append(phases, toRPCPhase(ph))
+			pvb, vbErr := computeVoteBreakdown(vctx, pid)
+			if vbErr != nil {
+				return rpcProject{}, vbErr
+			}
+			phases = append(phases, rpcPhaseWithVotes{
+				Phase: toRPCPhase(ph),
+				Votes: pvb,
+			})
 		}
 	}
 	return rpcProject{
@@ -361,6 +375,15 @@ func registerEmbeddedAcceleratorAPI(d *Dispatcher, b *Backend) {
 			}
 			all = append(all, rp)
 		}
+		slices.SortFunc(all, func(a, b rpcProject) int {
+			if a.LastUpdateTimestamp != b.LastUpdateTimestamp {
+				if a.LastUpdateTimestamp > b.LastUpdateTimestamp {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
 		page, _ := paginateSlice(all, pIdx, pSize)
 		return rpcProjectList{Count: len(all), List: page}, nil
 	})
