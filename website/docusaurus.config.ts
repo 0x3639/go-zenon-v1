@@ -33,6 +33,15 @@ const config: Config = {
       attributes: {
         rel: 'alternate',
         type: 'text/plain',
+        title: 'Clean-Room Validator Spec Corpus (llms-spec.txt)',
+        href: 'https://0x3639.com/go-zenon-v1/llms-spec.txt',
+      },
+    },
+    {
+      tagName: 'link',
+      attributes: {
+        rel: 'alternate',
+        type: 'text/plain',
         title: 'Full LLM Documentation Corpus (llms-full.txt)',
         href: 'https://0x3639.com/go-zenon-v1/llms-full.txt',
       },
@@ -40,6 +49,7 @@ const config: Config = {
   ],
 
   markdown: {
+    format: 'detect',
     mermaid: true,
     hooks: {
       onBrokenMarkdownLinks: 'throw',
@@ -60,7 +70,22 @@ const config: Config = {
 
   themes: ['@docusaurus/theme-mermaid'],
 
-  plugins: [llmsTxtPlugin],
+  plugins: [
+    [
+      '@docusaurus/plugin-content-docs',
+      {
+        id: 'spec',
+        path: '../spec',
+        routeBasePath: 'spec',
+        sidebarPath: './sidebarsSpec.ts',
+        numberPrefixParser: false,
+        editUrl: 'https://github.com/0x3639/go-zenon-v1/tree/main/',
+        showLastUpdateAuthor: false,
+        showLastUpdateTime: false,
+      },
+    ],
+    llmsTxtPlugin,
+  ],
 
   presets: [
     [
@@ -117,6 +142,13 @@ const config: Config = {
           position: 'left',
         },
         {
+          type: 'docSidebar',
+          sidebarId: 'specSidebar',
+          docsPluginId: 'spec',
+          position: 'left',
+          label: 'Spec',
+        },
+        {
           to: '/docs/verification/bend-formal-verification',
           label: 'Verification',
           position: 'left',
@@ -151,6 +183,7 @@ const config: Config = {
             {label: 'Acyclic Package DAG', to: '/docs/architecture/package-dag'},
             {label: 'Pebble v2 & Sync Pipeline', to: '/docs/architecture/storage-and-pipeline'},
             {label: 'go-zenon-v1 vs zenon-rs (Perf Blueprint)', to: '/docs/developers/go-zenon-v1-vs-zenon-rs-architecture'},
+            {label: 'Clean-Room Validator Spec (01–10)', to: '/spec/01-PERFORMANCE-FORENSICS'},
             {label: 'JSON-RPC & WebSocket API', to: '/docs/reference/json-rpc-api'},
             {label: 'Embedded Contracts', to: '/docs/reference/embedded-contracts'},
           ],
@@ -169,6 +202,10 @@ const config: Config = {
             {
               label: 'llms.txt (LLM Index)',
               to: 'pathname:///llms.txt',
+            },
+            {
+              label: 'llms-spec.txt (Spec 01–10)',
+              to: 'pathname:///llms-spec.txt',
             },
             {
               label: 'llms-full.txt (Full Markdown)',

@@ -98,8 +98,8 @@ export default function Home(): ReactNode {
                 </Link>
                 <Link
                   className={styles.btnSecondary}
-                  to="/docs/getting-started/installation">
-                  Build znnd
+                  to="/spec/01-PERFORMANCE-FORENSICS">
+                  Rewrite Spec (01–10)
                 </Link>
                 <Link
                   className={styles.btnSecondary}

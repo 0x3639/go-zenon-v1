@@ -38,5 +38,6 @@ sidebar_position: 1
 - **[Acyclic Package DAG](./architecture/package-dag)** — Inspect the strictly acyclic `L0`–`L9` Go module layout.
 - **[Pebble v2 & Sync Pipeline](./architecture/storage-and-pipeline)** — Deep dive into `VersionedStore`, `FlatOverlay`, and the 4-stage pipeline.
 - **[Why `go-zenon-v1` Beats `zenon-rs` 4.5×–7×](./developers/go-zenon-v1-vs-zenon-rs-architecture)** — TL;DR & deep LLM refactoring blueprint for bringing this architecture to `zenon-rs`.
+- **[Clean-Room Validator Rewrite Spec (`spec/01`–`10`)](/spec/01-PERFORMANCE-FORENSICS)** — Complete 10-chapter clean-room specification (crypto, codecs, storage keys, consensus, VM, 12 embedded contracts, P2P, Bend proofs, and 24-WP playbook) used to rewrite the validator from scratch.
 - **[Bend 2.0.40 Formal Verification](./verification/bend-formal-verification)** — Run the 300 laws, 1,662 proofs, 195 mutants, and 48 Go `-overlay` faults.
 - **[Mixed-Validator Fuzzing](./verification/mixed-testnet-fuzzing)** — Reproduce the 2-way and 3-way 6-node adversarial consensus-split testbed.

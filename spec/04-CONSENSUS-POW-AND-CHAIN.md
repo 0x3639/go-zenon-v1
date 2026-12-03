@@ -328,7 +328,7 @@ var RNG_COOKED = [607]int64{
 
 ### 2.5 Future Consensus Upgrade Mapping: Narwhal & Tusk (`internal/consensus/dagbft` Seam)
 
-*(Do NOT implement Narwhal & Tusk in v1.0; implement the clean-room engine seam specified in [02-ARCHITECTURE-AND-SECURITY.md §5](file:///Users/user/Github/go-zenon-v1/spec/02-ARCHITECTURE-AND-SECURITY.md) so the following mapping slots in cleanly under a future `ConsensusV2Spork`.)*
+*(Do NOT implement Narwhal & Tusk in v1.0; implement the clean-room engine seam specified in [02-ARCHITECTURE-AND-SECURITY.md §5](./02-ARCHITECTURE-AND-SECURITY.md) so the following mapping slots in cleanly under a future `ConsensusV2Spork`.)*
 
 1. **Committee & Stake Mapping**:
    - At each 300-second Zenon period tick (or 24h epoch), `CommitteeSet` derives the active $N = 30$ (or $3f+1$, e.g. $N = 31 \implies f = 10$) validators and voting weights directly from `DelegationIndex` at `proofBlock`, using the Pillar's existing Ed25519 `BlockProducingAddress` keypair (or optional BLS12-381 aggregate key registered via a Pillar extension method).

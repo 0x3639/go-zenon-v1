@@ -7,8 +7,15 @@ interface SectionSpec {
   items: string[];
 }
 
+interface SpecChapterMeta {
+  id: string;
+  title: string;
+  description: string;
+}
+
 interface ParsedDoc {
   id: string;
+  routeBase: string;
   title: string;
   description: string;
   body: string;
@@ -17,7 +24,7 @@ interface ParsedDoc {
   relMdPath: string;
 }
 
-const SECTIONS: SectionSpec[] = [
+const DOC_SECTIONS: SectionSpec[] = [
   {
     heading: 'Overview',
     items: ['intro'],
@@ -57,6 +64,69 @@ const SECTIONS: SectionSpec[] = [
       'verification/bend-formal-verification',
       'verification/mixed-testnet-fuzzing',
     ],
+  },
+];
+
+const SPEC_CHAPTERS: SpecChapterMeta[] = [
+  {
+    id: '01-PERFORMANCE-FORENSICS',
+    title: '01 — Performance Forensics: go-zenon vs zenon-rs & Path to 5×–10× Sync',
+    description:
+      'Forensic comparison of go-zenon vs zenon-rs storage, sync, allocation, and compaction bottlenecks, establishing the 5x-10x multi-core speedup roadmap.',
+  },
+  {
+    id: '02-ARCHITECTURE-AND-SECURITY',
+    title: '02 — Ground-Up Architecture, Multi-Threaded Sync, Hand-Rolled Crypto & Consensus Seam',
+    description:
+      'Clean-room L0-L9 acyclic package DAG, 4-stage parallel sync pipeline, lock/goroutine hierarchy, security invariants, and Narwhal & Tusk consensus upgrade seam.',
+  },
+  {
+    id: '03-CRYPTO-TYPES-AND-ENCODINGS',
+    title: '03 — Hand-Rolled Consensus Cryptography, Core Types, Wire Codecs & Storage Keys',
+    description:
+      'Bit-level specification for SHA3-256, Keccak-256, RIPEMD-160, Ed25519, secp256k1, BIP-340 Schnorr, Bech32/Bech32m, Protobuf, RLP, Zenon ABI, and VersionedStore key prefixes.',
+  },
+  {
+    id: '04-CONSENSUS-POW-AND-CHAIN',
+    title: '04 — Consensus Engine, GoRandV1 PRNG, PoW, Dynamic Plasma & Chain Management',
+    description:
+      'Exact GoRandV1 607-tap PRNG, Fisher-Yates Pillar election schedules, PoW difficulty & Dynamic Plasma formulas, delegation indexing, and ChainCache rollback.',
+  },
+  {
+    id: '05-VERIFIER-AND-VM',
+    title: '05 — Block Verifier, Deterministic VM Supervisor & Error Precedence',
+    description:
+      'Strict momentum and account-block verification ordering, embedded contract dispatch, undo-checkpoint rollback, and historical Alphanet enforcement height gates.',
+  },
+  {
+    id: '06-EMBEDDED-CONTRACTS-CORE',
+    title: '06 — Core Embedded Contracts (Plasma, Pillar, Token, Sentinel, Swap, Stake)',
+    description:
+      'Byte-level storage schemas, ABI methods, reward formulas, and historical quirks for Plasma, Pillar, Token, Sentinel, Swap, and Stake contracts.',
+  },
+  {
+    id: '07-EMBEDDED-CONTRACTS-EXTENDED',
+    title: '07 — Extended Embedded Contracts (Accelerator, Spork, HTLC, PTLC, Bridge, Liquidity)',
+    description:
+      'Complete contract state machines, guardian multisig/ECDSA rules, and spork-gated upgrades for Accelerator, Spork, HTLC, PTLC, Bridge, and Liquidity.',
+  },
+  {
+    id: '08-NETWORK-SYNC-PILLAR-RPC-CLI',
+    title: '08 — P2P Networking, Sync Protocol, Pillar Producer, JSON-RPC/WS, CLI & libznn',
+    description:
+      'Dual-stack DevP2P/RLPx + libp2p transport switching, sync & reorg protocol, Pillar producer loop, 15 JSON-RPC namespaces, CLI flags, config.json, and libznn C-ABI.',
+  },
+  {
+    id: '09-BEND-FORMAL-VERIFICATION',
+    title: '09 — Bend 2.0.40 + Lean 4.34.0 Formal Verification Architecture',
+    description:
+      'Six-step formal verification pipeline across 11 protocol suites: 300 universal laws, 1,662 proofs/lemmas, 195 witnessed mutants, Go differential traces, and 48 overlay faults.',
+  },
+  {
+    id: '10-CLEAN-ROOM-REWRITE-PLAYBOOK',
+    title: '10 — Clean-Room Rewrite Playbook, Phased Work Packages & Engineering Loops',
+    description:
+      'Clean-room Chinese Wall methodology, 8 build phases (Phase 0-7), 24 work packages (WP-0.1 to WP-7.3), exit gates, and verification discipline used to build go-zenon-v1.',
   },
 ];
 
@@ -169,15 +239,17 @@ function convertAdmonitions(markdown: string): string {
 }
 
 /**
- * Rewrites internal doc links (./foo, ../bar/baz, /docs/...) into absolute .md
- * URLs outside fenced code blocks so LLM clients navigating raw Markdown stay
- * in clean Markdown instead of fetching HTML pages.
+ * Rewrites internal doc/spec links (./foo, ../bar/baz, /docs/..., /spec/...)
+ * into absolute .md URLs outside fenced code blocks so LLM clients navigating
+ * raw Markdown stay in clean Markdown instead of fetching HTML pages.
  */
-function rewriteInternalDocLinks(
+function rewriteInternalLinks(
   markdown: string,
+  routeBase: string,
   docId: string,
   siteBaseUrl: string,
-  knownIds: Set<string>,
+  knownDocs: Set<string>,
+  knownSpecs: Set<string>,
 ): string {
   const docDir = path.posix.dirname(docId);
   const lines = markdown.split('\n');
@@ -218,17 +290,30 @@ function rewriteInternalDocLinks(
         }
         const [rawPath, hashPart] = href.split('#');
         const anchor = hashPart ? `#${hashPart}` : '';
-        let candidateId = '';
+
         if (rawPath.startsWith('/docs/')) {
-          candidateId = rawPath.slice('/docs/'.length).replace(/\.mdx?$/, '');
-        } else if (rawPath.startsWith('./') || rawPath.startsWith('../')) {
+          const cid = rawPath.slice('/docs/'.length).replace(/\.mdx?$/, '');
+          if (knownDocs.has(cid)) {
+            return `${prefix}${siteBaseUrl}/docs/${cid}.md${anchor}${suffix}`;
+          }
+          return full;
+        }
+        if (rawPath.startsWith('/spec/')) {
+          const cid = rawPath.slice('/spec/'.length).replace(/\.mdx?$/, '');
+          if (knownSpecs.has(cid)) {
+            return `${prefix}${siteBaseUrl}/spec/${cid}.md${anchor}${suffix}`;
+          }
+          return full;
+        }
+        if (rawPath.startsWith('./') || rawPath.startsWith('../')) {
           const joined = path.posix.normalize(
             docDir === '.' ? rawPath : path.posix.join(docDir, rawPath),
           );
-          candidateId = joined.replace(/\.mdx?$/, '');
-        }
-        if (candidateId && knownIds.has(candidateId)) {
-          return `${prefix}${siteBaseUrl}/docs/${candidateId}.md${anchor}${suffix}`;
+          const cid = joined.replace(/\.mdx?$/, '');
+          const lookup = routeBase === 'spec' ? knownSpecs : knownDocs;
+          if (cid && lookup.has(cid)) {
+            return `${prefix}${siteBaseUrl}/${routeBase}/${cid}.md${anchor}${suffix}`;
+          }
         }
         return full;
       },
@@ -263,52 +348,57 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
 
     async postBuild({outDir, siteConfig}) {
       const docsRoot = path.join(context.siteDir, 'docs');
+      const specRoot = path.resolve(context.siteDir, '..', 'spec');
       const origin = siteConfig.url.replace(/\/+$/, '');
       const basePath = siteConfig.baseUrl.replace(/\/+$/, '');
       const siteBaseUrl = `${origin}${basePath}`;
 
-      const discoveredIds = await listMarkdownFiles(docsRoot, docsRoot);
-      const knownIds = new Set(discoveredIds);
+      const discoveredDocIds = await listMarkdownFiles(docsRoot, docsRoot);
+      const discoveredSpecIds = await listMarkdownFiles(specRoot, specRoot);
+      const knownDocs = new Set(discoveredDocIds);
+      const knownSpecs = new Set(discoveredSpecIds);
 
-      const listedIds = new Set(SECTIONS.flatMap((s) => s.items));
-      const unlistedIds = discoveredIds.filter((id) => !listedIds.has(id));
-      const effectiveSections: SectionSpec[] =
-        unlistedIds.length > 0
-          ? [...SECTIONS, {heading: 'Additional Documentation', items: unlistedIds}]
-          : SECTIONS;
+      const listedDocIds = new Set(DOC_SECTIONS.flatMap((s) => s.items));
+      const unlistedDocIds = discoveredDocIds.filter((id) => !listedDocIds.has(id));
+      const effectiveDocSections: SectionSpec[] =
+        unlistedDocIds.length > 0
+          ? [...DOC_SECTIONS, {heading: 'Additional Documentation', items: unlistedDocIds}]
+          : DOC_SECTIONS;
 
-      const parsedById = new Map<string, ParsedDoc>();
+      const specMetaById = new Map(SPEC_CHAPTERS.map((c) => [c.id, c]));
+      const orderedSpecIds = [
+        ...SPEC_CHAPTERS.map((c) => c.id).filter((id) => knownSpecs.has(id)),
+        ...discoveredSpecIds.filter((id) => !specMetaById.has(id)),
+      ];
 
-      for (const id of discoveredIds) {
-        const mdPath = path.join(docsRoot, `${id}.md`);
+      async function loadAndEmit(
+        rootDir: string,
+        routeBase: 'docs' | 'spec',
+        id: string,
+        fallbackTitle?: string,
+        fallbackDesc?: string,
+      ): Promise<ParsedDoc> {
+        const mdPath = path.join(rootDir, `${id}.md`);
         const raw = await fs.readFile(mdPath, 'utf8');
         const {meta, body} = parseFrontmatter(raw);
         const h1Match = body.match(/^#\s+(.+)$/m);
         const title =
           meta.title ||
+          fallbackTitle ||
           (h1Match ? h1Match[1].replace(/`/g, '').trim() : id);
-        const description = meta.description || '';
-        const cleanBody = rewriteInternalDocLinks(
+        const description = meta.description || fallbackDesc || '';
+        const cleanBody = rewriteInternalLinks(
           convertAdmonitions(body),
+          routeBase,
           id,
           siteBaseUrl,
-          knownIds,
+          knownDocs,
+          knownSpecs,
         );
-        const htmlUrl = `${siteBaseUrl}/docs/${id}`;
-        const mdUrl = `${siteBaseUrl}/docs/${id}.md`;
-        const relMdPath = path.join('docs', `${id}.md`);
+        const htmlUrl = `${siteBaseUrl}/${routeBase}/${id}`;
+        const mdUrl = `${siteBaseUrl}/${routeBase}/${id}.md`;
+        const relMdPath = path.join(routeBase, `${id}.md`);
 
-        parsedById.set(id, {
-          id,
-          title,
-          description,
-          body: cleanBody,
-          htmlUrl,
-          mdUrl,
-          relMdPath,
-        });
-
-        // Write clean per-page Markdown mirror at build/docs/<id>.md
         const outMdFile = path.join(outDir, relMdPath);
         await fs.mkdir(path.dirname(outMdFile), {recursive: true});
         const pageHeader = [
@@ -317,29 +407,58 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
           `Markdown: ${mdUrl}`,
           `LLM Index: ${siteBaseUrl}/llms.txt`,
           `Full Corpus: ${siteBaseUrl}/llms-full.txt`,
+          `Spec Corpus: ${siteBaseUrl}/llms-spec.txt`,
           '-->',
           '',
         ].join('\n');
         await fs.writeFile(outMdFile, `${pageHeader}${cleanBody}\n`, 'utf8');
+
+        return {
+          id,
+          routeBase,
+          title,
+          description,
+          body: cleanBody,
+          htmlUrl,
+          mdUrl,
+          relMdPath,
+        };
       }
 
-      // Build spec-compliant /llms.txt (https://llmstxt.org/)
+      const parsedDocs = new Map<string, ParsedDoc>();
+      for (const id of discoveredDocIds) {
+        parsedDocs.set(id, await loadAndEmit(docsRoot, 'docs', id));
+      }
+
+      const parsedSpecs = new Map<string, ParsedDoc>();
+      for (const id of orderedSpecIds) {
+        const meta = specMetaById.get(id);
+        parsedSpecs.set(
+          id,
+          await loadAndEmit(specRoot, 'spec', id, meta?.title, meta?.description),
+        );
+      }
+
+      const totalPages = discoveredDocIds.length + orderedSpecIds.length;
+
+      // 1. Build spec-compliant /llms.txt (https://llmstxt.org/)
       const llmsLines: string[] = [
         `# ${siteConfig.title}`,
         '',
-        `> ${siteConfig.tagline} This documentation site exposes clean per-page Markdown mirrors (\`<page-url>.md\`) and a single-file corpus (\`llms-full.txt\`) for AI coding agents, RAG pipelines, and direct LLM ingestion.`,
+        `> ${siteConfig.tagline} This documentation site exposes clean per-page Markdown mirrors (\`<page-url>.md\`), a standalone Clean-Room Validator Specification corpus (\`llms-spec.txt\`), and a complete single-file corpus (\`llms-full.txt\`) for AI coding agents, RAG pipelines, and direct LLM ingestion.`,
         '',
-        '## Full Documentation Corpus',
+        '## Full Documentation Corpora',
         '',
-        `- [Complete Documentation (Single-File Markdown)](${siteBaseUrl}/llms-full.txt): All ${discoveredIds.length} documentation pages concatenated in reading order with clean Markdown (zero HTML/JSX).`,
+        `- [Complete Documentation + Spec (Single-File Markdown)](${siteBaseUrl}/llms-full.txt): All ${totalPages} pages (${discoveredDocIds.length} guides/references + ${orderedSpecIds.length} clean-room validator spec chapters) concatenated in clean Markdown.`,
+        `- [Clean-Room Validator Specification Only (spec/01–10)](${siteBaseUrl}/llms-spec.txt): Standalone single-file Markdown corpus of the complete 10-chapter specification used to rewrite go-zenon-v1 from scratch.`,
         `- [Documentation Home (HTML)](${siteBaseUrl}/): Interactive site styled after Syrius.`,
         '',
       ];
 
-      for (const section of effectiveSections) {
+      for (const section of effectiveDocSections) {
         llmsLines.push(`## ${section.heading}`, '');
         for (const id of section.items) {
-          const doc = parsedById.get(id);
+          const doc = parsedDocs.get(id);
           if (!doc) {
             throw new Error(
               `[llms-txt] Sidebar doc '${id}' not found under ${docsRoot}`,
@@ -351,13 +470,20 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
         llmsLines.push('');
       }
 
+      llmsLines.push('## Clean-Room Validator Rewrite Specification (spec/01–10)', '');
+      for (const id of orderedSpecIds) {
+        const spec = parsedSpecs.get(id)!;
+        const descSuffix = spec.description ? `: ${spec.description}` : '';
+        llmsLines.push(`- [${spec.title}](${spec.mdUrl})${descSuffix}`);
+      }
+      llmsLines.push('');
+
       llmsLines.push(
         '## Optional',
         '',
         '- [GitHub Repository (0x3639/go-zenon-v1)](https://github.com/0x3639/go-zenon-v1): Full Go 1.26 source code, Pebble v2 storage engine, 11 Bend 2.0.40 formal proof suites, and mixed-validator fuzzer.',
         '- [Repository README.md](https://raw.githubusercontent.com/0x3639/go-zenon-v1/main/README.md): Quickstart, verification matrix, CLI flags, and architecture summary.',
         '- [Goroutine & Lock Ownership Ledger (OWNERSHIP.tsv)](https://raw.githubusercontent.com/0x3639/go-zenon-v1/main/OWNERSHIP.tsv): Machine-readable goroutine owner, shutdown path, and lock rank registry.',
-        '- [Bend 2.0.40 Formal Verification Spec (spec/09)](https://raw.githubusercontent.com/0x3639/go-zenon-v1/main/spec/09-BEND-FORMAL-VERIFICATION.md): 300 universal laws, 1,662 proofs/lemmas, 195 witnessed mutants, and 48 Go `-overlay` fault checks.',
         '',
       );
 
@@ -367,13 +493,54 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
         'utf8',
       );
 
-      // Build complete single-file /llms-full.txt
+      // 2. Build standalone /llms-spec.txt (all 10 clean-room rewrite spec chapters)
+      const specLines: string[] = [
+        `# ${siteConfig.title} — Clean-Room Validator Rewrite Specification (spec/01–10)`,
+        '',
+        `> Complete 10-chapter specification used to implement go-zenon-v1 from scratch with 100% Alphanet consensus parity.`,
+        `> Canonical Site: ${siteBaseUrl}/spec/01-PERFORMANCE-FORENSICS`,
+        `> LLM Index: ${siteBaseUrl}/llms.txt`,
+        `> Full Corpus (Docs + Spec): ${siteBaseUrl}/llms-full.txt`,
+        `> Repository: https://github.com/0x3639/go-zenon-v1/tree/main/spec`,
+        '',
+        '## Chapters',
+        '',
+      ];
+
+      orderedSpecIds.forEach((id, idx) => {
+        const spec = parsedSpecs.get(id)!;
+        specLines.push(
+          `${idx + 1}. [${spec.title}](${spec.mdUrl}) — ${spec.description}`,
+        );
+      });
+      specLines.push('');
+
+      for (const id of orderedSpecIds) {
+        const spec = parsedSpecs.get(id)!;
+        specLines.push(
+          '---',
+          '',
+          `<!-- Spec Chapter: ${spec.id} | Source: ${spec.htmlUrl} | Markdown: ${spec.mdUrl} -->`,
+          '',
+          spec.body,
+          '',
+        );
+      }
+
+      await fs.writeFile(
+        path.join(outDir, 'llms-spec.txt'),
+        specLines.join('\n'),
+        'utf8',
+      );
+
+      // 3. Build complete single-file /llms-full.txt (all 14 docs + all 10 spec chapters)
       const fullLines: string[] = [
-        `# ${siteConfig.title} — Complete Documentation Corpus`,
+        `# ${siteConfig.title} — Complete Documentation & Specification Corpus`,
         '',
         `> ${siteConfig.tagline}`,
         `> Canonical Site: ${siteBaseUrl}/`,
         `> LLM Index: ${siteBaseUrl}/llms.txt`,
+        `> Spec-Only Corpus: ${siteBaseUrl}/llms-spec.txt`,
         `> Repository: https://github.com/0x3639/go-zenon-v1`,
         '',
         '## Table of Contents',
@@ -381,10 +548,10 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
       ];
 
       let pageNum = 0;
-      for (const section of effectiveSections) {
+      for (const section of effectiveDocSections) {
         fullLines.push(`### ${section.heading}`);
         for (const id of section.items) {
-          const doc = parsedById.get(id)!;
+          const doc = parsedDocs.get(id)!;
           pageNum += 1;
           fullLines.push(
             `${pageNum}. [${doc.title}](${doc.mdUrl}) — ${doc.description}`,
@@ -393,9 +560,19 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
         fullLines.push('');
       }
 
-      for (const section of effectiveSections) {
+      fullLines.push('### Clean-Room Validator Rewrite Specification (spec/01–10)');
+      for (const id of orderedSpecIds) {
+        const spec = parsedSpecs.get(id)!;
+        pageNum += 1;
+        fullLines.push(
+          `${pageNum}. [${spec.title}](${spec.mdUrl}) — ${spec.description}`,
+        );
+      }
+      fullLines.push('');
+
+      for (const section of effectiveDocSections) {
         for (const id of section.items) {
-          const doc = parsedById.get(id)!;
+          const doc = parsedDocs.get(id)!;
           fullLines.push(
             '---',
             '',
@@ -405,6 +582,18 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
             '',
           );
         }
+      }
+
+      for (const id of orderedSpecIds) {
+        const spec = parsedSpecs.get(id)!;
+        fullLines.push(
+          '---',
+          '',
+          `<!-- Section: Clean-Room Rewrite Spec | Source: ${spec.htmlUrl} | Markdown: ${spec.mdUrl} -->`,
+          '',
+          spec.body,
+          '',
+        );
       }
 
       await fs.writeFile(

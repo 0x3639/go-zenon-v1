@@ -9,8 +9,9 @@ type Props = WrapperProps<typeof ContentType>;
 
 export default function ContentWrapper(props: Props): ReactNode {
   const {metadata} = useDoc();
-  const mdUrl = useBaseUrl(`/docs/${metadata.id}.md`);
+  const mdUrl = `${metadata.permalink.replace(/\/+$/, '')}.md`;
   const llmsTxtUrl = useBaseUrl('/llms.txt');
+  const llmsSpecUrl = useBaseUrl('/llms-spec.txt');
   const llmsFullUrl = useBaseUrl('/llms-full.txt');
   const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
 
@@ -68,6 +69,13 @@ export default function ContentWrapper(props: Props): ReactNode {
             target="_blank"
             rel="noopener noreferrer">
             llms.txt
+          </a>
+          <a
+            className="znn-llm-btn"
+            href={llmsSpecUrl}
+            target="_blank"
+            rel="noopener noreferrer">
+            llms-spec.txt
           </a>
           <a
             className="znn-llm-btn"

@@ -3,6 +3,7 @@ Allow: /
 
 Sitemap: https://0x3639.com/go-zenon-v1/sitemap.xml
 
-# LLM-friendly documentation index and full single-file Markdown corpus (llmstxt.org)
+# LLM-friendly documentation index and Markdown corpora (llmstxt.org)
 # Index: https://0x3639.com/go-zenon-v1/llms.txt
-# Full corpus: https://0x3639.com/go-zenon-v1/llms-full.txt
+# Clean-room validator spec corpus (spec/01-10): https://0x3639.com/go-zenon-v1/llms-spec.txt
+# Full corpus (docs + spec): https://0x3639.com/go-zenon-v1/llms-full.txt

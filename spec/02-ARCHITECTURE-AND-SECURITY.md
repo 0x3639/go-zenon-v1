@@ -73,7 +73,7 @@ In a blockchain validator, delegating consensus cryptography to sprawling third-
 | **Zenon ABI, RLP & Protobuf Wire Codecs** | **YES** (Every wire frame, block hash, contract call, DB entry) | **100% Hand-Rolled Iterative Stack-Safe Codecs in `internal/codec`** (explicit heap work-stacks, zero reflection on hot paths, exact Zenon padding/tag quirks). |
 | **Non-Consensus P2P Transport (`libp2p`)** | Transport only (post-`Libp2pSpork`) | Uses standard `github.com/libp2p/go-libp2p` + `go-libp2p-kad-dht` strictly isolated inside `internal/p2p/libp2p` (Noise XX + Yamux + Kademlia DHT). |
 
-*(Full bit-level mathematical formulas, constants, and test vectors for every hand-rolled primitive above are specified in [03-CRYPTO-TYPES-AND-ENCODINGS.md](file:///Users/user/Github/go-zenon-v1/spec/03-CRYPTO-TYPES-AND-ENCODINGS.md) and [04-CONSENSUS-POW-AND-CHAIN.md](file:///Users/user/Github/go-zenon-v1/spec/04-CONSENSUS-POW-AND-CHAIN.md).)*
+*(Full bit-level mathematical formulas, constants, and test vectors for every hand-rolled primitive above are specified in [03-CRYPTO-TYPES-AND-ENCODINGS.md](./03-CRYPTO-TYPES-AND-ENCODINGS.md) and [04-CONSENSUS-POW-AND-CHAIN.md](./04-CONSENSUS-POW-AND-CHAIN.md).)*
 
 ---
 
@@ -287,7 +287,7 @@ type EpochStatsProvider interface {
 
 ## 6. Concurrency Discipline, Lifecycle & Lock Hierarchy
 
-All stateful structs, goroutine lifecycles, and lock orderings are cataloged in [`OWNERSHIP.tsv`](file:///Users/user/Github/go-zenon-v1/OWNERSHIP.tsv). Core rules:
+All stateful structs, goroutine lifecycles, and lock orderings are cataloged in [`OWNERSHIP.tsv`](https://github.com/0x3639/go-zenon-v1/blob/main/OWNERSHIP.tsv). Core rules:
 
 1. **Structured Goroutine Ownership (`internal/common/taskgroup`)**:
    - **Zero detached `go fn()` calls anywhere in the codebase.** Every background loop is spawned via a parent `taskgroup.Group` bound to a cancellable `context.Context` and awaited deterministically on `Stop()`.

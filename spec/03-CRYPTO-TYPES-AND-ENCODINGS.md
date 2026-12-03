@@ -168,7 +168,7 @@ Used across `Swap.RetrieveAssets`, `Pillar.RegisterLegacy`, `Bridge` TSS & guard
 2. Parse $r = \operatorname{BE\_u256}(\text{sig65}[0..32])$, $s = \operatorname{BE\_u256}(\text{sig65}[32..64])$, $v = \text{sig65}[64]$.
 3. **CRITICAL CONSENSUS INVARIANTS**:
    - Require $1 \le r < n$ and $1 \le s < n$. **High-$S$ signatures ($s > n/2$) MUST BE ACCEPTED** in `RecoverPubkey` unless a specific caller explicitly restricts $v$ or $s$! (In `go-ethereum/crypto/secp256k1` C/Go `RecoverPubkey`, `ValidateSignatureValues(..., homestead=false)` allows any $s \in [1, n-1]$ and $v \in \{0, 1, 2, 3\}$.)
-   - Require $v \in \{0, 1, 2, 3\}$ (note: `Swap` and `RegisterLegacy` map Bitcoin signature header byte $H \in [27, 34]$ via $v = H - 31$ after requiring compressed header $H \in [31, 34]$; `Bridge` uses $v \in \{0, 1\}$ or normalizes `27/28` where specified in [07-EMBEDDED-CONTRACTS-EXTENDED.md](file:///Users/user/Github/go-zenon-v1/spec/07-EMBEDDED-CONTRACTS-EXTENDED.md)).
+   - Require $v \in \{0, 1, 2, 3\}$ (note: `Swap` and `RegisterLegacy` map Bitcoin signature header byte $H \in [27, 34]$ via $v = H - 31$ after requiring compressed header $H \in [31, 34]$; `Bridge` uses $v \in \{0, 1\}$ or normalizes `27/28` where specified in [07-EMBEDDED-CONTRACTS-EXTENDED.md](./07-EMBEDDED-CONTRACTS-EXTENDED.md)).
 4. Compute $x = r + (v \gg 1) \cdot n$:
    - If $x \ge p$, **reject**.
 5. Lift $x$ to curve point $R = (x, y_R)$ with parity $(y_R \bmod 2) == (v \mathbin{\&} 1)$ (reject if $x^3 + 7$ has no square root mod $p$).
@@ -405,7 +405,7 @@ Standard Ethereum RLP item framing (single byte `0x00..0x7f`; short string `0x80
    - `hash`, `previousHash`, `fromBlockHash`, `changesHash`: 64-char lowercase hex string (no `0x`).
    - `address`, `toAddress`: 40-char Bech32 `"z1..."`.
    - `tokenStandard`: 26-char Bech32 `"zts1..."` (`ZeroTokenStandard` = `"zts1qqqqqqqqqqqqqqqqtq587y"`).
-   - **Extra RPC-only fields** (`ledger` API wraps blocks in `rpc.AccountBlock` adding `token`, `confirmationDetail`, `pairedAccountBlock` — see [08-NETWORK-SYNC-PILLAR-RPC-CLI.md](file:///Users/user/Github/go-zenon-v1/spec/08-NETWORK-SYNC-PILLAR-RPC-CLI.md)).
+   - **Extra RPC-only fields** (`ledger` API wraps blocks in `rpc.AccountBlock` adding `token`, `confirmationDetail`, `pairedAccountBlock` — see [08-NETWORK-SYNC-PILLAR-RPC-CLI.md](./08-NETWORK-SYNC-PILLAR-RPC-CLI.md)).
 3. **Go `encoding/json` Compatibility Quirks**:
    - Case-insensitive struct key matching (exact match wins; otherwise first field in declaration order matching under ASCII case-folding).
    - Duplicate keys in the same JSON object: **last occurrence wins**.
@@ -466,7 +466,7 @@ Standard Ethereum RLP item framing (single byte `0x00..0x7f`; short string `0x80
 | | `[0x08] \|\| addr[20]` | **`BigIntToBytes(znnBalance)` (32B BE left-padded; 32 zero bytes when `0`!)** | Cached ZNN balance (**MUST be 32B padded!**) |
 | | `[0x09] \|\| blockHash[32]` | `AccountHeaderProto` | `accountHeaderByHashPrefix` |
 | **`AccountStore` Logical Keys** (**enters `AccountBlock.ChangesHash`!**) | `[0x03] \|\| zts[10]` | **`BigIntToBytes(balance)` (32B BE left-padded; 32 zero bytes when `0`, never deleted!)** | Token balance |
-| | `[0x04] \|\| contractKey` | ABI-packed variable bytes (or `Delete`) | Embedded contract KV storage *(Note: `Common` reward keys use prefixes `0x80..0x88` inside `contractKey`, with `le_u64(epoch)` on `0x84` and `Pillar` `0x05`, vs `be_u64(epoch)` on `Pillar` `0x06` — see [06-EMBEDDED-CONTRACTS-CORE.md](file:///Users/user/Github/go-zenon-v1/spec/06-EMBEDDED-CONTRACTS-CORE.md)!)* |
+| | `[0x04] \|\| contractKey` | ABI-packed variable bytes (or `Delete`) | Embedded contract KV storage *(Note: `Common` reward keys use prefixes `0x80..0x88` inside `contractKey`, with `le_u64(epoch)` on `0x84` and `Pillar` `0x05`, vs `be_u64(epoch)` on `Pillar` `0x06` — see [06-EMBEDDED-CONTRACTS-CORE.md](./06-EMBEDDED-CONTRACTS-CORE.md)!)* |
 | | `[0x05]` | **`BigIntToBytes(chainPlasma)` (32B BE left-padded!)** | Cumulative `FusedPlasma` spent |
 | | `[0x06] \|\| sendHash[32]` | `be_u64(1)` (8B: `[0,0,0,0,0,0,0,1]`) | `receivedBlockPrefix` (`MarkAsReceived`) |
 | | `[0x07]` | `be_u64(seqCursor)` (8B) | Embedded `sequencerLastReceivedKey` |
