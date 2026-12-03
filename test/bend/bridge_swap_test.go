@@ -182,10 +182,13 @@ func (r *bendRunner) runBridgeSwapTraceBatch(lines []string) ([]string, error) {
 		return nil, fmt.Errorf("create bridge_swap trace tempdir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
+	if err := os.Chmod(tmpDir, 0o755); err != nil {
+		return nil, fmt.Errorf("chmod bridge_swap trace tempdir: %w", err)
+	}
 
 	tracePath := filepath.Join(tmpDir, "commands.txt")
 	content := strings.Join(lines, "\n") + "\n"
-	if err := os.WriteFile(tracePath, []byte(content), 0o600); err != nil {
+	if err := os.WriteFile(tracePath, []byte(content), 0o644); err != nil {
 		return nil, fmt.Errorf("write bridge_swap trace file: %w", err)
 	}
 

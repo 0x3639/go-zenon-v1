@@ -1430,6 +1430,9 @@ func runPoolRecencyTraceChunk(runner *bendRunner, cmdLines []string) ([]string, 
 		return nil, fmt.Errorf("mkdirtemp: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
+	if err := os.Chmod(tmpDir, 0o755); err != nil {
+		return nil, fmt.Errorf("chmod temp dir: %w", err)
+	}
 
 	cmdPath := filepath.Join(tmpDir, "cmds.txt")
 	payload := strings.Join(cmdLines, "\n") + "\n"
