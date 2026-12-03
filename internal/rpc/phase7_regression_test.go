@@ -3493,13 +3493,24 @@ func TestPhase7_P740_OversizedMomentumCacheAndReorgInvalidation(t *testing.T) {
 
 	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
 
+	var scanCount atomic.Int64
+	restoreHook := rpc.SetDetailedMomentumScanHook(func(h uint64, hash types.Hash) {
+		if h == bigMom.Height && hash == bigMom.Hash {
+			scanCount.Add(1)
+		}
+	})
+	defer restoreHook()
+
 	// 1. First call scans and populates the bounded oversized-momentum cache.
 	_, rpcErr := callRPC(t, d, "ledger.getDetailedMomentumsByHeight", []any{bigMom.Height, 1})
 	if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || !strings.Contains(rpcErr.Message, "detailed momentum exceeds the response size limit") {
 		t.Fatalf("first oversized call = %v, want -32000 size limit error", rpcErr)
 	}
+	if got := scanCount.Load(); got != 1 {
+		t.Fatalf("first oversized call scanCount = %d, want 1", got)
+	}
 
-	// 2. Repeated concurrent calls hit the cache instantaneously with zero full scan!
+	// 2. Repeated concurrent calls hit the cache with zero full scans.
 	const concurrentCalls = 64
 	var wg sync.WaitGroup
 	errCh := make(chan error, concurrentCalls)
@@ -3522,8 +3533,17 @@ func TestPhase7_P740_OversizedMomentumCacheAndReorgInvalidation(t *testing.T) {
 	for e := range errCh {
 		t.Fatal(e)
 	}
-	if elapsed > 1*time.Second {
-		t.Fatalf("64 concurrent cached oversized calls took %v, expected fast cache hits (<1s)", elapsed)
+	if got := scanCount.Load(); got != 1 {
+		t.Fatalf("64 concurrent cached oversized calls triggered %d extra scans, want 0", got-1)
+	}
+	// Under -race on 2-vCPU CI runners, decoding the 15k-header momentum protobuf
+	// 64 times concurrently takes ~2s even with 0 scans; allow headroom under -race.
+	maxElapsed := 1 * time.Second
+	if raceDetectorEnabled {
+		maxElapsed = 10 * time.Second
+	}
+	if elapsed > maxElapsed {
+		t.Fatalf("64 concurrent cached oversized calls took %v, expected fast cache hits (<%v)", elapsed, maxElapsed)
 	}
 
 	// 3. Reorg invalidation: roll back bigMom (height 2) and commit a NEW small momentum
