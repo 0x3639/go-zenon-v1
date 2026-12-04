@@ -90,6 +90,10 @@ type VersionedOptions struct {
 	// mutations matching KnownNewKey (when not already staged in BatchCommitter),
 	// Add and BatchCommitter.Stage record rollback Delete(k) directly without
 	// probing HotStateCache or the backing KVEngine snapshot.
+	// Add calls it while holding commitMu (BatchCommitter.Stage does not), so
+	// it must be a pure predicate: it must not call SetFinalizedHeight or any
+	// mutating method on the same VersionedStore, since commitMu is not
+	// reentrant.
 	// Default: IsNomWriteOnceKey (via DefaultVersionedOptions).
 	KnownNewKey func(logicalKey []byte) bool
 }
@@ -593,7 +597,26 @@ type VersionedStore struct {
 
 	// Per-P cache-line-padded two-phase reader acquire-section counters.
 	slots [viewStripeCount]viewAcquireSlot
+
+	// finalityTestHook is a test-only seam and is always nil in production.
+	// In-package tests set it before sharing the store; SetFinalizedHeight
+	// calls it at each finalityStage so tests can order a finality advance
+	// against a concurrent commit without sleeping. Kept last so it does not
+	// shift the padded hot fields above.
+	finalityTestHook func(stage finalityStage, height uint64)
 }
+
+// finalityStage identifies where SetFinalizedHeight calls finalityTestHook.
+type finalityStage uint8
+
+const (
+	// finalityStageLocking: past the lock-free no-op fast path, immediately
+	// before commitMu.Lock.
+	finalityStageLocking finalityStage = iota + 1
+	// finalityStageDecided: holding commitMu, after the advance was applied
+	// or ignored.
+	finalityStageDecided
+)
 
 // NewVersionedStore opens or initializes a VersionedStore over engine.
 // If frontier metadata already exists in engine, the committed height and hash
@@ -725,16 +748,32 @@ func (s *VersionedStore) Height() uint64 {
 // Seam 4). Pop and PopTo refuse to roll back below this height with
 // ErrBelowFinalizedHeight, and ResetAll refuses while it is non-zero.
 //
+// The watermark moves to height iff FinalizedHeight() < height <= Height(),
+// evaluated atomically under commitMu; every other call is a no-op that keeps
+// the current watermark (spec model Law 19, vs_set_finalized). Together with
+// Pop/PopTo/ResetAll never moving the frontier below the watermark, this keeps
+// FinalizedHeight() <= Height() for as long as the store is open, so a
+// finalized height always names a committed momentum (HashAtHeight succeeds
+// for it).
+//
 // Advancement serializes on commitMu (LUP-210, #83). Pop, PopTo and ResetAll
 // check the watermark and commit their batch inside one commitMu critical
-// section, so an advance can never land between that check and that commit:
-// it is ordered either before the rollback (which is then refused) or after it
-// has fully committed. The watermark is a monotonic max and is deliberately
-// not clamped to Height() (spec model Law 19, vs_set_finalized); a watermark
-// above the frontier only makes later rollbacks stricter.
+// section, so an advance can never land between that check and that commit.
+// It is ordered either before the rollback, which is then refused if it would
+// cross the new watermark, or after the rollback has committed, in which case
+// it is checked against the rolled-back height. A finality notification
+// computed from a frontier that a rollback has since removed is therefore
+// ignored: if PopTo(95) wins commitMu at height 100 with the watermark at 90,
+// a waiting SetFinalizedHeight(98) leaves the watermark at 90 instead of
+// finalizing a height that no longer exists.
 //
-// commitMu is a leaf lock (rank L5) and nothing called under it re-enters the
-// store, so callers may hold their own locks (e.g. MomentumPool.opMu) here.
+// Lock order (OWNERSHIP.tsv): this takes only commitMu (rank L5), so callers
+// may hold locks ordered before it, such as chainInsertMu (L1) or
+// MomentumPool.opMu. commitMu is not reentrant and is not the leaf: mutations
+// take HotStateCache shard locks (rank L6, the leaf) while holding it, and Add
+// also calls the configurable VersionedOptions.KnownNewKey while holding it.
+// Code that runs under commitMu, KnownNewKey predicates included, must not
+// call SetFinalizedHeight or any mutating method on the same store.
 func (s *VersionedStore) SetFinalizedHeight(height uint64) {
 	// Lock-free no-op fast path: the watermark only ever grows, so a height at
 	// or below an observed value can never become an advance. Duplicate and
@@ -742,10 +781,18 @@ func (s *VersionedStore) SetFinalizedHeight(height uint64) {
 	if height <= s.finalizedHeight.Load() {
 		return
 	}
+	hook := s.finalityTestHook
+	if hook != nil {
+		hook(finalityStageLocking, height)
+	}
 	s.commitMu.Lock()
-	// All writers of finalizedHeight hold commitMu, so re-check and store.
-	if height > s.finalizedHeight.Load() {
+	// All writers of finalizedHeight and s.height hold commitMu, so this check
+	// and store are atomic with respect to every rollback and commit.
+	if height > s.finalizedHeight.Load() && height <= s.height {
 		s.finalizedHeight.Store(height)
+	}
+	if hook != nil {
+		hook(finalityStageDecided, height)
 	}
 	s.commitMu.Unlock()
 }
@@ -753,6 +800,8 @@ func (s *VersionedStore) SetFinalizedHeight(height uint64) {
 // FinalizedHeight returns the current FinalityWatermark height via a lock-free
 // atomic load. The value is monotonic, but outside commitMu it is only a
 // snapshot: Pop, PopTo and ResetAll re-check it under commitMu before mutating.
+// It is not loaded atomically with Height(), so a lock-free caller comparing
+// the two must allow for a concurrent commit between the loads.
 func (s *VersionedStore) FinalizedHeight() uint64 {
 	return s.finalizedHeight.Load()
 }

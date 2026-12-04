@@ -728,20 +728,29 @@ def vs_has_patch_at(vs: VersionedStore, +h: Nat) -> Bool:
     case VS{_, _, _, _, fwds, rbs}:
       Bool.or(hp_has(fwds, h), hp_has(rbs, h))
 
-def nat_max_step(le: Bool, a: Nat, b: Nat) -> Nat:
-  match le:
+def vs_set_finalized_do(
+  advance: Bool,
+  h: Nat,
+  old_fin: Nat,
+  fin: Nat,
+  fr: List<&2, KVEntry>,
+  hot: List<&2, KVEntry>,
+  fwds: List<&2, HeightPatch>,
+  rbs: List<&2, HeightPatch>
+) -> VersionedStore:
+  match advance:
     case True{}:
-      b
+      VS{h, fin, fr, hot, fwds, rbs}
     case False{}:
-      a
+      VS{h, old_fin, fr, hot, fwds, rbs}
 
-def nat_max(+a: Nat, +b: Nat) -> Nat:
-  nat_max_step(Nat.is_le(a, b), a, b)
-
-def vs_set_finalized(vs: VersionedStore, fin: Nat) -> VersionedStore:
+# SetFinalizedHeight(fin) advances the FinalityWatermark to fin iff
+# old_fin < fin <= height (checked under commitMu in Go, LUP-210 #83) and
+# otherwise leaves the store unchanged, so finalized <= height always holds.
+def vs_set_finalized(vs: VersionedStore, +fin: Nat) -> VersionedStore:
   match vs:
-    case VS{h, old_fin, fr, hot, fwds, rbs}:
-      VS{h, nat_max(old_fin, fin), fr, hot, fwds, rbs}
+    case VS{+h, +old_fin, fr, hot, fwds, rbs}:
+      vs_set_finalized_do(Bool.and(Nat.is_lt(old_fin, fin), Nat.is_le(fin, h)), h, old_fin, fin, fr, hot, fwds, rbs)
 
 def vs_add(vs: VersionedStore, +p: List<&2, PatchEntry>) -> VersionedStore:
   match vs:
