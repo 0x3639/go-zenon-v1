@@ -1,16 +1,40 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type {LoadContext, Plugin} from '@docusaurus/types';
+import {DEFAULT_PARSE_FRONT_MATTER} from '@docusaurus/utils';
+import type {LoadContext, ParseFrontMatter, Plugin} from '@docusaurus/types';
 
-interface SectionSpec {
+export interface SectionSpec {
   heading: string;
   items: string[];
 }
 
-interface SpecChapterMeta {
+export interface SpecChapterMeta {
   id: string;
   title: string;
   description: string;
+}
+
+/** A Markdown source file that `@docusaurus/plugin-content-docs` would load. */
+export interface SourceFile {
+  /** POSIX path relative to the content root with the extension removed. */
+  id: string;
+  /** Absolute path on disk, keeping the real `.md` / `.mdx` extension. */
+  filePath: string;
+}
+
+/**
+ * Docusaurus content visibility (production semantics):
+ * - `draft`: not built at all, so it must never reach any LLM artifact.
+ * - `unlisted`: built and reachable by direct URL, but kept out of every
+ *   index, sidebar, sitemap and aggregated listing.
+ */
+export type PageVisibility = 'public' | 'unlisted' | 'draft';
+
+export interface SourcePage extends SourceFile {
+  visibility: PageVisibility;
+  frontMatter: Record<string, unknown>;
+  /** Markdown body without front matter, LF line endings, trimmed. */
+  body: string;
 }
 
 interface ParsedDoc {
@@ -24,7 +48,7 @@ interface ParsedDoc {
   relMdPath: string;
 }
 
-const DOC_SECTIONS: SectionSpec[] = [
+export const DOC_SECTIONS: SectionSpec[] = [
   {
     heading: 'Overview',
     items: ['intro'],
@@ -67,7 +91,7 @@ const DOC_SECTIONS: SectionSpec[] = [
   },
 ];
 
-const SPEC_CHAPTERS: SpecChapterMeta[] = [
+export const SPEC_CHAPTERS: SpecChapterMeta[] = [
   {
     id: '01-PERFORMANCE-FORENSICS',
     title: '01 — Performance Forensics: go-zenon vs zenon-rs & Path to 5×–10× Sync',
@@ -130,44 +154,91 @@ const SPEC_CHAPTERS: SpecChapterMeta[] = [
   },
 ];
 
-function stripQuotes(val: string): string {
-  const trimmed = val.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1);
+/**
+ * Reads a `draft` / `unlisted` front matter flag exactly as Docusaurus'
+ * `ContentVisibilitySchema` (`Joi.boolean()`) does: real YAML booleans, or the
+ * strings "true" / "false" in any letter case. Docusaurus rejects every other
+ * value (`yes`, `1`, `null`, an empty value, ...) and fails the build, so we
+ * refuse to guess too rather than risk publishing a page meant to be hidden.
+ */
+function readVisibilityFlag(
+  frontMatter: Record<string, unknown>,
+  field: 'draft' | 'unlisted',
+  filePath: string,
+): boolean {
+  const value = frontMatter[field];
+  if (value === undefined) {
+    return false;
   }
-  return trimmed;
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const lowered = value.toLowerCase();
+    if (lowered === 'true') {
+      return true;
+    }
+    if (lowered === 'false') {
+      return false;
+    }
+  }
+  throw new Error(
+    `[llms-txt] ${filePath}: front matter "${field}" must be a boolean, got ${JSON.stringify(value)}`,
+  );
 }
 
-function parseFrontmatter(raw: string): {
-  meta: Record<string, string>;
-  body: string;
-} {
-  const normalized = raw.replace(/\r\n/g, '\n');
-  if (!normalized.startsWith('---\n')) {
-    return {meta: {}, body: normalized.trim()};
+export function resolveVisibility(
+  frontMatter: Record<string, unknown>,
+  filePath: string,
+): PageVisibility {
+  const draft = readVisibilityFlag(frontMatter, 'draft', filePath);
+  const unlisted = readVisibilityFlag(frontMatter, 'unlisted', filePath);
+  if (draft && unlisted) {
+    // Docusaurus rejects this combination (frontMatter.draftAndUnlistedError).
+    throw new Error(
+      `[llms-txt] ${filePath}: a page cannot be both "draft" and "unlisted"`,
+    );
   }
-  const endIdx = normalized.indexOf('\n---\n', 4);
-  if (endIdx === -1) {
-    return {meta: {}, body: normalized.trim()};
+  if (draft) {
+    return 'draft';
   }
-  const fmBlock = normalized.slice(4, endIdx);
-  const body = normalized.slice(endIdx + 5).trim();
-  const meta: Record<string, string> = {};
-  for (const line of fmBlock.split('\n')) {
-    const colon = line.indexOf(':');
-    if (colon <= 0) {
-      continue;
-    }
-    const key = line.slice(0, colon).trim();
-    const val = stripQuotes(line.slice(colon + 1));
-    if (key) {
-      meta[key] = val;
-    }
+  return unlisted ? 'unlisted' : 'public';
+}
+
+/**
+ * Parses a page with the site's configured `markdown.parseFrontMatter`
+ * (gray-matter + js-yaml by default) — the same parser Docusaurus uses to
+ * decide whether the HTML page is a draft — so the LLM artifacts can never
+ * disagree with the HTML build about what is published.
+ */
+export async function readSourcePage(
+  file: SourceFile,
+  parseFrontMatter: ParseFrontMatter = DEFAULT_PARSE_FRONT_MATTER,
+): Promise<SourcePage> {
+  const fileContent = await fs.readFile(file.filePath, 'utf8');
+  const parsed = await parseFrontMatter({
+    filePath: file.filePath,
+    fileContent,
+    defaultParseFrontMatter: DEFAULT_PARSE_FRONT_MATTER,
+  });
+  const frontMatter: Record<string, unknown> = parsed.frontMatter ?? {};
+  return {
+    ...file,
+    visibility: resolveVisibility(frontMatter, file.filePath),
+    frontMatter,
+    body: parsed.content.replace(/\r\n/g, '\n').trim(),
+  };
+}
+
+/** Matches Docusaurus' `JoiFrontMatterString` coercion for title/description. */
+function frontMatterString(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    return value;
   }
-  return {meta, body};
+  if (typeof value === 'number' || value instanceof Date) {
+    return value.toString();
+  }
+  return undefined;
 }
 
 /**
@@ -324,22 +395,56 @@ function rewriteInternalLinks(
   return out.join('\n');
 }
 
-async function listMarkdownFiles(dir: string, root: string): Promise<string[]> {
-  const entries = await fs.readdir(dir, {withFileTypes: true});
-  const ids: string[] = [];
-  for (const entry of entries) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      ids.push(...(await listMarkdownFiles(full, root)));
-    } else if (entry.isFile() && /\.(md|mdx)$/i.test(entry.name)) {
-      const rel = path
-        .relative(root, full)
-        .replace(/\\/g, '/')
-        .replace(/\.(md|mdx)$/i, '');
-      ids.push(rel);
+const MARKDOWN_EXT_RE = /\.mdx?$/;
+
+/**
+ * Lists the Markdown sources `@docusaurus/plugin-content-docs` loads with its
+ * default `include: ['**\/*.{md,mdx}']` and `exclude: GlobExcludeDefault`:
+ * - `.md` / `.mdx` only, matched case-sensitively like globby;
+ * - no file or directory whose name starts with `_` (partials, `__tests__`);
+ * - no file or directory whose name starts with `.` (globby `dot: false`).
+ */
+export async function listMarkdownFiles(root: string): Promise<SourceFile[]> {
+  const files: SourceFile[] = [];
+  async function walk(dir: string): Promise<void> {
+    const entries = await fs.readdir(dir, {withFileTypes: true});
+    for (const entry of entries) {
+      if (entry.name.startsWith('_') || entry.name.startsWith('.')) {
+        continue;
+      }
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else if (entry.isFile() && MARKDOWN_EXT_RE.test(entry.name)) {
+        const id = path
+          .relative(root, full)
+          .replace(/\\/g, '/')
+          .replace(MARKDOWN_EXT_RE, '');
+        files.push({id, filePath: full});
+      }
     }
   }
-  return ids.sort();
+  await walk(root);
+  files.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  for (let i = 1; i < files.length; i += 1) {
+    if (files[i].id === files[i - 1].id) {
+      throw new Error(
+        `[llms-txt] Ambiguous page id '${files[i].id}': both ${files[i - 1].filePath} and ${files[i].filePath} exist`,
+      );
+    }
+  }
+  return files;
+}
+
+async function loadSourcePages(
+  root: string,
+  parseFrontMatter: ParseFrontMatter,
+): Promise<SourcePage[]> {
+  const pages: SourcePage[] = [];
+  for (const file of await listMarkdownFiles(root)) {
+    pages.push(await readSourcePage(file, parseFrontMatter));
+  }
+  return pages;
 }
 
 export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
@@ -353,40 +458,72 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
       const basePath = siteConfig.baseUrl.replace(/\/+$/, '');
       const siteBaseUrl = `${origin}${basePath}`;
 
-      const discoveredDocIds = await listMarkdownFiles(docsRoot, docsRoot);
-      const discoveredSpecIds = await listMarkdownFiles(specRoot, specRoot);
-      const knownDocs = new Set(discoveredDocIds);
-      const knownSpecs = new Set(discoveredSpecIds);
+      const parseFrontMatter =
+        siteConfig.markdown?.parseFrontMatter ?? DEFAULT_PARSE_FRONT_MATTER;
 
-      const listedDocIds = new Set(DOC_SECTIONS.flatMap((s) => s.items));
-      const unlistedDocIds = discoveredDocIds.filter((id) => !listedDocIds.has(id));
-      const effectiveDocSections: SectionSpec[] =
-        unlistedDocIds.length > 0
-          ? [...DOC_SECTIONS, {heading: 'Additional Documentation', items: unlistedDocIds}]
-          : DOC_SECTIONS;
+      const docPages = await loadSourcePages(docsRoot, parseFrontMatter);
+      const specPages = await loadSourcePages(specRoot, parseFrontMatter);
+
+      // Drafts are dropped here and never reach a mirror, an index, a corpus or
+      // the link-rewrite sets. Unlisted pages keep their standalone `.md`
+      // mirror (Docusaurus serves them by direct URL) but are never listed.
+      const mirroredDocs = docPages.filter((p) => p.visibility !== 'draft');
+      const mirroredSpecs = specPages.filter((p) => p.visibility !== 'draft');
+      const knownDocs = new Set(mirroredDocs.map((p) => p.id));
+      const knownSpecs = new Set(mirroredSpecs.map((p) => p.id));
+      const publicDocIds = mirroredDocs
+        .filter((p) => p.visibility === 'public')
+        .map((p) => p.id);
+      const publicDocIdSet = new Set(publicDocIds);
+      const publicSpecIds = mirroredSpecs
+        .filter((p) => p.visibility === 'public')
+        .map((p) => p.id);
+      const publicSpecIdSet = new Set(publicSpecIds);
+      const discoveredDocIdSet = new Set(docPages.map((p) => p.id));
+
+      const curatedDocIds = new Set(DOC_SECTIONS.flatMap((s) => s.items));
+      for (const id of curatedDocIds) {
+        if (!discoveredDocIdSet.has(id)) {
+          throw new Error(
+            `[llms-txt] Sidebar doc '${id}' not found under ${docsRoot}`,
+          );
+        }
+      }
+      const additionalDocIds = publicDocIds.filter((id) => !curatedDocIds.has(id));
+      const effectiveDocSections: SectionSpec[] = [
+        ...DOC_SECTIONS,
+        {heading: 'Additional Documentation', items: additionalDocIds},
+      ]
+        .map((s) => ({
+          heading: s.heading,
+          items: s.items.filter((id) => publicDocIdSet.has(id)),
+        }))
+        .filter((s) => s.items.length > 0);
+      const listedDocCount = effectiveDocSections.reduce(
+        (n, s) => n + s.items.length,
+        0,
+      );
 
       const specMetaById = new Map(SPEC_CHAPTERS.map((c) => [c.id, c]));
       const orderedSpecIds = [
-        ...SPEC_CHAPTERS.map((c) => c.id).filter((id) => knownSpecs.has(id)),
-        ...discoveredSpecIds.filter((id) => !specMetaById.has(id)),
+        ...SPEC_CHAPTERS.map((c) => c.id).filter((id) => publicSpecIdSet.has(id)),
+        ...publicSpecIds.filter((id) => !specMetaById.has(id)),
       ];
 
       async function loadAndEmit(
-        rootDir: string,
+        page: SourcePage,
         routeBase: 'docs' | 'spec',
-        id: string,
         fallbackTitle?: string,
         fallbackDesc?: string,
       ): Promise<ParsedDoc> {
-        const mdPath = path.join(rootDir, `${id}.md`);
-        const raw = await fs.readFile(mdPath, 'utf8');
-        const {meta, body} = parseFrontmatter(raw);
+        const {id, frontMatter, body} = page;
         const h1Match = body.match(/^#\s+(.+)$/m);
         const title =
-          meta.title ||
+          frontMatterString(frontMatter.title) ||
           fallbackTitle ||
           (h1Match ? h1Match[1].replace(/`/g, '').trim() : id);
-        const description = meta.description || fallbackDesc || '';
+        const description =
+          frontMatterString(frontMatter.description) || fallbackDesc || '';
         const cleanBody = rewriteInternalLinks(
           convertAdmonitions(body),
           routeBase,
@@ -426,20 +563,20 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
       }
 
       const parsedDocs = new Map<string, ParsedDoc>();
-      for (const id of discoveredDocIds) {
-        parsedDocs.set(id, await loadAndEmit(docsRoot, 'docs', id));
+      for (const page of mirroredDocs) {
+        parsedDocs.set(page.id, await loadAndEmit(page, 'docs'));
       }
 
       const parsedSpecs = new Map<string, ParsedDoc>();
-      for (const id of orderedSpecIds) {
-        const meta = specMetaById.get(id);
+      for (const page of mirroredSpecs) {
+        const meta = specMetaById.get(page.id);
         parsedSpecs.set(
-          id,
-          await loadAndEmit(specRoot, 'spec', id, meta?.title, meta?.description),
+          page.id,
+          await loadAndEmit(page, 'spec', meta?.title, meta?.description),
         );
       }
 
-      const totalPages = discoveredDocIds.length + orderedSpecIds.length;
+      const totalPages = listedDocCount + orderedSpecIds.length;
 
       // 1. Build spec-compliant /llms.txt (https://llmstxt.org/)
       const llmsLines: string[] = [
@@ -449,7 +586,7 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
         '',
         '## Full Documentation Corpora',
         '',
-        `- [Complete Documentation + Spec (Single-File Markdown)](${siteBaseUrl}/llms-full.txt): All ${totalPages} pages (${discoveredDocIds.length} guides/references + ${orderedSpecIds.length} clean-room validator spec chapters) concatenated in clean Markdown.`,
+        `- [Complete Documentation + Spec (Single-File Markdown)](${siteBaseUrl}/llms-full.txt): All ${totalPages} pages (${listedDocCount} guides/references + ${orderedSpecIds.length} clean-room validator spec chapters) concatenated in clean Markdown.`,
         `- [Clean-Room Validator Specification Only (spec/01–10)](${siteBaseUrl}/llms-spec.txt): Standalone single-file Markdown corpus of the complete 10-chapter specification used to rewrite go-zenon-v1 from scratch.`,
         `- [Documentation Home (HTML)](${siteBaseUrl}/): Interactive site styled after Syrius.`,
         '',
@@ -458,12 +595,7 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
       for (const section of effectiveDocSections) {
         llmsLines.push(`## ${section.heading}`, '');
         for (const id of section.items) {
-          const doc = parsedDocs.get(id);
-          if (!doc) {
-            throw new Error(
-              `[llms-txt] Sidebar doc '${id}' not found under ${docsRoot}`,
-            );
-          }
+          const doc = parsedDocs.get(id)!;
           const descSuffix = doc.description ? `: ${doc.description}` : '';
           llmsLines.push(`- [${doc.title}](${doc.mdUrl})${descSuffix}`);
         }

@@ -61,6 +61,8 @@ jobs:
         run: npm ci
       - name: Typecheck
         run: npm run typecheck
+      - name: Test LLM artifact plugin
+        run: npm test
       - name: Build static site
         run: npm run build
       - name: Upload Pages artifact
