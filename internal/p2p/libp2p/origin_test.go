@@ -435,4 +435,24 @@ func TestInboundOriginCap6to4SharesNativeIPv4Bucket(t *testing.T) {
 	assertRefused("/ip6/2002:0a00:0001::1/tcp/35995")
 	assertRefused("/ip6/2002:7f00:0001::1/tcp/35995")
 	assertRefused("/ip6/2002:c0a8:0101::1/tcp/35995")
+
+	// Below the cap, 6to4/Teredo sources are admitted, so the fix is not a
+	// blanket rejection. The neighbouring ipv4:203.1.0.0/16 bucket has exactly
+	// one free slot. Admission fails in setupStream and releases its in-flight
+	// slot, so each case sees the same free slot.
+	const neighbour = "ipv4:203.1.0.0/16"
+	s.originCounts[neighbour] = s.maxInboundPerOrigin - 1
+	for _, addr := range []string{
+		"/ip6/2002:cb01:7105::1/tcp/35995",                    // 6to4 for 203.1.113.5
+		"/ip6/2001:0:4136:e378:8000:63bf:34fe:8efa/tcp/35995", // Teredo client 203.1.113.5
+	} {
+		a, err := ma.NewMultiaddr(addr)
+		if err != nil {
+			t.Fatalf("NewMultiaddr(%q): %v", addr, err)
+		}
+		if g, ex := OriginGroup(a); g != neighbour || ex {
+			t.Fatalf("OriginGroup(%s) = (%q, %v), want (%q, false)", addr, g, ex, neighbour)
+		}
+		assertAdmitted(addr)
+	}
 }

@@ -108,10 +108,11 @@ func tunneledIPv4(ip16 net.IP) (net.IP, bool) {
 //
 // Exemption is decided only by the observed (outer) address, never by an
 // embedded IPv4. 2002::/16 and 2001:0::/32 are global unicast, so 6to4 and
-// Teredo peers are never exempt. An embedded private, loopback or link-local
-// IPv4 is never a valid tunnel endpoint (RFC 3056, RFC 3964, RFC 4380), so
-// exempting on it would let anyone with such an address skip the per-origin
-// cap. The IPv4-mapped form is the one exception, because it is a
+// Teredo addresses never get an address-based exemption (bootstrap identity
+// exemption is applied by the caller). An embedded private, loopback or
+// link-local IPv4 is never a valid tunnel endpoint (RFC 3056, RFC 3964,
+// RFC 4380), so exempting on it would let anyone with such an address skip
+// the per-origin cap. The IPv4-mapped form is the one exception, because it is a
 // dual-stack socket's representation of a real IPv4 peer. net.IP.To4 folds it
 // to IPv4 first, and it is classified like any other IPv4 address.
 func OriginGroupFromIP(ip net.IP) (group string, exempt bool) {
