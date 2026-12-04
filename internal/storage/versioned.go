@@ -90,7 +90,10 @@ type VersionedOptions struct {
 	// mutations matching KnownNewKey (when not already staged in BatchCommitter),
 	// Add and BatchCommitter.Stage record rollback Delete(k) directly without
 	// probing HotStateCache or the backing KVEngine snapshot.
-	// Default: IsNomWriteOnceKey (via DefaultVersionedOptions).
+	//
+	// The predicate must never match a key that can be overwritten: Pop would
+	// then delete the key instead of restoring its prior value.
+	// Default: IsNomKnownNewKey (via DefaultVersionedOptions).
 	KnownNewKey func(logicalKey []byte) bool
 }
 
@@ -101,7 +104,7 @@ func DefaultVersionedOptions() VersionedOptions {
 	return VersionedOptions{
 		FullDelete:          true,
 		StoreForwardPatches: true,
-		KnownNewKey:         IsNomWriteOnceKey,
+		KnownNewKey:         IsNomKnownNewKey,
 	}
 }
 

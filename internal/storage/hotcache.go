@@ -15,7 +15,16 @@ const (
 )
 
 // IsNomWriteOnceKey reports whether logicalKey matches one of Zenon's canonical
-// write-once historical MomentumStore key layouts (spec/03 §4.2):
+// write-once-shaped historical MomentumStore key layouts (spec/03 §4.2). It is
+// the HotStateCache residency classifier: these keys are rarely re-read, so they
+// stay out of the cache and reads fall through to the snapshot.
+//
+// Not every class here is strictly write-once: the sender-mailbox
+// blockWhichReceives entry can be overwritten (see IsNomKnownNewKey). Use
+// IsNomKnownNewKey, not this function, to decide whether a Put may skip reading
+// the prior value when recording a rollback patch.
+//
+// Classes:
 //   - [0x01] || momHash[32]                        (33B: momentum heightByHash)
 //   - [0x02] || be_u64(momHeight)                  ( 9B: momentum entryByHeight)
 //   - [0x03] || addr[20] || [0x01] || blkHash[32]  (54B: account heightByHash)
@@ -49,6 +58,25 @@ func IsNomWriteOnceKey(logicalKey []byte) bool {
 		}
 	}
 	return false
+}
+
+// IsNomKnownNewKey reports whether logicalKey is a nom key that the protocol
+// guarantees is absent from the committed store every time it is Put. For these
+// keys VersionedStore records rollback Delete(k) without reading the prior value
+// (VersionedOptions.KnownNewKey). A false positive would drop the prior value
+// from the rollback patch, so the classifier must be exact.
+//
+// It is IsNomWriteOnceKey minus [0x04] || addr[20] || [0x06] || sendHash[32]
+// (sender-mailbox blockWhichReceives). On mainnet below
+// ReceiverMismatchEnforcementHeight (10,109,240) a send may be received by an
+// account other than its ToAddress, and the double-receive guard is per
+// receiving account. Two receives of one send therefore both write this key in
+// the sender's mailbox, and the second write overwrites the first.
+func IsNomKnownNewKey(logicalKey []byte) bool {
+	if len(logicalKey) == 54 && logicalKey[0] == 0x04 && logicalKey[21] == 0x06 {
+		return false
+	}
+	return IsNomWriteOnceKey(logicalKey)
 }
 
 // IsNomHotKey reports whether logicalKey belongs to a frequently re-read
@@ -149,6 +177,11 @@ func NewHotStateCacheWithFilter(maxBytes int64, filter func([]byte) bool) *HotSt
 
 // SetFilter updates the key-admissibility predicate (nil caches all keys).
 // Should be configured before concurrent use.
+//
+// Put and Delete ignore keys the active filter rejects, so a cached entry for
+// such a key would stop tracking writes. SetFilter therefore evicts every entry
+// the new filter rejects; otherwise a later filter that admits the key again
+// would serve the stale value.
 func (c *HotStateCache) SetFilter(fn func([]byte) bool) {
 	if c == nil {
 		return
@@ -159,6 +192,27 @@ func (c *HotStateCache) SetFilter(fn func([]byte) bool) {
 	}
 	f := fn
 	c.filter.Store(&f)
+	c.evictRejected(fn)
+}
+
+// evictRejected removes every cached entry whose key filter rejects.
+func (c *HotStateCache) evictRejected(filter func([]byte) bool) {
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		for kStr, node := range s.entries {
+			if filter([]byte(kStr)) {
+				continue
+			}
+			s.removeNodeLocked(node)
+			delete(s.entries, kStr)
+			s.used -= node.size
+			if s.fast.Load() == node {
+				s.fast.Store(nil)
+			}
+		}
+		s.mu.Unlock()
+	}
 }
 
 func (c *HotStateCache) allowsKey(key []byte) bool {
