@@ -452,6 +452,8 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		}
 		seedIDs[s.ID] = struct{}{}
 		seeds = append(seeds, s)
+		// Configured seeds are never evicted by the nodeDB capacity bounds.
+		db.ProtectNode(s.ID)
 		_ = db.UpdateNode(s)
 	}
 
@@ -922,8 +924,9 @@ func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 			bondIP = wantIP
 		}
 		d.clearPreBondPing(n.ID)
-		_ = d.db.UpdateLastPing(n.ID, pingSentAt)
-		_ = d.db.UpdateLastPongFromIP(n.ID, bondIP, d.clock.Now())
+		// One atomic write admits a new NodeID under the nodeDB per-IP and
+		// global bounds together with its endpoint, ping, pong and bond IP.
+		_ = d.db.RecordBond(n, bondIP, pingSentAt, d.clock.Now())
 		d.AddNode(n)
 		return nil
 	case <-timer.C:
