@@ -91,6 +91,35 @@ func seedMomentum() *nom.Momentum {
 	return m
 }
 
+// rlpWithDescendantPayload returns ab's RLP encoding with the payload of its
+// DescendantBlocks list (element 12) replaced by payload, verbatim.
+func rlpWithDescendantPayload(tb testing.TB, ab *nom.AccountBlock, payload []byte) []byte {
+	tb.Helper()
+	enc, err := ab.EncodeRLP()
+	if err != nil {
+		tb.Fatalf("EncodeRLP: %v", err)
+	}
+	inner, _, err := rlp.SplitList(enc)
+	if err != nil {
+		tb.Fatalf("SplitList: %v", err)
+	}
+	rem := inner
+	for i := 0; i < 12; i++ {
+		if _, _, rem, err = rlp.Split(rem); err != nil {
+			tb.Fatalf("Split field %d: %v", i, err)
+		}
+	}
+	head := inner[:len(inner)-len(rem)]
+	_, _, tail, err := rlp.Split(rem)
+	if err != nil {
+		tb.Fatalf("Split descendant list: %v", err)
+	}
+	body := append([]byte(nil), head...)
+	body = rlp.AppendList(body, payload)
+	body = append(body, tail...)
+	return rlp.AppendList(nil, body)
+}
+
 // -----------------------------------------------------------------------------
 // 1. RLP Decode Fuzz Target
 // -----------------------------------------------------------------------------
@@ -113,6 +142,19 @@ func FuzzRLPDecode(f *testing.F) {
 	f.Add([]byte{0x80})
 	f.Add([]byte{0xf8, 0xff, 0xff})
 	f.Add(bytes.Repeat([]byte{0xc1}, 128))
+
+	// #32 / LUP-166: nested DescendantBlocks, and descendant lists whose
+	// children are empty lists (valid siblings first, then 0xc0 bytes).
+	nested := seedAccountBlock()
+	nested.DescendantBlocks = []*nom.AccountBlock{seedAccountBlock(), seedAccountBlock()}
+	nested.DescendantBlocks[0].DescendantBlocks = []*nom.AccountBlock{seedAccountBlock()}
+	if raw, err := nested.EncodeRLP(); err == nil {
+		f.Add(raw)
+	}
+	if child, err := b.EncodeRLP(); err == nil {
+		f.Add(rlpWithDescendantPayload(f, b, bytes.Repeat([]byte{0xc0}, 64)))
+		f.Add(rlpWithDescendantPayload(f, b, append(child, 0xc0, 0xc0, 0xc0)))
+	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _, _, _ = rlp.Split(data)
