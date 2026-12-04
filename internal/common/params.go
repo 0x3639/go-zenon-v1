@@ -1,6 +1,10 @@
 package common
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"math/bits"
+)
 
 // ErrInvalidProtocolParams is returned when ProtocolParamsConfig fails validation.
 var ErrInvalidProtocolParams = errors.New("invalid protocol parameters")
@@ -433,8 +437,16 @@ func (c ProtocolParamsConfig) Validate() error {
 	if c.BlockTimeSec == 0 || c.NodeCount == 0 || c.RandCount > c.NodeCount {
 		return ErrInvalidProtocolParams
 	}
-	if c.ElectionTickSec != c.BlockTimeSec*c.NodeCount {
-		return ErrInvalidProtocolParams
+	// ElectionTickSec is used as a divisor below, so it must be non-zero and
+	// equal the exact BlockTimeSec*NodeCount product. The product is computed
+	// in 128 bits so an overflowing pair cannot wrap onto ElectionTickSec
+	// (to zero, panicking on the modulo below, or to a small non-zero value
+	// that would otherwise be accepted) (LUP-147).
+	if c.ElectionTickSec == 0 {
+		return fmt.Errorf("%w: ElectionTickSec must be non-zero", ErrInvalidProtocolParams)
+	}
+	if hi, lo := bits.Mul64(c.BlockTimeSec, c.NodeCount); hi != 0 || lo != c.ElectionTickSec {
+		return fmt.Errorf("%w: ElectionTickSec must equal BlockTimeSec*NodeCount without overflow", ErrInvalidProtocolParams)
 	}
 	if c.EpochDurationSec == 0 || c.EpochDurationSec%c.ElectionTickSec != 0 || c.EpochDurationSec%c.BlockTimeSec != 0 {
 		return ErrInvalidProtocolParams
