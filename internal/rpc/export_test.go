@@ -17,3 +17,20 @@ func SetDetailedMomentumScanHook(fn func(height uint64, hash types.Hash)) func()
 		detailedMomentumScanHook.Store(prev)
 	}
 }
+
+// SetBridgeListDecodeHook installs a test-only callback invoked once per wrap
+// or unwrap request ABI decode performed by the embedded.bridge list scans
+// (LUP-194), with the entry's storage prefix and id, and returns a restore
+// function.
+func SetBridgeListDecodeHook(fn func(prefix byte, id types.Hash)) func() {
+	var prev *func(prefix byte, id types.Hash)
+	if fn != nil {
+		f := fn
+		prev = bridgeListDecodeHook.Swap(&f)
+	} else {
+		prev = bridgeListDecodeHook.Swap(nil)
+	}
+	return func() {
+		bridgeListDecodeHook.Store(prev)
+	}
+}
