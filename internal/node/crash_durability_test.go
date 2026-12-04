@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -79,13 +78,16 @@ func TestNodeNomStoreCrashDurabilityUnderSIGKILL(t *testing.T) {
 		t.Fatalf("timed out waiting for child commit")
 	}
 
-	// Abruptly SIGKILL the child process without calling Node.Stop().
-	if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
-		t.Fatalf("SIGKILL child: %v", err)
+	// Abruptly kill the child without calling Node.Stop(): SIGKILL on Unix,
+	// TerminateProcess on Windows.
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill child: %v", err)
 	}
 	_ = cmd.Wait()
 
-	// Reopen the exact same DataPath and assert ZERO momentums were lost.
+	// Reopen the exact same DataPath and assert ZERO momentums were lost. The
+	// reopen also needs the killed child's DataPath lock to have been released
+	// by the OS, with its .lock file still on disk (LUP-161).
 	cfg := DefaultConfig()
 	cfg.DataPath = dataDir
 	cfg.RPC.EnableHTTP = false

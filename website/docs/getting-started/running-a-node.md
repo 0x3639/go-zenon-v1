@@ -20,7 +20,7 @@ sidebar_position: 2
 ```
 
 On first start, `znnd`:
-1. Acquires an exclusive OS `flock` on `<DataPath>/.lock`.
+1. Acquires an exclusive OS lock on `<DataPath>/.lock` (`flock` on Unix, `LockFileEx` on Windows). The OS releases it when the process exits, even after a crash or kill, so a leftover `.lock` file does not block the next start.
 2. Opens the Pebble v2 databases (`nom`, `cache`, `consensus`, `network`, and `libp2p-peerstore`) with `SyncWrites: true` on `nom`.
 3. Initializes Alphanet genesis (height `1`) and begins syncing over P2P (`0.0.0.0:35995`).
 4. Exposes HTTP JSON-RPC on `127.0.0.1:35997` and WebSocket JSON-RPC on `127.0.0.1:35998`.

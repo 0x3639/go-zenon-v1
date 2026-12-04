@@ -154,6 +154,12 @@ func TestDataDirFlockPreventsDoubleStartAndReopensCleanly(t *testing.T) {
 	cfg.RPC.EnableWS = false
 	cfg.Net.PeerstoreDir = &emptyPS
 
+	// A .lock left behind by an unclean exit is not held by anyone and MUST NOT
+	// block the start (LUP-161): only a live flock/LockFileEx holder excludes.
+	if err := os.WriteFile(filepath.Join(dir, LockFilename), []byte("stale"), 0o600); err != nil {
+		t.Fatalf("pre-create stale .lock: %v", err)
+	}
+
 	n1, err := New(cfg, Options{
 		GenesisConfig:       genCfg,
 		SharedCacheBytes:    4 << 20,
