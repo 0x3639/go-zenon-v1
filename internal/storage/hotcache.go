@@ -178,10 +178,15 @@ func NewHotStateCacheWithFilter(maxBytes int64, filter func([]byte) bool) *HotSt
 // SetFilter updates the key-admissibility predicate (nil caches all keys).
 // Should be configured before concurrent use.
 //
-// Put and Delete ignore keys the active filter rejects, so a cached entry for
-// such a key would stop tracking writes. SetFilter therefore evicts every entry
-// the new filter rejects; otherwise a later filter that admits the key again
-// would serve the stale value.
+// SetFilter evicts every entry the new filter rejects, since Get never serves
+// such an entry and it would only occupy the memory budget. Correctness does
+// not depend on this eviction: Put of a rejected key and every Delete
+// invalidate any cached entry for the key, so an entry that survives a filter
+// change has tracked every write since it was cached.
+//
+// fn runs with no shard lock held and may call back into the cache (for
+// example Stats). It must not call Get, Put or SetFilter on this cache, since
+// those consult the filter and would recurse into fn.
 func (c *HotStateCache) SetFilter(fn func([]byte) bool) {
 	if c == nil {
 		return
@@ -195,20 +200,36 @@ func (c *HotStateCache) SetFilter(fn func([]byte) bool) {
 	c.evictRejected(fn)
 }
 
-// evictRejected removes every cached entry whose key filter rejects.
+// evictRejected removes every cached entry whose key filter rejects. It runs
+// filter with no shard lock held: it snapshots each shard's nodes under the
+// read lock, evaluates filter unlocked, then evicts a rejected node only if the
+// shard still maps its key to that same node. An entry replaced or removed
+// while filter ran is left alone, since the replacing Put applied the filter.
 func (c *HotStateCache) evictRejected(filter func([]byte) bool) {
+	var nodes []*hotCacheNode
 	for i := range c.shards {
 		s := &c.shards[i]
-		s.mu.Lock()
-		for kStr, node := range s.entries {
-			if filter([]byte(kStr)) {
-				continue
+		nodes = nodes[:0]
+		s.mu.RLock()
+		for _, node := range s.entries {
+			nodes = append(nodes, node)
+		}
+		s.mu.RUnlock()
+
+		rejected := nodes[:0]
+		for _, node := range nodes {
+			if !filter([]byte(node.key)) {
+				rejected = append(rejected, node)
 			}
-			s.removeNodeLocked(node)
-			delete(s.entries, kStr)
-			s.used -= node.size
-			if s.fast.Load() == node {
-				s.fast.Store(nil)
+		}
+		if len(rejected) == 0 {
+			continue
+		}
+
+		s.mu.Lock()
+		for _, node := range rejected {
+			if s.entries[node.key] == node {
+				s.removeEntryLocked(node)
 			}
 		}
 		s.mu.Unlock()
@@ -323,8 +344,16 @@ func (c *HotStateCache) ViewValue(key []byte, fn func([]byte) error) (bool, erro
 // Put inserts or replaces key -> value in the cache (if accepted by the key
 // filter), evicting cold entries via second-chance clock sweep if needed to
 // remain within the shard memory budget.
+//
+// When the filter rejects key, Put removes any entry already cached for it:
+// the entry predates this write, and a filter that later admits key again
+// (a stateful filter, or SetFilter) would otherwise serve the older value.
 func (c *HotStateCache) Put(key, value []byte) {
-	if c == nil || !c.allowsKey(key) {
+	if c == nil {
+		return
+	}
+	if !c.allowsKey(key) {
+		c.invalidate(key)
 		return
 	}
 	s := &c.shards[hotCacheShardIndex(key)]
@@ -336,12 +365,7 @@ func (c *HotStateCache) Put(key, value []byte) {
 	defer s.mu.Unlock()
 
 	if existing, ok := s.entries[kStr]; ok {
-		s.removeNodeLocked(existing)
-		delete(s.entries, kStr)
-		s.used -= existing.size
-		if s.fast.Load() == existing {
-			s.fast.Store(nil)
-		}
+		s.removeEntryLocked(existing)
 	}
 
 	if sz > s.maxBytes {
@@ -362,12 +386,7 @@ func (c *HotStateCache) Put(key, value []byte) {
 			}
 			continue
 		}
-		s.removeNodeLocked(victim)
-		delete(s.entries, victim.key)
-		s.used -= victim.size
-		if s.fast.Load() == victim {
-			s.fast.Store(nil)
-		}
+		s.removeEntryLocked(victim)
 		c.recordEviction()
 	}
 
@@ -383,20 +402,32 @@ func (c *HotStateCache) Put(key, value []byte) {
 }
 
 // Delete removes key from the cache so subsequent reads fall through to the
-// underlying snapshot (preventing stale values after Delete or Pop).
+// underlying snapshot (preventing stale values after Delete or Pop). It does
+// not consult the filter: an entry cached while the filter admitted key must
+// be removed even if the filter rejects key now.
 func (c *HotStateCache) Delete(key []byte) {
-	if c == nil || !c.allowsKey(key) {
+	if c == nil {
 		return
 	}
+	c.invalidate(key)
+}
+
+// invalidate removes any cached entry for key, including the shard's
+// lock-free fast slot, independently of the filter. A miss takes only the
+// shard read lock and does not allocate. The fast slot only ever holds a node
+// that is also in the shard map, so a map miss means the fast slot cannot hold
+// key either.
+func (c *HotStateCache) invalidate(key []byte) {
 	s := &c.shards[hotCacheShardIndex(key)]
+	s.mu.RLock()
+	_, ok := s.entries[string(key)]
+	s.mu.RUnlock()
+	if !ok {
+		return
+	}
 	s.mu.Lock()
 	if node, ok := s.entries[string(key)]; ok {
-		s.removeNodeLocked(node)
-		delete(s.entries, node.key)
-		s.used -= node.size
-		if s.fast.Load() == node {
-			s.fast.Store(nil)
-		}
+		s.removeEntryLocked(node)
 	}
 	s.mu.Unlock()
 }
@@ -472,6 +503,17 @@ func (s *hotCacheShard) appendTailLocked(n *hotCacheNode) {
 		s.head = n
 	}
 	s.tail = n
+}
+
+// removeEntryLocked unlinks n from the clock list and the shard map, releases
+// its bytes and clears the fast slot if it holds n. n must be s.entries[n.key].
+func (s *hotCacheShard) removeEntryLocked(n *hotCacheNode) {
+	s.removeNodeLocked(n)
+	delete(s.entries, n.key)
+	s.used -= n.size
+	if s.fast.Load() == n {
+		s.fast.Store(nil)
+	}
 }
 
 func (s *hotCacheShard) removeNodeLocked(n *hotCacheNode) {
