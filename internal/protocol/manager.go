@@ -896,11 +896,27 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if err != nil {
 			return p2p.DiscProtocolError
 		}
-		delivered := pm.downloader.DeliverBlocks(pp.ID(), items)
-		if delivered == 0 && len(items) > 0 {
+		// Momentums the Fetcher requested for an announcement go to the
+		// Fetcher one by one, however many the reply carries; only the rest
+		// reach the downloader (upstream handler.go BlocksMsg, LUP-186). A
+		// requested momentum the Fetcher may not admit while syncing is
+		// passed on to the downloader, which may be fetching it too.
+		requested, rest := pm.fetcher.Filter(pp.ID(), items)
+		for _, dm := range requested {
+			pp.queue.MarkKnownBlock(dm.Momentum.Hash)
+			pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
+			if _, err := pm.fetcher.EnqueueRequested(pp.ID(), dm); errors.Is(err, ErrFetcherNotSynced) {
+				rest = append(rest, dm)
+			}
+		}
+		if len(items) > 0 && len(rest) == 0 {
+			return nil
+		}
+		delivered := pm.downloader.DeliverBlocks(pp.ID(), rest)
+		if delivered == 0 && len(rest) > 0 {
 			// Skip expensive per-block Fetcher fallback on stale multi-block sync replies while actively syncing.
-			if len(items) == 1 || pm.downloader.SyncInfo().State == SyncStateSyncDone {
-				for _, dm := range items {
+			if len(rest) == 1 || pm.downloader.SyncInfo().State == SyncStateSyncDone {
+				for _, dm := range rest {
 					if dm != nil && dm.Momentum != nil {
 						pp.queue.MarkKnownBlock(dm.Momentum.Hash)
 						pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
