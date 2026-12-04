@@ -362,6 +362,56 @@ func (db *NodeDB) UpdateLastPongFromIP(id p2p.NodeID, ip net.IP, t time.Time) er
 	return batch.Commit(false)
 }
 
+// RefreshBondPong records a pong received from ip at t without moving id's
+// bond to another IP: the pong time is stored and the findnode failure count
+// reset only when id's recorded bond IP is ip, or when none is recorded (ip is
+// then recorded). A bond recorded for a different IP is newer endpoint
+// information and is left untouched. It reports whether the pong was
+// recorded.
+func (db *NodeDB) RefreshBondPong(id p2p.NodeID, ip net.IP, t time.Time) (bool, error) {
+	cip := canonicalNodeIP(ip)
+	if cip == nil {
+		return false, errors.New("legacy nodedb: nil pong IP")
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return false, storage.ErrClosed
+	}
+	val, closer, err := db.engine.Get(makeNodeKey(id, nodeDBBondIPSuffix))
+	switch {
+	case err == nil:
+		bound := canonicalNodeIP(val)
+		_ = closer.Close()
+		if bound != nil && !bound.Equal(cip) {
+			return false, nil
+		}
+	case !errors.Is(err, storage.ErrNotFound):
+		return false, err
+	}
+
+	var buf [binary.MaxVarintLen64]byte
+	n := binary.PutVarint(buf[:], t.UTC().Unix())
+	var zBuf [binary.MaxVarintLen64]byte
+	zn := binary.PutVarint(zBuf[:], 0)
+
+	batch := db.engine.NewBatch()
+	defer func() { _ = batch.Close() }()
+	if err := batch.Set(makeNodeKey(id, nodeDBLastPongSuffix), buf[:n]); err != nil {
+		return false, err
+	}
+	if err := batch.Set(makeNodeKey(id, nodeDBFindFailSuffix), zBuf[:zn]); err != nil {
+		return false, err
+	}
+	if err := batch.Set(makeNodeKey(id, nodeDBBondIPSuffix), cip); err != nil {
+		return false, err
+	}
+	if err := batch.Commit(false); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // BondedIP returns the canonical IP recorded when id last completed a Pong bond (nil if absent).
 func (db *NodeDB) BondedIP(id p2p.NodeID) net.IP {
 	db.mu.RLock()
