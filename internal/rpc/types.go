@@ -217,6 +217,14 @@ func (b *Backend) clock() common.Clock {
 }
 
 // Config configures the HTTP and WebSocket JSON-RPC 2.0 servers (spec/08 §3.1, §4.1).
+//
+// MaxWSConnectionsPerIP bounds the TCP connections one peer IP may hold open
+// on the WebSocket port (IPv4-mapped IPv6 counts as IPv4). Every accepted
+// connection counts from Accept until it closes, whether it is still sending
+// its upgrade request or is an established WebSocket; one over the limit is
+// answered 429 and closed before any of its request is read (#70, LUP-209).
+// Zero, the default (as upstream), disables it, since a node behind a reverse
+// proxy sees every client at the proxy's address.
 type Config struct {
 	EnableHTTP               bool
 	EnableWS                 bool
