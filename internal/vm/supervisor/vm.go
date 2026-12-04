@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 
@@ -243,15 +244,9 @@ func resolvePlasmaSnapshot(
 
 	// Priority 3: Exact historical MomentumStore snapshot via StoreLoader.
 	// Fail closed (NEVER silently substitute frontier ms!) when unavailable.
-	if ctx.storeLoader == nil {
-		return common.ZeroUint256(), common.ZeroUint256(), vmerr.InternalError(chain.ErrMomentumNotFound)
-	}
-	histMS, release, loadErr := ctx.storeLoader(ma)
+	histMS, release, loadErr := loadHistoricalMomentumStore(ctx, ma)
 	if loadErr != nil {
-		return common.ZeroUint256(), common.ZeroUint256(), vmerr.InternalError(loadErr)
-	}
-	if histMS == nil {
-		return common.ZeroUint256(), common.ZeroUint256(), vmerr.InternalError(chain.ErrMomentumNotFound)
+		return common.ZeroUint256(), common.ZeroUint256(), loadErr
 	}
 	defer release()
 
@@ -264,6 +259,53 @@ func resolvePlasmaSnapshot(
 		return common.ZeroUint256(), common.ZeroUint256(), err
 	}
 	return fq, cp, nil
+}
+
+// ErrHistoricalMomentumStoreUnavailable reports that execution anchored at a
+// historical momentum (a delayed embedded receive's MomentumAcknowledged, or a
+// historical plasma snapshot) could not obtain that exact MomentumStore. It is
+// always wrapped by vmerr.InternalError, so it is never a peer validation
+// verdict, and it also wraps chain.ErrMomentumNotFound when the loader is
+// missing or returns no snapshot (or a snapshot at another momentum).
+var ErrHistoricalMomentumStoreUnavailable = errors.New("supervisor: historical MomentumStore snapshot unavailable")
+
+// loadHistoricalMomentumStore resolves the exact MomentumStore snapshot at ma
+// through ctx.storeLoader. It fails closed with vmerr.InternalError when no
+// loader is configured, the loader errors, returns a nil store, or returns a
+// store positioned anywhere other than ma, and it NEVER substitutes the newer
+// frontier MomentumStore. On success the returned release is non-nil and must
+// be called exactly once; on failure any release from the loader has already
+// been called.
+func loadHistoricalMomentumStore(ctx *AccountVmContext, ma types.HashHeight) (*chain.MomentumStore, func(), error) {
+	noop := func() {}
+	if ctx.storeLoader == nil {
+		return nil, noop, vmerr.InternalError(fmt.Errorf("%w at %v: no MomentumStoreLoader configured: %w",
+			ErrHistoricalMomentumStoreUnavailable, ma, chain.ErrMomentumNotFound))
+	}
+	histMS, release, err := ctx.storeLoader(ma)
+	if release == nil {
+		release = noop
+	}
+	if err != nil {
+		release()
+		return nil, noop, vmerr.InternalError(fmt.Errorf("%w at %v: %w", ErrHistoricalMomentumStoreUnavailable, ma, err))
+	}
+	if histMS == nil {
+		release()
+		return nil, noop, vmerr.InternalError(fmt.Errorf("%w at %v: loader returned no store: %w",
+			ErrHistoricalMomentumStoreUnavailable, ma, chain.ErrMomentumNotFound))
+	}
+	got, err := histMS.Identifier()
+	if err != nil {
+		release()
+		return nil, noop, vmerr.InternalError(fmt.Errorf("%w at %v: %w", ErrHistoricalMomentumStoreUnavailable, ma, err))
+	}
+	if got != ma {
+		release()
+		return nil, noop, vmerr.InternalError(fmt.Errorf("%w at %v: loader returned store at %v: %w",
+			ErrHistoricalMomentumStoreUnavailable, ma, got, chain.ErrMomentumNotFound))
+	}
+	return histMS, release, nil
 }
 
 func readBeneficiaryFusedQsrFromStore(ms *chain.MomentumStore, beneficiary types.Address) (common.Uint256, error) {
@@ -614,6 +656,27 @@ func (vm *VM) GenerateEmbeddedReceive(
 	ctx.frontierMomentum = maMom
 	ctx.frontierResolved = true
 
+	// Anchor cross-account MomentumStore reads (e.g. AcceleratorContract reading
+	// PillarContract, Pillar.Update reading delegations) strictly at targetMA
+	// whenever ms is ahead of it, exactly like go-zenon's newEmbeddedBlockContext
+	// (GetMomentumStore(block.MomentumAcknowledged)). Resolved BEFORE any state
+	// mutation and fail closed: a delayed receive is NEVER executed against the
+	// newer frontier ms (issue #74 / LUP-225).
+	msHH, err := ms.Identifier()
+	if err != nil {
+		return nil, nil, vmerr.InternalError(err)
+	}
+	if msHH != targetMA {
+		maStore, releaseMA, err := loadHistoricalMomentumStore(ctx, targetMA)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer releaseMA()
+		origMS := ctx.momentumStore
+		ctx.momentumStore = maStore
+		defer func() { ctx.momentumStore = origMS }()
+	}
+
 	// Step 1: SequencerPopFront() BEFORE Save() so [0x07] survives Reset()!
 	mailbox := ms.GetAccountMailbox(ctx.address)
 	frontHdr, err := ctx.GetAccountStore().SequencerPopFront(mailbox)
@@ -625,25 +688,6 @@ func (vm *VM) GenerateEmbeddedReceive(
 	}
 	if *frontHdr != sendBlock.Header() {
 		return nil, nil, vmerr.ErrABSequencerNotNext
-	}
-
-	// Anchor cross-account MomentumStore reads (e.g. AcceleratorContract reading
-	// PillarContract) strictly at targetMA whenever ms is ahead of targetMA.
-	if msHH, idErr := ms.Identifier(); idErr == nil && msHH != targetMA && ctx.storeLoader != nil {
-		maStore, releaseMA, lErr := ctx.storeLoader(targetMA)
-		if lErr != nil {
-			return nil, nil, vmerr.InternalError(lErr)
-		}
-		if maStore != nil {
-			if releaseMA != nil {
-				defer releaseMA()
-			}
-			origMS := ctx.momentumStore
-			ctx.momentumStore = maStore
-			defer func() { ctx.momentumStore = origMS }()
-		} else if releaseMA != nil {
-			releaseMA()
-		}
 	}
 
 	// Step 2: Post-EmbeddedRefundSpork contract-to-contract empty-data refund deposit.
