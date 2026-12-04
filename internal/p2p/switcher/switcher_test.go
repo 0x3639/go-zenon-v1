@@ -6,10 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	golibp2p "github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/legacy"
@@ -379,23 +385,50 @@ func TestBuildCutoverBootstrapPeersInboundOutboundAndSeeders(t *testing.T) {
 		},
 	}
 
-	seedEnode := fmt.Sprintf("enode://%s@192.0.2.33:35997", seedKey.NodeID().Hex())
-	dupEnode := fmt.Sprintf("enode://%s@198.51.100.10:35995", outKey.NodeID().Hex())
+	discKey := mustKey(t)
+	discPID, err := libp2p.PeerIDFromNodeID(discKey.NodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	discNodes := []*p2p.Enode{
+		nil,
+		{ID: discKey.NodeID(), IP: net.ParseIP("192.0.2.44"), TCP: 35998},
+		// Duplicate of the outbound peer's endpoint must be deduplicated.
+		{ID: outKey.NodeID(), IP: net.ParseIP("198.51.100.10"), TCP: 35995},
+		{ID: selfKey.NodeID(), IP: net.ParseIP("192.0.2.45"), TCP: 35995},
+	}
 
-	got := BuildCutoverBootstrapPeers(selfKey.NodeID(), peers, []string{seedEnode, dupEnode, "enode://bad"}, nil)
-	want := []string{
-		fmt.Sprintf("/ip4/198.51.100.10/tcp/35995/p2p/%s", outPID.String()),
-		fmt.Sprintf("/ip4/203.0.113.20/tcp/35996/p2p/%s", inPID.String()),
-		fmt.Sprintf("/ip4/192.0.2.33/tcp/35997/p2p/%s", seedPID.String()),
-	}
-	if len(got) != len(want) {
-		t.Fatalf("BuildCutoverBootstrapPeers len = %d (%v), want %d (%v)", len(got), got, len(want), want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("BuildCutoverBootstrapPeers[%d] = %q, want %q", i, got[i], want[i])
+	seedEnode := fmt.Sprintf("enode://%s@192.0.2.33:35997", seedKey.NodeID().Hex())
+	selfEnode := fmt.Sprintf("enode://%s@192.0.2.34:35997", selfKey.NodeID().Hex())
+
+	assertList := func(name string, got, want []string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s len = %d (%v), want %d (%v)", name, len(got), got, len(want), want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s[%d] = %q, want %q", name, i, got[i], want[i])
+			}
 		}
 	}
+
+	// Dynamic legacy peers and discovery entries become (non-exempt) dial hints only.
+	assertList("BuildCutoverDialHints", BuildCutoverDialHints(selfKey.NodeID(), peers, discNodes), []string{
+		fmt.Sprintf("/ip4/198.51.100.10/tcp/35995/p2p/%s", outPID.String()),
+		fmt.Sprintf("/ip4/203.0.113.20/tcp/35996/p2p/%s", inPID.String()),
+		fmt.Sprintf("/ip4/192.0.2.44/tcp/35998/p2p/%s", discPID.String()),
+	})
+	// Only operator-configured Seeders become (exempt) bootstrap peers.
+	assertList("BuildCutoverBootstrapPeers", BuildCutoverBootstrapPeers(selfKey.NodeID(),
+		[]string{seedEnode, " " + seedEnode + " ", selfEnode, "enode://bad"}), []string{
+		fmt.Sprintf("/ip4/192.0.2.33/tcp/35997/p2p/%s", seedPID.String()),
+	})
+
+	// A hint that duplicates a bootstrap entry is dropped from the hint list.
+	boot := []string{fmt.Sprintf("/ip4/192.0.2.33/tcp/35997/p2p/%s", seedPID.String())}
+	hints := []string{boot[0], fmt.Sprintf("/ip4/192.0.2.44/tcp/35998/p2p/%s", discPID.String())}
+	assertList("withoutStrings", withoutStrings(hints, boot), hints[1:])
 }
 
 func TestSwitcherTwoNodeAutoReconnectAcrossSporkWithEmptyBootstrapPeers(t *testing.T) {
@@ -519,7 +552,7 @@ func TestSwitcherTwoNodeAutoReconnectAcrossSporkWithEmptyBootstrapPeers(t *testi
 	}
 
 	// Activate Libp2pSpork WITHOUT any manual AddPeer call!
-	// Both nodes must migrate their connected Legacy peer hints into Libp2p.BootstrapPeers,
+	// Both nodes must migrate their connected Legacy peers into (non-exempt) Libp2p.DialHints,
 	// swap to libp2p on the same ports, and automatically reconnect over /znn/eth/1!
 	sporkActive.Store(true)
 
@@ -529,9 +562,9 @@ func TestSwitcherTwoNodeAutoReconnectAcrossSporkWithEmptyBootstrapPeers(t *testi
 			t.Fatalf("unexpected post-spork msg code 0x%x", m.Code)
 		}
 	case <-time.After(8 * time.Second):
-		t.Fatalf("timed out waiting for automatic post-spork libp2p reconnect & msg (A backend=%q peers=%d boot=%v; B backend=%q peers=%d boot=%v)",
-			swA.ActiveBackend(), swA.PeerCount(), swA.BootstrapPeers(),
-			swB.ActiveBackend(), swB.PeerCount(), swB.BootstrapPeers(),
+		t.Fatalf("timed out waiting for automatic post-spork libp2p reconnect & msg (A backend=%q peers=%d hints=%v; B backend=%q peers=%d hints=%v)",
+			swA.ActiveBackend(), swA.PeerCount(), swA.DialHints(),
+			swB.ActiveBackend(), swB.PeerCount(), swB.DialHints(),
 		)
 	}
 
@@ -540,10 +573,286 @@ func TestSwitcherTwoNodeAutoReconnectAcrossSporkWithEmptyBootstrapPeers(t *testi
 	}
 	pidB, _ := libp2p.PeerIDFromNodeID(keyB.NodeID())
 	pidA, _ := libp2p.PeerIDFromNodeID(keyA.NodeID())
-	if len(swA.BootstrapPeers()) == 0 || !strings.HasSuffix(swA.BootstrapPeers()[0], "/p2p/"+pidB.String()) {
-		t.Fatalf("swA migrated BootstrapPeers = %v, expected peer B %s", swA.BootstrapPeers(), pidB)
+	wantHintA := fmt.Sprintf("/ip4/127.0.0.1/tcp/%s/p2p/%s", mustPort(t, addrA), pidA)
+	wantHintB := fmt.Sprintf("/ip4/127.0.0.1/tcp/%s/p2p/%s", mustPort(t, addrB), pidB)
+	if hints := swA.DialHints(); len(hints) != 1 || hints[0] != wantHintB {
+		t.Fatalf("swA migrated DialHints = %v, want [%s]", hints, wantHintB)
 	}
-	if len(swB.BootstrapPeers()) == 0 || !strings.HasSuffix(swB.BootstrapPeers()[0], "/p2p/"+pidA.String()) {
-		t.Fatalf("swB migrated BootstrapPeers = %v, expected inbound peer A's listen port & ID %s", swB.BootstrapPeers(), pidA)
+	// B saw A inbound: the hint must use A's advertised listen port, not its ephemeral source port.
+	if hints := swB.DialHints(); len(hints) != 1 || hints[0] != wantHintA {
+		t.Fatalf("swB migrated DialHints = %v, want inbound peer A's listen port & ID [%s]", hints, wantHintA)
+	}
+	// Migrated dynamic peers must NOT be promoted to origin-cap-exempt bootstrap peers (LUP-179).
+	if boot := swA.BootstrapPeers(); len(boot) != 0 {
+		t.Fatalf("swA BootstrapPeers = %v, want none (migrated legacy peers must stay non-exempt)", boot)
+	}
+	if boot := swB.BootstrapPeers(); len(boot) != 0 {
+		t.Fatalf("swB BootstrapPeers = %v, want none (migrated legacy peers must stay non-exempt)", boot)
+	}
+}
+
+func mustPort(t *testing.T, hostPort string) string {
+	t.Helper()
+	_, port, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", hostPort, err)
+	}
+	return port
+}
+
+func newRawLibp2pHost(t *testing.T, k *p2p.PrivateKey) host.Host {
+	t.Helper()
+	lpKey, err := libp2p.Secp256k1PrivKeyToLibp2p(k)
+	if err != nil {
+		t.Fatalf("Secp256k1PrivKeyToLibp2p: %v", err)
+	}
+	h, err := golibp2p.New(
+		golibp2p.Identity(lpKey),
+		golibp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+		golibp2p.NoTransports,
+		golibp2p.Transport(tcp.NewTCPTransport),
+		golibp2p.Security(noise.ID, noise.New),
+		golibp2p.Muxer("/yamux/1.0.0", yamux.DefaultTransport),
+		golibp2p.DisableRelay(),
+	)
+	if err != nil {
+		t.Fatalf("golibp2p.New: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	return h
+}
+
+// firstInboundEthFrame dials target as identity k, opens /znn/eth/1 and returns the
+// first frame target sends: a ProtoHandshake when the inbound stream passed admission
+// guards, or a Disc frame when it was rejected.
+func firstInboundEthFrame(ctx context.Context, t *testing.T, k *p2p.PrivateKey, target peer.AddrInfo) p2p.Msg {
+	t.Helper()
+	h := newRawLibp2pHost(t, k)
+	if err := h.Connect(ctx, target); err != nil {
+		t.Fatalf("raw host Connect: %v", err)
+	}
+	st, err := h.NewStream(ctx, target.ID, libp2p.EthStreamProtocolID)
+	if err != nil {
+		t.Fatalf("raw host NewStream: %v", err)
+	}
+	defer func() { _ = st.Reset() }()
+	_ = st.SetReadDeadline(time.Now().Add(3 * time.Second))
+	msg, err := libp2p.ReadStreamFrame(st, libp2p.HandshakePayloadCap)
+	if err != nil {
+		t.Fatalf("ReadStreamFrame: %v", err)
+	}
+	return msg
+}
+
+// TestSwitcherCutoverMigratedLegacyPeersDialedButOriginCapped is the LUP-179 (#43)
+// regression: legacy peers migrated across Libp2pSpork cutover must still be dialed
+// promptly, but must NOT be promoted to bootstrap peers, whose IDs are permanently exempt
+// from libp2p's per-origin inbound cap. Operator-configured legacy Seeders stay exempt.
+func TestSwitcherCutoverMigratedLegacyPeersDialedButOriginCapped(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	keySw := mustKey(t)
+	keyLive := mustKey(t)     // migrated legacy peer already serving libp2p at cutover
+	keyMigrated := mustKey(t) // migrated (inbound) legacy peer that later dials back in over libp2p
+	keySeeder := mustKey(t)   // operator-configured legacy Seeder
+
+	addrSw := freeLoopbackAddr(t)
+	addrLive := freeLoopbackAddr(t)
+	addrMigrated := freeLoopbackAddr(t)
+	addrSeeder := freeLoopbackAddr(t) // nothing listens here
+
+	holdProto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  9,
+		Run: func(peer p2p.Peer, rw p2p.MsgReadWriter) error {
+			for {
+				if _, err := rw.ReadMsg(); err != nil {
+					return err
+				}
+			}
+		},
+	}
+
+	var sporkActive atomic.Bool
+	swappedCh := make(chan p2p.Server, 1)
+	seederEnode := fmt.Sprintf("enode://%s@%s", keySeeder.NodeID().Hex(), addrSeeder)
+	sw, err := NewServer(Config{
+		Key:     keySw,
+		Backend: ModeAuto,
+		Legacy: legacy.ServerConfig{
+			Key:         keySw,
+			Name:        "sw",
+			ListenAddr:  addrSw,
+			Protocols:   []p2p.Protocol{holdProto},
+			Seeders:     []string{seederEnode},
+			NoDiscovery: true,
+		},
+		Libp2p: libp2p.ServerConfig{
+			Key:        keySw,
+			Name:       "sw",
+			ListenAddr: addrSw,
+			Protocols:  []p2p.Protocol{holdProto},
+			// maxInbound = 6 - min(2, 3) = 4, maxInboundPerOrigin = max(4/4, 2) = 2.
+			MaxPeers:                 6,
+			MinConnectedPeers:        2,
+			EnforceLoopbackOriginCap: true,
+			DisableDHT:               true,
+		},
+		IsSporkActive: func(id types.SporkId) bool {
+			return id == types.Libp2pSpork && sporkActive.Load()
+		},
+		PollInterval:  25 * time.Millisecond,
+		SwapRetryBase: 20 * time.Millisecond,
+		SwapRetryMax:  80 * time.Millisecond,
+		OnSwapped: func(active p2p.Server) {
+			swappedCh <- active
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sw.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer sw.Stop()
+
+	// Pre-spork: both legacy peers dial the switcher (inbound legacy peers at sw).
+	swEnode := fmt.Sprintf("enode://%s@%s", keySw.NodeID().Hex(), addrSw)
+	newLegacyPeer := func(k *p2p.PrivateKey, addr string) *legacy.LegacyServer {
+		srv, err := legacy.NewServer(legacy.ServerConfig{
+			Key:         k,
+			Name:        "legacy-peer",
+			ListenAddr:  addr,
+			Protocols:   []p2p.Protocol{holdProto},
+			NoDiscovery: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.AddPeer(swEnode); err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+	legLive := newLegacyPeer(keyLive, addrLive)
+	legMigrated := newLegacyPeer(keyMigrated, addrMigrated)
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !cond() && time.Now().Before(deadline) {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !cond() {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+	waitFor("2 inbound legacy peers on sw", func() bool { return sw.PeerCount() == 2 })
+
+	// Both legacy peers disconnect right before cutover (they stay in sw's 2-minute
+	// RecentPeers window). keyLive re-binds its port with libp2p, as a node that
+	// already swapped would.
+	if err := legLive.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := legMigrated.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("legacy peers to disconnect from sw", func() bool { return sw.PeerCount() == 0 })
+	lpLive, err := libp2p.NewServer(libp2p.ServerConfig{
+		Key:        keyLive,
+		Name:       "live",
+		ListenAddr: addrLive,
+		Protocols:  []p2p.Protocol{holdProto},
+		DisableDHT: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lpLive.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer lpLive.Stop()
+
+	sporkActive.Store(true)
+	select {
+	case <-swappedCh:
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for libp2p cutover")
+	}
+
+	pidLive, _ := libp2p.PeerIDFromNodeID(keyLive.NodeID())
+	pidMigrated, _ := libp2p.PeerIDFromNodeID(keyMigrated.NodeID())
+	pidSeeder, _ := libp2p.PeerIDFromNodeID(keySeeder.NodeID())
+	wantHints := map[string]bool{
+		fmt.Sprintf("/ip4/127.0.0.1/tcp/%s/p2p/%s", mustPort(t, addrLive), pidLive): true,
+		// Inbound legacy peer: advertised listen port, not its ephemeral source port.
+		fmt.Sprintf("/ip4/127.0.0.1/tcp/%s/p2p/%s", mustPort(t, addrMigrated), pidMigrated): true,
+	}
+	hints := sw.DialHints()
+	if len(hints) != len(wantHints) {
+		t.Fatalf("DialHints = %v, want %d migrated legacy peers", hints, len(wantHints))
+	}
+	for _, h := range hints {
+		if !wantHints[h] {
+			t.Fatalf("unexpected DialHints entry %q (all: %v)", h, hints)
+		}
+	}
+	wantBoot := fmt.Sprintf("/ip4/127.0.0.1/tcp/%s/p2p/%s", mustPort(t, addrSeeder), pidSeeder)
+	if boot := sw.BootstrapPeers(); len(boot) != 1 || boot[0] != wantBoot {
+		t.Fatalf("BootstrapPeers = %v, want only the configured Seeder [%s] (migrated peers must not be exempt)", boot, wantBoot)
+	}
+
+	// 1. The migrated hint is dialed promptly at cutover (outbound from sw).
+	waitFor("sw to dial migrated hint peer", func() bool {
+		peers := sw.Peers()
+		return len(peers) == 1 && peers[0].ID == keyLive.NodeID() && !peers[0].Inbound
+	})
+
+	// 2. Fill sw's 127.0.0.0/16 inbound origin group (maxInboundPerOrigin = 2).
+	swAI, err := peer.AddrInfoFromString(sw.ListenAddr())
+	if err != nil {
+		t.Fatalf("sw.ListenAddr %q: %v", sw.ListenAddr(), err)
+	}
+	for i := 0; i < 2; i++ {
+		filler, err := libp2p.NewServer(libp2p.ServerConfig{
+			Key:        mustKey(t),
+			Name:       fmt.Sprintf("filler-%d", i),
+			ListenAddr: "127.0.0.1:0",
+			Protocols:  []p2p.Protocol{holdProto},
+			DisableDHT: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := filler.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer filler.Stop()
+		if err := filler.AddPeer(sw.ListenAddr()); err != nil {
+			t.Fatal(err)
+		}
+		want := 2 + i
+		waitFor(fmt.Sprintf("inbound filler %d on sw", i), func() bool { return sw.PeerCount() == want })
+	}
+
+	// 3. The migrated legacy identity dialing in over libp2p is NOT exempt: rejected by the origin cap.
+	msg := firstInboundEthFrame(ctx, t, keyMigrated, *swAI)
+	if msg.Code != p2p.DiscMsgCode {
+		t.Fatalf("migrated legacy peer inbound first frame code = 0x%x, want Disc (origin cap must apply, LUP-179)", msg.Code)
+	}
+	if r, err := p2p.DecodeDiscReason(msg.Payload); err != nil || r != p2p.DiscTooManyPeers {
+		t.Fatalf("migrated legacy peer DiscReason = %v (err %v), want %v", r, err, p2p.DiscTooManyPeers)
+	}
+
+	// 4. Control: the operator-configured Seeder identity remains an exempt bootstrap peer and
+	//    passes the full origin group to reach the handshake.
+	if msg := firstInboundEthFrame(ctx, t, keySeeder, *swAI); msg.Code != p2p.HandshakeMsgCode {
+		t.Fatalf("configured Seeder inbound first frame code = 0x%x, want ProtoHandshake (bootstrap exemption)", msg.Code)
 	}
 }

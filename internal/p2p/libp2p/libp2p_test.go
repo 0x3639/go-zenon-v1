@@ -1112,3 +1112,161 @@ func TestLibp2pMaintainPeersLoopBootstrapPeerDBAndDHT(t *testing.T) {
 		t.Fatalf("expected maintainPeersLoop to reach MinConnectedPeers=2, got PeerCount=%d", srvClient.PeerCount())
 	}
 }
+
+// TestLibp2pDialHintsDialedButNotOriginCapExempt (LUP-179, #43): DialHints are dialed at
+// Start like BootstrapPeers, but their peer IDs must never join the bootstrap exemption set,
+// so inbound streams from them stay subject to maxInboundPerOrigin.
+func TestLibp2pDialHintsDialedButNotOriginCapExempt(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	holdProto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  9,
+		Run: func(peer p2p.Peer, rw p2p.MsgReadWriter) error {
+			for {
+				if _, err := rw.ReadMsg(); err != nil {
+					return err
+				}
+			}
+		},
+	}
+
+	keyLive := mustKey(t)
+	srvLive, err := NewServer(ServerConfig{
+		Key:        keyLive,
+		Name:       "hint-live",
+		ListenAddr: "127.0.0.1:0",
+		Protocols:  []p2p.Protocol{holdProto},
+		DisableDHT: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvLive.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvLive.Stop()
+
+	// Unreachable endpoint (nothing listening) for the hint-only and bootstrap identities.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	keyHint := mustKey(t)
+	keyBoot := mustKey(t)
+	pidLive, _ := PeerIDFromNodeID(keyLive.NodeID())
+	pidHint, _ := PeerIDFromNodeID(keyHint.NodeID())
+	pidBoot, _ := PeerIDFromNodeID(keyBoot.NodeID())
+
+	srvB, err := NewServer(ServerConfig{
+		Key:            mustKey(t),
+		Name:           "hint-target",
+		ListenAddr:     "127.0.0.1:0",
+		Protocols:      []p2p.Protocol{holdProto},
+		BootstrapPeers: []string{fmt.Sprintf("/ip4/127.0.0.1/tcp/%d/p2p/%s", closedPort, pidBoot)},
+		DialHints: []string{
+			srvLive.ListenAddr(),
+			fmt.Sprintf("/ip4/127.0.0.1/tcp/%d/p2p/%s", closedPort, pidHint),
+			p2p.DefaultSeeders[0], // legacy enode:// hint: warn & skip
+			"not-a-multiaddr",     // invalid hint: warn & skip
+		},
+		// maxInbound = 4, maxInboundPerOrigin = 2
+		MaxPeers:                 6,
+		MinConnectedPeers:        2,
+		EnforceLoopbackOriginCap: true,
+		DisableDHT:               true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvB.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srvB.Stop()
+
+	srvB.mu.RLock()
+	_, liveExempt := srvB.bootstrapIDs[pidLive]
+	_, hintExempt := srvB.bootstrapIDs[pidHint]
+	_, bootExempt := srvB.bootstrapIDs[pidBoot]
+	nHints := len(srvB.dialHintInfos)
+	srvB.mu.RUnlock()
+	if liveExempt || hintExempt {
+		t.Fatalf("dial hint IDs joined the bootstrap exemption set (live=%v hint=%v)", liveExempt, hintExempt)
+	}
+	if !bootExempt {
+		t.Fatal("configured bootstrap peer ID missing from the exemption set")
+	}
+	if nHints != 2 {
+		t.Fatalf("parsed dial hints = %d, want 2 (enode:// and invalid entries skipped)", nHints)
+	}
+
+	// 1. The reachable dial hint is dialed at Start (outbound from srvB).
+	deadline := time.Now().Add(5 * time.Second)
+	dialed := func() bool {
+		peers := srvB.Peers()
+		return len(peers) == 1 && peers[0].ID == keyLive.NodeID() && !peers[0].Inbound
+	}
+	for !dialed() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !dialed() {
+		t.Fatalf("srvB did not dial its dial hint at Start (peers=%+v)", srvB.Peers())
+	}
+
+	targetAI, err := peer.AddrInfoFromString(srvB.ListenAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Two stalled inbound handshakes fill the 127.0.0.0/16 origin group.
+	for i := 0; i < 2; i++ {
+		stallHost := newRawSecp256k1Host(t, mustKey(t))
+		if err := stallHost.Connect(ctx, *targetAI); err != nil {
+			t.Fatal(err)
+		}
+		stalled, err := stallHost.NewStream(ctx, targetAI.ID, EthStreamProtocolID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stalled.Reset()
+		_ = stalled.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if hsMsg, err := ReadStreamFrame(stalled, HandshakePayloadCap); err != nil || hsMsg.Code != p2p.HandshakeMsgCode {
+			t.Fatalf("stalled %d read server HS: msg=%+v err=%v", i, hsMsg, err)
+		}
+	}
+
+	// 3. Inbound from the dial-hint identity is subject to the origin cap.
+	hintHost := newRawSecp256k1Host(t, keyHint)
+	if err := hintHost.Connect(ctx, *targetAI); err != nil {
+		t.Fatal(err)
+	}
+	hintStream, err := hintHost.NewStream(ctx, targetAI.ID, EthStreamProtocolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hintStream.Reset()
+	if got := readDiscOrNextFromStream(t, hintStream); got != p2p.DiscTooManyPeers {
+		t.Fatalf("dial-hint identity inbound DiscReason = %v, want %v (must not be origin-cap exempt)", got, p2p.DiscTooManyPeers)
+	}
+
+	// 4. Control: the configured bootstrap identity is still exempt and reaches the handshake.
+	bootHost := newRawSecp256k1Host(t, keyBoot)
+	if err := bootHost.Connect(ctx, *targetAI); err != nil {
+		t.Fatal(err)
+	}
+	bootStream, err := bootHost.NewStream(ctx, targetAI.ID, EthStreamProtocolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bootStream.Reset()
+	_ = bootStream.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if hsMsg, err := ReadStreamFrame(bootStream, HandshakePayloadCap); err != nil || hsMsg.Code != p2p.HandshakeMsgCode {
+		t.Fatalf("bootstrap identity inbound first frame: msg=%+v err=%v, want ProtoHandshake (exempt)", hsMsg, err)
+	}
+}

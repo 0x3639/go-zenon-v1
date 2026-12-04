@@ -245,11 +245,19 @@ type peerDialState struct {
 
 // ServerConfig configures a Modern Libp2pServer (spec/08 §1.3).
 type ServerConfig struct {
-	Key                      *p2p.PrivateKey
-	Name                     string
-	ListenAddr               string
-	Protocols                []p2p.Protocol
-	BootstrapPeers           []string
+	Key        *p2p.PrivateKey
+	Name       string
+	ListenAddr string
+	Protocols  []p2p.Protocol
+	// BootstrapPeers are operator-configured libp2p multiaddrs. Their peer IDs are
+	// trusted and permanently exempt from the inbound per-origin cap.
+	BootstrapPeers []string
+	// DialHints are untrusted libp2p multiaddrs (e.g. legacy peers migrated at
+	// Libp2pSpork cutover). They are dialed at Start, retried by the maintain loop
+	// and used as DHT bootstrap candidates, but their peer IDs are NOT added to the
+	// bootstrap exemption set: inbound connections from them remain subject to
+	// maxInboundPerOrigin (LUP-179).
+	DialHints                []string
 	MinConnectedPeers        int
 	MaxPeers                 int
 	DialLoopInterval         time.Duration
@@ -279,6 +287,7 @@ type Libp2pServer struct {
 	peerDB               *PeerDB
 	bootstrapInfos       []peer.AddrInfo
 	bootstrapIDs         map[peer.ID]struct{}
+	dialHintInfos        []peer.AddrInfo
 	peers                map[p2p.NodeID]*libp2pPeer
 	inFlightHandshakes   map[peer.ID]struct{}
 	inFlightOriginCounts map[string]int
@@ -350,7 +359,7 @@ func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
 }
 
 // Start creates the libp2p Host (TCP + Noise XX + Yamux), starts Kademlia Server DHT
-// (/znn/kad/1.0.0), registers /znn/eth/1, and dials valid bootstrap peers.
+// (/znn/kad/1.0.0), registers /znn/eth/1, and dials valid bootstrap peers and dial hints.
 func (s *Libp2pServer) Start(ctx context.Context) error {
 	s.mu.Lock()
 	if s.started {
@@ -413,31 +422,13 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 	}
 
 	// Parse bootstrap peers: legacy "enode://..." entries warn and skip without aborting boot!
-	var bootstrapInfos []peer.AddrInfo
-	for _, raw := range s.cfg.BootstrapPeers {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "enode://") {
-			if s.logger != nil {
-				s.logger.Warn("libp2p: skipping legacy enode bootstrap entry", "addr", trimmed)
-			}
-			continue
-		}
-		ai, err := peer.AddrInfoFromString(trimmed)
-		if err != nil {
-			if s.logger != nil {
-				s.logger.Warn("libp2p: ignoring invalid bootstrap multiaddr", "addr", trimmed, "err", err)
-			}
-			continue
-		}
-		if ai.ID == h.ID() {
-			continue
-		}
+	// Only these operator-configured identities join the per-origin exemption set.
+	bootstrapInfos := s.parsePeerAddrList(s.cfg.BootstrapPeers, h.ID(), "bootstrap")
+	for _, ai := range bootstrapInfos {
 		s.bootstrapIDs[ai.ID] = struct{}{}
-		bootstrapInfos = append(bootstrapInfos, *ai)
 	}
+	// Dial hints are dialed like bootstrap peers but never granted the exemption.
+	dialHintInfos := s.parsePeerAddrList(s.cfg.DialHints, h.ID(), "dial hint")
 
 	var kdht *dht.IpfsDHT
 	if !s.cfg.DisableDHT {
@@ -448,8 +439,10 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 			dht.DisableProviders(),
 			dht.DisableValues(),
 		}
-		if len(bootstrapInfos) > 0 {
-			dhtOpts = append(dhtOpts, dht.BootstrapPeers(bootstrapInfos...))
+		// DHT bootstrap peers only seed routing-table recovery; they confer no
+		// origin-cap exemption, so dial hints may be included here.
+		if dhtBoot := append(append([]peer.AddrInfo(nil), bootstrapInfos...), dialHintInfos...); len(dhtBoot) > 0 {
+			dhtOpts = append(dhtOpts, dht.BootstrapPeers(dhtBoot...))
 		}
 		kdht, err = dht.New(h, dhtOpts...)
 		if err != nil {
@@ -464,6 +457,7 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 	s.kdht = kdht
 	s.peerDB = peerDB
 	s.bootstrapInfos = bootstrapInfos
+	s.dialHintInfos = dialHintInfos
 	s.started = true
 	s.tg = common.NewTaskGroup(ctx)
 	s.mu.Unlock()
@@ -477,6 +471,9 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 	}
 
 	for _, ai := range bootstrapInfos {
+		s.dialAddrInfoAuto(ai)
+	}
+	for _, ai := range dialHintInfos {
 		s.dialAddrInfoAuto(ai)
 	}
 
@@ -643,6 +640,36 @@ func (s *Libp2pServer) AddPeer(raw string) error {
 	return nil
 }
 
+// parsePeerAddrList parses "/.../p2p/<peerID>" multiaddr strings, warning on and
+// skipping legacy "enode://" entries, invalid multiaddrs, and our own peer ID.
+func (s *Libp2pServer) parsePeerAddrList(raws []string, self peer.ID, kind string) []peer.AddrInfo {
+	var out []peer.AddrInfo
+	for _, raw := range raws {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "enode://") {
+			if s.logger != nil {
+				s.logger.Warn("libp2p: skipping legacy enode "+kind+" entry", "addr", trimmed)
+			}
+			continue
+		}
+		ai, err := peer.AddrInfoFromString(trimmed)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("libp2p: ignoring invalid "+kind+" multiaddr", "addr", trimmed, "err", err)
+			}
+			continue
+		}
+		if ai.ID == self {
+			continue
+		}
+		out = append(out, *ai)
+	}
+	return out
+}
+
 func parseMultiaddrSlice(rawAddrs []string) []ma.Multiaddr {
 	if len(rawAddrs) == 0 {
 		return nil
@@ -807,13 +834,14 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 	kdht := s.kdht
 	peerDB := s.peerDB
 	bootInfos := append([]peer.AddrInfo(nil), s.bootstrapInfos...)
+	hintInfos := append([]peer.AddrInfo(nil), s.dialHintInfos...)
 	s.mu.RUnlock()
 
 	if activeCount >= targetMin || activeCount >= s.cfg.MaxPeers {
 		return
 	}
 
-	seen := make(map[peer.ID]struct{}, len(bootInfos)+targetMin*2)
+	seen := make(map[peer.ID]struct{}, len(bootInfos)+len(hintInfos)+targetMin*2)
 	var candidates []peer.AddrInfo
 	addCandidate := func(ai peer.AddrInfo) {
 		if ai.ID == "" || ai.ID == h.ID() || len(ai.Addrs) == 0 {
@@ -831,6 +859,9 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 
 	for _, bi := range bootInfos {
 		addCandidate(bi)
+	}
+	for _, hi := range hintInfos {
+		addCandidate(hi)
 	}
 	if peerDB != nil {
 		for _, seed := range peerDB.Seeds(max(targetMin*2, 16)) {
