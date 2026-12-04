@@ -792,7 +792,8 @@ func TestLibp2pPeerDBPreservesListenAddrsAgainstInboundEphemeralPort(t *testing.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 1. Direct PeerDB.Upsert check: nil or empty addrs on existing record preserves existing.Addrs
+	// 1. Direct PeerDB.Upsert check: nil or empty addrs on existing record preserves
+	// existing.Addrs AND FailCount (an addressless refresh is not a dial confirmation, LUP-176).
 	clk := common.NewMockClock(time.Unix(1_700_300_000, 0).UTC())
 	db, err := NewPeerDB(PeerDBConfig{Clock: clk})
 	if err != nil {
@@ -814,8 +815,11 @@ func TestLibp2pPeerDBPreservesListenAddrsAgainstInboundEphemeralPort(t *testing.
 		t.Fatal(err)
 	}
 	rec, ok := db.Get(pid)
-	if !ok || len(rec.Addrs) != 1 || rec.Addrs[0] != wantAddr || rec.FailCount != 0 {
+	if !ok || len(rec.Addrs) != 1 || rec.Addrs[0] != wantAddr || rec.FailCount != 1 {
 		t.Fatalf("PeerDB.Upsert with empty addrs corrupted record: ok=%v rec=%+v", ok, rec)
+	}
+	if rec.LastSeen != clk.Now().Unix() {
+		t.Fatalf("PeerDB.Upsert with empty addrs did not refresh LastSeen: got %d want %d", rec.LastSeen, clk.Now().Unix())
 	}
 
 	// 2. End-to-end server check: inbound peer does NOT poison PeerDB with ephemeral TCP client port!
@@ -838,11 +842,15 @@ func TestLibp2pPeerDBPreservesListenAddrsAgainstInboundEphemeralPort(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	// srvB runs on a frozen MockClock so the dial cooldown recorded for C below
+	// never expires: C can only reach B inbound, never via B's dial loop.
+	clkB := common.NewMockClock(time.Unix(1_700_300_000, 0).UTC())
 	srvB, err := NewServer(ServerConfig{
 		Key:        mustKey(t),
 		ListenAddr: "127.0.0.1:0",
 		Protocols:  []p2p.Protocol{holdProto},
 		DisableDHT: true,
+		Clock:      clkB,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -875,7 +883,8 @@ func TestLibp2pPeerDBPreservesListenAddrsAgainstInboundEphemeralPort(t *testing.
 	if _, _, err := srvB.PeerDB().Upsert(srvC.PeerID(), []string{cListenRaw}, "ipv4:127.0.0.0/16"); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = srvB.PeerDB().RecordDialFailure(srvC.PeerID())
+	srvB.recordPeerDialFailure(srvC.PeerID())
+	clkB.Advance(time.Second) // < RandomDialBackoff(1) minimum (3.5s): cooldown still active
 
 	// Unknown peer A dials B (inbound on B):
 	// - A (outbound) MUST store B's real listen multiaddr in A's PeerDB
@@ -884,7 +893,7 @@ func TestLibp2pPeerDBPreservesListenAddrsAgainstInboundEphemeralPort(t *testing.
 		t.Fatal(err)
 	}
 	// Known peer C dials B (inbound on B):
-	// - B (inbound) updates C's LastSeen & resets FailCount=0 while PRESERVING C's real listen addr!
+	// - B (inbound) updates C's LastSeen while PRESERVING C's real listen addr AND FailCount (LUP-176)!
 	if err := srvC.AddPeer(srvB.ListenAddr()); err != nil {
 		t.Fatal(err)
 	}
@@ -907,9 +916,16 @@ func TestLibp2pPeerDBPreservesListenAddrsAgainstInboundEphemeralPort(t *testing.
 		t.Fatal("inbound unknown peer A must NOT create an ephemeral-port or empty record in B's PeerDB")
 	}
 
+	// The PeerDB refresh runs just after admission, so wait for LastSeen to move.
+	deadline = time.Now().Add(5 * time.Second)
+	wantLastSeen := clkB.Now().Unix()
 	recCOnB, ok := srvB.PeerDB().Get(srvC.PeerID())
-	if !ok || recCOnB.FailCount != 0 || len(recCOnB.Addrs) != 1 || recCOnB.Addrs[0] != cListenRaw {
-		t.Fatalf("inbound known peer C record poisoned or not refreshed: ok=%v rec=%+v (want %q)", ok, recCOnB, cListenRaw)
+	for (!ok || recCOnB.LastSeen != wantLastSeen) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		recCOnB, ok = srvB.PeerDB().Get(srvC.PeerID())
+	}
+	if !ok || recCOnB.LastSeen != wantLastSeen || recCOnB.FailCount != 1 || len(recCOnB.Addrs) != 1 || recCOnB.Addrs[0] != cListenRaw {
+		t.Fatalf("inbound known peer C record poisoned or not refreshed: ok=%v rec=%+v (want addr %q, FailCount 1, LastSeen %d)", ok, recCOnB, cListenRaw, wantLastSeen)
 	}
 }
 

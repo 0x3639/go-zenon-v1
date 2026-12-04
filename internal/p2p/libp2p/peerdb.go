@@ -186,6 +186,11 @@ func (db *PeerDB) Get(id peer.ID) (PeerRecord, bool) {
 //     newcomer (largest firstSeen; never evicting any established >= 24h peer).
 //   - Tier 2: When all peers are established (>= 24h), evict the oldest-seen
 //     (smallest lastSeen) peer from the largest origin group.
+//
+// Updating a known peer with non-empty addrs is a dial confirmation: it replaces
+// Addrs and resets FailCount to 0. An update without addrs refreshes LastSeen and
+// Origin only and preserves FailCount, because it proves nothing about whether
+// the peer can be dialled (LUP-176). Inbound connections use TouchInbound.
 func (db *PeerDB) Upsert(id peer.ID, addrs []string, origin string) (evicted peer.ID, didEvict bool, err error) {
 	if id == "" {
 		return "", false, errors.New("libp2p peerdb: empty peer ID")
@@ -207,9 +212,9 @@ func (db *PeerDB) Upsert(id peer.ID, addrs []string, origin string) (evicted pee
 	if existing, ok := db.records[id]; ok {
 		existing.Version = PeerDBSchemaVersion
 		existing.LastSeen = nowSec
-		existing.FailCount = 0
 		if len(cleanedAddrs) > 0 {
 			existing.Addrs = cleanedAddrs
+			existing.FailCount = 0
 		}
 		if origin != OriginUnobserved || existing.Origin == "" {
 			existing.Origin = origin
@@ -247,6 +252,42 @@ func (db *PeerDB) Upsert(id peer.ID, addrs []string, origin string) (evicted pee
 	}
 	db.records[id] = rec
 	return evicted, didEvict, nil
+}
+
+// TouchInbound refreshes an already-known peer after it completed an inbound
+// handshake. It advances LastSeen and updates Origin under the same rule as
+// Upsert (OriginUnobserved never overwrites an observed origin), but preserves
+// Addrs and FailCount: an inbound connection exposes only the peer's ephemeral
+// source port and proves nothing about whether we can dial it (LUP-176).
+//
+// An unknown peer is ignored, never inserted as an addressless record, so
+// refreshed is false and err is nil. The lookup and the write happen under one
+// lock, so a concurrent eviction cannot turn the refresh into an insert.
+func (db *PeerDB) TouchInbound(id peer.ID, origin string) (refreshed bool, err error) {
+	if origin == "" {
+		origin = OriginUnobserved
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return false, storage.ErrClosed
+	}
+
+	existing, ok := db.records[id]
+	if !ok {
+		return false, nil
+	}
+	existing.Version = PeerDBSchemaVersion
+	existing.LastSeen = db.clock.Now().UTC().Unix()
+	if origin != OriginUnobserved || existing.Origin == "" {
+		existing.Origin = origin
+	}
+	if err := db.persistRecordLocked(id, existing); err != nil {
+		return false, err
+	}
+	db.records[id] = existing
+	return true, nil
 }
 
 // UpsertAt inserts or updates a peer with explicit firstSeen/lastSeen timestamps

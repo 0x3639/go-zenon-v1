@@ -1205,7 +1205,13 @@ func (s *Libp2pServer) setupStream(
 	if countedOrigin {
 		s.originCounts[origin]++
 	}
-	delete(s.dialCooldowns, remotePeerID)
+	// Only a completed outbound dial proves we can reach the peer, so only it
+	// clears the dial backoff. An inbound admission says nothing about
+	// dialability; clearing here would let an unreachable peer that keeps
+	// dialing in reset its own backoff (LUP-176).
+	if !inbound {
+		delete(s.dialCooldowns, remotePeerID)
+	}
 	delete(s.dialingPeers, remotePeerID)
 	s.peers[remoteHS.ID] = lp
 	s.peerWG.Add(1)
@@ -1214,14 +1220,14 @@ func (s *Libp2pServer) setupStream(
 
 	// Protect peer connection under "zenon-peer" and record in PeerDB without poisoning
 	// PeerDB with inbound ephemeral TCP client ports (OWNERSHIP.tsv line 13).
+	// Inbound peers only refresh an existing record: TouchInbound keeps Addrs and
+	// FailCount and never inserts an unknown peer (LUP-176).
 	h.ConnManager().Protect(remotePeerID, PeerProtectionTag)
 	if peerDB != nil {
-		if !inbound && remoteAddrStr != "" {
+		if inbound {
+			_, _ = peerDB.TouchInbound(remotePeerID, origin)
+		} else if remoteAddrStr != "" {
 			_, _, _ = peerDB.Upsert(remotePeerID, []string{remoteAddrStr}, origin)
-		} else if inbound {
-			if _, exists := peerDB.Get(remotePeerID); exists {
-				_, _, _ = peerDB.Upsert(remotePeerID, nil, origin)
-			}
 		}
 	}
 
