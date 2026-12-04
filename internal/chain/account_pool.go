@@ -44,9 +44,13 @@ const (
 	MaxAdmissionReorgAttempts = 4
 )
 
-// MaxAdmissionReorgWait bounds a single AwaitAdmissionTicket wait for an open
-// momentum reorg window (in addition to the caller's context).
-const MaxAdmissionReorgWait = 30 * time.Second
+// MaxAdmissionReorgWait is the default single end-to-end budget one admission
+// may spend parked on momentum reorg windows (in addition to the caller's
+// context): it covers one AwaitAdmissionTicket call, or ALL re-validation
+// attempts of one AdmitAccountBlockTransaction call together. It is kept well
+// below the 30s HTTP write deadline so RPC publishers reliably receive the
+// retryable ErrAccountPoolReorgInProgress verdict (LUP-196).
+const MaxAdmissionReorgWait = 5 * time.Second
 
 // AccountPool sentinel errors.
 var (
@@ -63,6 +67,14 @@ var (
 	// (BeginReorgWindow..EndReorgWindow). The block was NOT inserted; the
 	// caller may resubmit it once the reorg settles (LUP-196).
 	ErrAccountPoolReorgInProgress = errors.New("chain: account-block admission overlapped an in-flight momentum reorg; retry")
+
+	// ErrAccountPoolAdmissionHalted is the terminal (non-retryable) admission
+	// verdict once FailReorgWindow poisoned the reorg admission fence: a
+	// momentum reorg could not restore canonical state, so no admission may
+	// validate against, or insert on top of, the partially restored chain. The
+	// returned error also wraps the fatal cause (typically
+	// ErrCanonicalStateUncertain) (LUP-196).
+	ErrAccountPoolAdmissionHalted = errors.New("chain: account-block admissions halted after an unrecoverable momentum reorg failure")
 )
 
 // AdmissionTicket pins the momentum-reorg epoch an admission's validation
@@ -77,6 +89,54 @@ type AdmissionTicket struct {
 // AdmitFunc inserts a validated transaction under the ticket of the enclosing
 // AdmitAccountBlockTransaction attempt.
 type AdmitFunc func(tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error
+
+// AdmissionWaitPolicy bounds how one admission waits out momentum reorg
+// windows (LUP-196). The zero value waits up to MaxAdmissionReorgWait.
+type AdmissionWaitPolicy struct {
+	// MaxWait is the single end-to-end budget, measured from the start of the
+	// admission and shared by all of its re-validation attempts, for parking
+	// on open reorg windows. Zero or negative selects MaxAdmissionReorgWait.
+	MaxWait time.Duration
+	// NoWait never parks: an open window (at the start of any attempt) fails
+	// the admission immediately with ErrAccountPoolReorgInProgress. Used on
+	// paths that must never stall, e.g. a P2P peer read loop.
+	NoWait bool
+	// ParkSlots, when non-nil, is a counting semaphore bounding how many
+	// admissions sharing it may be parked at once. An admission that would
+	// park while all slots are taken fails fast with
+	// ErrAccountPoolReorgInProgress instead of queueing.
+	ParkSlots chan struct{}
+}
+
+// reorgFenceState is an immutable snapshot of the reorg admission fence,
+// published via AccountPool.fence. Transitions happen ONLY under ap.mu (write
+// lock); admitters load it lock-free and park on waitCh.
+type reorgFenceState struct {
+	// epoch is odd while a reorg window is open and even at rest. Every
+	// transition advances it, so a ticket issued at one epoch is stale forever
+	// once any window opened after it.
+	epoch uint64
+	// waitCh is non-nil while a window is open and is closed exactly once,
+	// right after the state that ends the window (closed or poisoned) has
+	// been published.
+	waitCh chan struct{}
+	// fatalErr, when non-nil, marks the terminal poisoned state: every
+	// admission is refused with it and parked admitters are woken with it.
+	fatalErr error
+}
+
+// closedFenceAtRest is the fence state of a pool that was never fenced (also
+// used for zero-value AccountPools that skipped the constructor).
+var closedFenceAtRest = &reorgFenceState{}
+
+// enclosingAdmissionKey is the context key of an in-flight
+// AdmitAccountBlockTransaction attempt (see AccountPool.ContextWithAdmission).
+type enclosingAdmissionKey struct{}
+
+type enclosingAdmission struct {
+	ap    *AccountPool
+	admit AdmitFunc
+}
 
 // AccountBlockTransaction pairs an AccountBlock (and optional DescendantBlocks)
 // with the AccountStore mutations produced during VM execution.
@@ -122,6 +182,11 @@ type accountManager struct {
 type AccountPoolSnapshot struct {
 	full     bool
 	accounts map[types.Address][]uncommittedEntry
+	// order lists every snapshotted address of a full snapshot in the pool's
+	// FIFO eviction order (oldest first; embedded addresses, which are never
+	// evicted, last), so a full restore preserves which account is evicted
+	// next instead of re-attaching managers in address order.
+	order []types.Address
 }
 
 // addrLRU is a bounded O(1) LRU set of types.Address with zero external deps.
@@ -203,7 +268,9 @@ func noopRelease() {}
 //     open (BeginReorgWindow..EndReorgWindow, strictly nested inside L1), no
 //     external admission can insert, and no admission whose validation reads
 //     overlapped the window can insert afterwards. Admitters wait for the
-//     window holding NO locks or views; the reorg never waits on admitters.
+//     window lock-free, holding NO locks or views; the reorg never waits on
+//     admitters. A reorg that cannot restore canonical state poisons the
+//     fence (FailReorgWindow): admissions are refused from then on.
 type AccountPool struct {
 	stable                    StableStateProvider
 	maxUncommitted            int
@@ -214,16 +281,16 @@ type AccountPool struct {
 	momHelpers    atomic.Pointer[accountPoolMomentumHelpers]
 	forceAddDirty atomic.Bool
 
-	// reorgEpoch is a seqlock-style admission fence: odd while a momentum
-	// reorg window is open, even at rest. Mutated ONLY under mu (write lock)
-	// by BeginReorgWindow/EndReorgWindow; loaded lock-free by admitters.
-	reorgEpoch atomic.Uint64
-	// reorgWaiters counts admitters currently parked in AwaitAdmissionTicket.
+	// fence is the seqlock-style reorg admission fence. A new immutable
+	// state is published ONLY under mu (write lock) by BeginReorgWindow,
+	// EndReorgWindow and FailReorgWindow; admitters load it lock-free (and
+	// never take mu while waiting). nil means closedFenceAtRest.
+	fence atomic.Pointer[reorgFenceState]
+	// reorgWaiters counts admitters currently parked on the fence.
 	reorgWaiters atomic.Int64
 
 	mu                sync.RWMutex
-	reorgWindows      int           // open reorg windows (nesting depth); guarded by mu
-	reorgDone         chan struct{} // closed when the open reorg window ends; guarded by mu
+	reorgWindows      int // open reorg windows (nesting depth); guarded by mu
 	managers          map[types.Address]*accountManager
 	evictOrder        *list.List // front = oldest non-embedded manager, back = newest
 	totalBlocks       int
@@ -849,7 +916,8 @@ func compareUncommittedPriority(incoming, existing *nom.AccountBlock, isDP bool,
 // strictly-smaller-hash tie-breaking, and SetFrontier patch persistence.
 //
 // Unticketed: refused with ErrAccountPoolReorgInProgress only while a reorg
-// window is open. External admissions that validate tx against frontier state
+// window is open (and with the terminal ErrAccountPoolAdmissionHalted error
+// once the fence is poisoned). External admissions that validate tx against frontier state
 // MUST use AdmitAccountBlockTransaction (or AwaitAdmissionTicket +
 // AddAccountBlockTransactionWithTicket) so validation reads that overlap a
 // reorg window are never admitted (LUP-196).
@@ -1084,7 +1152,8 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 //     blocks, replaces the slot with tx, and replays all higher uncommitted
 //     blocks that still link cleanly.
 //   - Refused with ErrAccountPoolReorgInProgress while a momentum reorg window
-//     is open, since RestoreUncommitted would silently discard it (LUP-196).
+//     is open, since RestoreUncommitted would silently discard it, and with
+//     ErrAccountPoolAdmissionHalted once the fence is poisoned (LUP-196).
 func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransaction) error {
 	if tx == nil || tx.Block == nil {
 		return ErrNilAccountTransaction
@@ -1275,21 +1344,43 @@ func (ap *AccountPool) SnapshotUncommitted(addrs ...types.Address) *AccountPoolS
 	return snap
 }
 
-// snapshotUncommittedLocked deep-copies the entire pool. Caller MUST hold ap.mu.
+// snapshotUncommittedLocked deep-copies the entire pool, recording the FIFO
+// eviction order so restoreUncommittedLocked can rebuild it exactly. Caller
+// MUST hold ap.mu.
 func (ap *AccountPool) snapshotUncommittedLocked() *AccountPoolSnapshot {
 	snap := &AccountPoolSnapshot{
 		full:     true,
 		accounts: make(map[types.Address][]uncommittedEntry, len(ap.managers)),
+		order:    make([]types.Address, 0, len(ap.managers)),
 	}
-	for addr, mgr := range ap.managers {
-		if len(mgr.entries) == 0 {
-			continue
-		}
+	capture := func(addr types.Address, mgr *accountManager) {
 		cp := make([]uncommittedEntry, len(mgr.entries))
 		for i, e := range mgr.entries {
 			cp[i] = e.clone()
 		}
 		snap.accounts[addr] = cp
+		snap.order = append(snap.order, addr)
+	}
+	// Evictable (non-embedded) managers, oldest first.
+	for e := ap.evictOrder.Front(); e != nil; e = e.Next() {
+		addr := e.Value.(types.Address)
+		if mgr := ap.managers[addr]; mgr != nil && mgr.orderElem == e && len(mgr.entries) > 0 {
+			capture(addr, mgr)
+		}
+	}
+	// Managers outside the eviction order (embedded contracts), in a
+	// deterministic address order.
+	var rest []types.Address
+	for addr, mgr := range ap.managers {
+		if _, captured := snap.accounts[addr]; !captured && len(mgr.entries) > 0 {
+			rest = append(rest, addr)
+		}
+	}
+	slices.SortFunc(rest, func(a, b types.Address) int {
+		return a.Cmp(b)
+	})
+	for _, addr := range rest {
+		capture(addr, ap.managers[addr])
 	}
 	return snap
 }
@@ -1316,83 +1407,172 @@ func (ap *AccountPool) RestoreUncommitted(snap *AccountPoolSnapshot) {
 // rolled-back / partially imported side-chain state, and (b) be inserted after
 // the snapshot, report success, and then be silently wiped by the restore.
 //
-// The fence is a seqlock epoch written only under mu by the reorg (which
-// already holds L1) and checked under mu by every external insert:
+// The fence is a seqlock epoch inside an immutable reorgFenceState, published
+// only under mu by the reorg (which already holds L1) and checked under mu by
+// every external insert:
 //
-//   - BeginReorgWindow bumps the epoch to odd AND snapshots the pool in the
-//     same mu critical section, so every insert that succeeded before the
-//     window is inside the snapshot.
+//   - BeginReorgWindow snapshots the pool AND then publishes an odd epoch in
+//     the same mu critical section, so every insert that succeeded before the
+//     window is inside the snapshot (and a panic while building the snapshot
+//     never strands an open fence).
 //   - Inserts are refused while the epoch is odd, and ticketed inserts are
 //     refused if the epoch moved since the ticket was issued (i.e. a window
 //     opened during the admission's validation reads).
-//   - EndReorgWindow optionally restores the snapshot and bumps the epoch back
-//     to even in the same mu critical section, then wakes parked admitters.
+//   - EndReorgWindow optionally restores the snapshot and publishes the next
+//     even epoch in the same mu critical section, then wakes parked
+//     admitters by closing the window's waitCh.
+//   - FailReorgWindow (canonical restore failed, or the reorg panicked after
+//     rolling back) publishes a terminal poisoned state instead: parked
+//     admitters wake with the fatal error and every later admission is
+//     refused with it, so nothing is ever validated against or inserted on top
+//     of a partially restored chain.
 //
-// Deadlock freedom: admitters park in AwaitAdmissionTicket holding no locks,
-// views or tickets, and only before their validation reads; the reorg window
-// is strictly nested inside L1 and never waits on admitters. A caller that
-// holds L1 itself can never observe an open window (it is held by the reorg).
+// Deadlock freedom: admitters park holding no locks, views or tickets, only
+// before their validation reads, and wait lock-free on the published state's
+// waitCh (never on mu, which the reorg holds while copying the pool). The
+// reorg window is strictly nested inside L1 and never waits on admitters. A
+// caller that holds L1 itself can never observe an open window.
+
+// fenceState returns the current immutable fence state (lock-free).
+func (ap *AccountPool) fenceState() *reorgFenceState {
+	if st := ap.fence.Load(); st != nil {
+		return st
+	}
+	return closedFenceAtRest
+}
 
 // admissionFenceLocked reports whether an external insert under ticket (nil =
-// unticketed) must be refused. Caller MUST hold ap.mu (read or write).
+// unticketed) must be refused. Caller MUST hold ap.mu (read or write), which
+// orders the check against fence transitions and pool snapshots.
 func (ap *AccountPool) admissionFenceLocked(ticket *AdmissionTicket) error {
-	epoch := ap.reorgEpoch.Load()
-	if epoch&1 == 1 {
+	st := ap.fenceState()
+	if st.fatalErr != nil {
+		return st.fatalErr
+	}
+	if st.epoch&1 == 1 {
 		return ErrAccountPoolReorgInProgress
 	}
-	if ticket != nil && ticket.epoch != epoch {
+	if ticket != nil && ticket.epoch != st.epoch {
 		return ErrAccountPoolReorgInProgress
 	}
 	return nil
 }
 
 // BeginReorgWindow opens the reorg admission fence and atomically returns a
-// full SnapshotUncommitted of the pool taken in the same critical section.
+// full SnapshotUncommitted of the pool taken in the same critical section
+// (built BEFORE the fence is published, so a panic while copying the pool
+// leaves the fence untouched).
 //
-// Caller MUST hold L1 MomentumPool.AcquireInsert() and MUST call
-// EndReorgWindow exactly once (on every path, including panics) BEFORE
-// releasing L1. Windows nest; the fence closes when the outermost one ends.
+// Caller MUST hold L1 MomentumPool.AcquireInsert() and MUST end the window
+// exactly once BEFORE releasing L1: EndReorgWindow when canonical state is
+// settled (side chain won, or the snapshot is restored), FailReorgWindow when
+// it is not. Windows nest; the fence closes when the outermost one ends. On a
+// poisoned pool the window is tracked but the fence stays poisoned.
 func (ap *AccountPool) BeginReorgWindow() *AccountPoolSnapshot {
 	ap.mu.Lock()
 	defer ap.mu.Unlock()
+	snap := ap.snapshotUncommittedLocked()
 	if ap.reorgWindows == 0 {
-		ap.reorgDone = make(chan struct{})
-		ap.reorgEpoch.Add(1) // even -> odd: fence open
+		if st := ap.fenceState(); st.fatalErr == nil {
+			ap.fence.Store(&reorgFenceState{
+				epoch:  st.epoch | 1, // even -> odd: fence open
+				waitCh: make(chan struct{}),
+			})
+		}
 	}
 	ap.reorgWindows++
-	return ap.snapshotUncommittedLocked()
+	return snap
 }
 
-// EndReorgWindow restores restore bit-for-bit (when non-nil) and closes the
-// reorg admission fence in the same critical section, then wakes admitters
-// parked in AwaitAdmissionTicket. Calling it without an open window is a no-op
-// apart from the optional restore.
+// EndReorgWindow ends the innermost open reorg window. When a window is
+// actually open it first restores restore bit-for-bit (when non-nil) and, if
+// that closes the outermost window, publishes the next even epoch in the same
+// critical section and wakes admitters parked on the fence. Without an open
+// window it is a complete no-op: restore is NOT applied.
 func (ap *AccountPool) EndReorgWindow(restore *AccountPoolSnapshot) {
 	ap.mu.Lock()
 	defer ap.mu.Unlock()
-	if restore != nil {
-		ap.restoreUncommittedLocked(restore)
-	}
 	if ap.reorgWindows == 0 {
 		return
 	}
+	if restore != nil {
+		ap.restoreUncommittedLocked(restore)
+	}
 	ap.reorgWindows--
-	if ap.reorgWindows == 0 {
-		ap.reorgEpoch.Add(1) // odd -> even: fence closed
-		close(ap.reorgDone)
-		ap.reorgDone = nil
+	if ap.reorgWindows > 0 {
+		return
+	}
+	st := ap.fenceState()
+	if st.fatalErr != nil || st.epoch&1 == 0 {
+		return
+	}
+	ap.fence.Store(&reorgFenceState{epoch: st.epoch + 1}) // odd -> even: fence closed
+	if st.waitCh != nil {
+		close(st.waitCh)
 	}
 }
 
-// ReorgWindowOpen reports whether a momentum reorg admission fence is open.
-func (ap *AccountPool) ReorgWindowOpen() bool {
-	return ap.reorgEpoch.Load()&1 == 1
+// FailReorgWindow poisons the reorg admission fence permanently with fatalErr
+// (ErrCanonicalStateUncertain when nil): it ends every open window WITHOUT
+// reopening admission, wakes all parked admitters with the fatal error, and
+// refuses every later admission (ticketed, unticketed and forced) with an
+// error matching both ErrAccountPoolAdmissionHalted and fatalErr. It is the
+// only correct way to leave a reorg window whose canonical restore failed or
+// panicked: the chain is then partially restored and must never be admitted
+// against. Idempotent; the first fatal error wins.
+func (ap *AccountPool) FailReorgWindow(fatalErr error) {
+	if fatalErr == nil {
+		fatalErr = ErrCanonicalStateUncertain
+	}
+	ap.mu.Lock()
+	defer ap.mu.Unlock()
+	ap.reorgWindows = 0
+	st := ap.fenceState()
+	if st.fatalErr != nil {
+		return
+	}
+	ap.fence.Store(&reorgFenceState{
+		epoch:    (st.epoch | 1) + 1, // invalidates every outstanding ticket
+		fatalErr: fmt.Errorf("%w: %w", ErrAccountPoolAdmissionHalted, fatalErr),
+	})
+	if st.waitCh != nil {
+		close(st.waitCh)
+	}
 }
 
-// AdmissionsWaitingOnReorg returns the number of admitters currently parked in
-// AwaitAdmissionTicket waiting for a momentum reorg window to end.
+// ReorgWindowOpen reports whether a momentum reorg admission fence is open
+// (false once the fence is poisoned; see AdmissionHaltedError).
+func (ap *AccountPool) ReorgWindowOpen() bool {
+	st := ap.fenceState()
+	return st.fatalErr == nil && st.epoch&1 == 1
+}
+
+// AdmissionHaltedError returns the terminal error every admission is refused
+// with after FailReorgWindow, or nil while the fence is healthy.
+func (ap *AccountPool) AdmissionHaltedError() error {
+	return ap.fenceState().fatalErr
+}
+
+// AdmissionsWaitingOnReorg returns the number of admitters currently parked
+// waiting for a momentum reorg window to end.
 func (ap *AccountPool) AdmissionsWaitingOnReorg() int {
 	return int(ap.reorgWaiters.Load())
+}
+
+// ValidateAdmissionTicket reports whether ticket is still current, i.e. no
+// reorg window opened since it was issued, so verdicts (including "nothing to
+// admit") reached from validation reads taken under it are still trustworthy.
+// It returns ErrAccountPoolReorgInProgress for a stale ticket and the terminal
+// error once the fence is poisoned.
+func (ap *AccountPool) ValidateAdmissionTicket(ticket AdmissionTicket) error {
+	st := ap.fenceState()
+	if st.fatalErr != nil {
+		return st.fatalErr
+	}
+	if st.epoch&1 == 1 || st.epoch != ticket.epoch {
+		return ErrAccountPoolReorgInProgress
+	}
+	return nil
 }
 
 // AwaitAdmissionTicket returns a ticket for the current reorg epoch, first
@@ -1402,43 +1582,112 @@ func (ap *AccountPool) AdmissionsWaitingOnReorg() int {
 // only AFTER it returns.
 //
 // On wait expiry it returns an error matching ErrAccountPoolReorgInProgress
-// (and ctx's error when ctx ended the wait).
+// (and ctx's error when ctx ended the wait); on a poisoned fence it returns
+// the terminal ErrAccountPoolAdmissionHalted error.
 func (ap *AccountPool) AwaitAdmissionTicket(ctx context.Context) (AdmissionTicket, error) {
+	return ap.AwaitAdmissionTicketWith(ctx, AdmissionWaitPolicy{})
+}
+
+// AwaitAdmissionTicketWith is AwaitAdmissionTicket under policy.
+func (ap *AccountPool) AwaitAdmissionTicketWith(ctx context.Context, policy AdmissionWaitPolicy) (AdmissionTicket, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var timer *time.Timer
-	defer func() {
-		if timer != nil {
-			timer.Stop()
-		}
-	}()
-	for {
-		if epoch := ap.reorgEpoch.Load(); epoch&1 == 0 {
-			return AdmissionTicket{epoch: epoch}, nil
-		}
-		ap.mu.RLock()
-		epoch := ap.reorgEpoch.Load()
-		done := ap.reorgDone
-		ap.mu.RUnlock()
-		if epoch&1 == 0 || done == nil {
-			continue
-		}
-		if timer == nil {
-			timer = time.NewTimer(MaxAdmissionReorgWait)
-		}
-		ap.reorgWaiters.Add(1)
+	return ap.awaitAdmissionTicket(ctx, newAdmissionWaitBudget(policy))
+}
+
+// admissionWaitBudget is the end-to-end parking budget of one admission.
+type admissionWaitBudget struct {
+	noWait   bool
+	deadline time.Time
+	slots    chan struct{}
+}
+
+func newAdmissionWaitBudget(policy AdmissionWaitPolicy) *admissionWaitBudget {
+	maxWait := policy.MaxWait
+	if maxWait <= 0 {
+		maxWait = MaxAdmissionReorgWait
+	}
+	return &admissionWaitBudget{
+		noWait:   policy.NoWait,
+		deadline: time.Now().Add(maxWait),
+		slots:    policy.ParkSlots,
+	}
+}
+
+// awaitAdmissionTicket waits lock-free on the published fence state: it never
+// touches ap.mu, so a reorg holding mu while it snapshots or restores the pool
+// can never stall ctx cancellation or budget expiry of a parked admitter.
+func (ap *AccountPool) awaitAdmissionTicket(ctx context.Context, budget *admissionWaitBudget) (AdmissionTicket, error) {
+	st := ap.fenceState()
+	if st.fatalErr != nil {
+		return AdmissionTicket{}, st.fatalErr
+	}
+	if st.epoch&1 == 0 {
+		return AdmissionTicket{epoch: st.epoch}, nil
+	}
+	if budget.noWait {
+		return AdmissionTicket{}, ErrAccountPoolReorgInProgress
+	}
+	remaining := time.Until(budget.deadline)
+	if remaining <= 0 {
+		return AdmissionTicket{}, ErrAccountPoolReorgInProgress
+	}
+	if budget.slots != nil {
 		select {
-		case <-done:
-			ap.reorgWaiters.Add(-1)
-		case <-ctx.Done():
-			ap.reorgWaiters.Add(-1)
-			return AdmissionTicket{}, errors.Join(ErrAccountPoolReorgInProgress, context.Cause(ctx))
-		case <-timer.C:
-			ap.reorgWaiters.Add(-1)
+		case budget.slots <- struct{}{}:
+			defer func() { <-budget.slots }()
+		default:
+			// Every park slot is taken: fail fast (retryable) instead of
+			// queueing behind the reorg and tying up the caller's resources.
 			return AdmissionTicket{}, ErrAccountPoolReorgInProgress
 		}
 	}
+	ap.reorgWaiters.Add(1)
+	defer ap.reorgWaiters.Add(-1)
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	for {
+		select {
+		case <-st.waitCh:
+		case <-ctx.Done():
+			return AdmissionTicket{}, errors.Join(ErrAccountPoolReorgInProgress, context.Cause(ctx))
+		case <-timer.C:
+			return AdmissionTicket{}, ErrAccountPoolReorgInProgress
+		}
+		st = ap.fenceState()
+		if st.fatalErr != nil {
+			return AdmissionTicket{}, st.fatalErr
+		}
+		if st.epoch&1 == 0 {
+			// Re-check ctx before handing out a ticket: the caller is about
+			// to start (possibly expensive) validation work.
+			if ctx.Err() != nil {
+				return AdmissionTicket{}, errors.Join(ErrAccountPoolReorgInProgress, context.Cause(ctx))
+			}
+			return AdmissionTicket{epoch: st.epoch}, nil
+		}
+		// Another window opened before this admitter observed the close:
+		// keep waiting on the new window within the same budget.
+	}
+}
+
+// ContextWithAdmission returns a child of ctx carrying admit, the AdmitFunc of
+// an in-flight AdmitAccountBlockTransaction attempt on ap. A nested
+// ap.AdmitAccountBlockTransaction call under that context (e.g. reached
+// through an injected submit hook such as the RPC SubmitTx -> mempool path)
+// joins the enclosing attempt: it runs its build exactly once with admit,
+// under the enclosing ticket, instead of taking its own ticket, waiting or
+// retrying. The enclosing attempt therefore covers every validation read of
+// both the outer and the nested caller (LUP-196).
+func (ap *AccountPool) ContextWithAdmission(ctx context.Context, admit AdmitFunc) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if admit == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, enclosingAdmissionKey{}, &enclosingAdmission{ap: ap, admit: admit})
 }
 
 // AdmitAccountBlockTransaction runs build under a fresh AdmissionTicket and
@@ -1453,35 +1702,64 @@ func (ap *AccountPool) AwaitAdmissionTicket(ctx context.Context) (AdmissionTicke
 //     "nothing to admit") is final and returned as-is.
 //   - A verdict reached after a window opened is discarded and build re-runs
 //     against the settled chain, up to MaxAdmissionReorgAttempts attempts,
-//     after which ErrAccountPoolReorgInProgress is returned.
+//     after which ErrAccountPoolReorgInProgress is returned. All attempts
+//     share one MaxAdmissionReorgWait parking budget.
+//   - On a poisoned fence the terminal ErrAccountPoolAdmissionHalted error is
+//     returned.
 //
 // Hence admit never succeeds for a block validated against transient reorg
 // state, and every successful admit is captured by any later reorg snapshot.
 func (ap *AccountPool) AdmitAccountBlockTransaction(ctx context.Context, build func(admit AdmitFunc) error) error {
+	return ap.AdmitAccountBlockTransactionWith(ctx, AdmissionWaitPolicy{}, build)
+}
+
+// AdmitAccountBlockTransactionWith is AdmitAccountBlockTransaction under
+// policy. When ctx carries an enclosing attempt on ap (ContextWithAdmission),
+// build runs once with the enclosing admit and policy is ignored.
+func (ap *AccountPool) AdmitAccountBlockTransactionWith(ctx context.Context, policy AdmissionWaitPolicy, build func(admit AdmitFunc) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if enc, ok := ctx.Value(enclosingAdmissionKey{}).(*enclosingAdmission); ok && enc.ap == ap {
+		return build(enc.admit)
+	}
+	budget := newAdmissionWaitBudget(policy)
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ticket, err := ap.AwaitAdmissionTicket(ctx)
+		ticket, err := ap.awaitAdmissionTicket(ctx, budget)
 		if err != nil {
 			return err
 		}
-		inserted := false
+		var (
+			admitMu  sync.Mutex
+			inserted bool
+		)
 		buildErr := build(func(tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error {
+			admitMu.Lock()
+			defer admitMu.Unlock()
 			if inserted {
 				return ErrBlockAlreadyInPool
 			}
-			addErr := ap.addAccountBlockTransaction(&ticket, tx, isDP, pF, pW)
-			if addErr == nil {
-				inserted = true
+			if addErr := ap.addAccountBlockTransaction(&ticket, tx, isDP, pF, pW); addErr != nil {
+				return addErr
 			}
-			return addErr
+			inserted = true
+			return nil
 		})
-		if inserted || ap.reorgEpoch.Load() == ticket.epoch {
+		admitMu.Lock()
+		done := inserted
+		admitMu.Unlock()
+		if done {
 			return buildErr
+		}
+		ticketErr := ap.ValidateAdmissionTicket(ticket)
+		if ticketErr == nil {
+			return buildErr
+		}
+		if !errors.Is(ticketErr, ErrAccountPoolReorgInProgress) {
+			return ticketErr // poisoned while validating
 		}
 		if attempt >= MaxAdmissionReorgAttempts {
 			return ErrAccountPoolReorgInProgress
@@ -1490,21 +1768,29 @@ func (ap *AccountPool) AdmitAccountBlockTransaction(ctx context.Context, build f
 }
 
 func (ap *AccountPool) restoreUncommittedLocked(snap *AccountPoolSnapshot) {
-	addrs := make([]types.Address, 0, len(snap.accounts))
-	for addr := range snap.accounts {
-		addrs = append(addrs, addr)
-	}
-	slices.SortFunc(addrs, func(a, b types.Address) int {
-		return a.Cmp(b)
-	})
-
 	if snap.full {
+		order := snap.order
+		if order == nil {
+			// Legacy full snapshot without a recorded order: fall back to a
+			// deterministic address order.
+			order = make([]types.Address, 0, len(snap.accounts))
+			for addr := range snap.accounts {
+				order = append(order, addr)
+			}
+			slices.SortFunc(order, func(a, b types.Address) int {
+				return a.Cmp(b)
+			})
+		}
 		ap.managers = make(map[types.Address]*accountManager, len(snap.accounts))
 		ap.evictOrder.Init()
 		ap.totalBlocks = 0
-		for _, addr := range addrs {
+		// Re-attach in recorded FIFO order so eviction order is preserved.
+		for _, addr := range order {
 			entries := snap.accounts[addr]
 			if len(entries) == 0 {
+				continue
+			}
+			if _, dup := ap.managers[addr]; dup {
 				continue
 			}
 			cp := make([]uncommittedEntry, len(entries))
@@ -1521,6 +1807,13 @@ func (ap *AccountPool) restoreUncommittedLocked(snap *AccountPoolSnapshot) {
 		return
 	}
 
+	addrs := make([]types.Address, 0, len(snap.accounts))
+	for addr := range snap.accounts {
+		addrs = append(addrs, addr)
+	}
+	slices.SortFunc(addrs, func(a, b types.Address) int {
+		return a.Cmp(b)
+	})
 	for _, addr := range addrs {
 		entries := snap.accounts[addr]
 		if len(entries) == 0 {

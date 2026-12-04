@@ -115,6 +115,12 @@ func (ar *AutoReceiver) NextContractIndex() int {
 // cursor to the next contract, until either ctx is cancelled, maxPerPass blocks
 // have been generated, or a complete sweep of all 12 contracts produces zero
 // new receives.
+//
+// If an admission cannot settle because of a momentum reorg window (fence wait
+// budget or ctx exhausted: chain.ErrAccountPoolReorgInProgress) or admissions
+// are halted after an unrecoverable reorg (chain.ErrAccountPoolAdmissionHalted),
+// the pass stops and returns the receives generated so far together with that
+// error instead of treating the contract as merely empty (LUP-196).
 func (ar *AutoReceiver) GenerateRoundRobin(ctx context.Context, maxPerPass int) ([]*nom.AccountBlock, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -141,6 +147,11 @@ func (ar *AutoReceiver) GenerateRoundRobin(ctx context.Context, maxPerPass int) 
 		contractAddr := contracts[idx]
 		blk, inserted, err := ar.generateNextForContract(ctx, contractAddr)
 		if err != nil {
+			if errors.Is(err, chain.ErrAccountPoolReorgInProgress) || errors.Is(err, chain.ErrAccountPoolAdmissionHalted) {
+				// The fence, not the contract, blocked this admission: report
+				// the partial pass and the (retryable or terminal) verdict.
+				return generated, err
+			}
 			// Skip stalled/failing contract for this visit and continue fair rotation.
 			consecutiveEmpty++
 			continue
@@ -350,6 +361,10 @@ type ContractUpdater struct {
 	params      *common.ProtocolParams
 	storeLoader verifier.MomentumStoreLoader
 	onGenerated func(block *nom.AccountBlock)
+
+	// afterPlanSnapshot is a test seam invoked right after Run pins its
+	// planning frontier snapshot (nil in production).
+	afterPlanSnapshot func()
 }
 
 // NewContractUpdater constructs a ContractUpdater.
@@ -390,7 +405,11 @@ func NewContractUpdater(cfg ContractUpdaterConfig) (*ContractUpdater, error) {
 // the run, every later insert is refused and Run returns
 // chain.ErrAccountPoolReorgInProgress, so no Update() block built from
 // transient reorg state is admitted, and none reported as scheduled is
-// silently discarded by a failed reorg restore (LUP-196). The next run retries.
+// silently discarded by a failed reorg restore (LUP-196). The ticket is also
+// re-validated before Run reports completion, so a run whose planning reads
+// overlapped a window never reports a (possibly wrong) completed or no-op
+// result: it returns the blocks admitted so far plus the retryable error, and
+// the next run retries.
 func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -410,6 +429,9 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 		return nil, chain.ErrMomentumPoolClosed
 	}
 	defer releaseFrontier()
+	if cu.afterPlanSnapshot != nil {
+		cu.afterPlanSnapshot()
+	}
 
 	frontierMom, err := frontierStore.Frontier()
 	if err != nil {
@@ -553,8 +575,9 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 			pW,
 		)
 		if err != nil {
-			if errors.Is(err, chain.ErrAccountPoolReorgInProgress) {
-				// The planning snapshot is stale; stop and retry next run.
+			if errors.Is(err, chain.ErrAccountPoolReorgInProgress) || errors.Is(err, chain.ErrAccountPoolAdmissionHalted) {
+				// The planning snapshot is stale (retry next run) or
+				// admissions are halted: stop now.
 				return res, err
 			}
 			continue
@@ -568,6 +591,11 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 		}
 	}
 
+	// Every skip/no-op verdict above was reached from reads taken under
+	// ticket: only report the run as complete if no reorg window overlapped it.
+	if err := cu.ap.ValidateAdmissionTicket(ticket); err != nil {
+		return res, err
+	}
 	return res, nil
 }
 

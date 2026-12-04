@@ -523,24 +523,50 @@ func (rm *ReorgManager) applyBatchInternal(
 		// holding no locks, and this window never waits on them.
 		var apSnap *chain.AccountPoolSnapshot
 		windowOpen := false
+		// endWindow lifts the fence once canonical state is settled (side
+		// chain won, or canonical chain + AccountPool restored). windowOpen
+		// is cleared only AFTER EndReorgWindow returns, so a panic inside the
+		// AccountPool restore still poisons the fence below.
 		endWindow := func(restore *chain.AccountPoolSnapshot) {
 			if windowOpen {
-				windowOpen = false
 				rm.ap.EndReorgWindow(restore)
+				windowOpen = false
+			}
+		}
+		// failWindow leaves the window WITHOUT reopening admission: canonical
+		// state could not be restored, so the fence is poisoned and every
+		// parked or later admission fails with fatalErr instead of being
+		// validated against / inserted on top of a partially restored chain.
+		failWindow := func(fatalErr error) {
+			if windowOpen {
+				windowOpen = false
+				rm.ap.FailReorgWindow(fatalErr)
 			}
 		}
 		if rm.ap != nil {
 			apSnap = rm.ap.BeginReorgWindow()
 			windowOpen = true
 		}
-		// Safety net for early returns and panics: runs BEFORE the deferred
-		// ReleaseInsert (LIFO), so the window is always strictly nested in L1.
-		defer endWindow(nil)
+		// Safety net: runs BEFORE the deferred ReleaseInsert (LIFO), so the
+		// window is always strictly nested in L1. A panic inside the window
+		// (after the canonical chain may already be rolled back) poisons the
+		// fence and re-panics; an early error return before any rollback
+		// simply closes it (nothing was mutated).
+		defer func() {
+			if r := recover(); r != nil {
+				failWindow(fmt.Errorf("%w: panic inside momentum reorg window: %v", chain.ErrCanonicalStateUncertain, r))
+				panic(r)
+			}
+			endWindow(nil)
+		}()
 
 		// Roll back canonical chain to forkHH.Height (deferring DeleteMomentum
 		// notifications until AFTER L1 is released and the side-chain wins).
 		delEv, err := rm.mp.RollbackToDeferred(forkHH.Height)
 		if err != nil {
+			if errors.Is(err, chain.ErrCanonicalStateUncertain) {
+				failWindow(err)
+			}
 			return ReorgOutcome{}, nil, nil, err
 		}
 
@@ -556,9 +582,19 @@ func (rm *ReorgManager) applyBatchInternal(
 			// tentative delEv / insNotify callbacks so failed reorgs emit zero events!
 			// The AccountPool restore and fence close are one critical section
 			// (EndReorgWindow), taken before classifyImportError so quarantine
-			// bookkeeping never runs with admitters parked on the fence.
+			// bookkeeping never runs with admitters parked on the fence. If the
+			// canonical restore fails the chain is partially restored: poison
+			// the fence (never reopen admission) and fail-stop upstream.
 			if restoreErr := rm.restoreCanonicalLocked(forkHH.Height, canonicalSnap, nowUnix); restoreErr != nil {
-				return ReorgOutcome{}, nil, nil, errors.Join(chain.ErrCanonicalStateUncertain, restoreErr, importErr)
+				fatalErr := errors.Join(chain.ErrCanonicalStateUncertain, restoreErr, importErr)
+				failWindow(fatalErr)
+				return ReorgOutcome{}, nil, nil, fatalErr
+			}
+			if errors.Is(importErr, chain.ErrCanonicalStateUncertain) {
+				// The import itself left state uncertain and is fatal upstream:
+				// never reopen admission on top of it.
+				failWindow(importErr)
+				return ReorgOutcome{}, nil, nil, importErr
 			}
 			endWindow(apSnap)
 			return ReorgOutcome{}, nil, nil, rm.classifyImportError(originPeer, sideChain, failedIdx, ourHeight, importErr)
