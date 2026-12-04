@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -109,6 +108,10 @@ type ReorgManager struct {
 	params     *common.ProtocolParams
 	clock      common.Clock
 	logger     common.Logger
+
+	// beforeReorgPrune, when set (tests only), runs under L1 immediately
+	// before the post-reorg AccountPool prune pass.
+	beforeReorgPrune func()
 }
 
 // NewReorgManager constructs a ReorgManager with spec/08 §2.2 defaults.
@@ -392,7 +395,7 @@ func (rm *ReorgManager) applyBatchInternal(
 
 	nowUnix := uint64(rm.clock.Now().Unix())
 
-	applyLocked := func() (ReorgOutcome, func(), *pendingPrune, error) {
+	applyLocked := func() (ReorgOutcome, func(), error) {
 		rm.mp.AcquireInsert()
 		defer rm.mp.ReleaseInsert()
 
@@ -410,38 +413,24 @@ func (rm *ReorgManager) applyBatchInternal(
 				NewHash:   rm.mp.Hash(),
 			}
 			if err != nil {
-				return outcome, notifyFn, nil, rm.classifyImportError(originPeer, batch, failedIdx, ourHeight, err)
+				return outcome, notifyFn, rm.classifyImportError(originPeer, batch, failedIdx, ourHeight, err)
 			}
-			return outcome, notifyFn, nil, nil
+			return outcome, notifyFn, nil
 		}
 
 		// Side-chain / reorg path.
 		if batch[0].Momentum.Height > ourHeight+1 {
-			return ReorgOutcome{}, nil, nil, ErrBatchMisplaced
+			return ReorgOutcome{}, nil, ErrBatchMisplaced
 		}
 
 		// Trim any leading prefix already present on our canonical chain.
-		liveMS, releaseLive := rm.mp.GetFrontierMomentumStore()
-		if liveMS == nil {
-			return ReorgOutcome{}, nil, nil, chain.ErrMomentumPoolClosed
+		divIdx, err := rm.canonicalPrefixLenLocked(batch)
+		if err != nil {
+			return ReorgOutcome{}, nil, err
 		}
-		divIdx := 0
-		for divIdx < len(batch) {
-			canon, err := liveMS.IsCanonical(batch[divIdx].Momentum.Identifier())
-			if err != nil {
-				releaseLive()
-				return ReorgOutcome{}, nil, nil, err
-			}
-			if !canon {
-				break
-			}
-			divIdx++
-		}
-		releaseLive()
-
 		if divIdx == len(batch) {
 			// Entire batch is already canonical; does not strictly extend frontier.
-			return ReorgOutcome{}, nil, nil, ErrBatchInconclusive
+			return ReorgOutcome{}, nil, ErrBatchInconclusive
 		}
 
 		sideChain := batch[divIdx:]
@@ -449,69 +438,29 @@ func (rm *ReorgManager) applyBatchInternal(
 		forkHH := sideHead.Momentum.Previous()
 
 		if forkHH.Height > ourHeight {
-			return ReorgOutcome{}, nil, nil, ErrBatchMisplaced
+			return ReorgOutcome{}, nil, ErrBatchMisplaced
 		}
 
 		// Enforce 30-block reorg bound clamped dynamically by FinalityWatermark!
 		rollbackDepth := ourHeight - forkHH.Height
 		effectiveMax := rm.EffectiveMaxReorgDepth(ourHeight, finalizedHeight)
 		if rollbackDepth > effectiveMax {
-			return ReorgOutcome{}, nil, nil, fmt.Errorf("%w: depth=%d > max=%d (frontier=%d finalized=%d)",
+			return ReorgOutcome{}, nil, fmt.Errorf("%w: depth=%d > max=%d (frontier=%d finalized=%d)",
 				ErrBatchMisplaced, rollbackDepth, effectiveMax, ourHeight, finalizedHeight)
 		}
 
-		// Verify fork ancestor exists on our canonical chain.
-		forkTarget, releaseFork, err := rm.mp.GetMomentumStoreAt(forkHH)
-		if err != nil {
-			if errors.Is(err, chain.ErrMomentumNotFound) {
-				return ReorgOutcome{}, nil, nil, fmt.Errorf("%w: fork ancestor %s@%d not canonical",
-					ErrBatchMisplaced, forkHH.Hash, forkHH.Height)
-			}
-			return ReorgOutcome{}, nil, nil, err
+		// Verify the fork ancestor is canonical, enforce the strict longest-chain
+		// rule, and pre-validate the side chain against the fork ancestor BEFORE
+		// rolling back any canonical state!
+		if err := rm.prevalidateSideChainLocked(originPeer, sideChain, forkHH, ourHeight, nowUnix); err != nil {
+			return ReorgOutcome{}, nil, err
 		}
-
-		// Enforce strict longest-chain rule: batchTail.Height MUST be strictly > ourHeight!
-		batchTail := sideChain[len(sideChain)-1].Momentum
-		if batchTail.Height <= ourHeight {
-			releaseFork()
-			return ReorgOutcome{}, nil, nil, fmt.Errorf("%w: candidate tail height %d <= frontier height %d",
-				ErrBatchInconclusive, batchTail.Height, ourHeight)
-		}
-
-		// Pre-validate static hashes/Ed25519 across the entire sideChain AND
-		// validate sideHead against forkTarget (header verifier + seal verifier)
-		// BEFORE rolling back any canonical state!
-		for _, dm := range sideChain {
-			if err := verifier.VerifyMomentumStatic(dm.Momentum); err != nil {
-				releaseFork()
-				return ReorgOutcome{}, nil, nil, rm.rejectOrigin(originPeer, dm.Momentum, err)
-			}
-		}
-		forkVctx := verifier.NewStoreContext(forkTarget, rm.mp, nil, rm.params).
-			WithMomentumStoreLoader(rm.mp.GetMomentumStoreAt)
-		if err := verifier.VerifyMomentum(forkVctx, sideHead, nowUnix); err != nil {
-			releaseFork()
-			if isValidationRejection(err) {
-				return ReorgOutcome{}, nil, nil, rm.rejectOrigin(originPeer, sideHead.Momentum, err)
-			}
-			return ReorgOutcome{}, nil, nil, err
-		}
-		if rm.seal != nil {
-			if err := rm.seal.VerifySeal(forkTarget, sideHead.Momentum); err != nil {
-				releaseFork()
-				if isValidationRejection(err) {
-					return ReorgOutcome{}, nil, nil, rm.rejectOrigin(originPeer, sideHead.Momentum, err)
-				}
-				return ReorgOutcome{}, nil, nil, err
-			}
-		}
-		releaseFork()
 
 		// Snapshot canonical momentums (forkHH.Height+1 .. ourHeight) AND full
 		// AccountPool uncommitted state BEFORE mutating canonical storage!
 		canonicalSnap, err := rm.snapshotCanonicalRangeLocked(forkHH.Height+1, ourHeight)
 		if err != nil {
-			return ReorgOutcome{}, nil, nil, err
+			return ReorgOutcome{}, nil, err
 		}
 		var apSnap *chain.AccountPoolSnapshot
 		if rm.ap != nil {
@@ -522,7 +471,7 @@ func (rm *ReorgManager) applyBatchInternal(
 		// notifications until AFTER L1 is released and the side-chain wins).
 		delEv, err := rm.mp.RollbackToDeferred(forkHH.Height)
 		if err != nil {
-			return ReorgOutcome{}, nil, nil, err
+			return ReorgOutcome{}, nil, err
 		}
 
 		// Import candidate side-chain sequentially (Stage 2/3/4 or direct),
@@ -536,39 +485,32 @@ func (rm *ReorgManager) applyBatchInternal(
 			// Restore canonical chain AND AccountPool bit-for-bit, discarding all
 			// tentative delEv / insNotify callbacks so failed reorgs emit zero events!
 			if restoreErr := rm.restoreCanonicalLocked(forkHH.Height, canonicalSnap, apSnap, nowUnix); restoreErr != nil {
-				return ReorgOutcome{}, nil, nil, errors.Join(chain.ErrCanonicalStateUncertain, restoreErr, importErr)
+				return ReorgOutcome{}, nil, errors.Join(chain.ErrCanonicalStateUncertain, restoreErr, importErr)
 			}
-			return ReorgOutcome{}, nil, nil, rm.classifyImportError(originPeer, sideChain, failedIdx, ourHeight, importErr)
+			return ReorgOutcome{}, nil, rm.classifyImportError(originPeer, sideChain, failedIdx, ourHeight, importErr)
 		}
 
 		// Side-chain succeeded and strictly surpassed old frontier height!
+		// Evict stale uncommitted AccountPool blocks NOW, while L1 still pins
+		// the post-reorg frontier, and defer only their notifications (LUP-200).
+		pruneNotify := rm.pruneStaleAccountPoolLocked()
 		notifyFn := func() {
 			delEv.Notify()
 			if insNotify != nil {
 				insNotify()
 			}
+			pruneNotify()
 		}
-		outcome := ReorgOutcome{
+		return ReorgOutcome{
 			Imported:   imported,
 			Reorged:    rollbackDepth > 0,
 			RolledBack: rollbackDepth,
 			NewHeight:  rm.mp.Height(),
 			NewHash:    rm.mp.Hash(),
-		}
-
-		// Capture the AcknowledgementRequirement under L1 so AccountPool pruning
-		// (which fires AccountPool listeners) runs strictly after L1 release.
-		// The pinned post-reorg frontier view travels with it and is released by
-		// the caller only once pruning has finished (LUP-200). Acquire it last so
-		// nothing between acquisition and return can strand the reference.
-		return outcome, notifyFn, rm.acquirePendingPruneLocked(), nil
+		}, notifyFn, nil
 	}
 
-	outcome, notifyFn, prune, err := applyLocked()
-	// prune's requirement reads its pinned frontier view on every Check. Keep
-	// the view retained until PruneStaleUncommitted returns, and release it on
-	// every exit path, including a panicking listener callback (LUP-200).
-	defer prune.release()
+	outcome, notifyFn, err := applyLocked()
 
 	// Unlock-Before-Callback Law (spec/02 §6): invoke ALL MomentumPool,
 	// AccountPool, and OnMomentumCommitted callbacks strictly AFTER L1
@@ -576,69 +518,140 @@ func (rm *ReorgManager) applyBatchInternal(
 	if notifyFn != nil {
 		notifyFn()
 	}
-	prune.run(rm.ap)
 	return outcome, err
 }
 
-// pendingPrune is the post-reorg AccountPool prune that ApplyBatch runs after
-// L1 AcquireInsert() is released. req reads the post-reorg frontier
-// FrontierView on every Check, so the view's release func travels with it.
+// pruneStaleAccountPoolLocked evicts uncommitted AccountPool blocks that the
+// acknowledgement recency rule definitively rejects at the post-reorg frontier
+// and returns their deletion notifications without dispatching them. The
+// caller MUST hold L1 AcquireInsert() and MUST invoke the returned func, never
+// nil, only after releasing L1 (spec/02 §6 Unlock-Before-Callback Law).
 //
-// The view MUST stay retained until PruneStaleUncommitted has returned. Once L1
-// is released any import may commit and retire that view; if nothing retains it
-// the snapshot closes, every Check fails with storage.ErrClosed, and
-// FilterUncommittedChain evicts valid pending blocks together with all their
-// descendants (LUP-200).
-type pendingPrune struct {
-	req         *chain.AcknowledgementRequirement
-	releaseView func()
-}
-
-// acquirePendingPruneLocked pins the current frontier view and builds the
-// AcknowledgementRequirement for the deferred prune. The caller must hold L1 so
-// the pinned view is exactly the post-reorg frontier. Ownership of the pinned
-// view transfers to the returned pendingPrune, which the caller must release.
-// Returns nil, with the view already released, when there is nothing to prune
-// (no AccountPool, pool closed, recency enforcement inactive, or the
-// requirement could not be built).
-func (rm *ReorgManager) acquirePendingPruneLocked() *pendingPrune {
+// Eviction runs under L1 because the requirement is anchored to the frontier
+// view pinned here. Once L1 is released any import may commit a newer momentum
+// and the pool may admit blocks acknowledging it; a requirement anchored at the
+// older post-reorg tip would see that momentum as non-canonical and evict those
+// valid blocks together with their descendants (LUP-200). Holding L1 also keeps
+// the pinned view from being retired mid-prune. The view is released before
+// returning on every path, including a panic.
+//
+// Lock order: L1 chainInsertMu -> L4 apMu (OWNERSHIP.tsv), the same order
+// MomentumPool's per-commit prune and SnapshotUncommitted use under L1.
+func (rm *ReorgManager) pruneStaleAccountPoolLocked() (notify func()) {
+	notify = func() {}
 	if rm.ap == nil {
-		return nil
+		return notify
+	}
+	if rm.beforeReorgPrune != nil {
+		rm.beforeReorgPrune()
 	}
 	ms, release := rm.mp.GetFrontierMomentumStore()
+	defer release()
 	if ms == nil {
-		release()
-		return nil
+		return notify
 	}
-	handedOff := false
-	defer func() {
-		if !handedOff {
-			release()
-		}
-	}()
 	req, err := chain.NewAcknowledgementRequirement(ms)
 	if err != nil || !req.Active() {
-		return nil
+		return notify
 	}
-	handedOff = true
-	return &pendingPrune{req: req, releaseView: sync.OnceFunc(release)}
+	_, notify = rm.ap.PruneStaleUncommittedDeferred(req)
+	return notify
 }
 
-// run prunes stale uncommitted blocks from ap against p's pinned requirement.
-// It does not release the view; callers defer release.
-func (p *pendingPrune) run(ap *chain.AccountPool) {
-	if p == nil || ap == nil || !p.req.Active() {
-		return
+// canonicalPrefixLenLocked returns the number of leading batch momentums
+// already canonical at the live frontier. The pinned frontier view is released
+// on every path, including a panic. Caller holds L1.
+func (rm *ReorgManager) canonicalPrefixLenLocked(batch []*nom.DetailedMomentum) (int, error) {
+	liveMS, releaseLive := rm.mp.GetFrontierMomentumStore()
+	defer releaseLive()
+	if liveMS == nil {
+		return 0, chain.ErrMomentumPoolClosed
 	}
-	ap.PruneStaleUncommitted(p.req)
+	n := 0
+	for n < len(batch) {
+		canon, err := liveMS.IsCanonical(batch[n].Momentum.Identifier())
+		if err != nil {
+			return 0, err
+		}
+		if !canon {
+			break
+		}
+		n++
+	}
+	return n, nil
 }
 
-// release drops the pinned frontier view. Safe on a nil receiver and
-// idempotent.
-func (p *pendingPrune) release() {
-	if p != nil && p.releaseView != nil {
-		p.releaseView()
+// prevalidateSideChainLocked runs every pre-rollback check that needs the fork
+// ancestor's historical store: forkHH must be canonical, the side chain must
+// strictly outgrow ourHeight, every side momentum must pass static
+// verification, and the side head must pass header and seal verification
+// against the fork ancestor. The pinned fork-ancestor view is released on every
+// path, including a verifier or seal-verifier panic. Caller holds L1.
+func (rm *ReorgManager) prevalidateSideChainLocked(
+	originPeer p2p.NodeID,
+	sideChain []*nom.DetailedMomentum,
+	forkHH types.HashHeight,
+	ourHeight uint64,
+	nowUnix uint64,
+) error {
+	// Verify fork ancestor exists on our canonical chain.
+	forkTarget, releaseFork, err := rm.mp.GetMomentumStoreAt(forkHH)
+	defer releaseFork()
+	if err != nil {
+		if errors.Is(err, chain.ErrMomentumNotFound) {
+			return fmt.Errorf("%w: fork ancestor %s@%d not canonical",
+				ErrBatchMisplaced, forkHH.Hash, forkHH.Height)
+		}
+		return err
 	}
+
+	// Enforce strict longest-chain rule: batchTail.Height MUST be strictly > ourHeight!
+	batchTail := sideChain[len(sideChain)-1].Momentum
+	if batchTail.Height <= ourHeight {
+		return fmt.Errorf("%w: candidate tail height %d <= frontier height %d",
+			ErrBatchInconclusive, batchTail.Height, ourHeight)
+	}
+
+	// Pre-validate static hashes/Ed25519 across the entire sideChain AND
+	// validate sideHead against forkTarget (header verifier + seal verifier).
+	for _, dm := range sideChain {
+		if err := verifier.VerifyMomentumStatic(dm.Momentum); err != nil {
+			return rm.rejectOrigin(originPeer, dm.Momentum, err)
+		}
+	}
+	sideHead := sideChain[0]
+	forkVctx := verifier.NewStoreContext(forkTarget, rm.mp, nil, rm.params).
+		WithMomentumStoreLoader(rm.mp.GetMomentumStoreAt)
+	if err := verifier.VerifyMomentum(forkVctx, sideHead, nowUnix); err != nil {
+		if isValidationRejection(err) {
+			return rm.rejectOrigin(originPeer, sideHead.Momentum, err)
+		}
+		return err
+	}
+	if rm.seal != nil {
+		if err := rm.seal.VerifySeal(forkTarget, sideHead.Momentum); err != nil {
+			if isValidationRejection(err) {
+				return rm.rejectOrigin(originPeer, sideHead.Momentum, err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// applyMomentumOnFrontierLocked executes dm against a pinned view of the
+// current frontier and releases that view on every path, including a VM or
+// verifier panic. Caller holds L1.
+func (rm *ReorgManager) applyMomentumOnFrontierLocked(
+	dm *nom.DetailedMomentum,
+	opts supervisor.ApplyMomentumOptions,
+) (*chain.MomentumTransaction, error) {
+	ms, release := rm.mp.GetFrontierMomentumStore()
+	defer release()
+	if ms == nil {
+		return nil, chain.ErrMomentumPoolClosed
+	}
+	return rm.mvm.ApplyMomentum(ms, dm, opts)
 }
 
 func (rm *ReorgManager) classifyImportError(
@@ -715,16 +728,11 @@ func (rm *ReorgManager) importContiguousLocked(
 		if err := ctx.Err(); err != nil {
 			return imported, i, deferred.Notify, err
 		}
-		ms, release := rm.mp.GetFrontierMomentumStore()
-		if ms == nil {
-			return imported, i, deferred.Notify, chain.ErrMomentumPoolClosed
-		}
-		tx, applyErr := rm.mvm.ApplyMomentum(ms, dm, supervisor.ApplyMomentumOptions{
+		tx, applyErr := rm.applyMomentumOnFrontierLocked(dm, supervisor.ApplyMomentumOptions{
 			NowUnix:      nowUnix,
 			SealVerifier: rm.seal,
 			StoreLoader:  rm.mp.GetMomentumStoreAt,
 		})
-		release()
 		if applyErr != nil {
 			return imported, i, deferred.Notify, applyErr
 		}
@@ -803,18 +811,13 @@ func (rm *ReorgManager) restoreCanonicalLocked(
 				Changes:  sc.forwardPatch,
 			}
 		} else {
-			ms, release := rm.mp.GetFrontierMomentumStore()
-			if ms == nil {
-				return chain.ErrMomentumPoolClosed
-			}
 			var err error
-			tx, err = rm.mvm.ApplyMomentum(ms, sc.detailed, supervisor.ApplyMomentumOptions{
+			tx, err = rm.applyMomentumOnFrontierLocked(sc.detailed, supervisor.ApplyMomentumOptions{
 				NowUnix:          nowUnix,
 				SkipHeaderVerify: true,
 				SkipBlockVerify:  true,
 				StoreLoader:      rm.mp.GetMomentumStoreAt,
 			})
-			release()
 			if err != nil {
 				return fmt.Errorf("re-execute canonical height %d: %w", sc.detailed.Momentum.Height, err)
 			}

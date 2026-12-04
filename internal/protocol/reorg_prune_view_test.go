@@ -12,6 +12,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
@@ -22,14 +23,17 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
 )
 
-// LUP-200 (#63): ReorgManager.ApplyBatch builds the post-reorg
-// AcknowledgementRequirement under L1 but runs AccountPool pruning after L1 is
-// released. The requirement reads its pinned frontier view on every Check, so
-// that view must stay retained until pruning has finished. Before the fix the
-// view was released before pruning started: an import committing in that
-// window retired and closed it, every Check returned storage.ErrClosed, and
-// FilterUncommittedChain evicted valid pending blocks and all their
-// descendants.
+// LUP-200 (#63): after a winning reorg, ReorgManager.ApplyBatch prunes stale
+// uncommitted AccountPool blocks against the post-reorg frontier. That prune
+// must run under L1 with the post-reorg frontier view pinned, and only its
+// deletion notifications may be deferred until after L1 is released:
+//
+//   - Run after L1 release, the pinned view could be retired and closed by a
+//     concurrent commit, every Check failed with storage.ErrClosed, and valid
+//     pending blocks were evicted with all their descendants.
+//   - Even with the view retained, a requirement anchored at the post-reorg
+//     tip H sees a momentum committed after L1 release (H+1) as non-canonical,
+//     so a valid block acknowledging H+1, admitted in that window, was evicted.
 
 // withGenesisDynamicPlasma records DynamicPlasmaSpork in the genesis patch
 // with EnforcementHeight 0, so it is active at every frontier height >= 2 and
@@ -135,31 +139,38 @@ func buildDPForkChain(env *protoTestEnv, forkParent *nom.Momentum, count int, ts
 	return out
 }
 
-// poolDPUserSend verifies a user send from k acknowledging ma against the
-// current frontier and admits it to the AccountPool through the regular
-// (non-forced) Dynamic Plasma admission path.
-func poolDPUserSend(t *testing.T, env *protoTestEnv, k pKey, to types.Address, ma types.HashHeight) *nom.AccountBlock {
-	t.Helper()
+// dpUserSend is a verified user send together with the Dynamic Plasma prices
+// of the frontier it was executed against.
+type dpUserSend struct {
+	tx     *chain.AccountBlockTransaction
+	pF, pW uint64
+}
+
+// buildDPUserSend executes a user send from k acknowledging ma against the
+// current frontier without admitting it. Safe to call off the test goroutine.
+func buildDPUserSend(env *protoTestEnv, k pKey, to types.Address, ma types.HashHeight) (dpUserSend, error) {
 	as, releaseAS := env.ap.GetFrontierAccountStore(k.addr)
 	prevHH, err := as.Identifier()
 	releaseAS()
 	if err != nil {
-		t.Fatalf("account frontier %s: %v", k.addr, err)
+		return dpUserSend{}, fmt.Errorf("account frontier %s: %w", k.addr, err)
 	}
 
 	ms, rel := env.mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return dpUserSend{}, chain.ErrMomentumPoolClosed
+	}
 	defer rel()
 	frontier, err := ms.Frontier()
 	if err != nil {
-		t.Fatalf("frontier: %v", err)
+		return dpUserSend{}, fmt.Errorf("frontier: %w", err)
 	}
-	isDP := frontier.Height > 1 && ms.IsSporkActive(types.DynamicPlasmaSpork)
-	if !isDP {
-		t.Fatalf("DynamicPlasmaSpork must be active at frontier %d", frontier.Height)
+	if frontier.Height <= 1 || !ms.IsSporkActive(types.DynamicPlasmaSpork) {
+		return dpUserSend{}, fmt.Errorf("DynamicPlasmaSpork must be active at frontier %d", frontier.Height)
 	}
 	pF, pW := pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 
-	blk := signPUserBlock(t, k, &nom.AccountBlock{
+	blk := &nom.AccountBlock{
 		Version:              env.params.Config().AccountBlockVersion,
 		ChainIdentifier:      env.params.ChainIdentifier(),
 		BlockType:            nom.BlockTypeUserSend,
@@ -171,7 +182,11 @@ func poolDPUserSend(t *testing.T, env *protoTestEnv, k pKey, to types.Address, m
 		Amount:               common.FromUint64(1),
 		TokenStandard:        types.ZnnTokenStandard,
 		FusedPlasma:          pow.AccountBlockBasePlasma,
-	})
+		PublicKey:            append([]byte(nil), k.pub...),
+	}
+	blk.Hash = blk.ComputeHash()
+	blk.Signature = ed25519.Sign(k.priv, blk.Hash[:])
+
 	vctx := verifier.NewStoreContext(ms, env.mp, env.ap, env.params)
 	tx, err := env.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
 		StrictPoW:     true,
@@ -180,76 +195,167 @@ func poolDPUserSend(t *testing.T, env *protoTestEnv, k pKey, to types.Address, m
 		StoreLoader:   env.mp.GetMomentumStoreAt,
 	})
 	if err != nil {
-		t.Fatalf("ApplyBlock %s@%d: %v", k.addr, blk.Height, err)
+		return dpUserSend{}, fmt.Errorf("ApplyBlock %s@%d: %w", k.addr, blk.Height, err)
 	}
-	if err := env.ap.AddAccountBlockTransaction(tx, isDP, pF, pW); err != nil {
-		t.Fatalf("AddAccountBlockTransaction %s@%d: %v", k.addr, blk.Height, err)
-	}
-	return tx.Block
+	return dpUserSend{tx: tx, pF: pF, pW: pW}, nil
 }
 
-// commitOnSideTipListener commits one more momentum, as a concurrent importer
-// would, as soon as the reorg announces the side-chain tip. ApplyBatch fires
-// InsertMomentum after releasing L1 and before pruning the AccountPool, so the
-// commit lands exactly in the window where the post-reorg frontier view is
-// retired while the prune requirement still has to read it.
-type commitOnSideTipListener struct {
+// admitDPUserSend builds a user send from k acknowledging ma and admits it to
+// the AccountPool through the regular (non-forced) Dynamic Plasma admission
+// path, which checks acknowledgement recency at the current frontier. Safe to
+// call off the test goroutine.
+func admitDPUserSend(env *protoTestEnv, k pKey, to types.Address, ma types.HashHeight) (*nom.AccountBlock, error) {
+	send, err := buildDPUserSend(env, k, to, ma)
+	if err != nil {
+		return nil, err
+	}
+	if err := env.ap.AddAccountBlockTransaction(send.tx, true, send.pF, send.pW); err != nil {
+		return nil, fmt.Errorf("AddAccountBlockTransaction %s@%d: %w", k.addr, send.tx.Block.Height, err)
+	}
+	return send.tx.Block, nil
+}
+
+func poolDPUserSend(t *testing.T, env *protoTestEnv, k pKey, to types.Address, ma types.HashHeight) *nom.AccountBlock {
+	t.Helper()
+	blk, err := admitDPUserSend(env, k, to, ma)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return blk
+}
+
+// advanceOnSideTipListener acts as a concurrent importer plus a wallet as soon
+// as the reorg announces the side-chain tip H: it commits H+1 and then admits
+// a valid user send acknowledging H+1. ApplyBatch fires InsertMomentum after
+// releasing L1, so both land after the reorg's commit and before ApplyBatch
+// returns. A reorg prune running in that window against a requirement anchored
+// at H would see H+1 as non-canonical and evict the new block.
+type advanceOnSideTipListener struct {
 	env     *protoTestEnv
 	tipHash types.Hash
+	sender  pKey
+	to      types.Address
+	// atTip, when set, runs on the notifying goroutine as soon as the tip is
+	// announced, before the importer starts.
+	atTip func()
 
-	once      sync.Once
+	once sync.Once
+	wg   sync.WaitGroup // joins the importer goroutine
+
+	mu        sync.Mutex
 	committed *nom.Momentum
+	admitted  *nom.AccountBlock
 	err       error
 }
 
-func (l *commitOnSideTipListener) InsertMomentum(m *nom.Momentum) {
+func (l *advanceOnSideTipListener) InsertMomentum(m *nom.Momentum) {
 	if m == nil || m.Hash != l.tipHash {
 		return
 	}
 	l.once.Do(func() {
-		// A separate goroutine models the concurrent importer. Waiting for it
-		// guarantees the commit finishes before ApplyBatch starts pruning.
-		type result struct {
-			m   *nom.Momentum
-			err error
+		if l.atTip != nil {
+			l.atTip()
 		}
-		done := make(chan result, 1)
+		// A separate goroutine models the concurrent importer and wallet.
+		// Waiting for it guarantees both finish before ApplyBatch returns.
+		done := make(chan struct{})
+		l.wg.Add(1)
 		go func() {
-			m, err := importNextDPMomentum(l.env, 7)
-			done <- result{m: m, err: err}
+			defer l.wg.Done()
+			defer close(done)
+			committed, err := importNextDPMomentum(l.env, 7)
+			var admitted *nom.AccountBlock
+			if err == nil {
+				admitted, err = admitDPUserSend(l.env, l.sender, l.to, committed.Identifier())
+			}
+			l.mu.Lock()
+			l.committed, l.admitted = committed, admitted
+			if err != nil {
+				l.err = errors.Join(l.err, err)
+			}
+			l.mu.Unlock()
 		}()
 		select {
-		case r := <-done:
-			l.committed, l.err = r.m, r.err
+		case <-done:
 		case <-time.After(30 * time.Second):
-			l.err = errors.New("concurrent import did not finish: L1 still held during reorg notification?")
+			l.mu.Lock()
+			l.err = errors.Join(l.err, errors.New("concurrent import did not finish: L1 still held during reorg notification?"))
+			l.mu.Unlock()
 		}
 	})
 }
 
-func (*commitOnSideTipListener) DeleteMomentum(*nom.Momentum) {}
+func (*advanceOnSideTipListener) DeleteMomentum(*nom.Momentum) {}
 
-// deletionRecorder records AccountPool deletion events per address.
+// join waits for the importer goroutine to exit. Idempotent.
+func (l *advanceOnSideTipListener) join() { l.wg.Wait() }
+
+func (l *advanceOnSideTipListener) result() (committed *nom.Momentum, admitted *nom.AccountBlock, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.committed, l.admitted, l.err
+}
+
+// deletionRecorder records AccountPool deletion events per address. When mp is
+// set it also checks that every event is delivered with L1 free.
 type deletionRecorder struct {
+	mp *chain.MomentumPool
+
+	probes sync.WaitGroup // joins L1 probe goroutines
+
 	mu      sync.Mutex
 	deleted map[types.Address][]types.Hash
+	underL1 []types.Hash
 }
 
 func (r *deletionRecorder) InsertAccountBlock(types.Address, *nom.AccountBlock) {}
 
 func (r *deletionRecorder) DeleteAccountBlock(addr types.Address, b *nom.AccountBlock) {
+	heldL1 := r.mp != nil && !r.l1Free(5*time.Second)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.deleted == nil {
 		r.deleted = make(map[types.Address][]types.Hash)
 	}
 	r.deleted[addr] = append(r.deleted[addr], b.Hash)
+	if heldL1 {
+		r.underL1 = append(r.underL1, b.Hash)
+	}
 }
 
-func (r *deletionRecorder) count(addr types.Address) int {
+// l1Free reports whether another goroutine can take L1 within timeout. While
+// a listener's caller holds L1 it cannot: the probe stays blocked until the
+// caller releases L1, after the listener has returned.
+func (r *deletionRecorder) l1Free(timeout time.Duration) bool {
+	acquired := make(chan struct{})
+	r.probes.Add(1)
+	go func() {
+		defer r.probes.Done()
+		r.mp.AcquireInsert()
+		close(acquired)
+		r.mp.ReleaseInsert()
+	}()
+	select {
+	case <-acquired:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// join waits for every L1 probe goroutine to exit. Idempotent.
+func (r *deletionRecorder) join() { r.probes.Wait() }
+
+func (r *deletionRecorder) get(addr types.Address) []types.Hash {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.deleted[addr])
+	return append([]types.Hash(nil), r.deleted[addr]...)
+}
+
+func (r *deletionRecorder) deliveredUnderL1() []types.Hash {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]types.Hash(nil), r.underL1...)
 }
 
 // reorgPruneFixture is a DP-active chain 1..6 with pending AccountPool blocks
@@ -262,22 +368,34 @@ type reorgPruneFixture struct {
 	side       []*nom.DetailedMomentum
 	sideTip    *nom.Momentum
 
-	alice, bob, carol pKey
+	alice, bob, carol, dave pKey
 	// aliceChain is a valid 3-block pending chain acknowledging forkParent,
 	// which is canonical on the side chain but is not its frontier, so every
 	// Check must read the pinned view (IsCanonical + historical spork state).
 	aliceChain []*nom.AccountBlock
+	// carolStale acknowledges the orphaned height-5 momentum. It is valid when
+	// built and definitively stale after the reorg. It is not pooled by the
+	// fixture: tests stage it right before the reorg prune pass so that pass,
+	// not an earlier per-commit prune, is the one that has to evict it.
+	carolStale *chain.AccountBlockTransaction
 }
 
-func newReorgPruneFixture(t *testing.T, usePipeline bool, nomEngine storage.KVEngine) *reorgPruneFixture {
+type reorgPruneOptions struct {
+	usePipeline bool
+	nomEngine   storage.KVEngine
+	seal        engine.SealVerifier
+}
+
+func newReorgPruneFixture(t *testing.T, opts reorgPruneOptions) *reorgPruneFixture {
 	t.Helper()
 	f := &reorgPruneFixture{
 		alice: makePKey(70), // valid pending chain that must survive the prune
 		bob:   makePKey(71), // recipient
 		carol: makePKey(72), // acknowledges an orphaned momentum: genuinely stale
+		dave:  makePKey(73), // admitted after a concurrent commit: must survive
 	}
-	env := newProtoTestEnvWith(t, []pKey{f.alice, f.bob, f.carol}, protoTestEnvOptions{
-		nomEngine:    nomEngine,
+	env := newProtoTestEnvWith(t, []pKey{f.alice, f.bob, f.carol, f.dave}, protoTestEnvOptions{
+		nomEngine:    opts.nomEngine,
 		extraGenesis: withGenesisDynamicPlasma(t),
 	})
 	t.Cleanup(env.close)
@@ -304,12 +422,14 @@ func newReorgPruneFixture(t *testing.T, usePipeline bool, nomEngine storage.KVEn
 	for i := 0; i < 3; i++ {
 		f.aliceChain = append(f.aliceChain, poolDPUserSend(t, env, f.alice, f.bob.addr, f.forkParent.Identifier()))
 	}
-	// Control: stale once the reorg orphans its acknowledged momentum.
-	poolDPUserSend(t, env, f.carol, f.bob.addr, f.orphaned.Identifier())
+	carol, err := buildDPUserSend(env, f.carol, f.bob.addr, f.orphaned.Identifier())
+	if err != nil {
+		t.Fatalf("build carol's send: %v", err)
+	}
+	f.carolStale = carol.tx
 
 	var pipe *pipeline.Pipeline
-	if usePipeline {
-		var err error
+	if opts.usePipeline {
 		pipe, err = pipeline.New(pipeline.Config{
 			MomentumPool: env.mp,
 			NomStore:     env.nomStore,
@@ -327,6 +447,7 @@ func newReorgPruneFixture(t *testing.T, usePipeline bool, nomEngine storage.KVEn
 		NomStore:     env.nomStore,
 		AccountPool:  env.ap,
 		MomentumVM:   env.mvm,
+		SealVerifier: opts.seal,
 		Pipeline:     pipe,
 		Params:       env.params,
 		Clock:        env.clock,
@@ -342,6 +463,35 @@ func newReorgPruneFixture(t *testing.T, usePipeline bool, nomEngine storage.KVEn
 	return f
 }
 
+// stageCarolBeforeReorgPrune force-adds carol's stale block under L1
+// immediately before the reorg prune pass. The returned func reports whether
+// the hook ran exactly once and carol was pending when the pass started.
+func (f *reorgPruneFixture) stageCarolBeforeReorgPrune(t *testing.T) func() error {
+	t.Helper()
+	calls := 0
+	var stageErr error
+	protocol.SetBeforeReorgPruneHook(f.rm, func() {
+		calls++
+		if f.env.ap.HasUncommittedBlocks(f.carol.addr) {
+			stageErr = errors.New("carol already pending before staging")
+			return
+		}
+		if err := f.env.ap.ForceAddAccountBlockTransaction(f.carolStale); err != nil {
+			stageErr = fmt.Errorf("stage carol: %w", err)
+			return
+		}
+		if !f.env.ap.HasUncommittedBlocks(f.carol.addr) {
+			stageErr = errors.New("carol not pending after staging")
+		}
+	})
+	return func() error {
+		if calls != 1 {
+			return fmt.Errorf("reorg prune hook ran %d times, want 1", calls)
+		}
+		return stageErr
+	}
+}
+
 func TestReorgPruneRetainsFrontierViewAcrossConcurrentCommit(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -351,15 +501,32 @@ func TestReorgPruneRetainsFrontierViewAcrossConcurrentCommit(t *testing.T) {
 		{name: "pipeline", usePipeline: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newReorgPruneFixture(t, tc.usePipeline, nil)
+			f := newReorgPruneFixture(t, reorgPruneOptions{usePipeline: tc.usePipeline})
 			env := f.env
 
-			advance := &commitOnSideTipListener{env: env, tipHash: f.sideTip.Hash}
+			staged := f.stageCarolBeforeReorgPrune(t)
+			var carolPendingAtTip atomic.Bool
+			carolPendingAtTip.Store(true)
+			advance := &advanceOnSideTipListener{
+				env:     env,
+				tipHash: f.sideTip.Hash,
+				sender:  f.dave,
+				to:      f.bob.addr,
+				atTip: func() {
+					carolPendingAtTip.Store(env.ap.HasUncommittedBlocks(f.carol.addr))
+				},
+			}
 			env.mp.RegisterListener(advance)
-			deletions := &deletionRecorder{}
+			deletions := &deletionRecorder{mp: env.mp}
 			env.ap.RegisterListener(deletions)
+			// Cleanups run LIFO, so these joins run before the fixture's
+			// env.close even when the test fails or a wait times out.
+			t.Cleanup(advance.join)
+			t.Cleanup(deletions.join)
 
 			outcome, err := f.rm.ApplyBatch(context.Background(), makeNodeID(200), f.side)
+			advance.join()
+			deletions.join()
 			if err != nil {
 				t.Fatalf("ApplyBatch side chain: %v", err)
 			}
@@ -367,31 +534,46 @@ func TestReorgPruneRetainsFrontierViewAcrossConcurrentCommit(t *testing.T) {
 				t.Fatalf("unexpected reorg outcome: %+v", outcome)
 			}
 
-			// The concurrent import must have advanced the frontier past the
-			// side-chain tip, retiring the view the prune requirement was built from.
-			if advance.err != nil {
-				t.Fatalf("concurrent import: %v", advance.err)
+			// The concurrent import advanced the frontier past the side-chain tip,
+			// then a block acknowledging that new momentum was admitted.
+			committed, daveBlock, advErr := advance.result()
+			if advErr != nil {
+				t.Fatalf("concurrent import/admission: %v", advErr)
 			}
-			if advance.committed == nil || advance.committed.PreviousHash != f.sideTip.Hash {
+			if committed == nil || committed.PreviousHash != f.sideTip.Hash {
 				t.Fatalf("concurrent import did not extend the side-chain tip")
 			}
-			if env.mp.Height() != f.sideTip.Height+1 || env.mp.Hash() != advance.committed.Hash {
+			if env.mp.Height() != f.sideTip.Height+1 || env.mp.Hash() != committed.Hash {
 				t.Fatalf("frontier = (%d, %s), want concurrent import (%d, %s)",
-					env.mp.Height(), env.mp.Hash(), f.sideTip.Height+1, advance.committed.Hash)
+					env.mp.Height(), env.mp.Hash(), f.sideTip.Height+1, committed.Hash)
+			}
+			if daveBlock == nil || daveBlock.MomentumAcknowledged != committed.Identifier() {
+				t.Fatalf("dave's block must acknowledge the concurrently committed momentum %d", committed.Height)
+			}
+
+			// The block admitted after the concurrent commit survives: the reorg
+			// prune had already run under L1 against the post-reorg frontier.
+			gotDave := env.ap.GetUncommittedAccountBlocksByAddress(f.dave.addr)
+			if len(gotDave) != 1 || gotDave[0].Hash != daveBlock.Hash {
+				t.Fatalf("dave pending blocks = %d (deletion events: %d), want his block acknowledging height %d",
+					len(gotDave), len(deletions.get(f.dave.addr)), committed.Height)
+			}
+			if n := len(deletions.get(f.dave.addr)); n != 0 {
+				t.Fatalf("dave received %d deletion events, want 0", n)
 			}
 
 			// Alice's valid chain and every descendant must survive the reorg prune.
 			got := env.ap.GetUncommittedAccountBlocksByAddress(f.alice.addr)
 			if len(got) != len(f.aliceChain) {
 				t.Fatalf("alice pending blocks = %d, want %d (deletion events: %d): valid blocks were evicted by the reorg prune",
-					len(got), len(f.aliceChain), deletions.count(f.alice.addr))
+					len(got), len(f.aliceChain), len(deletions.get(f.alice.addr)))
 			}
 			for i := range f.aliceChain {
 				if got[i].Hash != f.aliceChain[i].Hash {
 					t.Fatalf("alice pending block %d = %s, want %s", i, got[i].Hash, f.aliceChain[i].Hash)
 				}
 			}
-			if n := deletions.count(f.alice.addr); n != 0 {
+			if n := len(deletions.get(f.alice.addr)); n != 0 {
 				t.Fatalf("alice received %d deletion events, want 0", n)
 			}
 
@@ -406,18 +588,29 @@ func TestReorgPruneRetainsFrontierViewAcrossConcurrentCommit(t *testing.T) {
 			if !req.Active() {
 				t.Fatalf("acknowledgement recency must be active at the post-reorg frontier")
 			}
-			for _, b := range got {
+			for _, b := range append(got, gotDave...) {
 				if err := req.Check(b); err != nil {
-					t.Fatalf("alice block %d fails recency at the new frontier: %v", b.Height, err)
+					t.Fatalf("%s block %d fails recency at the new frontier: %v", b.Address, b.Height, err)
 				}
 			}
 
-			// Control: the block acknowledging an orphaned momentum is still evicted.
+			// Control: carol's stale block was pending when the reorg prune pass
+			// started, and that pass (under L1, before any notification fired)
+			// evicted it.
+			if err := staged(); err != nil {
+				t.Fatal(err)
+			}
+			if carolPendingAtTip.Load() {
+				t.Fatalf("carol's stale block was still pending when the side-chain tip was announced: the reorg prune pass did not evict it under L1")
+			}
 			if env.ap.HasUncommittedBlocks(f.carol.addr) {
 				t.Fatalf("carol's block acknowledging orphaned momentum %d must be evicted", f.orphaned.Height)
 			}
-			if n := deletions.count(f.carol.addr); n != 1 {
-				t.Fatalf("carol deletion events = %d, want 1", n)
+			if got := deletions.get(f.carol.addr); len(got) != 1 || got[0] != f.carolStale.Block.Hash {
+				t.Fatalf("carol deletion events = %v, want exactly her stale block %s", got, f.carolStale.Block.Hash)
+			}
+			if under := deletions.deliveredUnderL1(); len(under) != 0 {
+				t.Fatalf("%d AccountPool deletion events were delivered while L1 was held: %v", len(under), under)
 			}
 		})
 	}
@@ -464,6 +657,21 @@ func waitForOpenSnapshots(e *snapshotCountingEngine, want int64, timeout time.Du
 	}
 }
 
+// supersedeAndCheckNoLeakedViews commits two more momentums on the current
+// frontier so every view pinned during the reorg is retired, then checks that
+// only the current frontier view still holds a snapshot.
+func supersedeAndCheckNoLeakedViews(t *testing.T, env *protoTestEnv, eng *snapshotCountingEngine, what string) {
+	t.Helper()
+	for i := 0; i < 2; i++ {
+		if _, err := importNextDPMomentum(env, 7); err != nil {
+			t.Fatalf("import %d after panic: %v", i, err)
+		}
+	}
+	if got := waitForOpenSnapshots(eng, 1, 5*time.Second); got != 1 {
+		t.Fatalf("open nom snapshots = %d, want 1 (the current frontier view): %s leaked a pinned view", got, what)
+	}
+}
+
 type panicOnInsertListener struct {
 	hash  types.Hash
 	value any
@@ -477,12 +685,13 @@ func (l *panicOnInsertListener) InsertMomentum(m *nom.Momentum) {
 
 func (*panicOnInsertListener) DeleteMomentum(*nom.Momentum) {}
 
-// TestReorgPruneReleasesFrontierViewWhenListenerPanics pins the other half of
-// LUP-200: the post-reorg frontier view handed from L1 to the deferred prune
-// must be released even when a listener callback panics before the prune runs.
+// TestReorgPruneReleasesFrontierViewWhenListenerPanics checks that a listener
+// panicking after L1 release neither leaks the view pinned for the reorg prune
+// nor undoes the prune: eviction already happened under L1, and only its
+// notifications were still pending.
 func TestReorgPruneReleasesFrontierViewWhenListenerPanics(t *testing.T) {
 	eng := &snapshotCountingEngine{MemEngine: storage.NewMemEngine()}
-	f := newReorgPruneFixture(t, false, eng)
+	f := newReorgPruneFixture(t, reorgPruneOptions{nomEngine: eng})
 	env := f.env
 
 	// At rest only the current frontier view holds a snapshot.
@@ -490,6 +699,7 @@ func TestReorgPruneReleasesFrontierViewWhenListenerPanics(t *testing.T) {
 		t.Fatalf("setup: open nom snapshots = %d, want 1", got)
 	}
 
+	staged := f.stageCarolBeforeReorgPrune(t)
 	sentinel := errors.New("listener panic (LUP-200 regression)")
 	bad := &panicOnInsertListener{hash: f.sideTip.Hash, value: sentinel}
 	env.mp.RegisterListener(bad)
@@ -506,15 +716,75 @@ func TestReorgPruneReleasesFrontierViewWhenListenerPanics(t *testing.T) {
 	if env.mp.Hash() != f.sideTip.Hash {
 		t.Fatalf("frontier = %s, want side-chain tip %s", env.mp.Hash(), f.sideTip.Hash)
 	}
-
-	// Supersede the post-reorg view and let the store reclaim it. If ApplyBatch
-	// still held a reference to it, its snapshot would stay open.
-	for i := 0; i < 2; i++ {
-		if _, err := importNextDPMomentum(env, 7); err != nil {
-			t.Fatalf("import %d after panic: %v", i, err)
-		}
+	if err := staged(); err != nil {
+		t.Fatal(err)
 	}
-	if got := waitForOpenSnapshots(eng, 1, 5*time.Second); got != 1 {
-		t.Fatalf("open nom snapshots = %d, want 1 (the current frontier view): the reorg prune view leaked on the panic path", got)
+	if env.ap.HasUncommittedBlocks(f.carol.addr) {
+		t.Fatalf("carol's stale block must be evicted under L1 even though a listener panicked before notifications finished")
+	}
+	if n := len(env.ap.GetUncommittedAccountBlocksByAddress(f.alice.addr)); n != len(f.aliceChain) {
+		t.Fatalf("alice pending blocks = %d, want %d", n, len(f.aliceChain))
+	}
+
+	supersedeAndCheckNoLeakedViews(t, env, eng, "the listener panic path")
+}
+
+// panickingSealVerifier panics on its panicOnCall-th VerifySeal call and
+// accepts every other seal.
+type panickingSealVerifier struct {
+	panicOnCall int64
+	value       any
+	calls       atomic.Int64
+}
+
+func (s *panickingSealVerifier) VerifySeal(*chain.MomentumStore, *nom.Momentum) error {
+	if s.calls.Add(1) == s.panicOnCall {
+		panic(s.value)
+	}
+	return nil
+}
+
+func (*panickingSealVerifier) MaxReorgDepth(frontierHeight, finalizedHeight uint64) uint64 {
+	return engine.EffectiveMaxReorgDepth(frontierHeight, finalizedHeight)
+}
+
+// TestReorgPruneReleasesViewsWhenSealVerifierPanics checks the views pinned
+// earlier in a reorg are released when a seal verifier panics while using
+// them: the fork-ancestor view during side-chain prevalidation (first
+// VerifySeal call) and the frontier view of a direct side-chain import (second
+// call, from ApplyMomentum on the first side momentum).
+func TestReorgPruneReleasesViewsWhenSealVerifierPanics(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		panicOnCall int64
+	}{
+		{name: "fork-ancestor-prevalidation", panicOnCall: 1},
+		{name: "direct-side-chain-import", panicOnCall: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &snapshotCountingEngine{MemEngine: storage.NewMemEngine()}
+			sentinel := fmt.Errorf("seal verifier panic (%s)", tc.name)
+			seal := &panickingSealVerifier{panicOnCall: tc.panicOnCall, value: sentinel}
+			f := newReorgPruneFixture(t, reorgPruneOptions{nomEngine: eng, seal: seal})
+			env := f.env
+
+			if got := waitForOpenSnapshots(eng, 1, 5*time.Second); got != 1 {
+				t.Fatalf("setup: open nom snapshots = %d, want 1", got)
+			}
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				_, _ = f.rm.ApplyBatch(context.Background(), makeNodeID(202), f.side)
+			}()
+			if recovered != sentinel {
+				t.Fatalf("ApplyBatch recovered %v, want seal verifier panic %v", recovered, sentinel)
+			}
+			if got := seal.calls.Load(); got != tc.panicOnCall {
+				t.Fatalf("VerifySeal calls = %d, want %d", got, tc.panicOnCall)
+			}
+
+			supersedeAndCheckNoLeakedViews(t, env, eng, "the seal verifier panic path")
+		})
 	}
 }

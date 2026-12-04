@@ -1283,12 +1283,31 @@ func (ap *AccountPool) RestoreUncommitted(snap *AccountPoolSnapshot) {
 }
 
 // PruneStaleUncommitted evaluates req.FilterUncommittedChain across all
-// uncommitted user accounts, evicting each account's first failing block and
-// every higher-height descendant while deleting emptied account managers.
+// uncommitted user accounts, evicting each account's first definitively
+// rejected block and every higher-height descendant while deleting emptied
+// account managers. Blocks whose check hits an indeterminate (storage) error
+// are kept.
 func (ap *AccountPool) PruneStaleUncommitted(req *AcknowledgementRequirement) int {
 	batches, totalEvicted := ap.pruneStaleUncommittedDeferred(req)
 	ap.notifyDeletionBatches(batches)
 	return totalEvicted
+}
+
+// PruneStaleUncommittedDeferred evicts exactly like PruneStaleUncommitted but
+// does not invoke listeners. It returns the number of evicted blocks and a
+// notify func, never nil, that dispatches their DeleteAccountBlock events.
+//
+// Callers that must evict while holding L1 AcquireInsert(), so that req's
+// pinned frontier is still the live one, use it to keep listeners out from
+// under L1: they MUST call notify only after releasing L1 (spec/02 §6
+// Unlock-Before-Callback Law). Lock order is L1 chainInsertMu -> L4 apMu, as
+// in MomentumPool's per-commit prune.
+func (ap *AccountPool) PruneStaleUncommittedDeferred(req *AcknowledgementRequirement) (evicted int, notify func()) {
+	batches, evicted := ap.pruneStaleUncommittedDeferred(req)
+	if len(batches) == 0 {
+		return evicted, func() {}
+	}
+	return evicted, func() { ap.notifyDeletionBatches(batches) }
 }
 
 // pruneStaleUncommittedDeferred performs state eviction under ap.mu and returns
