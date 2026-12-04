@@ -432,13 +432,16 @@ func TestBroadcastQueueConcurrentEnqueuePopClose(t *testing.T) {
 		popped    atomic.Int64
 		failures  = make(chan string, 64)
 	)
+	triggerClose := func() { closeOnce.Do(func() { close(closeNow) }) }
+	// fail records s and closes the queue, so producers stop at their next
+	// refused enqueue instead of running on to maxSeq.
 	fail := func(s string) {
 		select {
 		case failures <- s:
 		default:
 		}
+		triggerClose()
 	}
-	triggerClose := func() { closeOnce.Do(func() { close(closeNow) }) }
 
 	var closerWG sync.WaitGroup
 	closerWG.Add(1)
@@ -527,7 +530,6 @@ func TestBroadcastQueueConcurrentEnqueuePopClose(t *testing.T) {
 			for seq := 0; ; seq++ {
 				if seq == maxSeq {
 					fail("Close never landed while producers were running")
-					triggerClose()
 					return
 				}
 				buf = buf[:hdr+(seq*7+p)%200]
