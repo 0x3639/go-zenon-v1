@@ -70,23 +70,31 @@ func assertCachedVerdict(t *testing.T, m *nom.Momentum, pm *PreverifiedMomentum,
 	}
 }
 
-// TestPreverifiedMomentumInPlaceMutationInvalidatesCache is the LUP-224 (#84)
-// regression: mutating any ComputeHash preimage field, PublicKey or Signature
-// in place after PreverifyMomentum, while leaving m.Hash untouched, must not
-// reuse the stale HashOK/SigOK verdicts.
-func TestPreverifiedMomentumInPlaceMutationInvalidatesCache(t *testing.T) {
-	t.Parallel()
+// preverifyMutationCase is one in-place mutation of a preverifyFixtureMomentum
+// that leaves m.Hash untouched, with the uncached verdict it produces on v1 and
+// v2 momentums.
+type preverifyMutationCase struct {
+	name   string
+	mutate func(m *nom.Momentum)
+	wantV1 error
+	wantV2 error
+}
 
+func (tc preverifyMutationCase) want(version uint64) error {
+	if version >= 2 {
+		return tc.wantV2
+	}
+	return tc.wantV1
+}
+
+// preverifyMutationCases covers every ComputeHash preimage field (including
+// Data/Content element, length and order changes), PublicKey and Signature.
+func preverifyMutationCases() []preverifyMutationCase {
 	extraHeader := types.AccountHeader{
 		Address:    types.Address{0x03},
 		HashHeight: types.HashHeight{Hash: types.Hash{0x33}, Height: 1},
 	}
-	cases := []struct {
-		name   string
-		mutate func(m *nom.Momentum)
-		wantV1 error
-		wantV2 error
-	}{
+	return []preverifyMutationCase{
 		{"Version", func(m *nom.Momentum) { m.Version++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
 		{"ChainIdentifier", func(m *nom.Momentum) { m.ChainIdentifier++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
 		{"PreviousHash", func(m *nom.Momentum) { m.PreviousHash[0] ^= 1 }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
@@ -109,13 +117,18 @@ func TestPreverifiedMomentumInPlaceMutationInvalidatesCache(t *testing.T) {
 		{"PublicKey[0] byte flip", func(m *nom.Momentum) { m.PublicKey[0] ^= 1 }, vmerr.ErrMSignatureInvalid, vmerr.ErrMSignatureInvalid},
 		{"Signature[0] byte flip", func(m *nom.Momentum) { m.Signature[0] ^= 1 }, vmerr.ErrMSignatureInvalid, vmerr.ErrMSignatureInvalid},
 	}
+}
+
+// TestPreverifiedMomentumInPlaceMutationInvalidatesCache is the LUP-224 (#84)
+// regression: mutating any ComputeHash preimage field, PublicKey or Signature
+// in place after PreverifyMomentum, while leaving m.Hash untouched, must not
+// reuse the stale HashOK/SigOK verdicts.
+func TestPreverifiedMomentumInPlaceMutationInvalidatesCache(t *testing.T) {
+	t.Parallel()
 
 	for _, version := range []uint64{1, 2} {
-		for _, tc := range cases {
-			want := tc.wantV1
-			if version >= 2 {
-				want = tc.wantV2
-			}
+		for _, tc := range preverifyMutationCases() {
+			want := tc.want(version)
 			t.Run(fmt.Sprintf("v%d/%s", version, tc.name), func(t *testing.T) {
 				m := preverifyFixtureMomentum(version)
 				pm := mustPreverifyValid(t, m)
@@ -126,6 +139,54 @@ func TestPreverifiedMomentumInPlaceMutationInvalidatesCache(t *testing.T) {
 					t.Fatalf("mutation must leave m.Hash untouched")
 				}
 				assertCachedVerdict(t, m, pm, want)
+			})
+		}
+	}
+}
+
+// TestPreverifiedMomentumRestoredFieldDropsStaleRejection is the reverse of
+// the LUP-224 regression: PreverifyMomentum runs on a mutated momentum, so a
+// false HashOK (or SigOK) verdict is cached; restoring the original field
+// values in place makes m valid again under the same pointer and Hash, and
+// the stale rejection must not be reused.
+func TestPreverifiedMomentumRestoredFieldDropsStaleRejection(t *testing.T) {
+	t.Parallel()
+
+	for _, version := range []uint64{1, 2} {
+		for _, tc := range preverifyMutationCases() {
+			want := tc.want(version)
+			if want == nil {
+				continue // the mutation leaves m valid, so no rejection is cached
+			}
+			t.Run(fmt.Sprintf("v%d/%s", version, tc.name), func(t *testing.T) {
+				m := preverifyFixtureMomentum(version)
+				orig := m.Copy()
+				tc.mutate(m)
+				if m.Hash != orig.Hash {
+					t.Fatalf("mutation must leave m.Hash untouched")
+				}
+
+				pm := PreverifyMomentum(m)
+				switch {
+				case errors.Is(want, vmerr.ErrMHashInvalid):
+					if pm.ValidMask&PreverifyHash == 0 || pm.HashOK {
+						t.Fatalf("preverify of mutated momentum: mask=%b HashOK=%v, want hash evaluated and HashOK=false", pm.ValidMask, pm.HashOK)
+					}
+				case errors.Is(want, vmerr.ErrMSignatureInvalid):
+					if pm.ValidMask&PreverifySig == 0 || !pm.HashOK || pm.SigOK {
+						t.Fatalf("preverify of mutated momentum: mask=%b HashOK=%v SigOK=%v, want sig evaluated, HashOK=true and SigOK=false", pm.ValidMask, pm.HashOK, pm.SigOK)
+					}
+				default:
+					t.Fatalf("unexpected case verdict %v", want)
+				}
+				// The stale rejection is correct while m is still mutated.
+				assertCachedVerdict(t, m, pm, want)
+
+				*m = *orig // restore every field in place; the pointer is unchanged
+				if pm.Momentum != m || pm.MomentumHash != m.Hash {
+					t.Fatalf("restored momentum must keep the preverified pointer and Hash")
+				}
+				assertCachedVerdict(t, m, pm, nil)
 			})
 		}
 	}
@@ -251,11 +312,10 @@ func TestPreverifiedMomentumSnapshotCoversComputeHashPreimage(t *testing.T) {
 	}
 }
 
-// TestVerifyMomentumTransactionPreverifiedInPlaceMutation exercises the
-// production wiring (Context.WithPreverifiedMomentum -> VerifyMomentumTransaction):
-// a hashed field mutated in place after Stage-2 must fail with ErrMHashInvalid.
-func TestVerifyMomentumTransactionPreverifiedInPlaceMutation(t *testing.T) {
-	t.Parallel()
+// newPreverifyTxFixture returns a harness and a valid, signed height-2
+// MomentumTransaction extending its genesis.
+func newPreverifyTxFixture(t *testing.T) (*testHarness, *nom.Momentum, *chain.MomentumTransaction) {
+	t.Helper()
 	h := newHarness(t, nil)
 	m1, _ := h.mp.Frontier()
 
@@ -272,13 +332,83 @@ func TestVerifyMomentumTransactionPreverifiedInPlaceMutation(t *testing.T) {
 		Detailed: &nom.DetailedMomentum{Momentum: m2},
 		Changes:  storage.NewPatch(),
 	}
-	vctx := h.ctx().WithPreverifiedMomentum(PreverifyMomentum(m2))
+	return h, m2, tx
+}
+
+// TestVerifyMomentumTransactionPreverifiedInPlaceMutation exercises the
+// production wiring (Context.WithPreverifiedMomentum -> VerifyMomentumTransaction):
+// a hashed field mutated in place after Stage-2 must fail with ErrMHashInvalid.
+func TestVerifyMomentumTransactionPreverifiedInPlaceMutation(t *testing.T) {
+	t.Parallel()
+	h, m2, tx := newPreverifyTxFixture(t)
+	pm := PreverifyMomentum(m2)
+	vctx := h.ctx().WithPreverifiedMomentum(pm)
 
 	if err := VerifyMomentumTransaction(vctx, tx, stubSealVerifier{}); err != nil {
 		t.Fatalf("unmodified preverified MomentumTransaction failed: %v", err)
 	}
+	// Control: the context-attached verdicts are consulted for the untouched
+	// momentum, so forcing them false must surface through
+	// VerifyMomentumTransaction.
+	pm.HashOK = false
+	if err := VerifyMomentumTransaction(vctx, tx, stubSealVerifier{}); !errors.Is(err, vmerr.ErrMHashInvalid) {
+		t.Fatalf("forced HashOK=false on unmodified momentum: got %v, want ErrMHashInvalid (context cache not consulted)", err)
+	}
+	pm.HashOK = true
+	pm.SigOK = false
+	if err := VerifyMomentumTransaction(vctx, tx, stubSealVerifier{}); !errors.Is(err, vmerr.ErrMSignatureInvalid) {
+		t.Fatalf("forced SigOK=false on unmodified momentum: got %v, want ErrMSignatureInvalid (context cache not consulted)", err)
+	}
+	pm.SigOK = true
+
 	m2.TimestampUnix++
 	if err := VerifyMomentumTransaction(vctx, tx, stubSealVerifier{}); !errors.Is(err, vmerr.ErrMHashInvalid) {
 		t.Fatalf("in-place TimestampUnix mutation after PreverifyMomentum: got %v, want ErrMHashInvalid", err)
+	}
+}
+
+// TestVerifyMomentumTransactionPreverifiedRestoredFieldDropsStaleRejection is
+// the reverse of TestVerifyMomentumTransactionPreverifiedInPlaceMutation
+// through the Context wiring: Stage-2 runs on a mutated momentum and caches a
+// rejection, the field is restored in place, and VerifyMomentumTransaction
+// must accept the now-valid momentum instead of reusing the stale verdict.
+func TestVerifyMomentumTransactionPreverifiedRestoredFieldDropsStaleRejection(t *testing.T) {
+	t.Parallel()
+
+	// Each toggle is its own inverse: applied once it invalidates m, applied
+	// again it restores the original value.
+	cases := []struct {
+		name   string
+		toggle func(m *nom.Momentum)
+		want   error
+	}{
+		{"TimestampUnix", func(m *nom.Momentum) { m.TimestampUnix ^= 1 }, vmerr.ErrMHashInvalid},
+		{"Signature[0]", func(m *nom.Momentum) { m.Signature[0] ^= 1 }, vmerr.ErrMSignatureInvalid},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, m2, tx := newPreverifyTxFixture(t)
+
+			tc.toggle(m2)
+			pm := PreverifyMomentum(m2)
+			wantHashOK := !errors.Is(tc.want, vmerr.ErrMHashInvalid)
+			if pm.ValidMask&(PreverifyHash|PreverifySig) != PreverifyHash|PreverifySig ||
+				pm.HashOK != wantHashOK || (wantHashOK && pm.SigOK) {
+				t.Fatalf("preverify of mutated momentum: mask=%b HashOK=%v SigOK=%v, want both evaluated and a cached %v", pm.ValidMask, pm.HashOK, pm.SigOK, tc.want)
+			}
+			vctx := h.ctx().WithPreverifiedMomentum(pm)
+			if err := VerifyMomentumTransaction(vctx, tx, stubSealVerifier{}); !errors.Is(err, tc.want) {
+				t.Fatalf("mutated momentum: got %v, want %v", err, tc.want)
+			}
+
+			tc.toggle(m2)
+			if err := VerifyMomentumTransaction(vctx, tx, stubSealVerifier{}); err != nil {
+				t.Fatalf("restored momentum, transaction verifier: got %v, want nil (stale Stage-2 rejection reused)", err)
+			}
+			if err := VerifyMomentumStaticWithPreverified(m2, pm); err != nil {
+				t.Fatalf("restored momentum, static verifier: got %v, want nil (stale Stage-2 rejection reused)", err)
+			}
+		})
 	}
 }
