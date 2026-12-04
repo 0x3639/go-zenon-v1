@@ -36,6 +36,12 @@ const (
 	DiscV4FindNodeBurst              = 8                      // 8 bonded FINDNODE burst capacity (P6-12)
 	DiscV4MaxPreBondPings            = 1024
 	DiscV4MaxFindNodeTrack           = 1024
+	// DiscV4MaxReplacements bounds the per-bucket list of bonded newcomers that
+	// arrived while their bucket was full of bonded entries (LUP-168).
+	DiscV4MaxReplacements = 10
+	// DiscV4MaxTailProbes bounds the number of full-bucket tail liveness probes
+	// in flight across the whole table; each bucket has at most one (LUP-168).
+	DiscV4MaxTailProbes = 16
 
 	PacketPing      byte = 0x01
 	PacketPong      byte = 0x02
@@ -381,11 +387,23 @@ type DiscoveryV4 struct {
 	seeds            []*p2p.Enode
 	inboundSem       chan struct{}
 	bondSem          chan struct{}
+	tailProbeSem     chan struct{}
 	findNodeCooldown time.Duration
 	findNodeBurst    int
 
-	mu           sync.Mutex
-	buckets      [257][]*p2p.Enode
+	// tailProbe checks the liveness of a full bucket's least-recently-seen
+	// entry. nil means d.Ping; tests set it before Start to observe or gate
+	// probes.
+	tailProbe func(ctx context.Context, n *p2p.Enode) error
+
+	mu      sync.Mutex
+	buckets [257][]*p2p.Enode
+	// replacements[dist] holds up to DiscV4MaxReplacements bonded newcomers
+	// for a full bucket, most recent first. They are promoted only into a
+	// slot freed by a failed tail probe.
+	replacements [257][]*p2p.Enode
+	// replacing[dist] is set while a tail probe for that bucket is in flight.
+	replacing    [257]bool
 	pending      []*pendingReply
 	preBondPings map[p2p.NodeID]time.Time
 	lastFindNode map[p2p.NodeID]findNodeBucket
@@ -480,6 +498,7 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		seeds:            seeds,
 		inboundSem:       make(chan struct{}, DiscV4MaxInboundBonds),
 		bondSem:          make(chan struct{}, DiscV4MaxBondingPingPongs),
+		tailProbeSem:     make(chan struct{}, DiscV4MaxTailProbes),
 		findNodeCooldown: fnCooldown,
 		findNodeBurst:    fnBurst,
 		preBondPings:     make(map[p2p.NodeID]time.Time),
@@ -558,7 +577,18 @@ func (d *DiscoveryV4) Stop() error {
 }
 
 // AddNode inserts or refreshes a node in the Kademlia routing table (16/bucket).
-// When a bucket is full, unbonded candidate entries are evicted before any bonded entry.
+// Callers must already hold a valid bond with n.
+//
+// When n's bucket is full, an unbonded entry (searched from the tail) is
+// evicted for n. When every entry is bonded, no entry is evicted here: n is
+// queued in the bucket's bounded replacement list and the least-recently-seen
+// entry (the tail) is pinged asynchronously. A tail that answers is kept and
+// moved to the front; only a tail that fails to answer is evicted, and the
+// most recent bonded replacement takes its place (LUP-168, upstream go-zenon
+// pingreplace).
+//
+// AddNode never blocks on the network. It is called from the UDP read loop,
+// which must stay free to read the probe's pong.
 func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
 	if n == nil || n.ID == d.selfID || n.ID.IsZero() {
 		return
@@ -567,71 +597,213 @@ func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
 	if dist <= 0 || dist >= len(d.buckets) {
 		return
 	}
+	// Table entries are private copies, so a pending tail probe can tell by
+	// pointer identity whether the tail was refreshed while it was in flight.
+	cpy := *n
+	cpy.IP = append(net.IP(nil), n.IP...)
+	n = &cpy
 
 	d.mu.Lock()
-	b := d.buckets[dist]
-	for i, existing := range b {
-		if existing.ID == n.ID {
-			copy(b[1:i+1], b[0:i])
-			b[0] = n
-			d.buckets[dist] = b
-			d.mu.Unlock()
-			_ = d.db.UpdateNode(n)
-			return
-		}
-	}
-	if len(b) < DiscV4BucketSize {
-		d.buckets[dist] = append([]*p2p.Enode{n}, b...)
+	if d.bumpOrInsertLocked(dist, n) {
 		d.mu.Unlock()
 		_ = d.db.UpdateNode(n)
 		return
 	}
-	snap := append([]*p2p.Enode(nil), b...)
+	snap := append([]*p2p.Enode(nil), d.buckets[dist]...)
 	d.mu.Unlock()
 
 	// Prefer evicting an unbonded bucket entry (searching from tail toward head)
-	// before ever evicting a bonded entry.
-	var unbondedVictim p2p.NodeID
-	hasUnbondedVictim := false
+	// before ever evicting a bonded entry. NodeDB lookups run without d.mu.
+	var unbondedVictim *p2p.Enode
 	for i := len(snap) - 1; i >= 0; i-- {
 		cand := snap[i]
 		if !d.db.HasBondWithIP(cand.ID, cand.IP, DiscV4BondExpiration) {
-			unbondedVictim = cand.ID
-			hasUnbondedVictim = true
+			unbondedVictim = cand
 			break
 		}
 	}
 
 	d.mu.Lock()
-	b = d.buckets[dist]
+	if d.bumpOrInsertLocked(dist, n) {
+		d.mu.Unlock()
+		_ = d.db.UpdateNode(n)
+		return
+	}
+	if unbondedVictim != nil {
+		b := d.buckets[dist]
+		for i := len(b) - 1; i >= 0; i-- {
+			// Pointer identity: an entry refreshed since the snapshot is a
+			// new copy and is no longer known to be unbonded.
+			if b[i] == unbondedVictim {
+				copy(b[1:i+1], b[0:i])
+				b[0] = n
+				d.removeReplacementLocked(dist, n.ID)
+				d.mu.Unlock()
+				_ = d.db.UpdateNode(n)
+				return
+			}
+		}
+	}
+	// Every entry is bonded: never evict one without a failed liveness probe.
+	d.addReplacementLocked(dist, n)
+	oldest, tg, probe := d.reserveTailProbeLocked(dist)
+	d.mu.Unlock()
+	// Persist the bonded newcomer as before; it stays a NodeDB dial candidate.
+	_ = d.db.UpdateNode(n)
+
+	if !probe {
+		return
+	}
+	if !tg.Go(func(ctx context.Context) { d.probeTail(ctx, dist, oldest) }) {
+		d.mu.Lock()
+		d.replacing[dist] = false
+		d.mu.Unlock()
+		<-d.tailProbeSem
+	}
+}
+
+// bumpOrInsertLocked moves n to the front of its bucket if its ID is already
+// there, or inserts it at the front if the bucket has room. It reports
+// whether n is now in the bucket. The caller must hold d.mu.
+func (d *DiscoveryV4) bumpOrInsertLocked(dist int, n *p2p.Enode) bool {
+	b := d.buckets[dist]
 	for i, existing := range b {
 		if existing.ID == n.ID {
 			copy(b[1:i+1], b[0:i])
 			b[0] = n
-			d.buckets[dist] = b
-			d.mu.Unlock()
-			_ = d.db.UpdateNode(n)
-			return
+			d.removeReplacementLocked(dist, n.ID)
+			return true
 		}
 	}
 	if len(b) < DiscV4BucketSize {
-		b = append([]*p2p.Enode{n}, b...)
-	} else {
-		evictIdx := len(b) - 1
-		if hasUnbondedVictim {
-			for i := len(b) - 1; i >= 0; i-- {
-				if b[i].ID == unbondedVictim {
-					evictIdx = i
-					break
-				}
-			}
+		d.buckets[dist] = append([]*p2p.Enode{n}, b...)
+		d.removeReplacementLocked(dist, n.ID)
+		return true
+	}
+	return false
+}
+
+// addReplacementLocked puts n at the front of its bucket's replacement list,
+// dropping any older record for the same ID and the oldest entry beyond
+// DiscV4MaxReplacements. The caller must hold d.mu.
+func (d *DiscoveryV4) addReplacementLocked(dist int, n *p2p.Enode) {
+	r := d.replacements[dist]
+	for i, existing := range r {
+		if existing.ID == n.ID {
+			r = append(r[:i], r[i+1:]...)
+			break
 		}
-		copy(b[1:evictIdx+1], b[0:evictIdx])
-		b[0] = n
+	}
+	if len(r) >= DiscV4MaxReplacements {
+		r = r[:DiscV4MaxReplacements-1]
+	}
+	d.replacements[dist] = append([]*p2p.Enode{n}, r...)
+}
+
+// removeReplacementLocked drops id from its bucket's replacement list. The
+// caller must hold d.mu.
+func (d *DiscoveryV4) removeReplacementLocked(dist int, id p2p.NodeID) {
+	r := d.replacements[dist]
+	for i, existing := range r {
+		if existing.ID == id {
+			copy(r[i:], r[i+1:])
+			r[len(r)-1] = nil
+			d.replacements[dist] = r[:len(r)-1]
+			return
+		}
+	}
+}
+
+// reserveTailProbeLocked claims the single probe slot of bucket dist and one
+// global probe permit, without blocking. It returns the tail to probe and the
+// TaskGroup to run the probe on. It reports false when discovery is not
+// running, a probe for this bucket is already in flight, or every global
+// permit is taken; the newcomer then just waits in the replacement list. On
+// success the caller must run probeTail or undo the reservation. The caller
+// must hold d.mu.
+func (d *DiscoveryV4) reserveTailProbeLocked(dist int) (*p2p.Enode, *common.TaskGroup, bool) {
+	b := d.buckets[dist]
+	if d.tg == nil || d.stopped || d.replacing[dist] || len(b) < DiscV4BucketSize {
+		return nil, nil, false
+	}
+	select {
+	case d.tailProbeSem <- struct{}{}:
+	default:
+		return nil, nil, false
+	}
+	d.replacing[dist] = true
+	return b[len(b)-1], d.tg, true
+}
+
+// probeTail pings oldest, the tail of bucket dist when the probe was
+// reserved, and applies the outcome to the bucket as it is afterwards:
+//   - A tail that answers stays. Ping's own AddNode has moved it to the front.
+//   - A tail that fails to answer is evicted, but only if it is still the
+//     same, unrefreshed tail entry.
+//   - A probe ended by shutdown says nothing about liveness and evicts
+//     nothing.
+//
+// Any free slot is then filled from the bonded replacements, most recent
+// first. It runs on the TaskGroup, never on the UDP read loop.
+func (d *DiscoveryV4) probeTail(ctx context.Context, dist int, oldest *p2p.Enode) {
+	defer func() { <-d.tailProbeSem }()
+
+	probe := d.tailProbe
+	if probe == nil {
+		probe = d.Ping
+	}
+	err := probe(ctx, oldest)
+	if err != nil && ctx.Err() != nil {
+		d.mu.Lock()
+		d.replacing[dist] = false
+		d.mu.Unlock()
+		return
+	}
+
+	// Check the replacements' bonds without holding d.mu (NodeDB I/O).
+	d.mu.Lock()
+	cands := append([]*p2p.Enode(nil), d.replacements[dist]...)
+	d.mu.Unlock()
+	bonded := make(map[*p2p.Enode]bool, len(cands))
+	for _, c := range cands {
+		bonded[c] = d.db.HasBondWithIP(c.ID, c.IP, DiscV4BondExpiration)
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.replacing[dist] = false
+	if d.stopped {
+		return
+	}
+	b := d.buckets[dist]
+	if err != nil && len(b) > 0 && b[len(b)-1] == oldest {
+		b[len(b)-1] = nil
+		b = b[:len(b)-1]
+	}
+	// Drop replacements found unbonded; entries added or refreshed since the
+	// check are new copies, so they are kept but not promoted this time.
+	r := d.replacements[dist][:0]
+	var eligible []*p2p.Enode
+	for _, c := range d.replacements[dist] {
+		ok, checked := bonded[c]
+		if checked && !ok {
+			continue
+		}
+		r = append(r, c)
+		if ok {
+			eligible = append(eligible, c)
+		}
+	}
+	clear(d.replacements[dist][len(r):])
+	d.replacements[dist] = r
+	for _, c := range eligible {
+		if len(b) >= DiscV4BucketSize {
+			break
+		}
+		b = append([]*p2p.Enode{c}, b...)
+		d.removeReplacementLocked(dist, c.ID)
 	}
 	d.buckets[dist] = b
-	d.mu.Unlock()
-	_ = d.db.UpdateNode(n)
 }
 
 // addCandidateNode records a third-party Enode learned via PacketNeighbors ONLY if its
