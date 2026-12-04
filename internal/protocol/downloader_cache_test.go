@@ -63,6 +63,7 @@ func cacheTestBlock(t testing.TB, h types.Hash, height uint64, size int64) *nom.
 type cacheHarness struct {
 	t      *testing.T
 	d      *Downloader
+	clock  *common.MockClock
 	peer   p2p.NodeID
 	base   uint64
 	hashes []types.Hash
@@ -71,12 +72,14 @@ type cacheHarness struct {
 
 func newCacheHarness(t *testing.T, n int) *cacheHarness {
 	t.Helper()
+	clock := common.NewMockClock(time.Unix(1_700_000_000, 0).UTC())
 	c := &cacheHarness{
-		t:    t,
-		d:    NewDownloader(DownloaderConfig{Clock: common.NewMockClock(time.Unix(1_700_000_000, 0).UTC())}),
-		peer: cacheTestNodeID(1),
-		base: 1_000,
-		pos:  make(map[types.Hash]int, n),
+		t:     t,
+		d:     NewDownloader(DownloaderConfig{Clock: clock}),
+		clock: clock,
+		peer:  cacheTestNodeID(1),
+		base:  1_000,
+		pos:   make(map[types.Hash]int, n),
 	}
 	for i := 0; i < n; i++ {
 		h := cacheTestHash(uint64(i))
@@ -109,13 +112,30 @@ func (c *cacheHarness) queueHashes(from uint64, hashes []types.Hash) int {
 	return c.d.DeliverHashes(c.peer, newestFirst)
 }
 
-// deliver hands the block at queue position pos to DeliverBlocks, with a body
-// that claims height claimed, and checks the cache invariants afterwards.
+// deliverClaiming hands the block at queue position pos to DeliverBlocks as
+// the reply to a request for it, with a body that claims height claimed, and
+// checks the cache invariants afterwards.
 func (c *cacheHarness) deliverClaiming(pos int, claimed uint64, size int64) {
 	c.t.Helper()
-	dm := cacheTestBlock(c.t, c.hashes[pos], claimed, size)
+	h := c.hashes[pos]
+	c.request(h)
+	dm := cacheTestBlock(c.t, h, claimed, size)
 	c.d.DeliverBlocks(c.peer, []*nom.DetailedMomentum{dm})
 	c.check()
+}
+
+// request records a GetBlocksMsg for h to the harness peer, as the scheduler
+// would, unless one is already in flight. DeliverBlocks then sees a reply that
+// answers a request (#47 accepts nothing else).
+func (c *cacheHarness) request(h types.Hash) {
+	c.d.mu.Lock()
+	defer c.d.mu.Unlock()
+	if req, ok := c.d.pendingBlocks[h]; ok && req.peerID == c.peer {
+		return
+	}
+	req := &blockReq{peerID: c.peer, hashes: []types.Hash{h}, sentAt: c.d.clock.Now()}
+	c.d.peerBlockReqs[c.peer] = append(c.d.peerBlockReqs[c.peer], req)
+	c.d.pendingBlocks[h] = req
 }
 
 func (c *cacheHarness) deliver(pos int, size int64) {
@@ -154,10 +174,51 @@ func (c *cacheHarness) deferredPositions() []int {
 func (c *cacheHarness) pop(limit int) []types.Hash {
 	c.t.Helper()
 	c.d.mu.Lock()
-	_, hashes := c.d.takeReadyPrefixLocked(limit)
+	ready := c.d.takeReadyPrefixLocked(limit)
 	c.d.mu.Unlock()
 	c.check()
+	var hashes []types.Hash
+	for _, rb := range ready {
+		hashes = append(hashes, rb.hash)
+	}
 	return hashes
+}
+
+// schedule runs the block scheduler once with origin as the session origin,
+// sends the planned requests outside mu as the sync loop does, and returns the
+// queue positions requested, in request order.
+func (c *cacheHarness) schedule(origin SyncPeer) []int {
+	c.t.Helper()
+	c.d.mu.Lock()
+	jobs := c.d.scheduleBlockFetchesLocked(origin, c.d.clock.Now())
+	c.d.mu.Unlock()
+	var positions []int
+	for _, job := range jobs {
+		if err := job.peer.RequestBlocks(job.hashes); err != nil {
+			c.t.Fatalf("RequestBlocks: %v", err)
+		}
+		for _, h := range job.hashes {
+			positions = append(positions, c.pos[h])
+		}
+	}
+	c.check()
+	return positions
+}
+
+// recordingPeer records the hashes it is asked for and never replies.
+type recordingPeer struct {
+	id        p2p.NodeID
+	requested [][]types.Hash
+}
+
+func (p *recordingPeer) ID() p2p.NodeID                               { return p.id }
+func (p *recordingPeer) Head() (types.Hash, uint64)                   { return types.Hash{}, 1 << 40 }
+func (p *recordingPeer) RequestHashes(types.Hash, uint64) error       { return nil }
+func (p *recordingPeer) RequestHashesFromNumber(uint64, uint64) error { return nil }
+func (p *recordingPeer) Disconnect(p2p.DiscReason)                    {}
+func (p *recordingPeer) RequestBlocks(hashes []types.Hash) error {
+	p.requested = append(p.requested, slices.Clone(hashes))
+	return nil
 }
 
 func (c *cacheHarness) check() {
@@ -175,7 +236,7 @@ func cacheInvariantErrLocked(d *Downloader) error {
 	var sum int64
 	for h, cb := range d.blockCache {
 		sum += cb.bytes
-		if want := estimateDetailedMomentumBytes(cb.dm); cb.bytes != want {
+		if want := d.blockBytes(cb.dm); cb.bytes != want {
 			return fmt.Errorf("cached %x charged %d bytes, estimate is %d", h[:4], cb.bytes, want)
 		}
 		if qh, ok := d.hashQueueSet[h]; !ok || qh != cb.height {
@@ -362,6 +423,38 @@ func TestBlockCacheHeadOfLineLiveness(t *testing.T) {
 		wantPositions(t, "cached after pop", c.cachedPositions(), []int{1})
 	})
 
+	t.Run("deferred successor above the whole cap is requested once it is next", func(t *testing.T) {
+		c := newCacheHarness(t, 4)
+		origin := &recordingPeer{id: c.peer}
+		c.d.mu.Lock()
+		c.d.originVerified = true
+		c.d.mu.Unlock()
+
+		huge := BlockCacheMaxBytes + 1*mib
+		c.deliver(0, 1*mib)
+		c.deliver(1, huge) // refused: not next, and 1 MiB is cached below it
+		wantPositions(t, "cached", c.cachedPositions(), []int{0})
+		wantPositions(t, "deferred", c.deferredPositions(), []int{1})
+		wantPositions(t, "requested while deferred", c.schedule(origin), []int{2, 3})
+
+		// Position 0 imports; position 1 becomes the next block to import. Its
+		// recorded size can never fit beside anything, yet it must be requested.
+		if popped := c.pop(MaxBlockProcess); !slices.Equal(popped, c.hashes[:1]) {
+			t.Fatalf("popped %d hashes, want only position 0", len(popped))
+		}
+		wantPositions(t, "deferred after pop", c.deferredPositions(), nil)
+		wantPositions(t, "requested once next", c.schedule(origin), []int{1})
+		if n := len(origin.requested); n != 2 || !slices.Equal(origin.requested[n-1], c.hashes[1:2]) {
+			t.Fatalf("RequestBlocks calls = %v, want the last one to ask for position 1 alone", origin.requested)
+		}
+
+		c.deliver(1, huge)
+		wantPositions(t, "cached once delivered", c.cachedPositions(), []int{1})
+		if got := c.cacheBytes(); got != huge {
+			t.Fatalf("blockCacheBytes = %d, want %d", got, huge)
+		}
+	})
+
 	t.Run("peer-claimed height cannot evict the next block", func(t *testing.T) {
 		c := newCacheHarness(t, 100)
 		c.deliver(0, 30*mib)
@@ -476,8 +569,13 @@ type cacheTestPeer struct {
 	d      *Downloader
 	chain  []*nom.DetailedMomentum // chain[i] has height firstHeight+i
 	first  uint64
-	onReq  func(hashes []types.Hash)
 	byHash map[types.Hash]*nom.DetailedMomentum
+	// onReq runs on each GetBlocksMsg before the reply.
+	onReq func(hashes []types.Hash)
+	// reply picks the requested hashes the reply carries; nil means all.
+	reply func(hashes []types.Hash) []types.Hash
+	// after runs once the reply has been delivered.
+	after func()
 }
 
 func (p *cacheTestPeer) ID() p2p.NodeID { return p.id }
@@ -498,130 +596,320 @@ func (p *cacheTestPeer) RequestHashesFromNumber(from, count uint64) error {
 	return nil
 }
 func (p *cacheTestPeer) RequestBlocks(hashes []types.Hash) error {
-	p.onReq(hashes)
+	if p.onReq != nil {
+		p.onReq(hashes)
+	}
+	served := hashes
+	if p.reply != nil {
+		served = p.reply(hashes)
+	}
 	var out []*nom.DetailedMomentum
-	for _, h := range hashes {
+	for _, h := range served {
 		out = append(out, p.byHash[h])
 	}
 	p.d.DeliverBlocks(p.id, out)
+	if p.after != nil {
+		p.after()
+	}
 	return nil
 }
 func (p *cacheTestPeer) Disconnect(p2p.DiscReason) {}
 
-// End to end: a chain of blocks that only fit a few at a time syncs without
-// stalling, the cache stays within its cap, and refused blocks are not
-// requested again before they could fit.
-func TestDownloaderSyncsLargeBlocksWithinByteCap(t *testing.T) {
-	const (
-		n        = 64
-		size     = 9 * mib // 7 fit in 64 MiB
-		genesisH = uint64(1)
-	)
-	genesis := cacheTestHash(1 << 40)
-	var (
-		headMu  sync.Mutex
-		curH    = genesisH
-		curHash = genesis
-	)
+// largeSync syncs a chain of n blocks of size bytes each from one peer that
+// answers synchronously, and watches the block cache after every reply.
+type largeSync struct {
+	t       *testing.T
+	dl      *Downloader
+	peer    *cacheTestPeer
+	genesis uint64
+	n       int
 
-	var dl *Downloader
-	dl = NewDownloader(DownloaderConfig{
+	headMu sync.Mutex
+	curH   uint64
+	cancel context.CancelFunc // ends the sync early once an invariant fails
+
+	requested    int   // hashes requested
+	deferredReqs int   // requested hashes the byte cap was certain to refuse
+	sawDeferred  bool  // some fetch was deferred during the sync
+	maxBytes     int64 // peak blockCacheBytes
+	firstErr     error // first violated invariant
+
+	// planned holds every request of the scheduling passes seen so far, and
+	// refusals the hashes certain to be refused when the latest pass ran.
+	planned  map[*blockReq]bool
+	refusals map[types.Hash]bool
+}
+
+func newLargeSync(t *testing.T, n int, size int64) *largeSync {
+	t.Helper()
+	const genesisH = uint64(1)
+	s := &largeSync{t: t, genesis: genesisH, n: n, curH: genesisH, planned: map[*blockReq]bool{}}
+	genesis := cacheTestHash(1 << 40)
+	curHash := genesis
+
+	s.dl = NewDownloader(DownloaderConfig{
 		Clock: common.NewMockClock(time.Unix(1_700_000_000, 0).UTC()),
 		CurrentHead: func() (types.Hash, uint64) {
-			headMu.Lock()
-			defer headMu.Unlock()
-			return curHash, curH
+			s.headMu.Lock()
+			defer s.headMu.Unlock()
+			return curHash, s.curH
 		},
 		ImportBatch: func(_ context.Context, _ p2p.NodeID, batch []*nom.DetailedMomentum) (ReorgOutcome, error) {
-			headMu.Lock()
-			defer headMu.Unlock()
+			s.headMu.Lock()
+			defer s.headMu.Unlock()
 			for _, dm := range batch {
-				if dm.Momentum.Height != curH+1 || dm.Momentum.PreviousHash != curHash {
+				if dm.Momentum.Height != s.curH+1 || dm.Momentum.PreviousHash != curHash {
 					return ReorgOutcome{}, ErrBatchNonContiguous
 				}
-				curH, curHash = dm.Momentum.Height, dm.Momentum.Hash
+				s.curH, curHash = dm.Momentum.Height, dm.Momentum.Hash
 			}
-			return ReorgOutcome{Imported: len(batch), NewHeight: curH, NewHash: curHash}, nil
+			return ReorgOutcome{Imported: len(batch), NewHeight: s.curH, NewHash: curHash}, nil
 		},
 	})
 
-	peer := &cacheTestPeer{id: cacheTestNodeID(2), d: dl, first: genesisH + 1, byHash: map[types.Hash]*nom.DetailedMomentum{}}
+	s.peer = &cacheTestPeer{id: cacheTestNodeID(2), d: s.dl, first: genesisH + 1, byHash: map[types.Hash]*nom.DetailedMomentum{}}
 	prev := genesis
 	for i := 0; i < n; i++ {
 		h := cacheTestHash(uint64(i))
 		dm := cacheTestBlock(t, h, genesisH+1+uint64(i), size)
 		dm.Momentum.PreviousHash = prev
-		peer.chain = append(peer.chain, dm)
-		peer.byHash[h] = dm
+		s.peer.chain = append(s.peer.chain, dm)
+		s.peer.byHash[h] = dm
 		prev = h
 	}
+	s.peer.onReq = s.onRequest
+	s.peer.after = s.afterReply
+	s.dl.RegisterPeer(s.peer)
+	return s
+}
 
-	var (
-		requested    int
-		deferredReqs int
-		firstErr     error
-		maxBytes     int64
-	)
-	peer.onReq = func(hashes []types.Hash) {
-		requested += len(hashes)
-		dl.mu.Lock()
-		defer dl.mu.Unlock()
-		// Independently of deferredFetchesLocked: a hash whose last refused size
-		// cannot fit beside the blocks cached below it will be refused again.
-		want := make(map[types.Hash]bool, len(hashes))
-		for _, h := range hashes {
-			want[h] = true
-		}
-		var cachedBelow int64
-		for i, qh := range dl.blockOrder {
-			if cb, ok := dl.blockCache[qh.hash]; ok {
-				cachedBelow += cb.bytes
-				continue
-			}
-			if size, ok := dl.uncachedSize[qh.hash]; ok && want[qh.hash] && i > 0 && cachedBelow+size > BlockCacheMaxBytes {
-				deferredReqs++
-			}
+// onRequest counts requests for hashes the byte cap was certain to refuse when
+// the scheduler planned them, judged independently of deferredFetchesLocked.
+// The peer answers synchronously, so replies to earlier requests of the same
+// scheduling pass change the cache before later ones are sent; the judgement
+// therefore uses the cache as the first request of each pass found it.
+func (s *largeSync) onRequest(hashes []types.Hash) {
+	s.requested += len(hashes)
+	s.dl.mu.Lock()
+	defer s.dl.mu.Unlock()
+	if req := s.dl.pendingBlocks[hashes[0]]; !s.planned[req] {
+		s.refusals = certainRefusalsLocked(s.dl)
+		for _, r := range s.dl.peerBlockReqs[s.peer.id] {
+			s.planned[r] = true
 		}
 	}
-	// Check the invariants after every delivery the sync loop triggers.
-	checker := &invariantCheckingPeer{cacheTestPeer: peer, after: func() {
-		dl.mu.Lock()
-		defer dl.mu.Unlock()
-		if err := cacheInvariantErrLocked(dl); err != nil && firstErr == nil {
-			firstErr = err
+	for _, h := range hashes {
+		if s.refusals[h] {
+			s.deferredReqs++
 		}
-		maxBytes = max(maxBytes, dl.blockCacheBytes)
-	}}
-	dl.RegisterPeer(checker)
+	}
+}
 
+// certainRefusalsLocked returns the queued hashes a delivery would certainly
+// be refused for: not next in line, and their last refused size cannot fit
+// beside the blocks cached below them.
+func certainRefusalsLocked(d *Downloader) map[types.Hash]bool {
+	out := make(map[types.Hash]bool)
+	var cachedBelow int64
+	for i, qh := range d.blockOrder {
+		if cb, ok := d.blockCache[qh.hash]; ok {
+			cachedBelow += cb.bytes
+			continue
+		}
+		if size, ok := d.uncachedSize[qh.hash]; ok && i > 0 && cachedBelow+size > BlockCacheMaxBytes {
+			out[qh.hash] = true
+		}
+	}
+	return out
+}
+
+// afterReply checks the cache invariants and that no hash is left pending on
+// a request that is no longer in flight: such a hash is never requested again
+// before BlockHardTTL, which stalls a sync whose clock does not move.
+func (s *largeSync) afterReply() {
+	s.dl.mu.Lock()
+	defer s.dl.mu.Unlock()
+	if s.firstErr != nil {
+		return
+	}
+	fail := func(err error) {
+		s.firstErr = err
+		s.cancel()
+	}
+	if err := cacheInvariantErrLocked(s.dl); err != nil {
+		fail(err)
+		return
+	}
+	for h, req := range s.dl.pendingBlocks {
+		if !slices.Contains(s.dl.peerBlockReqs[req.peerID], req) {
+			fail(fmt.Errorf("hash %x is pending on a request that is no longer in flight", h[:4]))
+			return
+		}
+	}
+	s.maxBytes = max(s.maxBytes, s.dl.blockCacheBytes)
+	if len(s.dl.deferredFetchesLocked(len(s.dl.blockOrder))) > 0 {
+		s.sawDeferred = true
+	}
+}
+
+// nextToImport returns the hash at the front of the download queue.
+func (s *largeSync) nextToImport() (types.Hash, bool) {
+	s.dl.mu.Lock()
+	defer s.dl.mu.Unlock()
+	if len(s.dl.blockOrder) == 0 {
+		return types.Hash{}, false
+	}
+	return s.dl.blockOrder[0].hash, true
+}
+
+func (s *largeSync) run() {
+	s.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := dl.SynchroniseWith(ctx, checker); err != nil {
-		t.Fatalf("SynchroniseWith: %v (imported to height %d of %d)", err, curH, genesisH+n)
+	s.cancel = cancel
+	err := s.dl.SynchroniseWith(ctx, s.peer)
+	if s.firstErr != nil {
+		s.t.Fatalf("invariant violated during sync: %v", s.firstErr)
 	}
-	if curH != genesisH+n {
-		t.Fatalf("synced to height %d, want %d", curH, genesisH+n)
+	if err != nil {
+		s.t.Fatalf("SynchroniseWith: %v (imported to height %d of %d)", err, s.curH, s.genesis+uint64(s.n))
 	}
-	if firstErr != nil {
-		t.Fatalf("cache invariant violated during sync: %v", firstErr)
+	if want := s.genesis + uint64(s.n); s.curH != want {
+		s.t.Fatalf("synced to height %d, want %d", s.curH, want)
 	}
-	if maxBytes > BlockCacheMaxBytes {
-		t.Fatalf("blockCacheBytes peaked at %d, cap %d", maxBytes, BlockCacheMaxBytes)
+	if s.maxBytes > BlockCacheMaxBytes {
+		s.t.Fatalf("blockCacheBytes peaked at %d, cap %d", s.maxBytes, BlockCacheMaxBytes)
 	}
-	if deferredReqs != 0 {
-		t.Fatalf("requested %d blocks that the byte cap was certain to refuse", deferredReqs)
+	if s.deferredReqs != 0 {
+		s.t.Fatalf("requested %d blocks that the byte cap was certain to refuse", s.deferredReqs)
 	}
-	t.Logf("synced %d x %d MiB blocks; %d hashes requested; peak cache %d MiB", n, size/mib, requested, maxBytes/mib)
 }
 
-// invariantCheckingPeer runs after once each BlocksMsg has been delivered.
-type invariantCheckingPeer struct {
-	*cacheTestPeer
-	after func()
+// End to end: a chain of blocks that only fit a few at a time syncs without
+// stalling, the cache stays within its cap, and refused blocks are not
+// requested again before they could fit. The peer answers every request in
+// full, in one reply.
+func TestDownloaderSyncsLargeBlocksWithinByteCap(t *testing.T) {
+	const size = 9 * mib // 7 fit in 64 MiB
+	s := newLargeSync(t, 64, size)
+	s.run()
+	if !s.sawDeferred {
+		t.Fatal("no fetch was ever deferred: the test did not exercise the byte cap")
+	}
+	t.Logf("synced %d x %d MiB blocks; %d hashes requested; peak cache %d MiB", s.n, size/mib, s.requested, s.maxBytes/mib)
 }
 
-func (p *invariantCheckingPeer) RequestBlocks(hashes []types.Hash) error {
-	err := p.cacheTestPeer.RequestBlocks(hashes)
-	p.after()
-	return err
+// End to end with wire-sized replies: a 9 MiB block exceeds SoftResponseLimit,
+// so a real peer answers each GetBlocksMsg with one block and the rest of the
+// request must be reclaimed. The peer also holds back the next block to import
+// for a while, so out-of-order blocks fill the cache and later ones are
+// refused and deferred while requests keep completing partially.
+func TestDownloaderSyncsLargeBlocksFromPartialReplies(t *testing.T) {
+	const (
+		size       = 9 * mib
+		headDelays = 12 // > 7 blocks fit, so later out-of-order blocks are refused
+	)
+	if size <= SoftResponseLimit || size > int64(MaxMessageSize) {
+		t.Fatalf("block size %d must exceed SoftResponseLimit and fit in one message", size)
+	}
+	s := newLargeSync(t, 64, size)
+	delayed := 0
+	s.peer.reply = func(hashes []types.Hash) []types.Hash {
+		head, ok := s.nextToImport()
+		pick := hashes[0]
+		if ok && pick == head && delayed < headDelays && len(hashes) > 1 {
+			delayed++
+			pick = hashes[1]
+		}
+		return []types.Hash{pick}
+	}
+	s.run()
+	if delayed != headDelays {
+		t.Fatalf("held back the next block %d times, want %d", delayed, headDelays)
+	}
+	if !s.sawDeferred {
+		t.Fatal("no fetch was ever deferred: the test did not exercise the byte cap")
+	}
+	t.Logf("synced %d x %d MiB blocks one per reply; %d hashes requested; peak cache %d MiB", s.n, size/mib, s.requested, s.maxBytes/mib)
+}
+
+// A hash for a height that already holds another hash is tolerated like a
+// duplicate, but it is not progress: a reply of nothing else must neither
+// refresh sessionProgress nor drop the origin.
+func TestDownloaderHashHeightConflictsAreNotProgress(t *testing.T) {
+	c := newCacheHarness(t, 16)
+	c.d.mu.Lock()
+	start := c.d.sessionProgress
+	c.d.mu.Unlock()
+
+	c.clock.Advance(10 * time.Second)
+	var rivals []types.Hash
+	for i := 0; i < 16; i++ {
+		rivals = append(rivals, cacheTestHash(20_000+uint64(i)))
+	}
+	if added := c.queueHashes(c.base, rivals); added != 0 {
+		t.Fatalf("all-conflict reply added %d hashes, want 0", added)
+	}
+	c.check()
+	c.d.mu.Lock()
+	progress, rejected := c.d.sessionProgress, c.d.originRejected
+	c.d.mu.Unlock()
+	if !progress.Equal(start) {
+		t.Fatalf("all-conflict reply moved sessionProgress from %v to %v", start, progress)
+	}
+	if rejected {
+		t.Fatal("all-conflict reply rejected the origin")
+	}
+
+	// A reply that also queues a new height is progress.
+	c.clock.Advance(time.Second)
+	fresh := cacheTestHash(30_000)
+	if added := c.queueHashes(c.base+15, []types.Hash{rivals[15], fresh}); added != 1 {
+		t.Fatalf("mixed reply added %d hashes, want 1", added)
+	}
+	c.check()
+	c.d.mu.Lock()
+	progress = c.d.sessionProgress
+	c.d.mu.Unlock()
+	if now := c.clock.Now(); !progress.Equal(now) {
+		t.Fatalf("sessionProgress = %v after a reply with a new height, want %v", progress, now)
+	}
+}
+
+// A head-of-line chunk used to keep collecting past position 511, so blocks
+// beyond the head-of-line window were requested while the byte cache was full.
+func TestBlockSchedulerStopsHeadOfLineScanAtBoundary(t *testing.T) {
+	const n = HeadOfLinePrioritySlots + 200
+	c := newCacheHarness(t, n)
+	origin := &recordingPeer{id: c.peer}
+	c.d.mu.Lock()
+	c.d.originVerified = true
+	c.d.mu.Unlock()
+
+	// 8 x 8 MiB fills the byte cache.
+	for pos := 0; pos < 8; pos++ {
+		c.deliver(pos, 8*mib)
+	}
+	if got := c.cacheBytes(); got != BlockCacheMaxBytes {
+		t.Fatalf("blockCacheBytes = %d, want %d", got, BlockCacheMaxBytes)
+	}
+	// Positions 8..499 are in flight with another peer, so the first
+	// requestable position, 500, is close to the end of the window.
+	other := cacheTestNodeID(9)
+	c.d.mu.Lock()
+	inFlight := &blockReq{peerID: other, hashes: slices.Clone(c.hashes[8:500]), sentAt: c.d.clock.Now()}
+	c.d.peerBlockReqs[other] = []*blockReq{inFlight}
+	for _, h := range inFlight.hashes {
+		c.d.pendingBlocks[h] = inFlight
+	}
+	c.d.mu.Unlock()
+
+	wantPositions(t, "requested with a full cache", c.schedule(origin), posRange(500, HeadOfLinePrioritySlots-1))
+
+	// Once the cache drains, positions past the window are requested again.
+	c.pop(MaxBlockProcess)
+	got := c.schedule(origin)
+	if len(got) == 0 || got[0] != HeadOfLinePrioritySlots {
+		t.Fatalf("after the cache drained, requested %v; want a request starting at position %d", got, HeadOfLinePrioritySlots)
+	}
 }

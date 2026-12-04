@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -95,6 +96,11 @@ type DownloaderConfig struct {
 	Clock common.Clock
 	// Logger optionally logs sync rejections and session failures.
 	Logger common.Logger
+	// SpillDir is where a sync session spills a staged reorg candidate that
+	// does not fit in ReorgStageMemBytes (LUP-185). "" uses os.TempDir(). A
+	// non-empty SpillDir must belong to this node alone: Start removes stage
+	// files a crashed run left there.
+	SpillDir string
 }
 
 type peerRecord struct {
@@ -181,6 +187,9 @@ type Downloader struct {
 	blockCacheBytes          int64                // always exactly the sum of blockCache[*].bytes
 	uncachedSize             map[types.Hash]int64 // queued, uncached hash -> size of its last refused or evicted delivery
 	deliverNotify            chan struct{}
+	// blockBytes estimates a block's cache charge. It is always
+	// estimateDetailedMomentumBytes outside tests.
+	blockBytes func(*nom.DetailedMomentum) int64
 
 	tgMu sync.Mutex
 	tg   *common.TaskGroup
@@ -212,6 +221,7 @@ func NewDownloader(cfg DownloaderConfig) *Downloader {
 		blockCache:            make(map[types.Hash]cachedBlock),
 		uncachedSize:          make(map[types.Hash]int64),
 		deliverNotify:         make(chan struct{}, 1),
+		blockBytes:            estimateDetailedMomentumBytes,
 	}
 }
 
@@ -221,6 +231,11 @@ func (d *Downloader) Start(ctx context.Context) {
 	defer d.tgMu.Unlock()
 	if d.tg != nil {
 		return
+	}
+	if d.cfg.SpillDir != "" {
+		if err := removeStaleReorgStageFiles(d.cfg.SpillDir); err != nil && d.cfg.Logger != nil {
+			d.cfg.Logger.Warn("could not remove stale reorg stage files", "dir", d.cfg.SpillDir, "err", err.Error())
+		}
 	}
 	tg := common.NewTaskGroup(ctx)
 	tg.Go(d.syncLoop)
@@ -497,10 +512,13 @@ func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
 		height := matchedFrom + uint64(ascIdx)
 		// Track h only if it took a blockOrder slot. A hash for an already-held
 		// height is never fetched or popped, so caching it would pin its bytes
-		// until the session ends. It still counts toward added.
-		if d.insertOrderedHashLocked(h, height) {
-			d.hashQueueSet[h] = height
+		// until the session ends. Such a conflict is tolerated like a duplicate
+		// but is not progress, so it never refreshes sessionProgress.
+		if !d.insertOrderedHashLocked(h, height) {
+			dupQueued++
+			continue
 		}
+		d.hashQueueSet[h] = height
 		added++
 	}
 
@@ -513,8 +531,9 @@ func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
 			d.sessionProgress = d.clock.Now()
 		}
 	} else if dupQueued > 0 {
-		// P6-05: Tolerate duplicate/already-queued hashes (e.g. from late FIFO
-		// reply or overlapping window) without falsely banning the honest origin!
+		// P6-05: Tolerate duplicate/already-queued hashes and hashes for heights
+		// already queued (e.g. from late FIFO reply or overlapping window)
+		// without falsely banning the honest origin!
 	} else if matchedFrom > localHeight {
 		// Peer replied with zero new AND zero already-queued hashes (e.g. [genesisHash],
 		// empty reply, or only already-canonical hashes) for heights strictly above
@@ -748,7 +767,7 @@ func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMome
 		// and only the next block to import may exceed the byte cap. If there
 		// is no room, leave h uncached and clear pendingBlocks so blockOrder
 		// fetches it again; uncachedSize defers that until it can fit.
-		dmSize := estimateDetailedMomentumBytes(dm)
+		dmSize := d.blockBytes(dm)
 		headOfLine := len(d.blockOrder) > 0 && d.blockOrder[0].hash == h
 		if !d.reserveCacheLocked(queuedHeight, dmSize, headOfLine) {
 			d.uncachedSize[h] = dmSize
@@ -971,10 +990,164 @@ func (d *Downloader) nextHealthyPeerLocked(exclude p2p.NodeID, minHeight uint64)
 	return bestPeer, bestCap
 }
 
+// blkDispatch is a GetBlocksMsg the sync loop sends after releasing mu.
+type blkDispatch struct {
+	peer   SyncPeer
+	hashes []types.Hash
+}
+
+// scheduleBlockFetchesLocked plans the session's next GetBlocksMsg requests in
+// strict ascending height order and records them as in flight. The caller sends
+// them after releasing mu (P6-01..P6-04).
+//   - The first HeadOfLinePrioritySlots (512) positions of blockOrder are never
+//     throttled by BlockThrottleThreshold (P6-03).
+//   - Positions past them are requested only while cached + in flight stays
+//     below BlockCacheLimit (4,096) and the byte cache below
+//     BlockCacheMaxBytes (P6-02). A chunk never spans that boundary, so the
+//     throttle is checked before any position past it is collected (LUP-185).
+//   - Per-peer in-flight requests are bounded by peer.maxInflight (1..4) (P6-02).
+func (d *Downloader) scheduleBlockFetchesLocked(origin SyncPeer, now time.Time) []blkDispatch {
+	if len(d.blockOrder) == 0 || (!d.originVerified && now.Before(d.originEmptyRetryAt)) {
+		return nil
+	}
+	scanLimit := len(d.blockOrder)
+	if !d.originVerified {
+		if scanLimit > MaxBlocksResponse {
+			scanLimit = MaxBlocksResponse
+		}
+	} else if scanLimit > BlockCacheLimit {
+		scanLimit = BlockCacheLimit
+	}
+	deferred := d.deferredFetchesLocked(scanLimit)
+
+	// Collect eligible hashes in strict ascending height order.
+	var jobs []blkDispatch
+	pos := 0
+	for pos < scanLimit {
+		inHoL := pos < HeadOfLinePrioritySlots
+		if !inHoL {
+			if len(d.blockCache) >= BlockThrottleThreshold ||
+				len(d.blockCache)+len(d.pendingBlocks) >= BlockCacheLimit ||
+				d.blockCacheBytes >= BlockCacheMaxBytes {
+				break
+			}
+		}
+
+		// Find next needed (uncached, non-pending OR soft-retryable) hash at or after pos.
+		var (
+			chunk       []types.Hash
+			maxH        uint64
+			forceOrigin = !d.originVerified
+			excludePeer p2p.NodeID
+		)
+
+		// Reserve capacity for this chunk. A head-of-line chunk stops at the
+		// last head-of-line position.
+		chunkCap := MaxBlocksResponse
+		scanEnd := scanLimit
+		if inHoL {
+			scanEnd = min(scanLimit, HeadOfLinePrioritySlots)
+		} else {
+			remCap := BlockCacheLimit - (len(d.blockCache) + len(d.pendingBlocks))
+			if remCap <= 0 {
+				break
+			}
+			if remCap < chunkCap {
+				chunkCap = remCap
+			}
+		}
+
+		// First probe which peer will own this chunk so we respect its adaptive batchCap.
+		var chunkNextPos []int
+		for pos < scanEnd && len(chunk) < chunkCap {
+			qh := d.blockOrder[pos]
+			pos++
+			if _, cached := d.blockCache[qh.hash]; cached {
+				continue
+			}
+			if _, wait := deferred[qh.hash]; wait {
+				continue
+			}
+			_, isPending := d.pendingBlocks[qh.hash]
+			slowPeer, isSoftRetry := d.softRetryExclude[qh.hash]
+			if isPending && !isSoftRetry {
+				continue
+			}
+			if _, mustOrig := d.retryOnOrigin[qh.hash]; mustOrig {
+				forceOrigin = true
+			}
+			if isSoftRetry && excludePeer.IsZero() {
+				excludePeer = slowPeer
+			}
+			if qh.height > maxH {
+				maxH = qh.height
+			}
+			chunk = append(chunk, qh.hash)
+			chunkNextPos = append(chunkNextPos, pos)
+			if !d.originVerified && len(chunk) >= MaxBlocksResponse {
+				break
+			}
+		}
+		if len(chunk) == 0 {
+			if pos < scanLimit {
+				// The head-of-line scan reached its boundary with nothing to
+				// request: positions past it go through the throttle first.
+				continue
+			}
+			break
+		}
+
+		var (
+			p       SyncPeer
+			peerCap int
+		)
+		if forceOrigin {
+			if len(d.peerBlockReqs[origin.ID()]) < MaxPeerMaxInflight {
+				p = origin
+				peerCap = MaxBlocksResponse
+			}
+		} else {
+			p, peerCap = d.nextHealthyPeerLocked(excludePeer, maxH)
+			if p == nil && !excludePeer.IsZero() {
+				// No alternate peer available; do not re-hit slowPeer immediately unless HardTTL expires.
+				break
+			}
+			if p == nil && len(d.peerBlockReqs[origin.ID()]) < MaxPeerMaxInflight {
+				p = origin
+				peerCap = MaxBlocksResponse
+			}
+		}
+		if p == nil {
+			// All eligible peers are currently at their per-peer in-flight cap (P6-02).
+			break
+		}
+		if peerCap > 0 && len(chunk) > peerCap {
+			// Respect peer's adaptive batchCap; resume scan strictly after the last included hash.
+			chunk = chunk[:peerCap]
+			pos = chunkNextPos[peerCap-1]
+		}
+
+		req := &blockReq{peerID: p.ID(), hashes: chunk, sentAt: now}
+		d.peerBlockReqs[p.ID()] = append(d.peerBlockReqs[p.ID()], req)
+		for _, h := range chunk {
+			d.pendingBlocks[h] = req
+			delete(d.softRetryExclude, h)
+			delete(d.retryOnOrigin, h)
+		}
+		jobs = append(jobs, blkDispatch{peer: p, hashes: chunk})
+
+		// While !originVerified, dispatch only 1 initial chunk strictly to origin.
+		if !d.originVerified {
+			break
+		}
+	}
+	return jobs
+}
+
 // takeReadyPrefixLocked removes up to limit contiguous cached blocks from the
 // front of blockOrder, refunds their cache bytes and marks them in flight for
-// import. It returns the blocks and their hashes in height order.
-func (d *Downloader) takeReadyPrefixLocked(limit int) ([]*nom.DetailedMomentum, []types.Hash) {
+// import. It returns them in height order.
+func (d *Downloader) takeReadyPrefixLocked(limit int) []readyBlock {
 	readyCount := 0
 	for readyCount < len(d.blockOrder) && readyCount < limit {
 		if _, ok := d.blockCache[d.blockOrder[readyCount].hash]; !ok {
@@ -983,14 +1156,13 @@ func (d *Downloader) takeReadyPrefixLocked(limit int) ([]*nom.DetailedMomentum, 
 		readyCount++
 	}
 	if readyCount == 0 {
-		return nil, nil
+		return nil
 	}
-	ready := make([]*nom.DetailedMomentum, 0, readyCount)
-	readyHashes := make([]types.Hash, 0, readyCount)
+	ready := make([]readyBlock, 0, readyCount)
 	for _, qh := range d.blockOrder[:readyCount] {
 		h := qh.hash
-		ready = append(ready, d.blockCache[h].dm)
-		readyHashes = append(readyHashes, h)
+		cb := d.blockCache[h]
+		ready = append(ready, readyBlock{hash: h, height: qh.height, dm: cb.dm, bytes: cb.bytes})
 		d.cacheRemoveLocked(h)
 		delete(d.hashQueueSet, h)
 		delete(d.pendingBlocks, h)
@@ -1008,7 +1180,14 @@ func (d *Downloader) takeReadyPrefixLocked(limit int) ([]*nom.DetailedMomentum, 
 		copy(compacted, d.blockOrder)
 		d.blockOrder = compacted
 	}
-	return ready, readyHashes
+	return ready
+}
+
+// closeStage resets stage, removing its spill file, and logs a cleanup failure.
+func (d *Downloader) closeStage(stage *reorgStage) {
+	if err := stage.reset(); err != nil && d.cfg.Logger != nil {
+		d.cfg.Logger.Warn("could not remove reorg stage file", "err", err.Error())
+	}
 }
 
 func (d *Downloader) clearSessionQueuesLocked() {
@@ -1215,11 +1394,13 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 	if hasImporter {
 		imp = d.startSessionImporter(ctx, origin.ID())
 	}
+	stage := newReorgStage(d.cfg.SpillDir)
 
 	defer func() {
 		if imp != nil {
 			imp.stop()
 		}
+		d.closeStage(stage)
 		d.mu.Lock()
 		d.resetSessionLocked()
 		d.mu.Unlock()
@@ -1271,6 +1452,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 						backedUpForReorg = true
 						imp.stop()
 						inFlightChunks = 0
+						d.closeStage(stage)
 						rewind := uint64(2)
 						if curH > MaxSideChainRollback {
 							rewind = curH - MaxSideChainRollback + 1
@@ -1466,151 +1648,19 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 			}
 		}
 
-		// 5. Capacity-reserved, height-ordered block dispatch with HoL priority (P6-01..P6-04):
-		//    - Leading HeadOfLinePrioritySlots (512) are NEVER throttled by BlockThrottleThreshold (P6-03).
-		//    - Non-HoL dispatches strictly respect cached + inFlight <= BlockCacheLimit (4,096) & 64 MiB cap (P6-02).
-		//    - Per-peer in-flight requests bounded by peer.maxInflight (1..4) (P6-02).
-		type blkDispatch struct {
-			peer   SyncPeer
-			hashes []types.Hash
-		}
-		var blkJobs []blkDispatch
-
-		if len(d.blockOrder) > 0 && (!(!d.originVerified && now.Before(d.originEmptyRetryAt))) {
-			scanLimit := len(d.blockOrder)
-			if !d.originVerified {
-				if scanLimit > MaxBlocksResponse {
-					scanLimit = MaxBlocksResponse
-				}
-			} else if scanLimit > BlockCacheLimit {
-				scanLimit = BlockCacheLimit
-			}
-			deferred := d.deferredFetchesLocked(scanLimit)
-
-			// Collect eligible hashes in strict ascending height order.
-			pos := 0
-			for pos < scanLimit {
-				inHoL := pos < HeadOfLinePrioritySlots
-				if !inHoL {
-					if len(d.blockCache) >= BlockThrottleThreshold ||
-						len(d.blockCache)+len(d.pendingBlocks) >= BlockCacheLimit ||
-						d.blockCacheBytes >= BlockCacheMaxBytes {
-						break
-					}
-				}
-
-				// Find next needed (uncached, non-pending OR soft-retryable) hash at or after pos.
-				var (
-					chunk       []types.Hash
-					maxH        uint64
-					forceOrigin = !d.originVerified
-					excludePeer p2p.NodeID
-				)
-
-				// Reserve capacity for this chunk.
-				chunkCap := MaxBlocksResponse
-				if !inHoL {
-					remCap := BlockCacheLimit - (len(d.blockCache) + len(d.pendingBlocks))
-					if remCap <= 0 {
-						break
-					}
-					if remCap < chunkCap {
-						chunkCap = remCap
-					}
-				}
-
-				// First probe which peer will own this chunk so we respect its adaptive batchCap.
-				scanStart := pos
-				var chunkNextPos []int
-				for pos < scanLimit && len(chunk) < chunkCap {
-					qh := d.blockOrder[pos]
-					pos++
-					if _, cached := d.blockCache[qh.hash]; cached {
-						continue
-					}
-					if _, wait := deferred[qh.hash]; wait {
-						continue
-					}
-					_, isPending := d.pendingBlocks[qh.hash]
-					slowPeer, isSoftRetry := d.softRetryExclude[qh.hash]
-					if isPending && !isSoftRetry {
-						continue
-					}
-					if _, mustOrig := d.retryOnOrigin[qh.hash]; mustOrig {
-						forceOrigin = true
-					}
-					if isSoftRetry && excludePeer.IsZero() {
-						excludePeer = slowPeer
-					}
-					if qh.height > maxH {
-						maxH = qh.height
-					}
-					chunk = append(chunk, qh.hash)
-					chunkNextPos = append(chunkNextPos, pos)
-					if !d.originVerified && len(chunk) >= MaxBlocksResponse {
-						break
-					}
-				}
-				if len(chunk) == 0 {
-					break
-				}
-
-				var (
-					p       SyncPeer
-					peerCap int
-				)
-				if forceOrigin {
-					if len(d.peerBlockReqs[origin.ID()]) < MaxPeerMaxInflight {
-						p = origin
-						peerCap = MaxBlocksResponse
-					}
-				} else {
-					p, peerCap = d.nextHealthyPeerLocked(excludePeer, maxH)
-					if p == nil && !excludePeer.IsZero() {
-						// No alternate peer available; do not re-hit slowPeer immediately unless HardTTL expires.
-						pos = scanStart
-						break
-					}
-					if p == nil && len(d.peerBlockReqs[origin.ID()]) < MaxPeerMaxInflight {
-						p = origin
-						peerCap = MaxBlocksResponse
-					}
-				}
-				if p == nil {
-					// All eligible peers are currently at their per-peer in-flight cap (P6-02).
-					break
-				}
-				if peerCap > 0 && len(chunk) > peerCap {
-					// Respect peer's adaptive batchCap; resume scan strictly after the last included hash.
-					chunk = chunk[:peerCap]
-					pos = chunkNextPos[peerCap-1]
-				}
-
-				req := &blockReq{peerID: p.ID(), hashes: chunk, sentAt: now}
-				d.peerBlockReqs[p.ID()] = append(d.peerBlockReqs[p.ID()], req)
-				for _, h := range chunk {
-					d.pendingBlocks[h] = req
-					delete(d.softRetryExclude, h)
-					delete(d.retryOnOrigin, h)
-				}
-				blkJobs = append(blkJobs, blkDispatch{peer: p, hashes: chunk})
-
-				// While !originVerified, dispatch only 1 initial chunk strictly to origin.
-				if !d.originVerified {
-					break
-				}
-			}
-		}
+		// 5. Capacity-reserved, height-ordered block dispatch with HoL priority (P6-01..P6-04).
+		blkJobs := d.scheduleBlockFetchesLocked(origin, now)
 
 		// 6. Extract contiguous ready blocks in strict height order (up to MaxBlockProcess = 256)
 		//    and hand off to async Stage-2 -> Stage-3/4 importer (P6-08).
 		var (
-			ready       []*nom.DetailedMomentum
-			readyHashes []types.Hash
+			ready        []readyBlock
+			moreExpected bool
 		)
 		canSubmit := imp != nil && len(imp.readyCh) < cap(imp.readyCh) && (d.originVerified || inFlightChunks == 0)
 		if canSubmit {
-			ready, readyHashes = d.takeReadyPrefixLocked(MaxBlockProcess)
+			ready = d.takeReadyPrefixLocked(MaxBlockProcess - stage.len())
+			moreExpected = len(d.blockOrder) > 0 || len(d.headerQueue) > 0 || d.nextHeaderH <= targetH
 		}
 		d.mu.Unlock()
 
@@ -1671,10 +1721,49 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 			}
 		}
 
+		// LUP-185: a ready prefix that ends at or below the local frontier can
+		// only be the start of a side-chain reorg, which ReorgManager accepts
+		// only once its tail is above the frontier. Stage it, so the block cache
+		// drains and stays within its cap while the rest of the candidate
+		// downloads, and submit it together with the blocks that surpass the
+		// frontier. If the session has nothing more to fetch, or the candidate
+		// outgrows any allowed rollback, submit what there is and let
+		// ReorgManager decide.
+		var batch []readyBlock
+		switch {
+		case !canSubmit:
+		case len(ready) > 0 && ready[len(ready)-1].height <= curH &&
+			stage.len()+len(ready) <= maxStagedReorgBlocks && moreExpected:
+			for _, rb := range ready {
+				if err := stage.add(rb); err != nil {
+					return fmt.Errorf("protocol: stage reorg candidate: %w", err)
+				}
+			}
+			// The cache just drained: dispatch the rest of the candidate now.
+			continue
+		case stage.len() > 0 && (len(ready) > 0 || !moreExpected):
+			staged, err := stage.take()
+			d.closeStage(stage)
+			if err != nil {
+				return fmt.Errorf("protocol: load staged reorg candidate: %w", err)
+			}
+			batch = append(staged, ready...)
+		default:
+			batch = ready
+		}
+
 		// Hand off ready chunk asynchronously to Stage 2 -> Stage 3/4 (P6-08)!
-		if len(ready) > 0 && imp != nil {
+		if len(batch) > 0 && imp != nil {
+			chunk := asyncReadyChunk{
+				batch:  make([]*nom.DetailedMomentum, len(batch)),
+				hashes: make([]types.Hash, len(batch)),
+			}
+			for i, rb := range batch {
+				chunk.batch[i] = rb.dm
+				chunk.hashes[i] = rb.hash
+			}
 			select {
-			case imp.readyCh <- asyncReadyChunk{batch: ready, hashes: readyHashes}:
+			case imp.readyCh <- chunk:
 				inFlightChunks++
 				// Immediately loop back so Stage-1 keeps fetching while Stage-2/3/4 run!
 				continue
