@@ -376,10 +376,11 @@ func TestProtocolParamsImmutabilityAndValidation(t *testing.T) {
 	}
 }
 
-// TestProtocolParamsMaxFutureTimestampSecBounds covers LUP-146 (#14): a
-// negative MaxFutureTimestampSec wraps to ~2^64 when the momentum verifier
-// converts it to uint64, disabling the future-timestamp check, so Validate
-// must reject it. Zero (no future drift tolerated) and positive values stay valid.
+// TestProtocolParamsMaxFutureTimestampSecBounds covers LUP-146 (#14): the
+// momentum verifier computes uint64(MaxFutureTimestampSec), so a negative value
+// becomes a huge unsigned allowance (1<<63 for math.MinInt64, 1<<64-1 for -1)
+// that effectively neutralises the future-timestamp check; Validate must reject
+// it. Zero (no future drift tolerated) and positive values stay valid.
 func TestProtocolParamsMaxFutureTimestampSecBounds(t *testing.T) {
 	t.Parallel()
 

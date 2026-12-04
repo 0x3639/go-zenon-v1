@@ -451,9 +451,10 @@ func (c ProtocolParamsConfig) Validate() error {
 	if c.RewardTickDurationInEpochs == 0 {
 		return ErrInvalidProtocolParams
 	}
-	// The momentum verifier converts this bound to uint64; a negative value
-	// would wrap to ~2^64 and silently disable the future-timestamp check.
-	// Zero is valid and means no future drift is tolerated.
+	// The momentum verifier converts this bound with uint64(MaxFutureTimestampSec);
+	// a negative value converts to a huge unsigned allowance (from 1<<63 for
+	// math.MinInt64 up to 1<<64-1 for -1), effectively neutralising the
+	// future-timestamp check. Zero is valid and means no future drift is tolerated.
 	if c.MaxFutureTimestampSec < 0 {
 		return fmt.Errorf("%w: MaxFutureTimestampSec %d must be >= 0", ErrInvalidProtocolParams, c.MaxFutureTimestampSec)
 	}
