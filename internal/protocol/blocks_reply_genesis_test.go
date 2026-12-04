@@ -3,7 +3,9 @@ package protocol_test
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -21,20 +23,41 @@ import (
 // LUP-192 (#55): serving GetBlocksMsg for the genesis momentum must not read
 // the genesis account blocks, because BlocksMsg strips genesis Content and
 // AccountBlocks on the wire (spec/08 §2.1). The reply bytes must not change.
+//
+// Only TestBuildBlocksResponseMainnetGenesis builds the real 14,094-block
+// mainnet genesis. Every other test uses a small synthetic genesis with
+// nonempty Content, which is enough to observe whether genesis account blocks
+// are read and keeps the suite cheap under -race on small CI runners.
 
-// alphanetGenesisBlockCount is the number of account blocks confirmed by the
-// embedded chain-1 (mainnet) genesis momentum: the 14,090 configured genesis
-// blocks plus the embedded contracts' genesis blocks added by BuildGenesis.
-const alphanetGenesisBlockCount = 14_094
+const (
+	// mainnetGenesisBlockCount is the number of account blocks confirmed by the
+	// embedded chain-1 (mainnet) genesis momentum: the 14,090 configured
+	// genesis blocks plus the embedded contracts' genesis blocks added by
+	// BuildGenesis.
+	mainnetGenesisBlockCount = 14_094
+
+	// mainnetGenesisReplyLen and mainnetGenesisReplySHA256 pin the BlocksMsg
+	// payload that upstream go-zenon (GetBlock + SendBlocks) sends for a
+	// GetBlocksMsg naming only the mainnet genesis hash. The digest was taken
+	// from the reference implementation, not from this codebase.
+	mainnetGenesisReplyLen    = 222
+	mainnetGenesisReplySHA256 = "2d3914ee317094e6b594ee2435629eb76b94298b86861e55cf50cd7f79c081c3"
+
+	// syntheticGenesisAccounts plain accounts plus the four embedded contract
+	// blocks BuildGenesis always adds (Pillar, Token, Plasma, Swap).
+	syntheticGenesisAccounts   = 8
+	syntheticGenesisBlockCount = syntheticGenesisAccounts + 4
+)
 
 // countingKVReader sits between a served MomentumStore and its frontier view.
-// It counts point reads in the account-store namespace ([0x03] || addr || ...)
-// and iterator opens, and can substitute stored values to simulate on-disk
-// corruption or loss.
+// It counts point reads in the account-store namespace ([0x03] || addr || ...),
+// point reads of individually watched keys, and iterator opens, and can
+// substitute stored values to simulate on-disk corruption or loss.
 type countingKVReader struct {
 	inner     storage.KVReader
 	accountNS byte
 	overrides map[string]kvOverride
+	watched   map[string]*atomic.Int64 // fixed before use; only the counters change
 
 	total   atomic.Int64
 	account atomic.Int64
@@ -55,6 +78,9 @@ func (r *countingKVReader) Get(key []byte) ([]byte, io.Closer, error) {
 	if len(key) > 0 && key[0] == r.accountNS {
 		r.account.Add(1)
 	}
+	if c, ok := r.watched[string(key)]; ok {
+		c.Add(1)
+	}
 	if o, ok := r.overrides[string(key)]; ok {
 		if o.missing {
 			return nil, nil, storage.ErrNotFound
@@ -69,21 +95,71 @@ func (r *countingKVReader) NewIter(lower, upper []byte) (storage.KVIterator, err
 	return r.inner.NewIter(lower, upper)
 }
 
+// hits returns how many point reads hit key, which must have been passed to
+// blocksReplyFixture.reader as a watched key.
+func (r *countingKVReader) hits(key string) int64 {
+	return r.watched[key].Load()
+}
+
 func (r *countingKVReader) reset() {
 	r.total.Store(0)
 	r.account.Store(0)
 	r.iters.Store(0)
+	for _, c := range r.watched {
+		c.Store(0)
+	}
 }
 
-// blocksReplyFixture is a VersionedStore holding a real genesis at height 1
-// followed by momentums that each confirm several account blocks.
+// Raw MomentumStore keys, for watching and overriding reads.
+func momentumHeightByHashKey(h types.Hash) string {
+	return string(append([]byte{chain.PrefixHeightByHash}, h[:]...))
+}
+
+func momentumEntryByHeightKey(height uint64) string {
+	var k [9]byte
+	k[0] = chain.PrefixEntryByHeight
+	binary.BigEndian.PutUint64(k[1:], height)
+	return string(k[:])
+}
+
+func accountBlockEntryKey(hdr types.AccountHeader) string {
+	pref := chain.AccountStorePrefix(hdr.Address)
+	k := append([]byte(nil), pref[:]...)
+	k = append(k, chain.PrefixEntryByHeight)
+	k = binary.BigEndian.AppendUint64(k, hdr.Height)
+	return string(k)
+}
+
+// syntheticGenesisConfig is a minimal valid chain-1 genesis whose momentum
+// confirms syntheticGenesisBlockCount account blocks.
+func syntheticGenesisConfig() *genesis.GenesisConfig {
+	spork := types.DefaultSporkAddress
+	cfg := &genesis.GenesisConfig{
+		ChainIdentifier:     1,
+		ExtraData:           "lup-192 synthetic genesis",
+		GenesisTimestampSec: 1_637_755_200,
+		SporkAddress:        &spork,
+		SwapConfig:          &genesis.SwapGenesisConfig{},
+	}
+	for i := 0; i < syntheticGenesisAccounts; i++ {
+		cfg.GenesisBlocks = append(cfg.GenesisBlocks, &genesis.GenesisBlockConfig{Address: makePKey(byte(0x60 + i)).addr})
+	}
+	return cfg
+}
+
+// blocksReplyFixture is a VersionedStore holding a genesis at height 1
+// followed by momentums that each confirm one or more account blocks.
 type blocksReplyFixture struct {
-	vs      *storage.VersionedStore
-	genesis *nom.DetailedMomentum   // as built, with every genesis account block
-	chain   []*nom.DetailedMomentum // heights 2.., AccountBlocks in Content order
+	vs        *storage.VersionedStore
+	genesis   *nom.DetailedMomentum   // as built, with every genesis account block
+	chain     []*nom.DetailedMomentum // heights 2.., AccountBlocks in Content order
+	producer  pKey
+	recipient pKey
+	frontiers map[types.Address]types.HashHeight
 }
 
-func newBlocksReplyFixture(t *testing.T, cfg *genesis.GenesisConfig, extraHeights, blocksPerHeight int) *blocksReplyFixture {
+// newBlocksReplyFixture commits the genesis built from cfg and nothing else.
+func newBlocksReplyFixture(t *testing.T, cfg *genesis.GenesisConfig) *blocksReplyFixture {
 	t.Helper()
 	eng := storage.NewMemEngine()
 	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
@@ -102,91 +178,164 @@ func newBlocksReplyFixture(t *testing.T, cfg *genesis.GenesisConfig, extraHeight
 	if err := vs.Add(1, res.GenesisHash, res.MomentumPatch); err != nil {
 		t.Fatalf("commit genesis: %v", err)
 	}
+	return &blocksReplyFixture{
+		vs:        vs,
+		genesis:   res.Detailed,
+		producer:  makePKey(0x30),
+		recipient: makePKey(0x31),
+		frontiers: make(map[types.Address]types.HashHeight),
+	}
+}
 
-	producer := makePKey(0x30)
-	recipient := makePKey(0x31)
+// newSyntheticFixture is newBlocksReplyFixture over syntheticGenesisConfig
+// followed by extraHeights momentums that each confirm blocksPerHeight blocks.
+func newSyntheticFixture(t *testing.T, extraHeights, blocksPerHeight int) *blocksReplyFixture {
+	t.Helper()
+	f := newBlocksReplyFixture(t, syntheticGenesisConfig())
+	if n := len(f.genesis.Momentum.Content); n != syntheticGenesisBlockCount || len(f.genesis.AccountBlocks) != n {
+		t.Fatalf("synthetic genesis confirms %d blocks (%d built), want %d", n, len(f.genesis.AccountBlocks), syntheticGenesisBlockCount)
+	}
 	senders := make([]pKey, blocksPerHeight)
 	for i := range senders {
 		senders[i] = makePKey(byte(0x40 + i))
 	}
-	frontiers := make([]types.HashHeight, blocksPerHeight)
-
-	f := &blocksReplyFixture{vs: vs, genesis: res.Detailed}
-	prev := res.Detailed.Momentum
-	for h := uint64(2); h < uint64(2+extraHeights); h++ {
-		view := vs.AcquireView()
-		ov := storage.NewFlatOverlay(view, nil, nil)
-		oms := chain.NewMomentumStoreOverlay(ov, nil, nil)
-
-		byHash := make(map[types.Hash]*nom.AccountBlock, blocksPerHeight)
-		blocks := make([]*nom.AccountBlock, 0, blocksPerHeight)
-		for i, k := range senders {
-			blk := signPUserBlock(t, k, &nom.AccountBlock{
-				Version:              1,
-				ChainIdentifier:      prev.ChainIdentifier,
-				BlockType:            nom.BlockTypeUserSend,
-				PreviousHash:         frontiers[i].Hash,
-				Height:               frontiers[i].Height + 1,
-				MomentumAcknowledged: prev.Identifier(),
-				Address:              k.addr,
-				ToAddress:            recipient.addr,
-				Amount:               common.FromUint64(1_000*h + uint64(i)),
-				TokenStandard:        types.ZnnTokenStandard,
-				Data:                 []byte{byte(h), byte(i)},
-				FusedPlasma:          21_000,
-				BasePlasma:           21_000,
-				TotalPlasma:          21_000,
-				ChangesHash:          makeHash(100*h + uint64(i)),
-			})
-			if err := oms.GetAccountStore(k.addr).SetFrontier(blk); err != nil {
-				view.Release()
-				t.Fatalf("SetFrontier(account %d @%d): %v", i, blk.Height, err)
-			}
-			frontiers[i] = blk.Identifier()
-			byHash[blk.Hash] = blk
-			blocks = append(blocks, blk)
+	for i := 0; i < extraHeights; i++ {
+		h := f.tip().Height + 1
+		data := make([][]byte, len(senders))
+		for j := range data {
+			data[j] = []byte{byte(h), byte(j)}
 		}
-
-		m := &nom.Momentum{
-			Version:         1,
-			ChainIdentifier: prev.ChainIdentifier,
-			PreviousHash:    prev.Hash,
-			Height:          h,
-			TimestampUnix:   prev.TimestampUnix + 10,
-			Content:         nom.NewMomentumContent(blocks),
-			ChangesHash:     makeHash(h),
-			PublicKey:       append([]byte(nil), producer.pub...),
-		}
-		m.Hash = m.ComputeHash()
-		m.Signature = ed25519.Sign(producer.priv, m.Hash[:])
-		if err := oms.SetFrontier(m); err != nil {
-			view.Release()
-			t.Fatalf("SetFrontier(momentum %d): %v", h, err)
-		}
-		patch := ov.Changes()
-		view.Release()
-		if err := vs.Add(h, m.Hash, patch); err != nil {
-			t.Fatalf("commit momentum %d: %v", h, err)
-		}
-
-		ordered := make([]*nom.AccountBlock, 0, len(m.Content))
-		for _, hdr := range m.Content {
-			ordered = append(ordered, byHash[hdr.Hash])
-		}
-		f.chain = append(f.chain, &nom.DetailedMomentum{Momentum: m, AccountBlocks: ordered})
-		prev = m
+		f.commit(t, f.next(t, senders, data))
 	}
 	return f
 }
 
+func (f *blocksReplyFixture) tip() *nom.Momentum {
+	if len(f.chain) == 0 {
+		return f.genesis.Momentum
+	}
+	return f.chain[len(f.chain)-1].Momentum
+}
+
+// next builds, without committing, the momentum after the current tip. It
+// confirms one send block from each sender, in order, and block i carries
+// data[i]. Building is deterministic, so a candidate can be rebuilt with
+// different data until it has the wanted size.
+func (f *blocksReplyFixture) next(t *testing.T, senders []pKey, data [][]byte) *nom.DetailedMomentum {
+	t.Helper()
+	prev := f.tip()
+	h := prev.Height + 1
+	byHash := make(map[types.Hash]*nom.AccountBlock, len(senders))
+	blocks := make([]*nom.AccountBlock, 0, len(senders))
+	for i, k := range senders {
+		fr := f.frontiers[k.addr]
+		blk := signPUserBlock(t, k, &nom.AccountBlock{
+			Version:              1,
+			ChainIdentifier:      prev.ChainIdentifier,
+			BlockType:            nom.BlockTypeUserSend,
+			PreviousHash:         fr.Hash,
+			Height:               fr.Height + 1,
+			MomentumAcknowledged: prev.Identifier(),
+			Address:              k.addr,
+			ToAddress:            f.recipient.addr,
+			Amount:               common.FromUint64(1_000*h + uint64(i)),
+			TokenStandard:        types.ZnnTokenStandard,
+			Data:                 data[i],
+			FusedPlasma:          21_000,
+			BasePlasma:           21_000,
+			TotalPlasma:          21_000,
+			ChangesHash:          makeHash(100*h + uint64(i)),
+		})
+		byHash[blk.Hash] = blk
+		blocks = append(blocks, blk)
+	}
+
+	m := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: prev.ChainIdentifier,
+		PreviousHash:    prev.Hash,
+		Height:          h,
+		TimestampUnix:   prev.TimestampUnix + 10,
+		Content:         nom.NewMomentumContent(blocks),
+		ChangesHash:     makeHash(h),
+		PublicKey:       append([]byte(nil), f.producer.pub...),
+	}
+	m.Hash = m.ComputeHash()
+	m.Signature = ed25519.Sign(f.producer.priv, m.Hash[:])
+
+	ordered := make([]*nom.AccountBlock, 0, len(m.Content))
+	for _, hdr := range m.Content {
+		ordered = append(ordered, byHash[hdr.Hash])
+	}
+	return &nom.DetailedMomentum{Momentum: m, AccountBlocks: ordered}
+}
+
+// commit writes dm, built by next from the current tip, as the new tip.
+func (f *blocksReplyFixture) commit(t *testing.T, dm *nom.DetailedMomentum) {
+	t.Helper()
+	m := dm.Momentum
+	view := f.vs.AcquireView()
+	ov := storage.NewFlatOverlay(view, nil, nil)
+	oms := chain.NewMomentumStoreOverlay(ov, nil, nil)
+	for _, blk := range dm.AccountBlocks {
+		if err := oms.GetAccountStore(blk.Address).SetFrontier(blk); err != nil {
+			view.Release()
+			t.Fatalf("SetFrontier(account %s @%d): %v", blk.Address, blk.Height, err)
+		}
+	}
+	if err := oms.SetFrontier(m); err != nil {
+		view.Release()
+		t.Fatalf("SetFrontier(momentum %d): %v", m.Height, err)
+	}
+	patch := ov.Changes()
+	view.Release()
+	if err := f.vs.Add(m.Height, m.Hash, patch); err != nil {
+		t.Fatalf("commit momentum %d: %v", m.Height, err)
+	}
+	for _, blk := range dm.AccountBlocks {
+		f.frontiers[blk.Address] = blk.Identifier()
+	}
+	f.chain = append(f.chain, dm)
+}
+
+// nextWithWireLen builds, without committing, the momentum after the current
+// tip with one send block from sender, padding that block's Data so the
+// momentum's BlocksMsg item (EncodeBlocksMsgWireRLP) is exactly wireLen bytes.
+func (f *blocksReplyFixture) nextWithWireLen(t *testing.T, sender pKey, wireLen int) *nom.DetailedMomentum {
+	t.Helper()
+	pad := 0
+	// RLP length prefixes grow with the payload, so correct the padding until
+	// the size settles; around 2 MiB every prefix is stable after one step.
+	for attempt := 0; attempt < 4; attempt++ {
+		dm := f.next(t, []pKey{sender}, [][]byte{bytes.Repeat([]byte{0xa5}, pad)})
+		enc, err := dm.EncodeBlocksMsgWireRLP()
+		if err != nil {
+			t.Fatalf("EncodeBlocksMsgWireRLP(padded momentum): %v", err)
+		}
+		if len(enc) == wireLen {
+			return dm
+		}
+		pad += wireLen - len(enc)
+		if pad < 0 {
+			t.Fatalf("momentum encodes to %d bytes with no padding, want %d", len(enc), wireLen)
+		}
+	}
+	t.Fatalf("could not pad momentum to a %d-byte BlocksMsg item", wireLen)
+	return nil
+}
+
 // reader returns a read-only MomentumStore over the current frontier, with
-// no hot cache, so every store read reaches the counting reader.
-func (f *blocksReplyFixture) reader(t *testing.T, overrides map[string]kvOverride) (*countingKVReader, *chain.MomentumStore) {
+// no hot cache, so every store read reaches the counting reader. Reads of
+// each watched key are counted individually.
+func (f *blocksReplyFixture) reader(t *testing.T, overrides map[string]kvOverride, watch ...string) (*countingKVReader, *chain.MomentumStore) {
 	t.Helper()
 	view := f.vs.AcquireView()
 	t.Cleanup(view.Release)
 	ns := chain.AccountStorePrefix(types.Address{})
-	r := &countingKVReader{inner: view, accountNS: ns[0], overrides: overrides}
+	r := &countingKVReader{inner: view, accountNS: ns[0], overrides: overrides, watched: make(map[string]*atomic.Int64, len(watch))}
+	for _, k := range watch {
+		r.watched[k] = new(atomic.Int64)
+	}
 	return r, chain.NewMomentumStoreReader(r, nil, nil, nil)
 }
 
@@ -246,34 +395,29 @@ func legacyBuildBlocksResponse(ms *chain.MomentumStore, hashes []types.Hash) (pa
 	return out, blockCount, uniqueCount, missCount, nil
 }
 
-func loadAlphanetFixture(t *testing.T) *blocksReplyFixture {
-	t.Helper()
+// TestBuildBlocksResponseMainnetGenesis is the one test that builds the real
+// embedded mainnet genesis. Serving it makes no account-store reads where the
+// pre-fix path read all 14,094 genesis blocks, and the reply is the 222-byte
+// payload upstream go-zenon sends.
+func TestBuildBlocksResponseMainnetGenesis(t *testing.T) {
 	cfg, err := genesis.LoadEmbeddedAlphanetGenesis()
 	if err != nil {
 		t.Fatalf("LoadEmbeddedAlphanetGenesis: %v", err)
 	}
-	f := newBlocksReplyFixture(t, cfg, 3, 5)
-	if n := len(f.genesis.Momentum.Content); n != alphanetGenesisBlockCount || len(f.genesis.AccountBlocks) != n {
-		t.Fatalf("alphanet genesis confirms %d blocks (%d built), want %d", n, len(f.genesis.AccountBlocks), alphanetGenesisBlockCount)
+	f := newBlocksReplyFixture(t, cfg)
+	if n := len(f.genesis.Momentum.Content); n != mainnetGenesisBlockCount || len(f.genesis.AccountBlocks) != n {
+		t.Fatalf("mainnet genesis confirms %d blocks (%d built), want %d", n, len(f.genesis.AccountBlocks), mainnetGenesisBlockCount)
 	}
-	return f
-}
-
-func TestBuildBlocksResponseGenesisSkipsAccountBlockReads(t *testing.T) {
-	f := loadAlphanetFixture(t)
 	r, ms := f.reader(t, nil)
 	gen := f.genesis.Momentum
 
-	// (a) The genesis reply is bit-for-bit what the pre-fix path produced, and
-	// what encoding the fully populated in-memory genesis produces.
+	// The pre-fix path, for comparison and to show the counter sees the reads.
 	legacy, _, _, _, err := legacyBuildBlocksResponse(ms, []types.Hash{gen.Hash})
 	if err != nil {
 		t.Fatalf("legacy BuildBlocksResponse([genesis]): %v", err)
 	}
-	legacyAccountReads := r.account.Load()
-	independent, err := protocol.EncodeBlocksMsg([]*nom.DetailedMomentum{f.genesis})
-	if err != nil {
-		t.Fatalf("EncodeBlocksMsg(full genesis): %v", err)
+	if n := r.account.Load(); n != mainnetGenesisBlockCount {
+		t.Fatalf("pre-fix path made %d account-store reads for genesis, want %d (one per confirmed block)", n, mainnetGenesisBlockCount)
 	}
 
 	r.reset()
@@ -284,8 +428,28 @@ func TestBuildBlocksResponseGenesisSkipsAccountBlockReads(t *testing.T) {
 	if cnt != 1 || unique != 1 || misses != 0 {
 		t.Fatalf("BuildBlocksResponse([genesis]) stats = (cnt=%d unique=%d misses=%d), want (1, 1, 0)", cnt, unique, misses)
 	}
+
+	// No account-store reads and no iterators while serving genesis.
+	if n := r.account.Load(); n != 0 {
+		t.Fatalf("serving genesis performed %d account-store reads, want 0", n)
+	}
+	if n := r.iters.Load(); n != 0 {
+		t.Fatalf("serving genesis opened %d iterators, want 0", n)
+	}
+
+	// The reply is bit-for-bit the upstream go-zenon reply, the pre-fix reply,
+	// and what encoding the fully populated in-memory genesis produces.
+	sum := sha256.Sum256(got)
+	if len(got) != mainnetGenesisReplyLen || hex.EncodeToString(sum[:]) != mainnetGenesisReplySHA256 {
+		t.Fatalf("genesis reply = %d bytes sha256 %x, want %d bytes sha256 %s (upstream go-zenon)\nreply %x",
+			len(got), sum, mainnetGenesisReplyLen, mainnetGenesisReplySHA256, got)
+	}
 	if !bytes.Equal(got, legacy) {
 		t.Fatalf("genesis reply differs from pre-fix path:\n got %x\nwant %x", got, legacy)
+	}
+	independent, err := protocol.EncodeBlocksMsg([]*nom.DetailedMomentum{f.genesis})
+	if err != nil {
+		t.Fatalf("EncodeBlocksMsg(full genesis): %v", err)
 	}
 	if !bytes.Equal(got, independent) {
 		t.Fatalf("genesis reply differs from EncodeBlocksMsg(full genesis):\n got %x\nwant %x", got, independent)
@@ -299,28 +463,15 @@ func TestBuildBlocksResponseGenesisSkipsAccountBlockReads(t *testing.T) {
 		t.Fatalf("genesis reply = (hash=%s height=%d content=%d blocks=%d), want stripped genesis %s",
 			dec[0].Momentum.Hash, dec[0].Momentum.Height, len(dec[0].Momentum.Content), len(dec[0].AccountBlocks), gen.Hash)
 	}
-
-	// (b) Zero account-store reads and no iterators while serving genesis; the
-	// pre-fix path read every confirmed genesis block.
-	if n := r.account.Load(); n != 0 {
-		t.Fatalf("serving genesis performed %d account-store reads, want 0", n)
-	}
-	if n := r.iters.Load(); n != 0 {
-		t.Fatalf("serving genesis opened %d iterators, want 0", n)
-	}
-	if legacyAccountReads < alphanetGenesisBlockCount {
-		t.Fatalf("pre-fix path made %d account-store reads for genesis, want >= %d (counter not observing reads)",
-			legacyAccountReads, alphanetGenesisBlockCount)
-	}
 	t.Logf("genesis reply: %d bytes, %d store reads (pre-fix: %d account-store reads)",
-		len(got), r.total.Load(), legacyAccountReads)
+		len(got), r.total.Load(), mainnetGenesisBlockCount)
 }
 
 func TestBuildBlocksResponseNonGenesisLoadsAllAccountBlocks(t *testing.T) {
-	f := loadAlphanetFixture(t)
+	f := newSyntheticFixture(t, 3, 5)
 	r, ms := f.reader(t, nil)
 
-	// (c) Non-genesis heights still load and carry every confirmed block.
+	// Non-genesis heights still load and carry every confirmed block.
 	req := []types.Hash{f.height(4).Momentum.Hash, f.height(3).Momentum.Hash, f.height(2).Momentum.Hash}
 	want := []*nom.DetailedMomentum{f.height(4), f.height(3), f.height(2)}
 	wantReads := 0
@@ -374,10 +525,11 @@ func TestBuildBlocksResponseNonGenesisLoadsAllAccountBlocks(t *testing.T) {
 
 // TestBuildBlocksResponseMatchesPreFixPathAcrossRequestShapes compares the
 // payload and lookup stats with the pre-fix path for requests that mix
-// genesis, non-genesis, duplicate and unknown hashes, and checks that only
-// emitted non-genesis momentums read account blocks.
+// genesis, non-genesis, duplicate and unknown hashes. Only emitted non-genesis
+// momentums read account blocks; the pre-fix path also read every genesis
+// block whenever it emitted genesis.
 func TestBuildBlocksResponseMatchesPreFixPathAcrossRequestShapes(t *testing.T) {
-	f := loadAlphanetFixture(t)
+	f := newSyntheticFixture(t, 3, 5)
 	g, h2, h3, h4 := f.height(1).Momentum.Hash, f.height(2).Momentum.Hash, f.height(3).Momentum.Hash, f.height(4).Momentum.Hash
 	unknown := makeHash(0xdead)
 
@@ -402,6 +554,7 @@ func TestBuildBlocksResponseMatchesPreFixPathAcrossRequestShapes(t *testing.T) {
 			if wantErr != nil {
 				t.Fatalf("legacy: %v", wantErr)
 			}
+			legacyReads := r.account.Load()
 			r.reset()
 			got, cnt, unique, miss, err := protocol.BuildBlocksResponse(ms, tc.req)
 			if err != nil {
@@ -417,14 +570,110 @@ func TestBuildBlocksResponseMatchesPreFixPathAcrossRequestShapes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DecodeBlocksMsg: %v", err)
 			}
-			wantReads := 0
+			wantReads, genesisReads := 0, 0
 			for _, dm := range dec {
-				if dm.Momentum.Height != 1 {
+				if dm.Momentum.Height == 1 {
+					genesisReads = len(f.genesis.AccountBlocks)
+				} else {
 					wantReads += len(f.height(dm.Momentum.Height).AccountBlocks)
 				}
 			}
 			if n := r.account.Load(); n != int64(wantReads) {
 				t.Fatalf("account-store reads = %d, want %d (emitted non-genesis blocks only)", n, wantReads)
+			}
+			if legacyReads != int64(wantReads+genesisReads) {
+				t.Fatalf("pre-fix account-store reads = %d, want %d (+%d genesis blocks)", legacyReads, wantReads+genesisReads, genesisReads)
+			}
+		})
+	}
+}
+
+// TestBuildBlocksResponseSoftLimitBoundaryBeforeGenesis pins the
+// SoftResponseLimit check (len(body) > 2,097,152, after append) when genesis
+// follows a large momentum. At exactly the limit the builder goes on, visits
+// genesis without reading its account blocks, and emits it as the second
+// block. One byte over, it stops after the first block and never looks up
+// genesis.
+func TestBuildBlocksResponseSoftLimitBoundaryBeforeGenesis(t *testing.T) {
+	if protocol.SoftResponseLimit != 2_097_152 {
+		t.Fatalf("SoftResponseLimit = %d, want 2,097,152", protocol.SoftResponseLimit)
+	}
+	f := newSyntheticFixture(t, 0, 0)
+	sender := makePKey(0x50)
+	atLimit := f.nextWithWireLen(t, sender, protocol.SoftResponseLimit)
+	f.commit(t, atLimit)
+	overLimit := f.nextWithWireLen(t, sender, protocol.SoftResponseLimit+1)
+	f.commit(t, overLimit)
+	gen := f.genesis
+	genWire, err := gen.EncodeBlocksMsgWireRLP()
+	if err != nil {
+		t.Fatalf("EncodeBlocksMsgWireRLP(genesis): %v", err)
+	}
+	genKey := momentumHeightByHashKey(gen.Momentum.Hash)
+
+	cases := []struct {
+		name       string
+		first      *nom.DetailedMomentum
+		wantBody   int
+		wantBlocks int
+		wantUnique uint64
+		wantLooked int64 // point reads of genesis's height-by-hash key
+		wantItems  []*nom.DetailedMomentum
+	}{
+		{
+			name:     "body exactly at limit emits genesis second",
+			first:    atLimit,
+			wantBody: protocol.SoftResponseLimit + len(genWire), wantBlocks: 2, wantUnique: 2, wantLooked: 1,
+			wantItems: []*nom.DetailedMomentum{atLimit, gen},
+		},
+		{
+			name:     "body one byte over limit stops before genesis",
+			first:    overLimit,
+			wantBody: protocol.SoftResponseLimit + 1, wantBlocks: 1, wantUnique: 1, wantLooked: 0,
+			wantItems: []*nom.DetailedMomentum{overLimit},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := []types.Hash{tc.first.Momentum.Hash, gen.Momentum.Hash}
+			r, ms := f.reader(t, nil, genKey)
+			legacy, lCnt, lUnique, lMiss, err := legacyBuildBlocksResponse(ms, req)
+			if err != nil {
+				t.Fatalf("legacy: %v", err)
+			}
+			r.reset()
+			got, cnt, unique, miss, err := protocol.BuildBlocksResponse(ms, req)
+			if err != nil {
+				t.Fatalf("BuildBlocksResponse: %v", err)
+			}
+			if cnt != tc.wantBlocks || unique != tc.wantUnique || miss != 0 {
+				t.Fatalf("stats = (blocks=%d unique=%d miss=%d), want (%d, %d, 0)", cnt, unique, miss, tc.wantBlocks, tc.wantUnique)
+			}
+			if lCnt != cnt || lUnique != unique || lMiss != miss || !bytes.Equal(got, legacy) {
+				t.Fatalf("reply differs from pre-fix path: stats (%d, %d, %d) vs pre-fix (%d, %d, %d), payload equal=%v",
+					cnt, unique, miss, lCnt, lUnique, lMiss, bytes.Equal(got, legacy))
+			}
+			if n := r.hits(genKey); n != tc.wantLooked {
+				t.Fatalf("genesis lookups = %d, want %d", n, tc.wantLooked)
+			}
+			// Only the padded momentum's single block is read; a visited
+			// genesis adds no account-store reads.
+			if n := r.account.Load(); n != int64(len(tc.first.AccountBlocks)) {
+				t.Fatalf("account-store reads = %d, want %d", n, len(tc.first.AccountBlocks))
+			}
+			body, rest, err := rlp.SplitList(got)
+			if err != nil || len(rest) != 0 {
+				t.Fatalf("reply is not a single RLP list: rest=%d err=%v", len(rest), err)
+			}
+			if len(body) != tc.wantBody {
+				t.Fatalf("reply body = %d bytes, want %d", len(body), tc.wantBody)
+			}
+			want, err := protocol.EncodeBlocksMsg(tc.wantItems)
+			if err != nil {
+				t.Fatalf("EncodeBlocksMsg(expected): %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("reply differs from EncodeBlocksMsg(expected items)")
 			}
 		})
 	}
@@ -437,7 +686,7 @@ func TestBuildBlocksResponseMatchesPreFixPathAcrossRequestShapes(t *testing.T) {
 // ignores account-block read errors and whose SendBlocks strips the genesis
 // body. A fault in a non-genesis account block still fails the reply.
 func TestBuildBlocksResponseGenesisStoreFaults(t *testing.T) {
-	f := loadAlphanetFixture(t)
+	f := newSyntheticFixture(t, 1, 5)
 	gen := f.genesis.Momentum
 	clean, err := protocol.EncodeBlocksMsg([]*nom.DetailedMomentum{f.genesis})
 	if err != nil {
@@ -445,22 +694,6 @@ func TestBuildBlocksResponseGenesisStoreFaults(t *testing.T) {
 	}
 	emptyReply := rlp.AppendList(nil, nil)
 
-	momentumHashKey := func(h types.Hash) string {
-		return string(append([]byte{chain.PrefixHeightByHash}, h[:]...))
-	}
-	momentumHeightKey := func(height uint64) string {
-		var k [9]byte
-		k[0] = chain.PrefixEntryByHeight
-		binary.BigEndian.PutUint64(k[1:], height)
-		return string(k[:])
-	}
-	accountBlockKey := func(hdr types.AccountHeader) string {
-		pref := chain.AccountStorePrefix(hdr.Address)
-		k := append([]byte(nil), pref[:]...)
-		k = append(k, chain.PrefixEntryByHeight)
-		k = binary.BigEndian.AppendUint64(k, hdr.Height)
-		return string(k)
-	}
 	genHdr := gen.Content[len(gen.Content)/2]
 	h2 := f.height(2)
 	h2Hdr := h2.Momentum.Content[0]
@@ -478,43 +711,43 @@ func TestBuildBlocksResponseGenesisStoreFaults(t *testing.T) {
 	}{
 		{
 			name:      "corrupt genesis account block",
-			overrides: map[string]kvOverride{accountBlockKey(genHdr): {val: []byte{0xff, 0x00, 0xff}}},
+			overrides: map[string]kvOverride{accountBlockEntryKey(genHdr): {val: []byte{0xff, 0x00, 0xff}}},
 			req:       []types.Hash{gen.Hash},
 			legacyErr: true, wantPayload: clean,
 		},
 		{
 			name:      "missing genesis account block",
-			overrides: map[string]kvOverride{accountBlockKey(genHdr): {missing: true}},
+			overrides: map[string]kvOverride{accountBlockEntryKey(genHdr): {missing: true}},
 			req:       []types.Hash{gen.Hash},
 			legacyErr: true, wantPayload: clean,
 		},
 		{
 			name:      "corrupt genesis momentum entry",
-			overrides: map[string]kvOverride{momentumHeightKey(1): {val: []byte{0xff, 0x00, 0xff}}},
+			overrides: map[string]kvOverride{momentumEntryByHeightKey(1): {val: []byte{0xff, 0x00, 0xff}}},
 			req:       []types.Hash{gen.Hash},
 			legacyErr: true, wantErr: true,
 		},
 		{
 			name:      "corrupt genesis height-by-hash index",
-			overrides: map[string]kvOverride{momentumHashKey(gen.Hash): {val: []byte{0x00, 0x01}}},
+			overrides: map[string]kvOverride{momentumHeightByHashKey(gen.Hash): {val: []byte{0x00, 0x01}}},
 			req:       []types.Hash{gen.Hash},
 			legacyErr: true, wantErr: true,
 		},
 		{
 			name:        "missing genesis momentum",
-			overrides:   map[string]kvOverride{momentumHashKey(gen.Hash): {missing: true}},
+			overrides:   map[string]kvOverride{momentumHeightByHashKey(gen.Hash): {missing: true}},
 			req:         []types.Hash{gen.Hash},
 			wantPayload: emptyReply, wantMiss: 1,
 		},
 		{
 			name:      "corrupt non-genesis account block",
-			overrides: map[string]kvOverride{accountBlockKey(h2Hdr): {val: []byte{0xff, 0x00, 0xff}}},
+			overrides: map[string]kvOverride{accountBlockEntryKey(h2Hdr): {val: []byte{0xff, 0x00, 0xff}}},
 			req:       []types.Hash{h2.Momentum.Hash, gen.Hash},
 			legacyErr: true, wantErr: true,
 		},
 		{
 			name:      "missing non-genesis account block",
-			overrides: map[string]kvOverride{accountBlockKey(h2Hdr): {missing: true}},
+			overrides: map[string]kvOverride{accountBlockEntryKey(h2Hdr): {missing: true}},
 			req:       []types.Hash{h2.Momentum.Hash},
 			legacyErr: true, wantErr: true,
 		},

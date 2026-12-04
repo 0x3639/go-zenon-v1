@@ -658,6 +658,8 @@ func BuildBlocksResponse(ms *chain.MomentumStore, hashes []types.Hash) (payload 
 			break
 		}
 		// Spec/08 §2.1: SoftResponseLimit (2,097,152 B) is checked AFTER append!
+		// The comparison is strict: a body of exactly SoftResponseLimit bytes
+		// goes on to the next hash; only a larger body ends the reply.
 		if blockCount >= MaxBlocksResponse || len(body) > SoftResponseLimit {
 			break
 		}
