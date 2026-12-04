@@ -3,13 +3,17 @@ package libp2p
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 )
 
 // libp2pReadQueueByteCap bounds the frame payload bytes one libp2p peer may hold
-// in its read path at once: the frame readLoop is currently reading plus every
-// frame queued in readCh and not yet taken by ReadMsg (LUP-178).
+// in its read path at once: the subprotocol frame readLoop is currently reading
+// plus every frame queued in readCh and not yet taken by ReadMsg (LUP-178).
+// Base-protocol control frames (Disc, Ping, Pong) are not counted: readLoop
+// consumes them inline in a few bytes of scratch space, so it can always answer
+// a Ping and honor a Disc even while this cap is full.
 //
 // readCh alone is bounded only by message count, and each frame may carry up to
 // p2p.MaxMsgSize, so without this cap a slow consumer let a single peer park
@@ -27,11 +31,12 @@ const _ = uint32(libp2pReadQueueByteCap - p2p.MaxMsgSize)
 // (the only acquirer) and its ReadMsg consumers plus the teardown drain (the
 // releasers).
 //
-// The payload size of a frame is reserved after its 8-byte header is read and
-// before its payload is allocated or read. The reservation stays held while the
-// message waits in readCh and is returned, to the byte, when the message leaves
-// the queue (ReadMsg or the teardown drain) or when readLoop handles or drops
-// the frame itself. So used, the bytes held, is never more than limit.
+// The payload size of a subprotocol frame is reserved after its 8-byte header
+// is read and before its payload is allocated or read. The reservation stays
+// held while the message waits in readCh and is returned, to the byte, when the
+// message leaves the queue (ReadMsg or the teardown drain) or when readLoop
+// drops the frame itself (payload read error, shutdown before enqueue). So
+// used, the bytes held, is never more than limit.
 type readByteBudget struct {
 	limit int64
 
@@ -52,25 +57,38 @@ func newReadByteBudget(limit int64) *readByteBudget {
 // acquire reserves n bytes, waiting until they fit under the limit or ctx is
 // done. A reservation is always admitted when nothing is held, so a frame that
 // could never fit (n > limit) is still read alone and never deadlocks the
-// peer. waited reports whether acquire had to park, which tells readLoop the
-// stall was local and the stream deadline needs refreshing.
+// peer.
+//
+// waited is how long acquire was parked, measured from the moment it first
+// found the budget full (before it is marked waiting) to the moment it was
+// admitted or gave up; it is 0 when the bytes were admitted at once. readLoop
+// pushes the frame's read deadline back by exactly this much, because the
+// stall was local and must not count against the remote.
 //
 // acquire must be called by a single goroutine at a time (the peer's readLoop).
-func (b *readByteBudget) acquire(ctx context.Context, n int64) (waited bool, err error) {
+func (b *readByteBudget) acquire(ctx context.Context, n int64) (waited time.Duration, err error) {
 	if n <= 0 {
-		return false, nil
+		return 0, nil
 	}
+	var parkedAt time.Time
 	for {
 		b.mu.Lock()
 		if b.used == 0 || b.used+n <= b.limit {
 			b.used += n
 			b.waiting = false
 			b.mu.Unlock()
+			if !parkedAt.IsZero() {
+				waited = time.Since(parkedAt)
+			}
 			return waited, nil
+		}
+		if parkedAt.IsZero() {
+			// Stamped under the lock, before waiting becomes visible, so
+			// waited covers every instant an observer can see us parked.
+			parkedAt = time.Now()
 		}
 		b.waiting = true
 		b.mu.Unlock()
-		waited = true
 
 		select {
 		case <-b.freed:
@@ -78,7 +96,7 @@ func (b *readByteBudget) acquire(ctx context.Context, n int64) (waited bool, err
 			b.mu.Lock()
 			b.waiting = false
 			b.mu.Unlock()
-			return waited, ctx.Err()
+			return time.Since(parkedAt), ctx.Err()
 		}
 	}
 }

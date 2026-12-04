@@ -1432,11 +1432,22 @@ func (p *libp2pPeer) run() {
 
 func (p *libp2pPeer) readLoop(ctx context.Context) {
 	for {
-		_ = p.stream.SetReadDeadline(time.Now().Add(StreamReadTimeout))
+		// Each frame gets StreamReadTimeout of remote-attributable time for
+		// its header and payload together.
+		deadline := time.Now().Add(StreamReadTimeout)
+		_ = p.stream.SetReadDeadline(deadline)
 		code, plen, err := readStreamFrameHeader(p.stream, p2p.MaxMsgSize)
 		if err != nil {
 			p.Disconnect(p2p.DiscNetworkError)
 			return
+		}
+		if uint64(code) < p2p.BaseProtocolLength {
+			// Control frames never touch the byte budget, so a full data
+			// queue cannot delay a Pong or a remote disconnect (LUP-178).
+			if !p.handleControlFrame(ctx, uint64(code), plen) {
+				return
+			}
+			continue
 		}
 		// Reserve the payload bytes before allocating or reading them (LUP-178).
 		// If they would push this peer's held bytes past the cap, park without
@@ -1447,10 +1458,12 @@ func (p *libp2pPeer) readLoop(ctx context.Context) {
 		if err != nil {
 			return // peer is shutting down; nothing was reserved
 		}
-		if waited {
-			// The stall was ours, not the remote's: don't let it count
-			// against the remote's read deadline.
-			_ = p.stream.SetReadDeadline(time.Now().Add(StreamReadTimeout))
+		if waited > 0 {
+			// The stall was ours, not the remote's: push the frame's
+			// deadline back by exactly the time we spent parked, leaving
+			// the remote only what it had left before the stall.
+			deadline = deadline.Add(waited)
+			_ = p.stream.SetReadDeadline(deadline)
 		}
 		msg, err := readStreamFramePayload(p.stream, code, plen)
 		if err != nil {
@@ -1458,40 +1471,64 @@ func (p *libp2pPeer) readLoop(ctx context.Context) {
 			p.Disconnect(p2p.DiscNetworkError)
 			return
 		}
-		if msg.Code < p2p.BaseProtocolLength {
-			// Base-protocol frames are handled here and never queued.
+		select {
+		case p.readCh <- queuedReadMsg{msg: msg, reserved: reserved}:
+			// ReadMsg or the teardown drain releases reserved.
+		case <-ctx.Done():
 			p.readBudget.release(reserved)
-		}
-		switch msg.Code {
-		case p2p.DiscMsgCode:
-			reason, _ := p2p.DecodeDiscReason(msg.Payload)
-			p.discOnce.Do(func() {
-				p.discReason.Store(uint32(reason))
-				p.tg.Cancel()
-				_ = p.stream.Reset()
-			})
 			return
-		case p2p.PingMsgCode:
+		}
+	}
+}
+
+// maxDiscPayloadSize bounds the Disc payload readLoop will read. A canonical
+// reason, RLP([uint8]), is 2 or 3 bytes; anything longer than this is treated
+// as a protocol violation instead of being buffered.
+const maxDiscPayloadSize = 1024
+
+// handleControlFrame consumes the payload of a base-protocol frame (code <
+// p2p.BaseProtocolLength) whose header readLoop has just read, and acts on it.
+// It never reserves from the read byte budget and holds at most
+// maxDiscPayloadSize bytes of payload in memory: Ping and Pong payloads are
+// discarded through io.Discard's small pooled buffer, however large they are.
+// It reports whether readLoop should keep reading.
+func (p *libp2pPeer) handleControlFrame(ctx context.Context, code uint64, plen uint32) bool {
+	switch code {
+	case p2p.DiscMsgCode:
+		reason := p2p.DiscProtocolError
+		if plen <= maxDiscPayloadSize {
+			payload := make([]byte, plen)
+			if _, err := io.ReadFull(p.stream, payload); err != nil {
+				p.Disconnect(p2p.DiscNetworkError)
+				return false
+			}
+			reason, _ = p2p.DecodeDiscReason(payload)
+		}
+		p.discOnce.Do(func() {
+			p.discReason.Store(uint32(reason))
+			p.tg.Cancel()
+			_ = p.stream.Reset()
+		})
+		return false
+	case p2p.PingMsgCode, p2p.PongMsgCode:
+		if _, err := io.CopyN(io.Discard, p.stream, int64(plen)); err != nil {
+			p.Disconnect(p2p.DiscNetworkError)
+			return false
+		}
+		if code == p2p.PingMsgCode {
 			select {
 			case p.writeCh <- p2p.Msg{Code: p2p.PongMsgCode, Payload: p2p.EmptyListRLP}:
 			case <-ctx.Done():
-				return
-			}
-		case p2p.PongMsgCode:
-			// Keepalive pong received.
-		default:
-			if msg.Code < p2p.BaseProtocolLength {
-				p.Disconnect(p2p.DiscProtocolError)
-				return
-			}
-			select {
-			case p.readCh <- queuedReadMsg{msg: msg, reserved: reserved}:
-				// ReadMsg or the teardown drain releases reserved.
-			case <-ctx.Done():
-				p.readBudget.release(reserved)
-				return
+				return false
 			}
 		}
+		// A Pong is a keepalive reply; nothing more to do.
+		return true
+	default:
+		// No other base-protocol code is valid after the handshake. Drop the
+		// peer without reading a payload we would only throw away.
+		p.Disconnect(p2p.DiscProtocolError)
+		return false
 	}
 }
 
