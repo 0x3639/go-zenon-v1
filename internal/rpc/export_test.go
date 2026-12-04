@@ -1,6 +1,9 @@
 package rpc
 
-import "github.com/0x3639/go-zenon-v1/internal/types"
+import (
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
+)
 
 // SetDetailedMomentumScanHook installs a test-only callback invoked once per
 // uncached momentum scan in ledger.getDetailedMomentumsByHeight and returns a
@@ -18,18 +21,10 @@ func SetDetailedMomentumScanHook(fn func(height uint64, hash types.Hash)) func()
 	}
 }
 
-// SetPillarEpochHistoryLookupHook installs a test-only callback invoked once
-// per per-epoch lookup in embedded.pillar.getPillarEpochHistory and returns a
-// restore function (LUP-191).
-func SetPillarEpochHistoryLookupHook(fn func(name string, epoch uint64)) func() {
-	var prev *func(name string, epoch uint64)
-	if fn != nil {
-		f := fn
-		prev = pillarEpochHistoryLookupHook.Swap(&f)
-	} else {
-		prev = pillarEpochHistoryLookupHook.Swap(nil)
-	}
-	return func() {
-		pillarEpochHistoryLookupHook.Store(prev)
-	}
+// SetVmContextWrapper makes b wrap every contract VmContext that its handlers
+// build through contractVmContext (LUP-191). It only changes b, so each test
+// can count the storage reads of its own Backend. Set it before passing b to
+// NewServer, which copies the Backend.
+func SetVmContextWrapper(b *Backend, wrap func(abi_common.VmContext) abi_common.VmContext) {
+	b.vmContextWrap = wrap
 }

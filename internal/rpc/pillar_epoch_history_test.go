@@ -1,12 +1,14 @@
 package rpc_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -183,14 +185,19 @@ func newSparsePEHFixture() *pehFixture {
 
 type pehEnv struct {
 	d     *rpc.Dispatcher
+	probe *storageProbe
 	close func()
 }
 
+// newPEHEnv serves f through a Backend whose pillar VmContexts are wrapped by
+// a storage probe that forbids iterators: getPillarEpochHistory must only do
+// exact-key reads.
 func newPEHEnv(t *testing.T, f *pehFixture) *pehEnv {
 	t.Helper()
 	env := newRPCTestEnv(t, nil, f.patch(t))
+	probe := newStorageProbe(t, &env.backend, false)
 	srv := rpc.NewServer(rpc.DefaultConfig(), env.backend)
-	return &pehEnv{d: srv.Dispatcher(), close: env.close}
+	return &pehEnv{d: srv.Dispatcher(), probe: probe, close: env.close}
 }
 
 func pehRequest(name string, pageIndex, pageSize uint64) []byte {
@@ -214,37 +221,46 @@ func callPEH(t *testing.T, d *rpc.Dispatcher, ctx context.Context, name string, 
 	return env.Result, env.Error
 }
 
-// lookupRecorder installs the per-epoch lookup hook and records every epoch
-// looked up. Tests in this package do not run in parallel, so every lookup
-// seen comes from the test that installed the recorder.
-type lookupRecorder struct {
-	mu     sync.Mutex
-	epochs []uint64
-	onCall func(n int)
+func pehMarkerKey() []byte {
+	k := abi_common.LastEpochUpdateKey()
+	return k[:]
 }
 
-func recordLookups(t *testing.T) *lookupRecorder {
-	t.Helper()
-	r := &lookupRecorder{}
-	restore := rpc.SetPillarEpochHistoryLookupHook(func(_ string, epoch uint64) {
-		r.mu.Lock()
-		r.epochs = append(r.epochs, epoch)
-		count, cb := len(r.epochs), r.onCall
-		r.mu.Unlock()
-		if cb != nil {
-			cb(count)
-		}
-	})
-	t.Cleanup(restore)
-	return r
-}
-
-func (r *lookupRecorder) take() []uint64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := r.epochs
-	r.epochs = nil
+// pehReads is the exact read sequence of one page: the lastEpochUpdate
+// marker, then one exact [0x05] || le_u64(epoch) || name key per epoch.
+func pehReads(name string, epochs []uint64) [][]byte {
+	out := [][]byte{pehMarkerKey()}
+	for _, e := range epochs {
+		out = append(out, pillar.PillarEpochHistoryKey(e, name))
+	}
 	return out
+}
+
+// describeReads renders storage keys for failure messages.
+func describeReads(reads [][]byte) []string {
+	out := make([]string, 0, len(reads))
+	for _, k := range reads {
+		switch {
+		case bytes.Equal(k, pehMarkerKey()):
+			out = append(out, "lastEpochUpdate")
+		case len(k) >= 9 && k[0] == pillar.PrefixPillarEpochHistory:
+			out = append(out, fmt.Sprintf("epoch %d %q", binary.LittleEndian.Uint64(k[1:9]), k[9:]))
+		default:
+			out = append(out, fmt.Sprintf("%x", k))
+		}
+	}
+	return out
+}
+
+// expectReads checks that the requests since the last check acquired views
+// views and read exactly want, in order.
+func (e *pehEnv) expectReads(t *testing.T, label string, views int, want [][]byte) {
+	t.Helper()
+	s := e.probe.take()
+	if s.iters != 0 || s.views != views || !slices.EqualFunc(s.reads, want, bytes.Equal) {
+		t.Fatalf("%s: views %d, iterators %d, reads %v; want views %d, no iterators, reads %v",
+			label, s.views, s.iters, describeReads(s.reads), views, describeReads(want))
+	}
 }
 
 func epochRange(hi, lo int) []uint64 {
@@ -264,9 +280,18 @@ func decodePEH(t *testing.T, raw json.RawMessage) goZenonPillarEpochHistoryList 
 	return out
 }
 
+func listEpochs(l *goZenonPillarEpochHistoryList) []uint64 {
+	var out []uint64
+	for _, item := range l.List {
+		out = append(out, item.Epoch)
+	}
+	return out
+}
+
 // TestPillarEpochHistoryGoZenonParityGrid compares the handler byte-for-byte
 // with the go-zenon reference over a grid of names and page parameters on a
-// sparse history.
+// sparse history, and checks that each page reads the marker plus exactly the
+// epochs it returns.
 func TestPillarEpochHistoryGoZenonParityGrid(t *testing.T) {
 	f := newSparsePEHFixture()
 	e := newPEHEnv(t, f)
@@ -278,17 +303,20 @@ func TestPillarEpochHistoryGoZenonParityGrid(t *testing.T) {
 	for _, name := range names {
 		for _, pIdx := range pageIndexes {
 			for _, pSize := range pageSizes {
+				label := fmt.Sprintf("(%q,%d,%d)", name, pIdx, pSize)
 				got, rpcErr := callPEH(t, e.d, context.Background(), name, pIdx, pSize)
 				if rpcErr != nil {
-					t.Fatalf("(%q,%d,%d): unexpected error %v", name, pIdx, pSize, rpcErr)
+					t.Fatalf("%s: unexpected error %v", label, rpcErr)
 				}
-				want, err := json.Marshal(goZenonGetPillarEpochHistory(f, name, uint32(pIdx), uint32(pSize)))
+				ref := goZenonGetPillarEpochHistory(f, name, uint32(pIdx), uint32(pSize))
+				want, err := json.Marshal(ref)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if string(got) != string(want) {
-					t.Fatalf("(%q,%d,%d) diverges from go-zenon:\n got  %s\n want %s", name, pIdx, pSize, got, want)
+					t.Fatalf("%s diverges from go-zenon:\n got  %s\n want %s", label, got, want)
 				}
+				e.expectReads(t, label, 1, pehReads(name, listEpochs(ref)))
 			}
 		}
 	}
@@ -319,22 +347,21 @@ func TestPillarEpochHistorySparseGolden(t *testing.T) {
 		{1<<32 - 1, 1024, want{nil, nil}}, // largest anchor
 	}
 	for _, tc := range cases {
+		label := fmt.Sprintf("(Late,%d,%d)", tc.pIdx, tc.pSize)
 		raw, rpcErr := callPEH(t, e.d, context.Background(), "Late", tc.pIdx, tc.pSize)
 		if rpcErr != nil {
-			t.Fatalf("(Late,%d,%d): %v", tc.pIdx, tc.pSize, rpcErr)
+			t.Fatalf("%s: %v", label, rpcErr)
 		}
 		if len(tc.want.epochs) == 0 && !strings.HasSuffix(string(raw), `"list":[]}`) {
-			t.Fatalf("(Late,%d,%d) = %s, want an empty list, not null", tc.pIdx, tc.pSize, raw)
+			t.Fatalf("%s = %s, want an empty list, not null", label, raw)
 		}
 		got := decodePEH(t, raw)
 		if got.Count != 10 {
-			t.Fatalf("(Late,%d,%d) count = %d, want lastEpoch+1 = 10", tc.pIdx, tc.pSize, got.Count)
+			t.Fatalf("%s count = %d, want lastEpoch+1 = 10", label, got.Count)
 		}
-		var gotEpochs []uint64
 		for _, item := range got.List {
-			gotEpochs = append(gotEpochs, item.Epoch)
 			if item.Name != "Late" {
-				t.Fatalf("(Late,%d,%d) entry name = %q", tc.pIdx, tc.pSize, item.Name)
+				t.Fatalf("%s entry name = %q", label, item.Name)
 			}
 			r, isReal := pehRecord{}, slices.Contains(tc.want.real, item.Epoch)
 			if isReal {
@@ -350,12 +377,13 @@ func TestPillarEpochHistorySparseGolden(t *testing.T) {
 				Weight:                       fmt.Sprint(r.weight),
 			}
 			if *item != wantItem {
-				t.Fatalf("(Late,%d,%d) epoch %d = %+v, want %+v", tc.pIdx, tc.pSize, item.Epoch, *item, wantItem)
+				t.Fatalf("%s epoch %d = %+v, want %+v", label, item.Epoch, *item, wantItem)
 			}
 		}
-		if !slices.Equal(gotEpochs, tc.want.epochs) {
-			t.Fatalf("(Late,%d,%d) epochs = %v, want %v", tc.pIdx, tc.pSize, gotEpochs, tc.want.epochs)
+		if gotEpochs := listEpochs(&got); !slices.Equal(gotEpochs, tc.want.epochs) {
+			t.Fatalf("%s epochs = %v, want %v", label, gotEpochs, tc.want.epochs)
 		}
+		e.expectReads(t, label, 1, pehReads("Late", tc.want.epochs))
 	}
 
 	// An unknown pillar gets zero entries under the requested name.
@@ -371,10 +399,12 @@ func TestPillarEpochHistorySparseGolden(t *testing.T) {
 	if string(raw) != wantRaw {
 		t.Fatalf("unknown pillar = %s, want %s", raw, wantRaw)
 	}
+	e.expectReads(t, "(Nobody,0,3)", 1, pehReads("Nobody", epochRange(9, 7)))
 }
 
 // TestPillarEpochHistoryLastEpochEdges covers the contract before its first
-// epoch update (go-zenon reads lastEpoch -1) and right after epoch 0.
+// epoch update (go-zenon reads lastEpoch -1), right after epoch 0, the
+// largest marker and malformed negative markers.
 func TestPillarEpochHistoryLastEpochEdges(t *testing.T) {
 	t.Run("no lastEpochUpdate", func(t *testing.T) {
 		f := &pehFixture{}
@@ -383,17 +413,16 @@ func TestPillarEpochHistoryLastEpochEdges(t *testing.T) {
 		f.add(3, "Alpha", pehRec(3))
 		e := newPEHEnv(t, f)
 		defer e.close()
-		rec := recordLookups(t)
 		for _, pIdx := range []uint64{0, 1, 1<<32 - 1} {
 			for _, pSize := range []uint64{0, 1, 1024} {
+				label := fmt.Sprintf("(Alpha,%d,%d)", pIdx, pSize)
 				raw, rpcErr := callPEH(t, e.d, context.Background(), "Alpha", pIdx, pSize)
 				if rpcErr != nil || string(raw) != `{"count":0,"list":[]}` {
-					t.Fatalf("(Alpha,%d,%d) = (%s, %v), want {\"count\":0,\"list\":[]}", pIdx, pSize, raw, rpcErr)
+					t.Fatalf("%s = (%s, %v), want {\"count\":0,\"list\":[]}", label, raw, rpcErr)
 				}
+				// Only the marker is read.
+				e.expectReads(t, label, 1, pehReads("Alpha", nil))
 			}
-		}
-		if got := rec.take(); len(got) != 0 {
-			t.Fatalf("lookups without lastEpochUpdate = %v, want none", got)
 		}
 	})
 
@@ -410,21 +439,115 @@ func TestPillarEpochHistoryLastEpochEdges(t *testing.T) {
 		}{
 			{0, 1, 1}, {0, 1024, 1}, {1, 1, 0}, {1, 1024, 0}, {0, 0, 0}, {1<<32 - 1, 1024, 0},
 		} {
+			label := fmt.Sprintf("(Alpha,%d,%d)", tc.pIdx, tc.pSize)
 			raw, rpcErr := callPEH(t, e.d, context.Background(), "Alpha", tc.pIdx, tc.pSize)
 			if rpcErr != nil {
 				t.Fatal(rpcErr)
 			}
 			want, _ := json.Marshal(goZenonGetPillarEpochHistory(f, "Alpha", uint32(tc.pIdx), uint32(tc.pSize)))
 			if string(raw) != string(want) {
-				t.Fatalf("(Alpha,%d,%d) = %s, want %s", tc.pIdx, tc.pSize, raw, want)
+				t.Fatalf("%s = %s, want %s", label, raw, want)
 			}
 			got := decodePEH(t, raw)
 			if got.Count != 1 || len(got.List) != tc.wantLen {
-				t.Fatalf("(Alpha,%d,%d) = %s, want count 1 and %d entries", tc.pIdx, tc.pSize, raw, tc.wantLen)
+				t.Fatalf("%s = %s, want count 1 and %d entries", label, raw, tc.wantLen)
 			}
 			if tc.wantLen == 1 && (got.List[0].Epoch != 0 || got.List[0].ProducedBlockNum != pehRec(0).produced) {
-				t.Fatalf("(Alpha,%d,%d) = %s, want the epoch-0 record", tc.pIdx, tc.pSize, raw)
+				t.Fatalf("%s = %s, want the epoch-0 record", label, raw)
 			}
+			e.expectReads(t, label, 1, pehReads("Alpha", epochRange(tc.wantLen-1, 0)))
+		}
+	})
+
+	// LastEpoch math.MaxInt64: the first page must start at math.MaxInt64
+	// itself. An epoch+1 computed in int64 wraps to math.MinInt64 there and
+	// would drop that row. count is lastEpoch+1 computed as go-zenon does, so
+	// it wraps to math.MinInt64.
+	t.Run("lastEpoch MaxInt64", func(t *testing.T) {
+		const top = uint64(math.MaxInt64)
+		last := int64(math.MaxInt64)
+		f := &pehFixture{lastEpoch: &last}
+		f.add(top, "Alpha", pehRec(1))
+		f.add(top-1, "Alpha", pehRec(2))
+		e := newPEHEnv(t, f)
+		defer e.close()
+
+		row := func(epoch uint64, r pehRecord) string {
+			return fmt.Sprintf(`{"name":"Alpha","epoch":%d,"giveBlockRewardPercentage":%d,"giveDelegateRewardPercentage":%d,"producedBlockNum":%d,"expectedBlockNum":%d,"weight":"%d"}`,
+				epoch, r.giveBlock, r.giveDelegate, r.produced, r.expected, r.weight)
+		}
+		golden := map[uint64]string{
+			1: `{"count":-9223372036854775808,"list":[` + row(top, pehRec(1)) + `]}`,
+			2: `{"count":-9223372036854775808,"list":[` + row(top, pehRec(1)) + `,` + row(top-1, pehRec(2)) + `]}`,
+		}
+		for _, tc := range []struct {
+			pIdx, pSize uint64
+			epochs      []uint64
+		}{
+			{0, 1, []uint64{top}},
+			{0, 2, []uint64{top, top - 1}},
+			{1, 1, []uint64{top - 1}},
+			{1, 2, []uint64{top - 2, top - 3}},
+			{0, 0, nil},
+			{1<<32 - 1, 3, []uint64{top - (1<<32-1)*3, top - (1<<32-1)*3 - 1, top - (1<<32-1)*3 - 2}},
+		} {
+			label := fmt.Sprintf("(Alpha,%d,%d)", tc.pIdx, tc.pSize)
+			raw, rpcErr := callPEH(t, e.d, context.Background(), "Alpha", tc.pIdx, tc.pSize)
+			if rpcErr != nil {
+				t.Fatalf("%s: %v", label, rpcErr)
+			}
+			if g, ok := golden[tc.pSize]; ok && tc.pIdx == 0 && string(raw) != g {
+				t.Fatalf("%s = %s, want %s", label, raw, g)
+			}
+			ref := goZenonGetPillarEpochHistory(f, "Alpha", uint32(tc.pIdx), uint32(tc.pSize))
+			want, _ := json.Marshal(ref)
+			if string(raw) != string(want) {
+				t.Fatalf("%s diverges from go-zenon:\n got  %s\n want %s", label, raw, want)
+			}
+			got := decodePEH(t, raw)
+			if got.Count != math.MinInt64 || !slices.Equal(listEpochs(&got), tc.epochs) {
+				t.Fatalf("%s = %s, want count %d and epochs %v", label, raw, int64(math.MinInt64), tc.epochs)
+			}
+			e.expectReads(t, label, 1, pehReads("Alpha", tc.epochs))
+		}
+	})
+
+	// The contract only ever stores LastEpoch >= 0; -1 is how a missing
+	// marker reads. Any other negative marker is malformed state. v1 returns
+	// count LastEpoch+1 and an empty page without reading any epoch. go-zenon
+	// returns the same unless LastEpoch - pageIndex*pageSize wraps below
+	// math.MinInt64, where it walks zero-filled epochs near math.MaxInt64.
+	t.Run("malformed negative markers", func(t *testing.T) {
+		for _, last := range []int64{-1, -2, -1000, math.MinInt64 + 1, math.MinInt64} {
+			f := &pehFixture{lastEpoch: &last}
+			f.add(0, "Alpha", pehRec(0))
+			e := newPEHEnv(t, f)
+			for _, tc := range []struct{ pIdx, pSize uint64 }{
+				{0, 0}, {0, 1}, {0, 1024}, {1, 1}, {2, 1}, {1<<32 - 1, 1024},
+			} {
+				label := fmt.Sprintf("lastEpoch %d (Alpha,%d,%d)", last, tc.pIdx, tc.pSize)
+				raw, rpcErr := callPEH(t, e.d, context.Background(), "Alpha", tc.pIdx, tc.pSize)
+				if rpcErr != nil {
+					t.Fatalf("%s: %v", label, rpcErr)
+				}
+				wantRaw := fmt.Sprintf(`{"count":%d,"list":[]}`, last+1)
+				if string(raw) != wantRaw {
+					t.Fatalf("%s = %s, want %s", label, raw, wantRaw)
+				}
+				e.expectReads(t, label, 1, pehReads("Alpha", nil))
+
+				ref := goZenonGetPillarEpochHistory(f, "Alpha", uint32(tc.pIdx), uint32(tc.pSize))
+				goZenonWraps := last < math.MinInt64+int64(tc.pIdx)*int64(tc.pSize)
+				if !goZenonWraps {
+					if want, _ := json.Marshal(ref); string(raw) != string(want) {
+						t.Fatalf("%s diverges from go-zenon:\n got  %s\n want %s", label, raw, want)
+					}
+				} else if len(ref.List) == 0 || ref.List[0].Epoch <= math.MaxInt64-(1<<42) {
+					// Documented divergence: confirm the reference really wraps.
+					t.Fatalf("%s: go-zenon reference did not wrap: %+v", label, ref)
+				}
+			}
+			e.close()
 		}
 	})
 }
@@ -435,8 +558,11 @@ func TestPillarEpochHistoryParamValidation(t *testing.T) {
 	f := newSparsePEHFixture()
 	e := newPEHEnv(t, f)
 	defer e.close()
-	rec := recordLookups(t)
 
+	// The messages below are v1's existing -32000 texts for these bounds
+	// (decodePageParams and MaxPillarNameLen); go-zenon dev words them
+	// differently. What must match go-zenon dev is the error code and which
+	// check fires first.
 	cases := []struct {
 		label   string
 		name    string
@@ -452,20 +578,22 @@ func TestPillarEpochHistoryParamValidation(t *testing.T) {
 		if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != tc.wantMsg {
 			t.Fatalf("%s: got %v, want -32000 %q", tc.label, rpcErr, tc.wantMsg)
 		}
-	}
-	if got := rec.take(); len(got) != 0 {
-		t.Fatalf("rejected requests performed lookups: %v", got)
+		// Rejected before the view is acquired.
+		e.expectReads(t, tc.label, 0, nil)
 	}
 
 	// 40 bytes is the longest accepted name.
-	if raw, rpcErr := callPEH(t, e.d, context.Background(), strings.Repeat("a", 40), 0, 2); rpcErr != nil || decodePEH(t, raw).Count != 10 {
+	name40 := strings.Repeat("a", 40)
+	if raw, rpcErr := callPEH(t, e.d, context.Background(), name40, 0, 2); rpcErr != nil || decodePEH(t, raw).Count != 10 {
 		t.Fatalf("40-byte name = (%s, %v)", raw, rpcErr)
 	}
+	e.expectReads(t, "40-byte name", 1, pehReads(name40, epochRange(9, 8)))
 }
 
-// TestPillarEpochHistoryBoundedLookups checks that a page costs exactly one
-// lookup per returned epoch, no matter how many records are stored.
-func TestPillarEpochHistoryBoundedLookups(t *testing.T) {
+// TestPillarEpochHistoryBoundedReads checks that a page costs one marker read
+// plus exactly one exact-key read per returned epoch, and never an iterator
+// scan, no matter how many records are stored.
+func TestPillarEpochHistoryBoundedReads(t *testing.T) {
 	f := newSparsePEHFixture()
 	// 1,000 more epochs of history for 40 pillars past what the walk reaches.
 	last := int64(1009)
@@ -477,7 +605,6 @@ func TestPillarEpochHistoryBoundedLookups(t *testing.T) {
 	}
 	e := newPEHEnv(t, f)
 	defer e.close()
-	rec := recordLookups(t)
 
 	cases := []struct {
 		pIdx, pSize uint64
@@ -494,38 +621,38 @@ func TestPillarEpochHistoryBoundedLookups(t *testing.T) {
 		{0, 0, nil},
 	}
 	for _, tc := range cases {
+		label := fmt.Sprintf("(Late,%d,%d)", tc.pIdx, tc.pSize)
 		raw, rpcErr := callPEH(t, e.d, context.Background(), "Late", tc.pIdx, tc.pSize)
 		if rpcErr != nil {
-			t.Fatalf("(Late,%d,%d): %v", tc.pIdx, tc.pSize, rpcErr)
-		}
-		got := rec.take()
-		if !slices.Equal(got, tc.want) {
-			t.Fatalf("(Late,%d,%d) looked up epochs %v, want %v", tc.pIdx, tc.pSize, got, tc.want)
+			t.Fatalf("%s: %v", label, rpcErr)
 		}
 		if n := len(decodePEH(t, raw).List); n != len(tc.want) {
-			t.Fatalf("(Late,%d,%d) returned %d entries for %d lookups", tc.pIdx, tc.pSize, n, len(tc.want))
+			t.Fatalf("%s returned %d entries, want %d", label, n, len(tc.want))
 		}
+		e.expectReads(t, label, 1, pehReads("Late", tc.want))
 	}
 }
 
 // TestPillarEpochHistoryCancellation checks that a canceled or expired request
-// context stops the per-epoch walk.
+// context fails without touching storage, even for pages that would be empty,
+// and that cancellation stops the per-epoch walk.
 func TestPillarEpochHistoryCancellation(t *testing.T) {
 	f := newSparsePEHFixture()
 	e := newPEHEnv(t, f)
 	defer e.close()
-	rec := recordLookups(t)
 
-	t.Run("canceled before the call", func(t *testing.T) {
+	canceled := func() context.Context {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_, rpcErr := callPEH(t, e.d, ctx, "Late", 0, 1024)
+		return ctx
+	}
+
+	t.Run("canceled before the call", func(t *testing.T) {
+		_, rpcErr := callPEH(t, e.d, canceled(), "Late", 0, 1024)
 		if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != context.Canceled.Error() {
 			t.Fatalf("got %v, want -32000 %q", rpcErr, context.Canceled)
 		}
-		if got := rec.take(); len(got) != 0 {
-			t.Fatalf("canceled request looked up epochs %v, want none", got)
-		}
+		e.expectReads(t, "canceled", 0, nil)
 	})
 
 	t.Run("deadline already passed", func(t *testing.T) {
@@ -535,34 +662,62 @@ func TestPillarEpochHistoryCancellation(t *testing.T) {
 		if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != context.DeadlineExceeded.Error() {
 			t.Fatalf("got %v, want -32000 %q", rpcErr, context.DeadlineExceeded)
 		}
-		if got := rec.take(); len(got) != 0 {
-			t.Fatalf("expired request looked up epochs %v, want none", got)
+		e.expectReads(t, "expired", 0, nil)
+	})
+
+	// These pages never enter the per-epoch walk. A canceled request must
+	// still fail with ctx.Err() and acquire no view, instead of returning an
+	// empty success page.
+	t.Run("canceled, empty pages", func(t *testing.T) {
+		noMarker := &pehFixture{}
+		noMarker.add(0, "Late", pehRec(0))
+		e2 := newPEHEnv(t, noMarker)
+		defer e2.close()
+
+		for _, tc := range []struct {
+			label       string
+			env         *pehEnv
+			pIdx, pSize uint64
+			liveRaw     string
+		}{
+			{"pageSize 0", e, 0, 0, `{"count":10,"list":[]}`},
+			{"page past epoch 0", e, 3, 4, `{"count":10,"list":[]}`},
+			{"largest pageIndex", e, 1<<32 - 1, 1024, `{"count":10,"list":[]}`},
+			{"no lastEpochUpdate", e2, 0, 1024, `{"count":0,"list":[]}`},
+			{"no lastEpochUpdate, pageSize 0", e2, 0, 0, `{"count":0,"list":[]}`},
+		} {
+			// A live request gets an empty page from one marker read...
+			raw, rpcErr := callPEH(t, tc.env.d, context.Background(), "Late", tc.pIdx, tc.pSize)
+			if rpcErr != nil || string(raw) != tc.liveRaw {
+				t.Fatalf("%s live = (%s, %v), want %s", tc.label, raw, rpcErr, tc.liveRaw)
+			}
+			tc.env.expectReads(t, tc.label+" live", 1, pehReads("Late", nil))
+
+			// ...a canceled one gets ctx.Err() and reads nothing.
+			raw, rpcErr = callPEH(t, tc.env.d, canceled(), "Late", tc.pIdx, tc.pSize)
+			if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != context.Canceled.Error() {
+				t.Fatalf("%s canceled = (%s, %v), want -32000 %q", tc.label, raw, rpcErr, context.Canceled)
+			}
+			tc.env.expectReads(t, tc.label+" canceled", 0, nil)
 		}
 	})
 
 	t.Run("canceled mid-page", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		rec.mu.Lock()
-		rec.onCall = func(n int) {
-			if n == 3 {
+		// Read 1 is the marker; reads 2-4 are epochs 9, 8 and 7.
+		e.probe.setOnRead(func(n int) {
+			if n == 4 {
 				cancel()
 			}
-		}
-		rec.mu.Unlock()
-		defer func() {
-			rec.mu.Lock()
-			rec.onCall = nil
-			rec.mu.Unlock()
-		}()
+		})
+		defer e.probe.setOnRead(nil)
 		_, rpcErr := callPEH(t, e.d, ctx, "Late", 0, 1024)
 		if rpcErr == nil || rpcErr.Message != context.Canceled.Error() {
 			t.Fatalf("got %v, want %q", rpcErr, context.Canceled)
 		}
-		// Cancel lands during the third lookup; the walk stops before the fourth.
-		if got := rec.take(); !slices.Equal(got, epochRange(9, 7)) {
-			t.Fatalf("looked up epochs %v, want %v", got, epochRange(9, 7))
-		}
+		// Cancel lands during the epoch-7 read; the walk stops before epoch 6.
+		e.expectReads(t, "canceled mid-page", 1, pehReads("Late", epochRange(9, 7)))
 	})
 
 	t.Run("live context unaffected", func(t *testing.T) {
@@ -570,6 +725,6 @@ func TestPillarEpochHistoryCancellation(t *testing.T) {
 		if rpcErr != nil || len(decodePEH(t, raw).List) != 10 {
 			t.Fatalf("got (%s, %v), want 10 entries", raw, rpcErr)
 		}
-		rec.take()
+		e.expectReads(t, "live", 1, pehReads("Late", epochRange(9, 0)))
 	})
 }

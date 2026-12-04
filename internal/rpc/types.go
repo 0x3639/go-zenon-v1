@@ -197,6 +197,25 @@ type Backend struct {
 	SubmitTx     func(ctx context.Context, blk *nom.AccountBlock) error
 	Process      ProcessInfo
 	Clock        common.Clock
+
+	// vmContextWrap, when non-nil, wraps every contract VmContext built by
+	// contractVmContext. It is a per-Backend test seam, set only from
+	// export_test.go to count storage reads and forbid iterator scans; it is
+	// always nil in production.
+	vmContextWrap func(abi_common.VmContext) abi_common.VmContext
+}
+
+// contractVmContext builds the read-only VmContext of contract over ms,
+// wrapped by b.vmContextWrap when a test has installed one.
+func (b *Backend) contractVmContext(ms *chain.MomentumStore, contract types.Address) (abi_common.VmContext, error) {
+	vctx, err := newRPCVmContext(ms, contract, b.params(), b.Consensus)
+	if err != nil {
+		return nil, err
+	}
+	if b.vmContextWrap != nil {
+		return b.vmContextWrap(vctx), nil
+	}
+	return vctx, nil
 }
 
 func (b *Backend) params() *common.ProtocolParams {
