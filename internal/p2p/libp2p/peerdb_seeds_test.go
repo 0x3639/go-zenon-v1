@@ -3,6 +3,7 @@ package libp2p
 import (
 	"fmt"
 	"net"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -378,48 +379,142 @@ func TestPeerDBSeedsNoDuplicatesAndBalancedForEveryN(t *testing.T) {
 	}
 }
 
+type seedCursorState struct {
+	lastOrigin string
+	hasLast    bool
+	offset     uint64
+}
+
+func seedCursor(db *PeerDB) seedCursorState {
+	db.seedMu.Lock()
+	defer db.seedMu.Unlock()
+	return seedCursorState{db.seedLastOrigin, db.seedHasLast, db.seedOffset}
+}
+
+// Calls that return no entries must keep the result shape of the
+// pre-rotation code (nil for n <= 0 or an empty DB, a non-nil empty slice
+// when no record has an address) and must not move the rotation cursor.
+func TestPeerDBSeedsEmptyResultsKeepShapeAndCursor(t *testing.T) {
+	t.Parallel()
+
+	oa, ob, oc, od := v4Origin(21, 1), v4Origin(22, 1), v4Origin(23, 1), v4Origin(24, 1)
+	addAddressless := func(t *testing.T, db *PeerDB) {
+		t.Helper()
+		for _, o := range []string{oa, ob, oc} {
+			if _, _, err := db.Upsert(mustPeerID(t), nil, o); err != nil {
+				t.Fatalf("Upsert(%s, no addrs): %v", o, err)
+			}
+		}
+	}
+	cases := []struct {
+		name    string
+		setup   func(t *testing.T, db *PeerDB)
+		n       int
+		wantNil bool
+	}{
+		{name: "n=0 on populated DB", setup: func(t *testing.T, db *PeerDB) { addOriginPeers(t, db, oa, 1) }, n: 0, wantNil: true},
+		{name: "n<0 on populated DB", setup: func(t *testing.T, db *PeerDB) { addOriginPeers(t, db, oa, 1) }, n: -3, wantNil: true},
+		{name: "n=0 on empty DB", setup: func(*testing.T, *PeerDB) {}, n: 0, wantNil: true},
+		{name: "empty DB", setup: func(*testing.T, *PeerDB) {}, n: 4, wantNil: true},
+		{name: "addressless DB", setup: addAddressless, n: 4, wantNil: false},
+		{name: "addressless DB n=1", setup: addAddressless, n: 1, wantNil: false},
+	}
+	for _, tc := range cases {
+		for _, hasLast := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cursorSet=%v", tc.name, hasLast), func(t *testing.T) {
+				t.Parallel()
+				db := newSeedTestDB(t)
+				tc.setup(t, db)
+				// Put the cursor on oa, or leave it unset with offset 1.
+				db.seedMu.Lock()
+				db.seedLastOrigin, db.seedHasLast, db.seedOffset = "", false, 1
+				if hasLast {
+					db.seedLastOrigin, db.seedHasLast = oa, true
+				}
+				db.seedMu.Unlock()
+				before := seedCursor(db)
+
+				for range 3 {
+					got := db.Seeds(tc.n)
+					if len(got) != 0 {
+						t.Fatalf("Seeds(%d) returned %d entries, want 0", tc.n, len(got))
+					}
+					if (got == nil) != tc.wantNil {
+						t.Fatalf("Seeds(%d) returned nil=%v, want nil=%v", tc.n, got == nil, tc.wantNil)
+					}
+					if after := seedCursor(db); after != before {
+						t.Fatalf("Seeds(%d) moved the cursor: before %+v, after %+v", tc.n, before, after)
+					}
+				}
+
+				// The preserved cursor drives the next non-empty call. With
+				// the cursor on oa the rotation resumes at ob; with no cursor
+				// it starts at offset 1 of the sorted origins, also ob.
+				for _, o := range []string{oa, ob, oc, od} {
+					addOriginPeers(t, db, o, 1)
+				}
+				if got, want := seedOrigins(db.Seeds(2)), []string{ob, oc}; !slices.Equal(got, want) {
+					t.Fatalf("first non-empty call after empty calls: got %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
 func TestPeerDBSeedsConcurrentCallersAdvanceRotationOnce(t *testing.T) {
 	t.Parallel()
 	db := newSeedTestDB(t)
 
-	origins := fortyOrigins()[:10]
+	origins := fortyOrigins()[:24]
 	for _, o := range origins {
 		addOriginPeers(t, db, o, 1)
 	}
 
-	// 8 goroutines * 5 calls * 3 seeds = 120 slots = 12 full cycles over 10
-	// origins. seedMu serializes callers, so the global sequence is a perfect
-	// rotation however the calls interleave.
+	// Each round releases 8 goroutines at once, each calling Seeds(3) once:
+	// 8 * 3 = 24 slots = one full cycle over 24 single-peer origins. If every
+	// call advances the cursor exactly once, the 8 results partition the
+	// origins and each appears exactly once. A lost cursor update makes two
+	// calls return the same 3 origins, so one origin appears twice and
+	// another is missing. A round ends exactly where it started, so every
+	// round must be an exact partition.
 	const (
-		goroutines = 8
-		perG       = 5
-		n          = 3
+		callers = 8
+		n       = 3
+		rounds  = 25
 	)
-	var (
-		wg     sync.WaitGroup
-		mu     sync.Mutex
-		visits = make(map[string]int)
-	)
-	for range goroutines {
-		wg.Go(func() {
-			for range perG {
-				seeds := db.Seeds(n)
-				assertNoDuplicateSeeds(t, seeds)
-				if len(seeds) != n {
-					t.Errorf("Seeds(%d) returned %d entries", n, len(seeds))
-				}
-				mu.Lock()
-				for _, s := range seeds {
-					visits[s.Record.Origin]++
-				}
-				mu.Unlock()
-			}
-		})
+	if callers*n != len(origins) {
+		t.Fatalf("fixture error: %d callers * Seeds(%d) != %d origins", callers, n, len(origins))
 	}
-	wg.Wait()
-	for _, o := range origins {
-		if visits[o] != goroutines*perG*n/len(origins) {
-			t.Errorf("origin %s visited %d times, want %d", o, visits[o], goroutines*perG*n/len(origins))
+	for r := range rounds {
+		var (
+			wg      sync.WaitGroup
+			release = make(chan struct{})
+			results = make([][]PeerEntry, callers)
+		)
+		for c := range callers {
+			wg.Go(func() {
+				<-release
+				results[c] = db.Seeds(n)
+			})
+		}
+		close(release)
+		wg.Wait()
+
+		visits := make(map[string]int, len(origins))
+		for c, seeds := range results {
+			assertNoDuplicateSeeds(t, seeds)
+			if len(seeds) != n {
+				t.Fatalf("round %d caller %d: Seeds(%d) returned %d entries", r, c, n, len(seeds))
+			}
+			for _, o := range seedOrigins(seeds) {
+				visits[o]++
+			}
+		}
+		for _, o := range origins {
+			if visits[o] != 1 {
+				t.Fatalf("round %d: origin %s returned %d times across %d concurrent Seeds(%d) calls, want exactly 1 (lost cursor update?)\nresults: %v",
+					r, o, visits[o], callers, n, results)
+			}
 		}
 	}
 }
@@ -439,9 +534,13 @@ func TestPeerDBSeedsConcurrentWithMutations(t *testing.T) {
 		extraIDs[i] = mustPeerID(t)
 	}
 
-	var readers, mutators sync.WaitGroup
-	stop := make(chan struct{})
-	for range 4 {
+	const readerCount = 4
+	var (
+		readers, mutators sync.WaitGroup
+		stop              = make(chan struct{})
+		completedReads    atomic.Int64
+	)
+	for range readerCount {
 		readers.Go(func() {
 			for {
 				select {
@@ -455,17 +554,33 @@ func TestPeerDBSeedsConcurrentWithMutations(t *testing.T) {
 					t.Errorf("Seeds(7) returned %d entries", len(seeds))
 				}
 				_ = db.Len()
+				completedReads.Add(1)
 			}
 		})
 	}
-	mutators.Go(func() { // grows the origin set
+	// awaitReadsAfterBatch blocks until a Seeds call has both started and
+	// finished after the caller's latest mutation. At most readerCount calls
+	// can be in flight when it is called, so readerCount+1 further
+	// completions include at least one call that started afterwards. Without
+	// this handshake the mutators could finish before any reader ran, and the
+	// test would never observe an intermediate origin set.
+	awaitReadsAfterBatch := func() {
+		target := completedReads.Load() + readerCount + 1
+		for completedReads.Load() < target {
+			runtime.Gosched()
+		}
+	}
+	mutators.Go(func() { // grows the origin set, 4 upserts per batch
 		for i, id := range extraIDs {
 			if _, _, err := db.Upsert(id, []string{seedTestAddr()}, base[20+i%20]); err != nil {
 				t.Errorf("Upsert: %v", err)
 			}
+			if i%4 == 3 {
+				awaitReadsAfterBatch()
+			}
 		}
 	})
-	mutators.Go(func() { // shrinks the origin set and changes in-group order
+	mutators.Go(func() { // shrinks the origin set and changes in-group order, one origin per batch
 		for i := range 10 {
 			for _, id := range baseIDs[i] {
 				if _, err := db.RecordDialFailure(id); err != nil {
@@ -475,6 +590,7 @@ func TestPeerDBSeedsConcurrentWithMutations(t *testing.T) {
 					t.Errorf("Delete: %v", err)
 				}
 			}
+			awaitReadsAfterBatch()
 		}
 	})
 	// Seeds callers run for the whole mutation window, then stop.

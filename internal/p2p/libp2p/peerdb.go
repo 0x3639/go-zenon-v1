@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	mrand "math/rand/v2"
 	"sort"
 	"sync"
 	"time"
@@ -75,8 +76,10 @@ type PeerDB struct {
 	// removed between calls neither shift the rotation nor skip a group.
 	seedLastOrigin string
 	// seedHasLast reports whether seedLastOrigin is set. Until then the
-	// first call starts at seedOffset (random per process), so restarts do
-	// not always favor the same lexicographically smallest groups.
+	// first call starts at seedOffset (random per PeerDB instance), so
+	// restarts do not always favor the same lexicographically smallest groups.
+	// Calls that return no entries leave seedLastOrigin and seedHasLast as
+	// they were.
 	seedHasLast bool
 	seedOffset  uint64
 }
@@ -100,7 +103,9 @@ func NewPeerDB(cfg PeerDBConfig) (*PeerDB, error) {
 		clock:      clk,
 		maxRecords: maxRec,
 		records:    make(map[peer.ID]PeerRecord),
-		seedOffset: randomSeedOffset(),
+		// Fairness only, not security: math/rand/v2 is self-seeded and
+		// cannot fail, so there is no error path to handle.
+		seedOffset: mrand.Uint64(),
 	}
 	if err := db.loadLocked(); err != nil {
 		return nil, err
@@ -440,6 +445,10 @@ func (db *PeerDB) Delete(id peer.ID) error {
 // origins therefore cycle through every group (higher IPv4 prefixes, ipv6:,
 // relayed, unobserved) instead of always taking the lowest-sorting ones.
 // A single call never returns the same peer twice.
+//
+// Seeds returns nil when n <= 0 or the DB is empty, and a non-nil empty slice
+// when records exist but none has an address. None of these calls moves the
+// rotation cursor.
 func (db *PeerDB) Seeds(n int) []PeerEntry {
 	if n <= 0 {
 		return nil
@@ -481,7 +490,9 @@ func (db *PeerDB) Seeds(n int) []PeerEntry {
 		byOrigin[orig] = list
 	}
 	if len(origins) == 0 {
-		return nil
+		// Every record lacks addresses. Match the pre-rotation result (a
+		// non-nil empty slice) and leave the cursor untouched.
+		return make([]PeerEntry, 0)
 	}
 	sort.Strings(origins)
 
@@ -527,16 +538,6 @@ func (db *PeerDB) seedStartLocked(origins []string) int {
 		i++
 	}
 	return i % len(origins)
-}
-
-// randomSeedOffset returns a random first-call rotation offset for
-// Seeds, or 0 if the system randomness source fails.
-func randomSeedOffset() uint64 {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return 0
-	}
-	return binary.BigEndian.Uint64(b[:])
 }
 
 // DialBackoff computes exponential dial backoff in [5s..5m] with ±30% jitter
