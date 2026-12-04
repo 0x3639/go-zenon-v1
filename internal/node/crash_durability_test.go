@@ -3,10 +3,12 @@ package node
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -90,21 +92,37 @@ func TestNodeNomStoreCrashDurabilityUnderSIGKILL(t *testing.T) {
 	// by the OS, with its .lock file still on disk (LUP-161).
 	cfg := DefaultConfig()
 	cfg.DataPath = dataDir
+	cfg.WalletPath = filepath.Join(dataDir, "wallet")
 	cfg.RPC.EnableHTTP = false
 	cfg.RPC.EnableWS = false
 	cfg.Net.PeerstoreDir = new(string)
 
-	reopened, err := New(cfg, Options{
-		SharedCacheBytes:    4 << 20,
-		PebbleMemTableBytes: 2 << 20,
-		DisableP2P:          true,
-		LogWriter:           io.Discard,
-	})
-	if err != nil {
-		t.Fatalf("reopen New: %v", err)
-	}
-	if err := reopened.Start(context.Background()); err != nil {
-		t.Fatalf("reopen Start: %v", err)
+	// Windows can finish closing a terminated process's handles and releasing
+	// its locks shortly after the process is reported as exited, so allow a
+	// bounded wait for ErrDataDirLocked only, as lock_test.go does. A failed
+	// Start has already torn down everything it opened, and each attempt
+	// uses a fresh Node. A lock that is never released fails here.
+	var reopened *Node
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		n, err := New(cfg, Options{
+			SharedCacheBytes:    4 << 20,
+			PebbleMemTableBytes: 2 << 20,
+			DisableP2P:          true,
+			LogWriter:           io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("reopen New: %v", err)
+		}
+		err = n.Start(context.Background())
+		if err == nil {
+			reopened = n
+			break
+		}
+		if !errors.Is(err, ErrDataDirLocked) || time.Now().After(deadline) {
+			t.Fatalf("reopen Start: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	defer func() { _ = reopened.Stop() }()
 
@@ -125,6 +143,7 @@ func TestNodeNomStoreCrashDurabilityUnderSIGKILL(t *testing.T) {
 func runSIGKILLDurabilityChild(t *testing.T, dataDir string) {
 	cfg := DefaultConfig()
 	cfg.DataPath = dataDir
+	cfg.WalletPath = filepath.Join(dataDir, "wallet")
 	cfg.RPC.EnableHTTP = false
 	cfg.RPC.EnableWS = false
 	cfg.Net.PeerstoreDir = new(string)

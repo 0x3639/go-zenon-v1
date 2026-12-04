@@ -14,6 +14,11 @@ import (
 	"time"
 )
 
+// staleLockReuseSupported reports whether a .lock left behind by an unclean
+// exit is reused on the next start. It is true for the flock and LockFileEx
+// locks; the lock_other.go fallback fails closed instead.
+const staleLockReuseSupported = true
+
 // TestDirLockReusesStaleUnlockedFile covers LUP-161: a .lock file that exists
 // but is not locked by anyone (left by a crash, a kill or a power loss) must not
 // block acquisition, while a live holder still excludes a second acquirer.
@@ -52,6 +57,23 @@ func TestDirLockReusesStaleUnlockedFile(t *testing.T) {
 	}
 	if err := l2.Release(); err != nil {
 		t.Fatalf("Release reacquired lock: %v", err)
+	}
+}
+
+// TestDirLockRejectsDirectoryAtLockPath checks that a directory named .lock is
+// reported as an error opening the lock file, not as a live lock holder.
+func TestDirLockRejectsDirectoryAtLockPath(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, LockFilename), 0o700); err != nil {
+		t.Fatalf("mkdir .lock: %v", err)
+	}
+	l, err := acquireDirLock(dir)
+	if err == nil {
+		_ = l.Release()
+		t.Fatal("acquired the DataPath lock on a directory named .lock")
+	}
+	if errors.Is(err, ErrDataDirLocked) {
+		t.Fatalf("directory named .lock reported as a live holder: %v", err)
 	}
 }
 
