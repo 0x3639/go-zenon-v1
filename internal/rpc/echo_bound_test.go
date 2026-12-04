@@ -312,13 +312,17 @@ func TestLedgerSubscribeUnknownStreamBounded(t *testing.T) {
 
 	for _, stream := range []string{"bogusStream", "", strings.Repeat("s", maxEchoBytes)} {
 		resp := decodeBoundedErrorResponse(t, call(stream))
+		// The existing v1 wording "the subscription %s does not exist/is not available"
+		// is preserved unchanged; this PR only bounds the echoed stream name.
 		want := fmt.Sprintf("the subscription %s does not exist/is not available", stream)
 		if resp.Error.Code != ErrCodeMethodNotFound || resp.Error.Message != want {
 			t.Fatalf("stream %q: got (%d, %q), want (%d, %q)", stream, resp.Error.Code, resp.Error.Message, ErrCodeMethodNotFound, want)
 		}
 	}
 
-	for _, stream := range []string{strings.Repeat("<", 5<<20), "x" + strings.Repeat("😀", 1<<18)} {
+	// 1 MiB of '<' marshals to ~6 MiB of < escapes in the request built by
+	// call, keeping the payload under the 15 MiB WS frame limit.
+	for _, stream := range []string{strings.Repeat("<", 1<<20), "x" + strings.Repeat("😀", 1<<18)} {
 		raw := call(stream)
 		if len(raw) >= maxBoundedResponseBytes {
 			t.Fatalf("oversized stream: response is %d bytes, want < %d", len(raw), maxBoundedResponseBytes)
