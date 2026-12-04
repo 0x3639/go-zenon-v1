@@ -274,14 +274,6 @@ var verifierVerdicts = [...]error{
 	ErrMWorkPriceMismatch,
 }
 
-var verifierVerdictSet = func() map[error]struct{} {
-	m := make(map[error]struct{}, len(verifierVerdicts))
-	for _, v := range verifierVerdicts {
-		m[v] = struct{}{}
-	}
-	return m
-}()
-
 // AllVerifierVerdicts returns a fresh slice containing all 74 verifier verdict
 // sentinels (49 ErrAB* + 25 ErrM*).
 func AllVerifierVerdicts() []error {
@@ -473,6 +465,9 @@ func (e *AutoReceiveFailedGenerationMismatchError) Unwrap() error {
 //
 // It returns false for nil, ErrVerifierInternal / InternalError(...),
 // AutoReceiveFailedGenerationMismatchError (Issue #239), and arbitrary DB/IO errors.
+//
+// It never panics, whatever the dynamic type of err, including value types
+// that are not comparable (Issue #75, LUP-226).
 func IsValidationError(err error) bool {
 	if err == nil {
 		return false
@@ -484,14 +479,6 @@ func IsValidationError(err error) bool {
 	if errors.As(err, &failedGen) {
 		return false
 	}
-	if _, ok := verifierVerdictSet[err]; ok {
-		return true
-	}
-	if u, ok := err.(*uncommittedBodyErr); ok {
-		if _, ok := verifierVerdictSet[u.cause]; ok {
-			return true
-		}
-	}
 	var mismatch *AutoReceiveMismatchError
 	if errors.As(err, &mismatch) {
 		return true
@@ -499,6 +486,11 @@ func IsValidationError(err error) bool {
 	if errors.Is(err, ErrAutoReceiveChangesHashMismatch) || errors.Is(err, ErrAutoReceiveHashMismatch) {
 		return true
 	}
+	// errors.Is is used rather than a map[error] lookup: indexing a map with an
+	// arbitrary error panics ("hash of unhashable type") when its dynamic type,
+	// or any interface field nested inside it, is not comparable (Issue #75,
+	// LUP-226). Every verdict target is a pointer, so errors.Is's == check
+	// against err (or anything in its chain) never panics.
 	for _, v := range verifierVerdicts {
 		if errors.Is(err, v) {
 			return true
