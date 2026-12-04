@@ -166,7 +166,8 @@ func BuildCutoverDialHints(selfID p2p.NodeID, peers []p2p.PeerInfo, discNodes []
 
 // cutoverMultiaddrs converts legacy peer snapshots, enode:// strings and
 // discovery entries into deduplicated libp2p multiaddrs, using each inbound
-// peer's advertised listen port rather than its ephemeral source port.
+// peer's advertised listen port rather than its ephemeral source port (inbound
+// peers that advertise no listen port are skipped).
 func cutoverMultiaddrs(
 	selfID p2p.NodeID,
 	peers []p2p.PeerInfo,
@@ -205,17 +206,16 @@ func cutoverMultiaddrs(
 		parsedPort, _ := strconv.ParseUint(portStr, 10, 16)
 		var listenPort uint16
 		if pi.Inbound {
-			if pi.ListenPort > 0 {
-				listenPort = pi.ListenPort
-			} else if parsedPort > 0 {
-				listenPort = uint16(parsedPort)
-			}
+			// An inbound peer's RemoteAddr port is its ephemeral source port, never a
+			// listener, so only its advertised listen port is dialable. Skip it without one.
+			listenPort = pi.ListenPort
+		} else if parsedPort > 0 {
+			listenPort = uint16(parsedPort)
 		} else {
-			if parsedPort > 0 {
-				listenPort = uint16(parsedPort)
-			} else {
-				listenPort = pi.ListenPort
-			}
+			listenPort = pi.ListenPort
+		}
+		if listenPort == 0 {
+			continue
 		}
 		add(pi.ID, ip, listenPort)
 	}
