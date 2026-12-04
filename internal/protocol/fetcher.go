@@ -193,19 +193,34 @@ func (f *Fetcher) Enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum) (bool, er
 
 // Notify handles a NewBlockHashesMsg (0x11) announcement from peerID, fetching
 // unknown hashes via RequestBlocks subject to per-peer announcement caps.
+//
+// Canonical-store lookups (HasMomentum) are the expensive step, so they run
+// last and never under f.mu (LUP-187):
+//  1. Under f.mu, return at once if the peer is at FetcherMaxAnnouncesPerPeer,
+//     and drop zero, repeated, already-queued and already-announced hashes.
+//  2. Without f.mu, call HasMomentum on the remaining hashes, stopping once
+//     the peer's free announcement slots are filled.
+//  3. Under f.mu again, re-check duplicates and the cap (both may have changed
+//     while unlocked) before recording each announcement.
 func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 	if len(hashes) == 0 {
 		return 0
 	}
-	now := f.clock.Now()
-	var toFetch []types.Hash
 
+	// Phase 1: cheap in-memory filtering under f.mu.
 	f.mu.Lock()
+	room := FetcherMaxAnnouncesPerPeer - f.announcesByPr[peerID]
+	if room <= 0 {
+		f.mu.Unlock()
+		return 0
+	}
+	candidates := make([]types.Hash, 0, min(len(hashes), room))
+	var seen map[types.Hash]struct{}
+	if len(hashes) > 1 {
+		seen = make(map[types.Hash]struct{}, len(hashes))
+	}
 	for _, h := range hashes {
 		if h == types.ZeroHash {
-			continue
-		}
-		if f.cfg.HasMomentum != nil && f.cfg.HasMomentum(h) {
 			continue
 		}
 		if _, dup := f.queuedByHash[h]; dup {
@@ -214,8 +229,49 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 		if _, dup := f.announces[h]; dup {
 			continue
 		}
+		if seen != nil {
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+		}
+		candidates = append(candidates, h)
+	}
+	f.mu.Unlock()
+
+	// Phase 2: canonical-store lookups without f.mu. Hashes past the first
+	// `room` unknown ones could not be recorded anyway, so stop there.
+	if f.cfg.HasMomentum != nil {
+		unknown := candidates[:0]
+		for _, h := range candidates {
+			if len(unknown) >= room {
+				break
+			}
+			if !f.cfg.HasMomentum(h) {
+				unknown = append(unknown, h)
+			}
+		}
+		candidates = unknown
+	} else if len(candidates) > room {
+		candidates = candidates[:room]
+	}
+	if len(candidates) == 0 {
+		return 0
+	}
+
+	// Phase 3: record the announcements, re-checking state changed while unlocked.
+	now := f.clock.Now()
+	toFetch := candidates[:0]
+	f.mu.Lock()
+	for _, h := range candidates {
 		if f.announcesByPr[peerID] >= FetcherMaxAnnouncesPerPeer {
 			break
+		}
+		if _, dup := f.queuedByHash[h]; dup {
+			continue
+		}
+		if _, dup := f.announces[h]; dup {
+			continue
 		}
 		f.announces[h] = announceEntry{origin: peerID, hash: h, announcedAt: now}
 		f.announcesByPr[peerID]++
