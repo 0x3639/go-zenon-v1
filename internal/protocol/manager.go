@@ -625,6 +625,9 @@ func (pm *ProtocolManager) HandlePeer(peer p2p.Peer, rw p2p.MsgReadWriter) error
 		pm.peerSetMu.Lock()
 		delete(pm.peers, peer.ID())
 		pm.peerSetMu.Unlock()
+		// Re-ask hashes this peer announced but never delivered from
+		// their other announcers (LUP-186).
+		pm.fetcher.UnregisterPeer(peer.ID())
 	}()
 
 	for {

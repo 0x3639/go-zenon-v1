@@ -19,6 +19,11 @@ const (
 	FetcherMaxChildrenPerPeer   = 1
 	FetcherMaxAnnouncesPerPeer  = 256
 	FetcherAnnounceFetchTimeout = 5 * time.Second
+	// FetcherMaxAnnouncersPerHash caps the distinct peers remembered for one
+	// announced hash: the first announcer plus up to 4 alternates. Each peer is
+	// asked at most once, in announcement order, so a hash is given up after at
+	// most FetcherMaxAnnouncersPerHash × FetcherAnnounceFetchTimeout (LUP-186).
+	FetcherMaxAnnouncersPerHash = 5
 )
 
 // Fetcher sentinel errors.
@@ -39,10 +44,44 @@ type peerHeadKey struct {
 	parent types.Hash
 }
 
+// announceEntry tracks one announced hash while it is fetched (LUP-186).
+//
+// peers lists every distinct peer that announced the hash, in announcement
+// order, capped at FetcherMaxAnnouncersPerHash. peers[:next] have been asked,
+// and peers[next-1] is the peer whose GetBlocksMsg is in flight. peers[next:]
+// are alternates waiting their turn. The in-flight peer and the alternates each
+// hold one unit of their FetcherMaxAnnouncesPerPeer allowance. Peers that were
+// already asked hold none, and stay listed only so they cannot re-join.
 type announceEntry struct {
-	origin      p2p.NodeID
-	hash        types.Hash
-	announcedAt time.Time
+	peers       []p2p.NodeID
+	next        int
+	requestedAt time.Time
+}
+
+// current returns the peer whose request for the hash is in flight.
+func (e *announceEntry) current() p2p.NodeID { return e.peers[e.next-1] }
+
+// hasAlternate reports whether a peer that has not been asked yet remains.
+func (e *announceEntry) hasAlternate() bool { return e.next < len(e.peers) }
+
+func (e *announceEntry) has(peer p2p.NodeID) bool {
+	for _, p := range e.peers {
+		if p == peer {
+			return true
+		}
+	}
+	return false
+}
+
+// removeAlternate drops peer from the alternates still waiting to be asked.
+func (e *announceEntry) removeAlternate(peer p2p.NodeID) bool {
+	for i := e.next; i < len(e.peers); i++ {
+		if e.peers[i] == peer {
+			e.peers = append(e.peers[:i], e.peers[i+1:]...)
+			return true
+		}
+	}
+	return false
 }
 
 // FetcherConfig configures a tip momentum Fetcher.
@@ -71,6 +110,9 @@ type FetcherConfig struct {
 //   - NewBlockMsg is admitted ONLY when SyncDone OR direct child of current head.
 //   - At most 1 child momentum per (peer, parentHash) is queued at a time.
 //   - Total queued momentums are strictly capped at 1,024.
+//   - An announced hash is requested from one announcer at a time. When that
+//     request times out or the peer disconnects, the next of up to
+//     FetcherMaxAnnouncersPerHash announcers is asked.
 //   - All background goroutines are owned by a common.TaskGroup.
 type Fetcher struct {
 	cfg   FetcherConfig
@@ -80,9 +122,11 @@ type Fetcher struct {
 	queued         []fetchedBlock
 	queuedByHash   map[types.Hash]struct{}
 	peerHeadCounts map[peerHeadKey]int
-	announces      map[types.Hash]announceEntry
-	announcesByPr  map[p2p.NodeID]int
-	notify         chan struct{}
+	announces      map[types.Hash]*announceEntry
+	// announcesByPr counts, per peer, the tracked hashes for which the peer
+	// is the in-flight or an alternate announcer.
+	announcesByPr map[p2p.NodeID]int
+	notify        chan struct{}
 
 	tgMu sync.Mutex
 	tg   *common.TaskGroup
@@ -99,7 +143,7 @@ func NewFetcher(cfg FetcherConfig) *Fetcher {
 		clock:          clk,
 		queuedByHash:   make(map[types.Hash]struct{}, 64),
 		peerHeadCounts: make(map[peerHeadKey]int, 64),
-		announces:      make(map[types.Hash]announceEntry, 128),
+		announces:      make(map[types.Hash]*announceEntry, 128),
 		announcesByPr:  make(map[p2p.NodeID]int, 32),
 		notify:         make(chan struct{}, 1),
 	}
@@ -180,10 +224,7 @@ func (f *Fetcher) Enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum) (bool, er
 	f.queuedByHash[m.Hash] = struct{}{}
 	f.peerHeadCounts[key]++
 	if ent, ok := f.announces[m.Hash]; ok {
-		delete(f.announces, m.Hash)
-		if f.announcesByPr[ent.origin] > 0 {
-			f.announcesByPr[ent.origin]--
-		}
+		f.forgetLocked(m.Hash, ent)
 	}
 	f.mu.Unlock()
 
@@ -193,6 +234,13 @@ func (f *Fetcher) Enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum) (bool, er
 
 // Notify handles a NewBlockHashesMsg (0x11) announcement from peerID, fetching
 // unknown hashes via RequestBlocks subject to per-peer announcement caps.
+//
+// A hash that is already being fetched from another peer is not requested
+// again. peerID is remembered as an alternate instead (at most
+// FetcherMaxAnnouncersPerHash peers per hash, each charged against its
+// FetcherMaxAnnouncesPerPeer allowance), and is asked if the earlier announcers
+// time out or disconnect without delivering (LUP-186). Notify returns the
+// number of hashes requested from peerID.
 func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 	if len(hashes) == 0 {
 		return 0
@@ -205,19 +253,27 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 		if h == types.ZeroHash {
 			continue
 		}
-		if f.cfg.HasMomentum != nil && f.cfg.HasMomentum(h) {
-			continue
-		}
 		if _, dup := f.queuedByHash[h]; dup {
 			continue
 		}
-		if _, dup := f.announces[h]; dup {
+		if ent, ok := f.announces[h]; ok {
+			if ent.has(peerID) || len(ent.peers) >= FetcherMaxAnnouncersPerHash {
+				continue
+			}
+			if f.announcesByPr[peerID] >= FetcherMaxAnnouncesPerPeer {
+				break
+			}
+			ent.peers = append(ent.peers, peerID)
+			f.announcesByPr[peerID]++
+			continue
+		}
+		if f.cfg.HasMomentum != nil && f.cfg.HasMomentum(h) {
 			continue
 		}
 		if f.announcesByPr[peerID] >= FetcherMaxAnnouncesPerPeer {
 			break
 		}
-		f.announces[h] = announceEntry{origin: peerID, hash: h, announcedAt: now}
+		f.announces[h] = &announceEntry{peers: []p2p.NodeID{peerID}, next: 1, requestedAt: now}
 		f.announcesByPr[peerID]++
 		toFetch = append(toFetch, h)
 	}
@@ -225,21 +281,41 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 
 	if len(toFetch) > 0 && f.cfg.RequestBlocks != nil {
 		if err := f.cfg.RequestBlocks(peerID, toFetch); err != nil {
-			// Clear failed fetch attempts so another peer can announce them.
-			f.mu.Lock()
-			for _, h := range toFetch {
-				if ent, ok := f.announces[h]; ok && ent.origin == peerID {
-					delete(f.announces, h)
-					if f.announcesByPr[peerID] > 0 {
-						f.announcesByPr[peerID]--
-					}
-				}
-			}
-			f.mu.Unlock()
+			// Hand each hash to an alternate that announced it meanwhile, or
+			// forget it so a later announcement can claim it.
+			f.failover(peerID, toFetch)
 			return 0
 		}
 	}
 	return len(toFetch)
+}
+
+// UnregisterPeer releases everything peerID holds in the announcement tracker.
+// Hashes whose request was in flight to peerID are asked from their next
+// alternate announcer at once, without waiting for FetcherAnnounceFetchTimeout
+// (LUP-186). Call it when the peer disconnects.
+func (f *Fetcher) UnregisterPeer(peerID p2p.NodeID) {
+	now := f.clock.Now()
+	var reqs map[p2p.NodeID][]types.Hash
+
+	f.mu.Lock()
+	if f.announcesByPr[peerID] > 0 {
+		for h, ent := range f.announces {
+			if ent.current() == peerID {
+				if next, ok := f.advanceLocked(h, ent, now); ok {
+					reqs = addRequest(reqs, next, h)
+				}
+				continue
+			}
+			if ent.removeAlternate(peerID) {
+				f.releaseLocked(peerID)
+			}
+		}
+	}
+	delete(f.announcesByPr, peerID)
+	f.mu.Unlock()
+
+	f.dispatch(reqs)
 }
 
 // QueuedLen returns the number of momentums currently queued for import.
@@ -272,20 +348,157 @@ func (f *Fetcher) popNext() (fetchedBlock, bool) {
 	return item, true
 }
 
+// pruneExpiredAnnounces gives up on requests that went unanswered for
+// FetcherAnnounceFetchTimeout. Each such hash is asked from its next alternate
+// announcer, and forgotten only when none remains or it became canonical by
+// other means (LUP-186).
 func (f *Fetcher) pruneExpiredAnnounces() {
 	now := f.clock.Now()
+	var retry []types.Hash
+
 	f.mu.Lock()
 	for h, ent := range f.announces {
-		if now.Sub(ent.announcedAt) >= FetcherAnnounceFetchTimeout {
-			delete(f.announces, h)
-			if f.announcesByPr[ent.origin] <= 1 {
-				delete(f.announcesByPr, ent.origin)
-			} else {
-				f.announcesByPr[ent.origin]--
+		if now.Sub(ent.requestedAt) < FetcherAnnounceFetchTimeout {
+			continue
+		}
+		if !ent.hasAlternate() {
+			f.forgetLocked(h, ent)
+			continue
+		}
+		retry = append(retry, h)
+	}
+	f.mu.Unlock()
+	if len(retry) == 0 {
+		return
+	}
+
+	// Skip hashes imported meanwhile (e.g. by the downloader). The store
+	// lookups run outside f.mu so they do not serialise Enqueue or Notify.
+	var known map[types.Hash]struct{}
+	if f.cfg.HasMomentum != nil {
+		for _, h := range retry {
+			if f.cfg.HasMomentum(h) {
+				if known == nil {
+					known = make(map[types.Hash]struct{})
+				}
+				known[h] = struct{}{}
 			}
 		}
 	}
+
+	var reqs map[p2p.NodeID][]types.Hash
+	f.mu.Lock()
+	for _, h := range retry {
+		ent, ok := f.announces[h]
+		if !ok || now.Sub(ent.requestedAt) < FetcherAnnounceFetchTimeout {
+			// Delivered, re-announced or already failed over meanwhile.
+			continue
+		}
+		if _, done := known[h]; done {
+			f.forgetLocked(h, ent)
+			continue
+		}
+		if next, ok := f.advanceLocked(h, ent, now); ok {
+			reqs = addRequest(reqs, next, h)
+		}
+	}
 	f.mu.Unlock()
+
+	f.dispatch(reqs)
+}
+
+// releaseLocked returns one unit of peer's announcement allowance.
+func (f *Fetcher) releaseLocked(peer p2p.NodeID) {
+	if n := f.announcesByPr[peer]; n <= 1 {
+		delete(f.announcesByPr, peer)
+	} else {
+		f.announcesByPr[peer] = n - 1
+	}
+}
+
+// forgetLocked stops tracking h and releases the in-flight and alternate
+// announcers' allowances.
+func (f *Fetcher) forgetLocked(h types.Hash, ent *announceEntry) {
+	for _, p := range ent.peers[ent.next-1:] {
+		f.releaseLocked(p)
+	}
+	delete(f.announces, h)
+}
+
+// advanceLocked gives up on the peer h is in flight to and promotes the next
+// alternate, restarting the timeout. It returns the peer to ask now, or false
+// after forgetting h when no alternate remains.
+func (f *Fetcher) advanceLocked(h types.Hash, ent *announceEntry, now time.Time) (p2p.NodeID, bool) {
+	if !ent.hasAlternate() {
+		f.forgetLocked(h, ent)
+		return p2p.NodeID{}, false
+	}
+	f.releaseLocked(ent.current())
+	ent.next++
+	ent.requestedAt = now
+	return ent.current(), true
+}
+
+func addRequest(reqs map[p2p.NodeID][]types.Hash, peer p2p.NodeID, h types.Hash) map[p2p.NodeID][]types.Hash {
+	if reqs == nil {
+		reqs = make(map[p2p.NodeID][]types.Hash)
+	}
+	reqs[peer] = append(reqs[peer], h)
+	return reqs
+}
+
+// failover abandons the requests for hashes that are still in flight to peer
+// and asks each hash's next alternate announcer instead.
+func (f *Fetcher) failover(peer p2p.NodeID, hashes []types.Hash) {
+	now := f.clock.Now()
+	var reqs map[p2p.NodeID][]types.Hash
+
+	f.mu.Lock()
+	for _, h := range hashes {
+		ent, ok := f.announces[h]
+		if !ok || ent.current() != peer {
+			continue
+		}
+		if next, ok := f.advanceLocked(h, ent, now); ok {
+			reqs = addRequest(reqs, next, h)
+		}
+	}
+	f.mu.Unlock()
+
+	f.dispatch(reqs)
+}
+
+// dispatch sends each peer its batch of re-assigned hashes. While the Fetcher
+// runs, every batch is sent from its own TaskGroup goroutine. A peer whose
+// write queue is full then cannot stall the import loop or a departing peer's
+// cleanup. Before Start and after Stop, batches are sent inline. Once the
+// group's context is cancelled it refuses new goroutines and the batches are
+// dropped, since the Fetcher is shutting down.
+//
+// A batch that cannot be sent fails over again. This always ends: every
+// failover moves a hash to a peer it has not asked yet, and a hash has at
+// most FetcherMaxAnnouncersPerHash peers.
+func (f *Fetcher) dispatch(reqs map[p2p.NodeID][]types.Hash) {
+	if len(reqs) == 0 || f.cfg.RequestBlocks == nil {
+		return
+	}
+	f.tgMu.Lock()
+	tg := f.tg
+	f.tgMu.Unlock()
+
+	for peer, hashes := range reqs {
+		if tg == nil {
+			f.request(peer, hashes)
+			continue
+		}
+		tg.Go(func(context.Context) { f.request(peer, hashes) })
+	}
+}
+
+func (f *Fetcher) request(peer p2p.NodeID, hashes []types.Hash) {
+	if err := f.cfg.RequestBlocks(peer, hashes); err != nil {
+		f.failover(peer, hashes)
+	}
 }
 
 func (f *Fetcher) loop(ctx context.Context) {
