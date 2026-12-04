@@ -563,8 +563,10 @@ func marshalWSOverloadError(payload []byte) ([]byte, bool) {
 		return MarshalErrorResponse(id, ErrCodeLimitExceeded, overloadMsg), true
 
 	case '[':
-		var items []json.RawMessage
-		if err := json.Unmarshal(firstVal, &items); err != nil || len(items) == 0 || len(items) > MaxBatchCalls {
+		// This runs on the read loop, outside any call slot, so an oversized
+		// batch must be answered without decoding all of it (LUP-197, #60).
+		items, over, err := scanJSONArray(firstVal, MaxBatchCalls)
+		if err != nil || over || len(items) == 0 {
 			return MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg), true
 		}
 		var buf bytes.Buffer

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -342,17 +344,72 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RP
 	}, true
 }
 
+// Defensive scanJSONArray failures. Every current caller passes a value that
+// extractFirstJSONValue has already isolated and syntax-checked, so neither is
+// reachable through HandlePayload or the WS overload path.
+var (
+	errJSONArrayExpected     = errors.New("expected JSON array")
+	errJSONArrayTrailingData = errors.New("unexpected data after JSON array")
+)
+
+// scanJSONArray streams the elements of the JSON array raw and stops at
+// element limit+1, so an oversized array costs O(limit) allocations however
+// many elements follow (LUP-197, #60). It reports over=true, with no elements,
+// when raw holds more than limit elements. Otherwise elems holds every element
+// in order, empty for "[]". Data after the closing ']' is an error.
+//
+// The scan never reads past element limit+1, so it cannot report a syntax
+// error that comes later. A caller that wants a parse error (-32700) to take
+// precedence over the count check (-32600) must validate raw first, as
+// HandlePayload and marshalWSOverloadError do via extractFirstJSONValue.
+func scanJSONArray(raw []byte, limit int) (elems []json.RawMessage, over bool, err error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return nil, false, errJSONArrayExpected
+	}
+	for dec.More() {
+		// Counted before the next element is decoded (as upstream go-zenon's
+		// parseMessage does), so nothing past element limit is allocated.
+		if len(elems) == limit {
+			return nil, true, nil
+		}
+		var elem json.RawMessage
+		if err := dec.Decode(&elem); err != nil {
+			return nil, false, err
+		}
+		elems = append(elems, elem)
+	}
+	// Consume the closing ']', or surface the error that ended More early.
+	if _, err := dec.Token(); err != nil {
+		return nil, false, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			err = errJSONArrayTrailingData
+		}
+		return nil, false, err
+	}
+	return elems, false, nil
+}
+
 func (d *Dispatcher) executeBatchRaw(ctx context.Context, raw []byte) ([]byte, bool) {
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(raw, &rawItems); err != nil {
+	// Spec/08 §3.1: batch call count must be in [1..maxBatch] (-32600 otherwise).
+	// raw has already passed extractFirstJSONValue, so a malformed batch was
+	// answered with -32700 before this point and the bounded scan below cannot
+	// reorder that precedence.
+	rawItems, over, err := scanJSONArray(raw, d.maxBatch)
+	if err != nil {
 		return MarshalErrorResponse(nil, ErrCodeParseError, fmt.Sprintf("parse batch: %s", sanitizeJSONErr(err))), true
 	}
-	// Spec/08 §3.1: batch call count must be in [1..1,000] (-32600 otherwise).
+	if over {
+		return MarshalErrorResponse(nil, ErrCodeInvalidRequest, fmt.Sprintf("batch exceeds maximum of %d calls", d.maxBatch)), true
+	}
 	if len(rawItems) == 0 {
 		return MarshalErrorResponse(nil, ErrCodeInvalidRequest, "empty batch request"), true
-	}
-	if len(rawItems) > d.maxBatch {
-		return MarshalErrorResponse(nil, ErrCodeInvalidRequest, fmt.Sprintf("batch exceeds maximum of %d calls", d.maxBatch)), true
 	}
 
 	var buf bytes.Buffer
