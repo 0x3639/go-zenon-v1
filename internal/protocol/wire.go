@@ -451,12 +451,31 @@ func splitRawRLPItem(b []byte) (item, rest []byte, err error) {
 // with all confirmed AccountBlocks referenced in Momentum.Content.
 // Returns (nil, nil) if hash is not present in ms.
 func LoadCanonicalDetailedMomentum(ms *chain.MomentumStore, hash types.Hash) (*nom.DetailedMomentum, error) {
+	return loadCanonicalDetailedMomentum(ms, hash, false)
+}
+
+// loadBlocksMsgDetailedMomentum loads the canonical Momentum at hash with only
+// the AccountBlocks a BlocksMsg (0x16) reply puts on the wire. Genesis
+// (Height == 1) goes out with empty Content and AccountBlocks
+// (EncodeBlocksMsgWireRLP, spec/08 §2.1), so its confirmed blocks are not read:
+// on mainnet that skips 14,094 account-block reads per genesis request whose
+// results the encoder would discard (LUP-192). The encoded reply is unchanged.
+// Every other height loads exactly as LoadCanonicalDetailedMomentum does.
+func loadBlocksMsgDetailedMomentum(ms *chain.MomentumStore, hash types.Hash) (*nom.DetailedMomentum, error) {
+	return loadCanonicalDetailedMomentum(ms, hash, true)
+}
+
+func loadCanonicalDetailedMomentum(ms *chain.MomentumStore, hash types.Hash, skipGenesisBlocks bool) (*nom.DetailedMomentum, error) {
 	if ms == nil {
 		return nil, nil
 	}
 	m, err := ms.ByHash(hash)
 	if err != nil || m == nil {
 		return nil, err
+	}
+	// Must match the strip condition in nom.DetailedMomentum.EncodeBlocksMsgWireRLP.
+	if skipGenesisBlocks && m.Height == 1 {
+		return &nom.DetailedMomentum{Momentum: m}, nil
 	}
 	blocks, err := LoadMomentumAccountBlocks(ms, m)
 	if err != nil {
@@ -600,7 +619,8 @@ func CollectBlockHashesFromNumber(ms *chain.MomentumStore, number, amount uint64
 //   - emits up to MaxBlocksResponse (128) blocks,
 //   - checks SoftResponseLimit (2,097,152 B) AFTER appending each encoded block,
 //   - strips Genesis height-1 Content & AccountBlocks via EncodeBlocksMsgWireRLP
-//     and stops emitting further blocks after genesis (P6-13),
+//     and stops emitting further blocks after genesis (P6-13); genesis account
+//     blocks are never read, since the reply would discard them (LUP-192),
 //   - returns the raw BlocksMsg RLP payload plus exact lookup stats (uniqueCount, missCount).
 func BuildBlocksResponse(ms *chain.MomentumStore, hashes []types.Hash) (payload []byte, blockCount int, uniqueCount uint64, missCount uint64, err error) {
 	if len(hashes) > MaxBlockFetch {
@@ -616,7 +636,7 @@ func BuildBlocksResponse(ms *chain.MomentumStore, hashes []types.Hash) (payload 
 		seen[h] = struct{}{}
 		uniqueCount++
 
-		dm, loadErr := LoadCanonicalDetailedMomentum(ms, h)
+		dm, loadErr := loadBlocksMsgDetailedMomentum(ms, h)
 		if loadErr != nil {
 			return nil, 0, uniqueCount, missCount, loadErr
 		}
