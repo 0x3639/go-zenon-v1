@@ -170,6 +170,14 @@ func (r *AcknowledgementRequirement) Check(block *nom.AccountBlock) error {
 // the input slice and evaluates Check on each block sequentially. At the first
 // block failing Check, that block AND every higher-height descendant are
 // evicted cleanly (preserving contiguous per-account chains; spec/09 §3.3).
+//
+// A block whose Check returns ErrHistoricalSporkStateUnavailable is kept, not
+// evicted: this node could not read the state needed to judge it, which says
+// nothing about the block (upstream go-zenon keeps blocks whose acknowledgement
+// cannot be checked). Scanning continues past it, so a higher block that is
+// definitely stale still evicts itself and its descendants. Check keeps failing
+// closed on the kept block, so it is neither selected nor confirmed until its
+// state is readable again.
 func (r *AcknowledgementRequirement) FilterUncommittedChain(blocks []*nom.AccountBlock) (kept []*nom.AccountBlock, evicted []*nom.AccountBlock) {
 	if len(blocks) == 0 {
 		return nil, nil
@@ -189,7 +197,13 @@ func (r *AcknowledgementRequirement) FilterUncommittedChain(blocks []*nom.Accoun
 	})
 
 	for i, blk := range sorted {
-		if blk == nil || r.Check(blk) != nil {
+		var err error
+		if blk == nil {
+			err = nom.ErrNilAccountBlock
+		} else {
+			err = r.Check(blk)
+		}
+		if err != nil && !errors.Is(err, ErrHistoricalSporkStateUnavailable) {
 			evicted = make([]*nom.AccountBlock, len(sorted)-i)
 			copy(evicted, sorted[i:])
 			break

@@ -1137,6 +1137,14 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 					if IsImportDeferred(res.err) || errors.Is(res.err, context.Canceled) || errors.Is(res.err, context.DeadlineExceeded) {
 						return false, res.err
 					}
+					// This node could not read the historical spork state an
+					// acknowledgement recency check needs (LUP-142). That is a
+					// local fault, not a verdict on the batch: end the session
+					// without disconnecting, backing off, or quarantining the
+					// origin, and without halting the node (not fatal).
+					if errors.Is(res.err, chain.ErrHistoricalSporkStateUnavailable) {
+						return false, res.err
+					}
 					if d.cfg.CurrentHead != nil {
 						_, curH = d.cfg.CurrentHead()
 					}
