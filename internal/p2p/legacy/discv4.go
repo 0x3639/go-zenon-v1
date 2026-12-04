@@ -368,12 +368,20 @@ type pongReply struct {
 	fromIP net.IP
 }
 
-// neighborsReply carries a decoded PacketNeighbors together with the UDP source IP it
-// arrived from. Pending replies are matched by NodeID only, so the FindNode callback
-// needs the actual source to apply sender-aware relay filtering (LUP-172).
+// neighborsReply carries a decoded PacketNeighbors together with the canonical UDP source
+// IP it arrived from. Pending replies are keyed by NodeID only, so the FindNode matcher
+// needs the source to reject datagrams that did not come from the queried endpoint
+// (LUP-172).
 type neighborsReply struct {
 	pkt    neighborsPacket
 	fromIP net.IP
+}
+
+// packetWriter sends one discovery datagram. *net.UDPConn implements it; tests substitute
+// a capturing writer so FindNode can be driven against non-loopback endpoints without
+// emitting real traffic.
+type packetWriter interface {
+	WriteToUDP(b []byte, addr *net.UDPAddr) (int, error)
 }
 
 // DiscoveryV4 implements Legacy DevP2P UDP peer discovery (spec/08 §1.2).
@@ -383,6 +391,7 @@ type DiscoveryV4 struct {
 	selfHash         [32]byte
 	selfTCP          uint16
 	conn             *net.UDPConn
+	out              packetWriter
 	db               *NodeDB
 	clock            common.Clock
 	logger           common.Logger
@@ -392,6 +401,10 @@ type DiscoveryV4 struct {
 	bondSem          chan struct{}
 	findNodeCooldown time.Duration
 	findNodeBurst    int
+	// localPrefixes returns this host's attached IPv4 interface prefixes for the relay
+	// directed-broadcast check (cached; see ifacePrefixCache). Tests may replace it before
+	// Start.
+	localPrefixes func() []netip.Prefix
 
 	mu           sync.Mutex
 	buckets      [257][]*p2p.Enode
@@ -482,6 +495,7 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		selfHash:         cfg.Key.NodeID().KeccakHash(),
 		selfTCP:          cfg.TCPPort,
 		conn:             conn,
+		out:              conn,
 		db:               db,
 		clock:            clock,
 		logger:           cfg.Logger,
@@ -491,6 +505,7 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		bondSem:          make(chan struct{}, DiscV4MaxBondingPingPongs),
 		findNodeCooldown: fnCooldown,
 		findNodeBurst:    fnBurst,
+		localPrefixes:    newIfacePrefixCache(clock.Now).get,
 		preBondPings:     make(map[p2p.NodeID]time.Time),
 		lastFindNode:     make(map[p2p.NodeID]findNodeBucket),
 	}
@@ -651,7 +666,7 @@ func (d *DiscoveryV4) addCandidateNode(sender net.IP, n *p2p.Enode) {
 	if n == nil || n.ID == d.selfID || n.ID.IsZero() {
 		return
 	}
-	if checkRelayNode(sender, n) != nil {
+	if checkRelayNode(sender, n, d.localIPv4Prefixes()) != nil {
 		return
 	}
 	dist := LogDist(d.selfHash, n.ID.KeccakHash())
@@ -670,187 +685,6 @@ func (d *DiscoveryV4) addCandidateNode(sender net.IP, n *p2p.Enode) {
 		d.buckets[dist] = append(b, n)
 	}
 	d.mu.Unlock()
-}
-
-// Relayed-endpoint filtering (LUP-172, issue #37).
-//
-// Every record in a PacketNeighbors reply is a third-party claim. Unfiltered, a public
-// discovery peer can make this node send signed UDP PINGs (FindNode -> Bond) and open TCP
-// RLPx dials (Server.maintainPeersOnce dials Lookup results) to loopback, LAN or
-// cloud-metadata endpoints of the peer's choosing. checkRelayIP applies go-ethereum's
-// p2p/netutil.CheckRelayIP rule, keyed on how local the relaying sender is:
-//
-//   - invalid targets are never accepted: empty or malformed IPs, unspecified, multicast
-//     (IPv6 has no broadcast; all-nodes is multicast), IPv4 limited broadcast and
-//     0.0.0.0/8 "this network";
-//   - loopback targets are accepted only from a loopback sender;
-//   - LAN targets (RFC 1918, RFC 6598 CGNAT, link-local, ULA, site-local, local-use
-//     NAT64) are accepted only from a loopback or LAN sender;
-//   - special-purpose targets (documentation, benchmarking, reserved, 6to4, Teredo, IPv6
-//     outside 2000::/3, ...) are accepted only from a loopback or LAN sender;
-//   - globally routable unicast targets are always accepted.
-//
-// IPv4-mapped IPv6 (::ffff:a.b.c.d) is classified as its IPv4 address, and NAT64
-// well-known-prefix addresses (64:ff9b::/96) as their embedded IPv4 address.
-//
-// Deviation from geth: geth rejects special-purpose targets from every sender. Here a
-// loopback or LAN sender may relay them, because local devnets and the existing legacy
-// tests relay documentation ranges between loopback peers, and upstream go-zenon's
-// nodeFromRPC has no sender-aware filter (it drops only multicast, unspecified and UDP 0).
-// A public sender can still relay public targets only, which is what closes the probing
-// path.
-
-// ipScope is the reachability class of an IP address for relay filtering.
-type ipScope uint8
-
-const (
-	ipScopeInvalid  ipScope = iota // never a valid probe or dial target
-	ipScopeLoopback                // this host
-	ipScopeLAN                     // a private or link-local routing domain
-	ipScopeSpecial                 // IANA special-purpose, not a globally routable host
-	ipScopePublic                  // globally routable unicast
-)
-
-func (s ipScope) String() string {
-	switch s {
-	case ipScopeInvalid:
-		return "invalid"
-	case ipScopeLoopback:
-		return "loopback"
-	case ipScopeLAN:
-		return "lan"
-	case ipScopeSpecial:
-		return "special"
-	case ipScopePublic:
-		return "public"
-	default:
-		return "ipScope(" + strconv.Itoa(int(s)) + ")"
-	}
-}
-
-var (
-	ipv4LimitedBroadcast = netip.MustParseAddr("255.255.255.255")
-	ipv4ThisNetwork      = netip.MustParsePrefix("0.0.0.0/8")
-	ipv6GlobalUnicast    = netip.MustParsePrefix("2000::/3")
-	ipv6NAT64WellKnown   = netip.MustParsePrefix("64:ff9b::/96")
-
-	// LAN ranges beyond netip's IsPrivate (RFC 1918, fc00::/7) and IsLinkLocalUnicast
-	// (169.254.0.0/16, fe80::/10).
-	lanIPv4Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("100.64.0.0/10"), // RFC 6598 shared address space (CGNAT, overlay VPNs)
-	}
-	lanIPv6Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("fec0::/10"),      // RFC 3879 deprecated site-local
-		netip.MustParsePrefix("64:ff9b:1::/48"), // RFC 8215 local-use IPv4/IPv6 translation
-	}
-
-	// IANA special-purpose ranges that are not globally routable host addresses. A superset
-	// of geth p2p/netutil special4/special6; IPv6 outside 2000::/3 is also special.
-	specialIPv4Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
-		netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
-		netip.MustParsePrefix("192.31.196.0/24"), // AS112-v4
-		netip.MustParsePrefix("192.52.193.0/24"), // AMT
-		netip.MustParsePrefix("192.88.99.0/24"),  // deprecated 6to4 relay anycast
-		netip.MustParsePrefix("192.175.48.0/24"), // direct delegation AS112
-		netip.MustParsePrefix("198.18.0.0/15"),   // benchmarking
-		netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
-		netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
-		netip.MustParsePrefix("240.0.0.0/4"),     // reserved
-	}
-	specialIPv6Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("2001::/23"),     // IETF protocol assignments (Teredo, ORCHID, AMT, ...)
-		netip.MustParsePrefix("2001:db8::/32"), // documentation
-		netip.MustParsePrefix("2002::/16"),     // 6to4
-		netip.MustParsePrefix("3fff::/20"),     // documentation (RFC 9637)
-	}
-
-	errRelayInvalidIP = errors.New("discv4: relayed IP is not a valid unicast target")
-	errRelayZeroPort  = errors.New("discv4: relayed node has UDP port 0")
-	errRelayLoopback  = errors.New("discv4: loopback IP relayed by non-loopback sender")
-	errRelayLAN       = errors.New("discv4: LAN IP relayed by non-LAN sender")
-	errRelaySpecial   = errors.New("discv4: special-purpose IP relayed by non-LAN sender")
-)
-
-// classifyIPScope classifies a 4- or 16-byte IP. Any other length is invalid.
-func classifyIPScope(ip net.IP) ipScope {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return ipScopeInvalid
-	}
-	return classifyAddrScope(addr.Unmap())
-}
-
-func classifyAddrScope(addr netip.Addr) ipScope {
-	switch {
-	case !addr.IsValid(), addr.IsUnspecified(), addr.IsMulticast():
-		return ipScopeInvalid
-	case addr.IsLoopback():
-		return ipScopeLoopback
-	case addr.Is4():
-		switch {
-		case addr == ipv4LimitedBroadcast, ipv4ThisNetwork.Contains(addr):
-			return ipScopeInvalid
-		case addr.IsPrivate(), addr.IsLinkLocalUnicast(), prefixesContain(lanIPv4Prefixes, addr):
-			return ipScopeLAN
-		case prefixesContain(specialIPv4Prefixes, addr):
-			return ipScopeSpecial
-		}
-		return ipScopePublic
-	case ipv6NAT64WellKnown.Contains(addr):
-		// RFC 6052: traffic to the well-known prefix is translated to the embedded IPv4
-		// address, so that address decides where the packet lands.
-		b := addr.As16()
-		return classifyAddrScope(netip.AddrFrom4([4]byte(b[12:])))
-	case addr.IsPrivate(), addr.IsLinkLocalUnicast(), prefixesContain(lanIPv6Prefixes, addr):
-		return ipScopeLAN
-	case !ipv6GlobalUnicast.Contains(addr), prefixesContain(specialIPv6Prefixes, addr):
-		return ipScopeSpecial
-	}
-	return ipScopePublic
-}
-
-func prefixesContain(prefixes []netip.Prefix, addr netip.Addr) bool {
-	for _, p := range prefixes {
-		if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-// checkRelayIP reports whether addr, relayed in a PacketNeighbors reply by a discovery
-// peer at sender, is an acceptable probe and dial target. A nil or invalid sender gets
-// the same treatment as a public one.
-func checkRelayIP(sender, addr net.IP) error {
-	addrScope := classifyIPScope(addr)
-	if addrScope == ipScopeInvalid {
-		return errRelayInvalidIP
-	}
-	senderScope := classifyIPScope(sender)
-	senderLocal := senderScope == ipScopeLoopback || senderScope == ipScopeLAN
-	switch {
-	case addrScope == ipScopeLoopback && senderScope != ipScopeLoopback:
-		return errRelayLoopback
-	case addrScope == ipScopeLAN && !senderLocal:
-		return errRelayLAN
-	case addrScope == ipScopeSpecial && !senderLocal:
-		return errRelaySpecial
-	}
-	return nil
-}
-
-// checkRelayNode validates a node record relayed by the discovery peer at sender. It
-// rejects nil records and UDP port 0 (as upstream nodeFromRPC does), then applies
-// checkRelayIP.
-func checkRelayNode(sender net.IP, n *p2p.Enode) error {
-	if n == nil {
-		return errRelayInvalidIP
-	}
-	if n.UDP == 0 {
-		return errRelayZeroPort
-	}
-	return checkRelayIP(sender, n.IP)
 }
 
 // Closest returns up to limit known nodes closest to targetHash by Keccak256(NodeID) XOR distance.
@@ -899,7 +733,7 @@ func (d *DiscoveryV4) sendPacket(to *net.UDPAddr, ptype byte, rlpPayload []byte)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	_, err = d.conn.WriteToUDP(pkt, to)
+	_, err = d.out.WriteToUDP(pkt, to)
 	return mac, err
 }
 
@@ -1088,7 +922,7 @@ func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 	})
 	defer d.cancelPending(pr)
 
-	if _, err := d.conn.WriteToUDP(pkt, n.UDPAddr()); err != nil {
+	if _, err := d.out.WriteToUDP(pkt, n.UDPAddr()); err != nil {
 		return err
 	}
 	pingSentAt := d.clock.Now()
@@ -1144,6 +978,11 @@ func (d *DiscoveryV4) Bond(ctx context.Context, n *p2p.Enode) error {
 
 // FindNode queries n for nodes closest to target, bonding first if needed.
 // Records findnode failures and evicts from NodeDB at >= 5 consecutive failures.
+//
+// Only NEIGHBORS datagrams from n's IP are matched. Collection ends once
+// DiscV4BucketSize records have been received (accepted or filtered), when n sends an
+// empty NEIGHBORS, or after DiscV4RespTimeout; relayed records are filtered by
+// checkRelayNode with n as the sender.
 func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.NodeID) ([]*p2p.Enode, error) {
 	if n == nil || n.ID == d.selfID {
 		return nil, errors.New("discv4: invalid bond target")
@@ -1159,10 +998,16 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		Expiration: exp,
 	})
 
+	// Replies must come from the endpoint we query. Interface prefixes are fetched here,
+	// outside the matcher, because dispatchReply runs matchers under d.mu.
+	wantIP := canonicalNodeIP(n.IP)
+	localPrefixes := d.localIPv4Prefixes()
+
 	var (
 		colMu     sync.Mutex
 		collected []*p2p.Enode
 		seen      = make(map[p2p.NodeID]struct{})
+		nreceived int
 		gotReply  = make(chan struct{}, 1)
 		replied   bool
 	)
@@ -1171,21 +1016,31 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		if !ok {
 			return false
 		}
-		nb := rep.pkt
+		// LUP-172: pending replies are keyed by NodeID, so check the canonical UDP source
+		// against the queried IP before touching any state, as geth's UDPv4 reply matcher
+		// does. A datagram from any other source must not mark the request answered,
+		// suppress the fresh-bond retry, contribute records, or complete the matcher.
+		if len(wantIP) == 0 || !wantIP.Equal(rep.fromIP) {
+			return false
+		}
 		select {
 		case gotReply <- struct{}{}:
 		default:
 		}
 		colMu.Lock()
+		defer colMu.Unlock()
 		replied = true
-		for _, node := range nb.Nodes {
+		// Count every record the peer sent, accepted or not (geth's nreceived). A reply of
+		// up to DiscV4BucketSize records is split into datagrams of at most
+		// DiscV4MaxNeighbors that may arrive in any order, so neither a short datagram nor
+		// one whose records were all filtered out marks the end of the reply.
+		nreceived += len(rep.pkt.Nodes)
+		for _, node := range rep.pkt.Nodes {
 			if node == nil || node.ID == d.selfID {
 				continue
 			}
-			// LUP-172: drop relays that are not acceptable from both the endpoint we
-			// queried and the UDP source this reply actually came from (replies are
-			// matched by NodeID only, so the two can differ).
-			if checkRelayNode(n.IP, node) != nil || checkRelayIP(rep.fromIP, node.IP) != nil {
+			// LUP-172: drop relays the queried peer may not name (rep.fromIP == wantIP).
+			if checkRelayNode(wantIP, node, localPrefixes) != nil {
 				continue
 			}
 			if _, dup := seen[node.ID]; !dup {
@@ -1193,11 +1048,9 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 				collected = append(collected, node)
 			}
 		}
-		done := len(collected) >= DiscV4BucketSize ||
-			len(nb.Nodes) == 0 ||
-			(len(collected) == 0 && len(nb.Nodes) < DiscV4MaxNeighbors)
-		colMu.Unlock()
-		return done
+		// An empty datagram is the explicit "my table is empty" answer (see the
+		// PacketFindNode handler); otherwise wait for a full bucket or the timeout.
+		return nreceived >= DiscV4BucketSize || len(rep.pkt.Nodes) == 0
 	})
 	defer d.cancelPending(pr)
 
@@ -1248,7 +1101,7 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		return nil, ErrDiscTimeout
 	}
 	for _, node := range out {
-		d.addCandidateNode(n.IP, node)
+		d.addCandidateNode(wantIP, node)
 	}
 	return out, nil
 }
