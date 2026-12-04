@@ -12,13 +12,15 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"reflect"
+	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
@@ -139,35 +141,20 @@ func lup189SyncingDownloader(dms []*nom.DetailedMomentum) *Downloader {
 	return d
 }
 
-// lup189FakeLen returns a slice whose len and cap are n but which is backed by
-// a single element. The estimator only reads len(), so this exercises
-// saturation without allocating n elements. Never index past [0].
-func lup189FakeLen[T any](n int) []T {
-	type sliceHeader struct {
-		data     unsafe.Pointer
-		len, cap int
-	}
-	s := make([]T, 1)
-	hdr := (*sliceHeader)(unsafe.Pointer(&s))
-	hdr.len = n
-	hdr.cap = n
-	return s
-}
-
 func TestLUP189_CacheByteOverheadsCoverStructSizes(t *testing.T) {
-	perMomentum := unsafe.Sizeof(nom.DetailedMomentum{}) + unsafe.Sizeof(nom.Momentum{}) +
-		unsafe.Sizeof(types.Hash{}) + unsafe.Sizeof(cachedBlock{})
-	if int64(perMomentum) > detailedMomentumOverheadBytes {
+	size := func(v any) int64 { return int64(reflect.TypeOf(v).Size()) }
+	perMomentum := size(nom.DetailedMomentum{}) + size(nom.Momentum{}) + size(types.Hash{}) + size(cachedBlock{})
+	if perMomentum > detailedMomentumOverheadBytes {
 		t.Fatalf("DetailedMomentum+Momentum+map key+cachedBlock = %d bytes > detailedMomentumOverheadBytes %d",
 			perMomentum, detailedMomentumOverheadBytes)
 	}
-	if sz := unsafe.Sizeof(nom.AccountBlock{}); int64(sz) > accountBlockOverheadBytes {
+	if sz := size(nom.AccountBlock{}); sz > accountBlockOverheadBytes {
 		t.Fatalf("AccountBlock = %d bytes > accountBlockOverheadBytes %d", sz, accountBlockOverheadBytes)
 	}
-	if sz := unsafe.Sizeof((*nom.AccountBlock)(nil)); int64(sz) > blockPointerSlotBytes {
+	if sz := size((*nom.AccountBlock)(nil)); sz > blockPointerSlotBytes {
 		t.Fatalf("*AccountBlock = %d bytes > blockPointerSlotBytes %d", sz, blockPointerSlotBytes)
 	}
-	if sz := unsafe.Sizeof(types.AccountHeader{}); int64(sz) > momentumContentEntryBytes {
+	if sz := size(types.AccountHeader{}); sz > momentumContentEntryBytes {
 		t.Fatalf("AccountHeader = %d bytes > momentumContentEntryBytes %d", sz, momentumContentEntryBytes)
 	}
 }
@@ -296,7 +283,7 @@ func TestLUP189_EstimateCountsPayloadsAtEveryDescendantDepth(t *testing.T) {
 				}
 			}
 			// A payload-free sibling at level 1 must not mask the deeper path.
-			nodes[0].DescendantBlocks = append(nodes[0].DescendantBlocks, &nom.AccountBlock{})
+			nodes[0].DescendantBlocks = []*nom.AccountBlock{nodes[1], {}}
 			dm := &nom.DetailedMomentum{Momentum: &nom.Momentum{}, AccountBlocks: []*nom.AccountBlock{nodes[0]}}
 
 			before := estimateDetailedMomentumBytes(dm)
@@ -347,7 +334,8 @@ func TestLUP189_EstimateDeepAndWideDescendantTreesExactly(t *testing.T) {
 			blk   *nom.AccountBlock
 			level int
 		}
-		dm := &nom.DetailedMomentum{Momentum: &nom.Momentum{}}
+		// Exact capacities keep len == cap; spare capacity has its own test.
+		dm := &nom.DetailedMomentum{Momentum: &nom.Momentum{}, AccountBlocks: make([]*nom.AccountBlock, 0, roots)}
 		var queue []item
 		for i := 0; i < roots; i++ {
 			blk := newNode()
@@ -360,6 +348,7 @@ func TestLUP189_EstimateDeepAndWideDescendantTreesExactly(t *testing.T) {
 			if it.level == maxLevel {
 				continue
 			}
+			it.blk.DescendantBlocks = make([]*nom.AccountBlock, 0, fanOut)
 			for c := 0; c < fanOut; c++ {
 				child := newNode()
 				it.blk.DescendantBlocks = append(it.blk.DescendantBlocks, child)
@@ -373,6 +362,129 @@ func TestLUP189_EstimateDeepAndWideDescendantTreesExactly(t *testing.T) {
 			t.Fatalf("wide tree estimate = %d, want %d", got, want)
 		}
 	})
+}
+
+func TestLUP189_EstimateChargesSpareCapacityOfGrownSlices(t *testing.T) {
+	const (
+		base  = detailedMomentumOverheadBytes
+		slot  = blockPointerSlotBytes
+		ab    = accountBlockOverheadBytes
+		entry = momentumContentEntryBytes
+	)
+
+	t.Run("explicit capacity", func(t *testing.T) {
+		desc := make([]*nom.AccountBlock, 1, 7)
+		desc[0] = &nom.AccountBlock{}
+		blocks := make([]*nom.AccountBlock, 2, 5)
+		blocks[0] = &nom.AccountBlock{DescendantBlocks: desc}
+		// A zero-length slice still pins its 4-slot backing array.
+		blocks[1] = &nom.AccountBlock{DescendantBlocks: make([]*nom.AccountBlock, 0, 4)}
+		dm := &nom.DetailedMomentum{
+			Momentum:      &nom.Momentum{Content: make(nom.MomentumContent, 2, 9)},
+			AccountBlocks: blocks,
+		}
+		want := base + 9*entry + 5*slot + // momentum, Content and AccountBlocks at cap
+			ab + 7*slot + ab + // blocks[0], its DescendantBlocks at cap, desc[0]
+			ab + 4*slot // blocks[1] and its empty-but-allocated DescendantBlocks
+		if got := estimateDetailedMomentumBytes(dm); got != want {
+			t.Fatalf("estimate = %d, want %d", got, want)
+		}
+
+		// Pointers parked past len are not live elements: their slots are
+		// already charged, and they must not be walked.
+		stale := &nom.AccountBlock{Signature: make([]byte, 1<<20), DescendantBlocks: []*nom.AccountBlock{{}}}
+		blocks[:cap(blocks)][4] = stale
+		desc[:cap(desc)][6] = stale
+		if got := estimateDetailedMomentumBytes(dm); got != want {
+			t.Fatalf("estimate with stale pointers past len = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("append-grown like the lazy decoders", func(t *testing.T) {
+		const children = 5
+		parent := &nom.AccountBlock{}
+		dm := &nom.DetailedMomentum{Momentum: &nom.Momentum{}}
+		for i := 0; i < children; i++ {
+			dm.Momentum.Content = append(dm.Momentum.Content, types.AccountHeader{})
+			parent.DescendantBlocks = append(parent.DescendantBlocks, &nom.AccountBlock{})
+		}
+		for _, blk := range []*nom.AccountBlock{parent, nil, nil} {
+			dm.AccountBlocks = append(dm.AccountBlocks, blk)
+		}
+		spareContent := cap(dm.Momentum.Content) - len(dm.Momentum.Content)
+		spareBlocks := cap(dm.AccountBlocks) - len(dm.AccountBlocks)
+		spareDesc := cap(parent.DescendantBlocks) - len(parent.DescendantBlocks)
+		if spareContent == 0 || spareBlocks == 0 || spareDesc == 0 {
+			t.Fatalf("precondition: append left no spare capacity (content %d, blocks %d, descendants %d)",
+				spareContent, spareBlocks, spareDesc)
+		}
+		grown := estimateDetailedMomentumBytes(dm)
+
+		clipped := &nom.DetailedMomentum{
+			Momentum:      &nom.Momentum{Content: slices.Clip(dm.Momentum.Content)},
+			AccountBlocks: slices.Clip(slices.Clone(dm.AccountBlocks)),
+		}
+		clipped.AccountBlocks[0] = &nom.AccountBlock{DescendantBlocks: slices.Clip(parent.DescendantBlocks)}
+		exact := estimateDetailedMomentumBytes(clipped)
+		if want := base + children*entry + 3*slot + ab + children*(slot+ab); exact != want {
+			t.Fatalf("clipped estimate = %d, want %d", exact, want)
+		}
+		wantSpare := int64(spareContent)*entry + int64(spareBlocks+spareDesc)*slot
+		if grown-exact != wantSpare {
+			t.Fatalf("spare capacity raised the estimate by %d, want %d", grown-exact, wantSpare)
+		}
+	})
+}
+
+// lup189EstimateSink keeps estimate calls in allocation probes from being
+// optimised away.
+var lup189EstimateSink int64
+
+// TestLUP189_EstimateScratchIsBoundedByDepthNotWidth walks a million-wide
+// level, at the root and below it. A walker that copies pending siblings onto
+// its stack allocates at least width*8 bytes there; the per-level cursor stack
+// allocates a few cursors.
+func TestLUP189_EstimateScratchIsBoundedByDepthNotWidth(t *testing.T) {
+	const (
+		width = 1 << 20
+		limit = 64 << 10 // far below the width*8 = 8 MiB a sibling copy needs
+	)
+	wide := make([]*nom.AccountBlock, width) // nil slots: charged, not walked
+	wide[0] = &nom.AccountBlock{Data: make([]byte, 3)}
+	wide[width-1] = &nom.AccountBlock{Signature: make([]byte, 7)}
+	widePayload := int64(width)*blockPointerSlotBytes + 2*accountBlockOverheadBytes + 3 + 7
+
+	cases := []struct {
+		name string
+		dm   *nom.DetailedMomentum
+		want int64
+	}{
+		{"wide root level", &nom.DetailedMomentum{Momentum: &nom.Momentum{}, AccountBlocks: wide},
+			detailedMomentumOverheadBytes + widePayload},
+		{"wide descendant level", &nom.DetailedMomentum{
+			Momentum:      &nom.Momentum{},
+			AccountBlocks: []*nom.AccountBlock{{DescendantBlocks: wide}},
+		}, detailedMomentumOverheadBytes + blockPointerSlotBytes + accountBlockOverheadBytes + widePayload},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := estimateDetailedMomentumBytes(tc.dm); got != tc.want {
+				t.Fatalf("estimate = %d, want %d", got, tc.want)
+			}
+			best := uint64(math.MaxUint64)
+			for i := 0; i < 5; i++ {
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				lup189EstimateSink += estimateDetailedMomentumBytes(tc.dm)
+				runtime.ReadMemStats(&after)
+				best = min(best, after.TotalAlloc-before.TotalAlloc)
+			}
+			if best > limit {
+				t.Fatalf("estimating a %d-wide level allocated %d bytes of scratch, want <= %d (O(depth), not O(width))",
+					width, best, limit)
+			}
+		})
+	}
 }
 
 const (
@@ -444,8 +556,11 @@ func TestLUP189_SaturatingArithmetic(t *testing.T) {
 		{7, 0, 7},
 		{7, -3, 7},
 		{7, 5, 12},
+		{0, math.MaxInt64, math.MaxInt64},
 		{math.MaxInt64 - 5, 5, math.MaxInt64},
 		{math.MaxInt64 - 5, 6, math.MaxInt64},
+		{math.MaxInt64 - 5, 1 << 40, math.MaxInt64},
+		{math.MaxInt64, 1, math.MaxInt64},
 		{math.MaxInt64, math.MaxInt64, math.MaxInt64},
 	}
 	for _, c := range addCases {
@@ -453,34 +568,31 @@ func TestLUP189_SaturatingArithmetic(t *testing.T) {
 			t.Errorf("addCacheBytes(%d, %d) = %d, want %d", c.a, c.b, got, c.want)
 		}
 	}
-	mulCases := []struct {
-		n    int
-		unit int64
-		want int64
-	}{
+
+	type mulCase struct {
+		n          int
+		unit, want int64
+	}
+	mulCases := []mulCase{
 		{0, 64, 0},
 		{-1, 64, 0},
+		{math.MinInt, 64, 0},
 		{3, 0, 0},
+		{3, -8, 0},
 		{3, 64, 192},
 		{math.MaxInt32, 2, 2 * math.MaxInt32},
+		{math.MaxInt32, math.MaxInt64, math.MaxInt64},
+		{math.MaxInt, 1, int64(math.MaxInt)},
+		{math.MaxInt, math.MaxInt64, math.MaxInt64},
 	}
 	if strconv.IntSize == 64 {
+		// Counts past math.MaxInt32 are built from an int64 variable, so the
+		// int conversions are not constant expressions and this file still
+		// compiles for 32-bit targets, where the branch never runs.
+		limit := int64(math.MaxInt64 / 64)
 		mulCases = append(mulCases,
-			struct {
-				n    int
-				unit int64
-				want int64
-			}{math.MaxInt64 / 64, 64, (math.MaxInt64 / 64) * 64},
-			struct {
-				n    int
-				unit int64
-				want int64
-			}{math.MaxInt64/64 + 1, 64, math.MaxInt64},
-			struct {
-				n    int
-				unit int64
-				want int64
-			}{math.MaxInt, math.MaxInt64, math.MaxInt64},
+			mulCase{int(limit), 64, limit * 64},
+			mulCase{int(limit + 1), 64, math.MaxInt64},
 		)
 	}
 	for _, c := range mulCases {
@@ -488,104 +600,179 @@ func TestLUP189_SaturatingArithmetic(t *testing.T) {
 			t.Errorf("mulCacheBytes(%d, %d) = %d, want %d", c.n, c.unit, got, c.want)
 		}
 	}
+
+	// Estimator-shaped accumulation: once saturated, further terms keep it
+	// pinned at math.MaxInt64 instead of wrapping negative.
+	var total int64
+	for i := 0; i < 4; i++ {
+		total = addCacheBytes(total, mulCacheBytes(math.MaxInt32, math.MaxInt32))
+		if total < 0 {
+			t.Fatalf("accumulated total wrapped negative after %d terms: %d", i+1, total)
+		}
+	}
+	if total != math.MaxInt64 {
+		t.Fatalf("4 x MaxInt32^2 accumulated to %d, want saturation at math.MaxInt64", total)
+	}
 }
 
-func TestLUP189_EstimateSaturatesInsteadOfWrapping(t *testing.T) {
-	if strconv.IntSize < 64 {
-		t.Skip("needs 64-bit int lengths to exceed math.MaxInt64 in total")
+// lup189CacheSumErrLocked checks only that blockCacheBytes equals the
+// saturating sum of the per-entry charges, for tests that seed charges which
+// are not estimates.
+func lup189CacheSumErrLocked(d *Downloader) error {
+	var sum int64
+	for _, cb := range d.blockCache {
+		sum = addCacheBytes(sum, cb.bytes)
 	}
-	huge := lup189FakeLen[byte](math.MaxInt / 2)
+	if d.blockCacheBytes < 0 || d.blockCacheBytes != sum {
+		return fmt.Errorf("blockCacheBytes = %d, saturating sum of %d cached charges = %d", d.blockCacheBytes, len(d.blockCache), sum)
+	}
+	return nil
+}
+
+// TestLUP189_CacheBlockLockedReplacementReleasesPriorCharge replaces one cached
+// entry repeatedly. Each replacement must release the prior charge before
+// adding the new one, including when the running total is saturated.
+func TestLUP189_CacheBlockLockedReplacementReleasesPriorCharge(t *testing.T) {
+	d := NewDownloader(DownloaderConfig{})
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	entry := func(height uint64, bytes int64) cachedBlock {
+		return cachedBlock{
+			dm:     &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: height, Hash: lup189Hash(height)}},
+			height: height,
+			bytes:  bytes,
+		}
+	}
+	h, other := lup189Hash(1), lup189Hash(2)
+	steps := []struct {
+		name      string
+		bytes     int64
+		wantEntry int64
+		wantTotal int64
+	}{
+		{"first insert", 1_000, 1_000, 1_300},
+		{"same charge again", 1_000, 1_000, 1_300},
+		{"shrink", 40, 40, 340},
+		{"grow", 5_000, 5_000, 5_300},
+		{"saturate", math.MaxInt64, math.MaxInt64, math.MaxInt64},
+		{"replace saturated entry", 7, 7, 307},
+		{"negative clamps to zero", -9, 0, 300},
+	}
+	d.cacheBlockLocked(other, entry(2, 300))
+	for _, s := range steps {
+		d.cacheBlockLocked(h, entry(1, s.bytes))
+		if got := len(d.blockCache); got != 2 {
+			t.Fatalf("%s: len(blockCache) = %d, want 2", s.name, got)
+		}
+		if got := d.blockCache[h].bytes; got != s.wantEntry {
+			t.Fatalf("%s: entry charge = %d, want %d", s.name, got, s.wantEntry)
+		}
+		if d.blockCacheBytes != s.wantTotal {
+			t.Fatalf("%s: blockCacheBytes = %d, want %d (replacement double-charged or leaked)", s.name, d.blockCacheBytes, s.wantTotal)
+		}
+		if err := lup189CacheSumErrLocked(d); err != nil {
+			t.Fatalf("%s: %v", s.name, err)
+		}
+	}
+	if !d.uncacheBlockLocked(h) || d.blockCacheBytes != 300 {
+		t.Fatalf("after uncaching the replaced entry blockCacheBytes = %d, want 300", d.blockCacheBytes)
+	}
+	if !d.uncacheBlockLocked(other) || d.blockCacheBytes != 0 || len(d.blockCache) != 0 {
+		t.Fatalf("after uncaching everything blockCacheBytes=%d len=%d, want 0/0", d.blockCacheBytes, len(d.blockCache))
+	}
+}
+
+// TestLUP189_NearMaxCachedBytesCannotWrapAdmission fills the cache to the
+// head-of-line slot count with small valid momentums, seeds the charges of the
+// highest heights so blockCacheBytes sits at or next to math.MaxInt64, then
+// delivers small valid head-of-line momentums. The pre-fix check
+// (cached+size > cap) wrapped negative there and admitted without evicting,
+// and the pre-fix charge (cached += size) wrapped the total negative. The fix
+// must evict exactly the highest cached height per arrival and keep
+// blockCacheBytes equal to the saturating sum of the charges through every
+// admission, eviction and release until only exact estimates remain.
+func TestLUP189_NearMaxCachedBytesCannotWrapAdmission(t *testing.T) {
 	cases := []struct {
 		name string
-		dm   *nom.DetailedMomentum
+		// seed returns the charges for the highest cached heights, highest
+		// first, given the summed charge of every entry left unseeded.
+		seed      func(others int64) []int64
+		seedCount int
+		wantTotal int64
 	}{
-		{"momentum payloads", &nom.DetailedMomentum{Momentum: &nom.Momentum{
-			Data: huge, PublicKey: huge, Signature: huge,
-		}}},
-		{"momentum content", &nom.DetailedMomentum{Momentum: &nom.Momentum{
-			Content: lup189FakeLen[types.AccountHeader](math.MaxInt/int(momentumContentEntryBytes) + 1),
-		}}},
-		{"block and descendant payloads", &nom.DetailedMomentum{
-			Momentum: &nom.Momentum{},
-			AccountBlocks: []*nom.AccountBlock{{
-				Signature:        huge,
-				DescendantBlocks: []*nom.AccountBlock{{PublicKey: huge, Signature: huge}},
-			}},
-		}},
+		{"total one below MaxInt64", func(o int64) []int64 { return []int64{math.MaxInt64 - 1 - o} }, 1, math.MaxInt64 - 1},
+		{"total saturated by one entry", func(int64) []int64 { return []int64{math.MaxInt64} }, 1, math.MaxInt64},
+		{"total saturated by two entries", func(int64) []int64 {
+			return []int64{math.MaxInt64/2 + 1, math.MaxInt64/2 + 1}
+		}, 2, math.MaxInt64},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := estimateDetailedMomentumBytes(tc.dm); got != math.MaxInt64 {
-				t.Fatalf("estimate = %d, want saturation at math.MaxInt64", got)
+			filler := make([]*nom.DetailedMomentum, HeadOfLinePrioritySlots)
+			for i := range filler {
+				height := uint64(1_000 + i)
+				filler[i] = &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: height, Hash: lup189Hash(height)}}
+			}
+			small := make([]*nom.DetailedMomentum, tc.seedCount)
+			for i := range small {
+				height := uint64(10 + i)
+				small[i] = &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: height, Hash: lup189Hash(height)}}
+			}
+			perEntry := estimateDetailedMomentumBytes(filler[0])
+
+			d := lup189SyncingDownloader(append(append([]*nom.DetailedMomentum(nil), small...), filler...))
+			peer := lup189NodeID(1)
+			if added := d.DeliverBlocks(peer, filler); added != len(filler) {
+				t.Fatalf("filler admitted %d of %d", added, len(filler))
+			}
+			lup189AssertCacheAccounting(t, d)
+
+			d.mu.Lock()
+			others := int64(len(filler)-tc.seedCount) * perEntry
+			for i, bytes := range tc.seed(others) {
+				dm := filler[len(filler)-1-i]
+				d.cacheBlockLocked(dm.Momentum.Hash, cachedBlock{dm: dm, height: dm.Momentum.Height, origin: peer, bytes: bytes})
+			}
+			seeded, err := d.blockCacheBytes, lup189CacheSumErrLocked(d)
+			d.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seeded != tc.wantTotal {
+				t.Fatalf("seeded blockCacheBytes = %d, want %d", seeded, tc.wantTotal)
+			}
+
+			for i, dm := range small {
+				if added := d.DeliverBlocks(peer, []*nom.DetailedMomentum{dm}); added != 1 {
+					t.Fatalf("small head-of-line momentum %d admitted %d, want 1", i, added)
+				}
+				victim := filler[len(filler)-1-i]
+				d.mu.Lock()
+				_, victimKept := d.blockCache[victim.Momentum.Hash]
+				_, nextKept := d.blockCache[filler[len(filler)-2-i].Momentum.Hash]
+				n := len(d.blockCache)
+				err := lup189CacheSumErrLocked(d)
+				d.mu.Unlock()
+				if victimKept || !nextKept || n != HeadOfLinePrioritySlots {
+					t.Fatalf("arrival %d: highest height evicted=%v, next height kept=%v, len=%d (want true, true, %d): the near-max total wrapped the cap check",
+						i, !victimKept, nextKept, n, HeadOfLinePrioritySlots)
+				}
+				if err != nil {
+					t.Fatalf("arrival %d: %v", i, err)
+				}
+			}
+
+			// Every seeded charge is gone: the total is the exact sum of real estimates.
+			lup189AssertCacheAccounting(t, d)
+			d.mu.Lock()
+			got := d.blockCacheBytes
+			d.mu.Unlock()
+			if want := int64(HeadOfLinePrioritySlots) * perEntry; got != want {
+				t.Fatalf("after evicting every seeded entry blockCacheBytes = %d, want %d", got, want)
 			}
 		})
 	}
-}
-
-// TestLUP189_SaturatedEstimateCannotWrapAdmission fills the cache to the
-// head-of-line slot count, then delivers a momentum whose estimate saturates.
-// The pre-fix comparison (cached+size > cap) wrapped negative and admitted it
-// without eviction; the fix must evict the highest height and keep
-// blockCacheBytes equal to the saturating sum of the charges.
-func TestLUP189_SaturatedEstimateCannotWrapAdmission(t *testing.T) {
-	if strconv.IntSize < 64 {
-		t.Skip("needs 64-bit int lengths to exceed math.MaxInt64 in total")
-	}
-	huge := lup189FakeLen[byte](math.MaxInt / 2)
-	filler := make([]*nom.DetailedMomentum, HeadOfLinePrioritySlots)
-	for i := range filler {
-		height := uint64(1_000 + i)
-		filler[i] = &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: height, Hash: lup189Hash(height)}}
-	}
-	giant := &nom.DetailedMomentum{Momentum: &nom.Momentum{
-		Height: 10, Hash: lup189Hash(10), Data: huge, PublicKey: huge, Signature: huge,
-	}}
-	small := &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: 11, Hash: lup189Hash(11)}}
-	if est := estimateDetailedMomentumBytes(giant); est != math.MaxInt64 {
-		t.Fatalf("precondition: giant estimate = %d, want math.MaxInt64", est)
-	}
-
-	d := lup189SyncingDownloader(append([]*nom.DetailedMomentum{giant, small}, filler...))
-	peer := lup189NodeID(1)
-	if added := d.DeliverBlocks(peer, filler); added != len(filler) {
-		t.Fatalf("filler admitted %d of %d", added, len(filler))
-	}
-	lup189AssertCacheAccounting(t, d)
-
-	if added := d.DeliverBlocks(peer, []*nom.DetailedMomentum{giant}); added != 1 {
-		t.Fatalf("giant head-of-line momentum admitted %d, want 1 (after evicting a higher height)", added)
-	}
-	d.mu.Lock()
-	_, highestKept := d.blockCache[filler[len(filler)-1].Momentum.Hash]
-	gotBytes, gotLen := d.blockCacheBytes, len(d.blockCache)
-	d.mu.Unlock()
-	if highestKept {
-		t.Fatal("saturated estimate skipped eviction: highest cached height was not evicted (overflow wrapped the cap check)")
-	}
-	if gotBytes != math.MaxInt64 || gotLen != HeadOfLinePrioritySlots {
-		t.Fatalf("after giant: blockCacheBytes=%d len=%d, want MaxInt64 and %d", gotBytes, gotLen, HeadOfLinePrioritySlots)
-	}
-	lup189AssertCacheAccounting(t, d)
-
-	// The cap is still binding while saturated: the next lower height evicts again.
-	if added := d.DeliverBlocks(peer, []*nom.DetailedMomentum{small}); added != 1 {
-		t.Fatalf("small momentum admitted %d, want 1", added)
-	}
-	lup189AssertCacheAccounting(t, d)
-
-	// Releasing the saturated entry restores the exact total of the survivors.
-	d.mu.Lock()
-	if !d.uncacheBlockLocked(giant.Momentum.Hash) {
-		d.mu.Unlock()
-		t.Fatal("giant momentum missing from cache")
-	}
-	want := d.cachedBytesLocked()
-	got := d.blockCacheBytes
-	d.mu.Unlock()
-	if got != want || got <= 0 || got == math.MaxInt64 {
-		t.Fatalf("after releasing saturated entry blockCacheBytes = %d, want exact survivor total %d", got, want)
-	}
-	lup189AssertCacheAccounting(t, d)
 }
 
 func TestLUP189_DeliverBlocksChargesSignaturePayloadsAgainstByteCap(t *testing.T) {
