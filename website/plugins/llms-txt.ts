@@ -398,15 +398,45 @@ function rewriteInternalLinks(
 const MARKDOWN_EXT_RE = /\.mdx?$/;
 
 /**
+ * Rejects a page id that is not a plain relative POSIX path. Ids are built
+ * from on-disk names joined with `/`, so every segment must be a real name:
+ * never empty, `.` or `..`, and never containing `\` — a legal filename
+ * character on Linux/macOS that is a path separator on Windows, so
+ * `x\..\..\evil.md` could otherwise turn into `..` segments that walk out of
+ * the output directory.
+ */
+export function assertSafePageId(id: string, filePath: string): void {
+  const unsafe = id
+    .split('/')
+    .some(
+      (segment) =>
+        segment === '' ||
+        segment === '.' ||
+        segment === '..' ||
+        segment.includes('\\') ||
+        segment.includes('\0'),
+    );
+  if (unsafe) {
+    throw new Error(
+      `[llms-txt] ${filePath}: unsafe page id ${JSON.stringify(id)}; file and directory names must not contain "\\" or be "." / ".."`,
+    );
+  }
+}
+
+/**
  * Lists the Markdown sources `@docusaurus/plugin-content-docs` loads with its
  * default `include: ['**\/*.{md,mdx}']` and `exclude: GlobExcludeDefault`:
  * - `.md` / `.mdx` only, matched case-sensitively like globby;
  * - no file or directory whose name starts with `_` (partials, `__tests__`);
  * - no file or directory whose name starts with `.` (globby `dot: false`).
+ *
+ * A `.md` and a `.mdx` file may share an id here: whether that is an error
+ * depends on which of them is published, so it is checked after visibility
+ * filtering (see `assertNoMirrorCollisions`).
  */
 export async function listMarkdownFiles(root: string): Promise<SourceFile[]> {
   const files: SourceFile[] = [];
-  async function walk(dir: string): Promise<void> {
+  async function walk(dir: string, segments: string[]): Promise<void> {
     const entries = await fs.readdir(dir, {withFileTypes: true});
     for (const entry of entries) {
       if (entry.name.startsWith('_') || entry.name.startsWith('.')) {
@@ -414,26 +444,92 @@ export async function listMarkdownFiles(root: string): Promise<SourceFile[]> {
       }
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        await walk(full);
+        await walk(full, [...segments, entry.name]);
       } else if (entry.isFile() && MARKDOWN_EXT_RE.test(entry.name)) {
-        const id = path
-          .relative(root, full)
-          .replace(/\\/g, '/')
-          .replace(MARKDOWN_EXT_RE, '');
+        // Joined from the raw names (never by rewriting `\` to `/`), then
+        // validated so a backslash can never become a path separator.
+        const id = [...segments, entry.name.replace(MARKDOWN_EXT_RE, '')].join('/');
+        assertSafePageId(id, full);
         files.push({id, filePath: full});
       }
     }
   }
-  await walk(root);
-  files.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  for (let i = 1; i < files.length; i += 1) {
-    if (files[i].id === files[i - 1].id) {
+  await walk(root, []);
+  const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  files.sort((a, b) => compare(a.id, b.id) || compare(a.filePath, b.filePath));
+  return files;
+}
+
+/**
+ * Resolves where the `.md` mirror of page `id` is written and refuses any
+ * destination outside `<outDir>/<routeBase>/`. Discovery already rejects
+ * unsafe ids; this is the last check before anything touches the disk.
+ */
+export function resolveMirrorPath(
+  outDir: string,
+  routeBase: string,
+  id: string,
+): string {
+  const targetRoot = path.resolve(outDir, routeBase);
+  const dest = path.resolve(targetRoot, `${id}.md`);
+  const rel = path.relative(targetRoot, dest);
+  if (
+    rel === '' ||
+    rel === '..' ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel)
+  ) {
+    throw new Error(
+      `[llms-txt] Refusing to write the mirror of page id ${JSON.stringify(id)} outside ${targetRoot}`,
+    );
+  }
+  return dest;
+}
+
+/**
+ * Fails when two pages that will be emitted (i.e. are not drafts) map to the
+ * same `.md` mirror, e.g. a published `foo.md` next to a published
+ * `foo.mdx`. A draft never claims a mirror path, so it cannot collide.
+ */
+export function assertNoMirrorCollisions(
+  pages: SourcePage[],
+  outDir: string,
+  routeBase: string,
+): void {
+  const seen = new Map<string, SourcePage>();
+  for (const page of pages) {
+    if (page.visibility === 'draft') {
+      continue;
+    }
+    const dest = resolveMirrorPath(outDir, routeBase, page.id);
+    const prior = seen.get(dest);
+    if (prior) {
       throw new Error(
-        `[llms-txt] Ambiguous page id '${files[i].id}': both ${files[i - 1].filePath} and ${files[i].filePath} exist`,
+        `[llms-txt] ${prior.filePath} and ${page.filePath} would both be published as ${dest}`,
       );
     }
+    seen.set(dest, page);
   }
-  return files;
+}
+
+/**
+ * Labels the chapter span ("spec/01–10") from the numeric prefixes of the
+ * listed chapter ids, or plain "spec/" when an id has no numeric prefix.
+ */
+export function specRangeLabel(ids: string[]): string {
+  const numbered = ids.map((id) => {
+    const match = path.posix.basename(id).match(/^(\d+)-/);
+    return match ? {label: match[1], value: Number(match[1])} : undefined;
+  });
+  if (numbered.length === 0 || numbered.some((n) => n === undefined)) {
+    return 'spec/';
+  }
+  const chapters = numbered as Array<{label: string; value: number}>;
+  const first = chapters.reduce((a, b) => (b.value < a.value ? b : a));
+  const last = chapters.reduce((a, b) => (b.value > a.value ? b : a));
+  return first.value === last.value
+    ? `spec/${first.label}`
+    : `spec/${first.label}–${last.label}`;
 }
 
 async function loadSourcePages(
@@ -510,6 +606,18 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
         ...publicSpecIds.filter((id) => !specMetaById.has(id)),
       ];
 
+      // Everything that describes the spec corpus is derived from the public
+      // chapter list: with no public chapter there is no llms-spec.txt and no
+      // spec section or link anywhere.
+      const specCount = orderedSpecIds.length;
+      const hasSpec = specCount > 0;
+      const specRange = specRangeLabel(orderedSpecIds);
+      const specCorpusUrl = `${siteBaseUrl}/llms-spec.txt`;
+
+      // Validate every destination before the first write.
+      assertNoMirrorCollisions(docPages, outDir, 'docs');
+      assertNoMirrorCollisions(specPages, outDir, 'spec');
+
       async function loadAndEmit(
         page: SourcePage,
         routeBase: 'docs' | 'spec',
@@ -536,7 +644,7 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
         const mdUrl = `${siteBaseUrl}/${routeBase}/${id}.md`;
         const relMdPath = path.join(routeBase, `${id}.md`);
 
-        const outMdFile = path.join(outDir, relMdPath);
+        const outMdFile = resolveMirrorPath(outDir, routeBase, id);
         await fs.mkdir(path.dirname(outMdFile), {recursive: true});
         const pageHeader = [
           '<!--',
@@ -544,7 +652,7 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
           `Markdown: ${mdUrl}`,
           `LLM Index: ${siteBaseUrl}/llms.txt`,
           `Full Corpus: ${siteBaseUrl}/llms-full.txt`,
-          `Spec Corpus: ${siteBaseUrl}/llms-spec.txt`,
+          ...(hasSpec ? [`Spec Corpus: ${specCorpusUrl}`] : []),
           '-->',
           '',
         ].join('\n');
@@ -576,18 +684,27 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
         );
       }
 
-      const totalPages = listedDocCount + orderedSpecIds.length;
+      const totalPages = listedDocCount + specCount;
+      const specHeading = `Clean-Room Validator Rewrite Specification (${specRange})`;
 
       // 1. Build spec-compliant /llms.txt (https://llmstxt.org/)
       const llmsLines: string[] = [
         `# ${siteConfig.title}`,
         '',
-        `> ${siteConfig.tagline} This documentation site exposes clean per-page Markdown mirrors (\`<page-url>.md\`), a standalone Clean-Room Validator Specification corpus (\`llms-spec.txt\`), and a complete single-file corpus (\`llms-full.txt\`) for AI coding agents, RAG pipelines, and direct LLM ingestion.`,
+        hasSpec
+          ? `> ${siteConfig.tagline} This documentation site exposes clean per-page Markdown mirrors (\`<page-url>.md\`), a standalone Clean-Room Validator Specification corpus (\`llms-spec.txt\`), and a complete single-file corpus (\`llms-full.txt\`) for AI coding agents, RAG pipelines, and direct LLM ingestion.`
+          : `> ${siteConfig.tagline} This documentation site exposes clean per-page Markdown mirrors (\`<page-url>.md\`) and a complete single-file corpus (\`llms-full.txt\`) for AI coding agents, RAG pipelines, and direct LLM ingestion.`,
         '',
         '## Full Documentation Corpora',
         '',
-        `- [Complete Documentation + Spec (Single-File Markdown)](${siteBaseUrl}/llms-full.txt): All ${totalPages} pages (${listedDocCount} guides/references + ${orderedSpecIds.length} clean-room validator spec chapters) concatenated in clean Markdown.`,
-        `- [Clean-Room Validator Specification Only (spec/01–10)](${siteBaseUrl}/llms-spec.txt): Standalone single-file Markdown corpus of the complete 10-chapter specification used to rewrite go-zenon-v1 from scratch.`,
+        ...(hasSpec
+          ? [
+              `- [Complete Documentation + Spec (Single-File Markdown)](${siteBaseUrl}/llms-full.txt): All ${totalPages} pages (${listedDocCount} guides/references + ${specCount} clean-room validator spec chapters) concatenated in clean Markdown.`,
+              `- [Clean-Room Validator Specification Only (${specRange})](${specCorpusUrl}): Standalone single-file Markdown corpus of the complete ${specCount}-chapter specification used to rewrite go-zenon-v1 from scratch.`,
+            ]
+          : [
+              `- [Complete Documentation (Single-File Markdown)](${siteBaseUrl}/llms-full.txt): All ${listedDocCount} guide/reference pages concatenated in clean Markdown.`,
+            ]),
         `- [Documentation Home (HTML)](${siteBaseUrl}/): Interactive site styled after Syrius.`,
         '',
       ];
@@ -602,13 +719,15 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
         llmsLines.push('');
       }
 
-      llmsLines.push('## Clean-Room Validator Rewrite Specification (spec/01–10)', '');
-      for (const id of orderedSpecIds) {
-        const spec = parsedSpecs.get(id)!;
-        const descSuffix = spec.description ? `: ${spec.description}` : '';
-        llmsLines.push(`- [${spec.title}](${spec.mdUrl})${descSuffix}`);
+      if (hasSpec) {
+        llmsLines.push(`## ${specHeading}`, '');
+        for (const id of orderedSpecIds) {
+          const spec = parsedSpecs.get(id)!;
+          const descSuffix = spec.description ? `: ${spec.description}` : '';
+          llmsLines.push(`- [${spec.title}](${spec.mdUrl})${descSuffix}`);
+        }
+        llmsLines.push('');
       }
-      llmsLines.push('');
 
       llmsLines.push(
         '## Optional',
@@ -625,54 +744,60 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
         'utf8',
       );
 
-      // 2. Build standalone /llms-spec.txt (all 10 clean-room rewrite spec chapters)
-      const specLines: string[] = [
-        `# ${siteConfig.title} — Clean-Room Validator Rewrite Specification (spec/01–10)`,
-        '',
-        `> Complete 10-chapter specification used to implement go-zenon-v1 from scratch with 100% Alphanet consensus parity.`,
-        `> Canonical Site: ${siteBaseUrl}/spec/01-PERFORMANCE-FORENSICS`,
-        `> LLM Index: ${siteBaseUrl}/llms.txt`,
-        `> Full Corpus (Docs + Spec): ${siteBaseUrl}/llms-full.txt`,
-        `> Repository: https://github.com/0x3639/go-zenon-v1/tree/main/spec`,
-        '',
-        '## Chapters',
-        '',
-      ];
+      // 2. Build standalone /llms-spec.txt (every public spec chapter); it is
+      //    not emitted at all when no chapter is public.
+      if (hasSpec) {
+        const specLines: string[] = [
+          `# ${siteConfig.title} — ${specHeading}`,
+          '',
+          `> Complete ${specCount}-chapter specification used to implement go-zenon-v1 from scratch with 100% Alphanet consensus parity.`,
+          `> Canonical Site: ${siteBaseUrl}/spec/${orderedSpecIds[0]}`,
+          `> LLM Index: ${siteBaseUrl}/llms.txt`,
+          `> Full Corpus (Docs + Spec): ${siteBaseUrl}/llms-full.txt`,
+          `> Repository: https://github.com/0x3639/go-zenon-v1/tree/main/spec`,
+          '',
+          '## Chapters',
+          '',
+        ];
 
-      orderedSpecIds.forEach((id, idx) => {
-        const spec = parsedSpecs.get(id)!;
-        specLines.push(
-          `${idx + 1}. [${spec.title}](${spec.mdUrl}) — ${spec.description}`,
-        );
-      });
-      specLines.push('');
+        orderedSpecIds.forEach((id, idx) => {
+          const spec = parsedSpecs.get(id)!;
+          specLines.push(
+            `${idx + 1}. [${spec.title}](${spec.mdUrl}) — ${spec.description}`,
+          );
+        });
+        specLines.push('');
 
-      for (const id of orderedSpecIds) {
-        const spec = parsedSpecs.get(id)!;
-        specLines.push(
-          '---',
-          '',
-          `<!-- Spec Chapter: ${spec.id} | Source: ${spec.htmlUrl} | Markdown: ${spec.mdUrl} -->`,
-          '',
-          spec.body,
-          '',
+        for (const id of orderedSpecIds) {
+          const spec = parsedSpecs.get(id)!;
+          specLines.push(
+            '---',
+            '',
+            `<!-- Spec Chapter: ${spec.id} | Source: ${spec.htmlUrl} | Markdown: ${spec.mdUrl} -->`,
+            '',
+            spec.body,
+            '',
+          );
+        }
+
+        await fs.writeFile(
+          path.join(outDir, 'llms-spec.txt'),
+          specLines.join('\n'),
+          'utf8',
         );
       }
 
-      await fs.writeFile(
-        path.join(outDir, 'llms-spec.txt'),
-        specLines.join('\n'),
-        'utf8',
-      );
-
-      // 3. Build complete single-file /llms-full.txt (all 14 docs + all 10 spec chapters)
+      // 3. Build complete single-file /llms-full.txt (every listed doc + every
+      //    public spec chapter)
       const fullLines: string[] = [
-        `# ${siteConfig.title} — Complete Documentation & Specification Corpus`,
+        hasSpec
+          ? `# ${siteConfig.title} — Complete Documentation & Specification Corpus`
+          : `# ${siteConfig.title} — Complete Documentation Corpus`,
         '',
         `> ${siteConfig.tagline}`,
         `> Canonical Site: ${siteBaseUrl}/`,
         `> LLM Index: ${siteBaseUrl}/llms.txt`,
-        `> Spec-Only Corpus: ${siteBaseUrl}/llms-spec.txt`,
+        ...(hasSpec ? [`> Spec-Only Corpus: ${specCorpusUrl}`] : []),
         `> Repository: https://github.com/0x3639/go-zenon-v1`,
         '',
         '## Table of Contents',
@@ -692,15 +817,17 @@ export default function llmsTxtPlugin(context: LoadContext): Plugin<void> {
         fullLines.push('');
       }
 
-      fullLines.push('### Clean-Room Validator Rewrite Specification (spec/01–10)');
-      for (const id of orderedSpecIds) {
-        const spec = parsedSpecs.get(id)!;
-        pageNum += 1;
-        fullLines.push(
-          `${pageNum}. [${spec.title}](${spec.mdUrl}) — ${spec.description}`,
-        );
+      if (hasSpec) {
+        fullLines.push(`### ${specHeading}`);
+        for (const id of orderedSpecIds) {
+          const spec = parsedSpecs.get(id)!;
+          pageNum += 1;
+          fullLines.push(
+            `${pageNum}. [${spec.title}](${spec.mdUrl}) — ${spec.description}`,
+          );
+        }
+        fullLines.push('');
       }
-      fullLines.push('');
 
       for (const section of effectiveDocSections) {
         for (const id of section.items) {

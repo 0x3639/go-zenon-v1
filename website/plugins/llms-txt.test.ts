@@ -3,20 +3,25 @@
  * generator (LUP-228, #85): draft, unlisted and `_`-prefixed partial pages
  * must follow Docusaurus' publishing rules, and `.mdx` sources must load.
  *
- * Run: npm test  (Node >= 22.18 for built-in TypeScript type stripping)
+ * Run: npm test  (Node ^22.18.0 || >=23.6.0, for unflagged TypeScript type
+ * stripping; see `engines` in package.json)
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {after, before, describe, test} from 'node:test';
+import {after, before, describe, test, type TestContext} from 'node:test';
 import type {LoadContext, ParseFrontMatter, Plugin} from '@docusaurus/types';
 import llmsTxtPlugin, {
   DOC_SECTIONS,
   SPEC_CHAPTERS,
+  assertSafePageId,
   listMarkdownFiles,
   readSourcePage,
+  resolveMirrorPath,
   resolveVisibility,
+  specRangeLabel,
+  type SourcePage,
 } from './llms-txt.ts';
 
 type PostBuildProps = Parameters<NonNullable<Plugin<void>['postBuild']>>[0];
@@ -208,11 +213,37 @@ async function buildFixture(root: string): Promise<{siteDir: string; outDir: str
 
 const stripExt = (rel: string) => rel.replace(/\.mdx?$/, '');
 
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 /** Matches `url` or `url.md` as a whole URL (not a prefix of a longer path). */
 function urlPattern(url: string): RegExp {
-  const escaped = url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`${escaped}(?:\\.md)?(?![\\w./-])`);
+  return new RegExp(`${escapeRe(url)}(?:\\.md)?(?![\\w./-])`);
 }
+
+/** Matches `url` as the target of an llms.txt list entry. */
+function indexEntryPattern(url: string): RegExp {
+  return new RegExp(`^- \\[.*\\]\\(${escapeRe(url)}\\)`, 'm');
+}
+
+/** Chapter ids in llms-spec.txt, in order. */
+function specChapterIds(spec: string): string[] {
+  return [...spec.matchAll(/^<!-- Spec Chapter: (\S+) /gm)].map((m) => m[1]);
+}
+
+/** Every heading of `level` (`##`, `###`) must be followed by an entry. */
+function assertNoEmptySections(text: string, level: string, name: string): void {
+  const lines = text.split('\n');
+  lines.forEach((line, i) => {
+    if (!line.startsWith(`${level} `)) {
+      return;
+    }
+    const next = lines.slice(i + 1).find((l) => l.trim() !== '');
+    assert.match(next ?? '', /^(- \[|\d+\. \[)/, `${name}: empty section "${line}"`);
+  });
+}
+
+const SKIP_ON_WINDOWS =
+  process.platform === 'win32' ? '"\\" is a path separator on Windows' : false;
 
 describe('llmsTxtPlugin postBuild on a fixture tree', () => {
   let tmp: string;
@@ -337,6 +368,18 @@ describe('llmsTxtPlugin postBuild on a fixture tree', () => {
     assert.deepEqual(fullSpecSections, specChapters);
   });
 
+  test('spec headings, count and canonical link follow the public chapters', () => {
+    // 05 is a draft and 06 unlisted; 11-APPENDIX extends the range.
+    assert.equal(specChapterIds(spec).length, 9);
+    assert.ok(spec.startsWith('# Fixture Site — Clean-Room Validator Rewrite Specification (spec/01–11)\n\n> Complete 9-chapter specification '));
+    assert.ok(spec.includes(`\n> Canonical Site: ${BASE}/spec/01-PERFORMANCE-FORENSICS\n`));
+    assert.ok(llms.includes(`- [Clean-Room Validator Specification Only (spec/01–11)](${BASE}/llms-spec.txt): Standalone single-file Markdown corpus of the complete 9-chapter specification `));
+    assert.match(llms, /^## Clean-Room Validator Rewrite Specification \(spec\/01–11\)$/m);
+    assert.match(full, /^### Clean-Room Validator Rewrite Specification \(spec\/01–11\)$/m);
+    assertNoEmptySections(llms, '##', 'llms.txt');
+    assertNoEmptySections(full, '###', 'llms-full.txt');
+  });
+
   test('.mdx sources are read with their real extension and mirrored as .md', async () => {
     const mirror = await readOut(outDir, 'docs/extras/component.md');
     assert.ok(mirror.includes(`Source: ${BASE}/docs/extras/component\n`));
@@ -392,13 +435,105 @@ describe('listMarkdownFiles', () => {
     );
   });
 
-  // Docusaurus' ensureNoDuplicateDocId also throws, before drafts are removed.
-  test('rejects an id provided by both .md and .mdx', async (t) => {
+  // Whether a shared id is an error depends on visibility, which is only known
+  // after front matter parsing: see the postBuild collision tests below.
+  test('lists both files of an id shared by .md and .mdx', async (t) => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'llms-dup-'));
     t.after(() => fs.rm(tmp, {recursive: true, force: true}));
-    await writeFile(path.join(tmp, 'dup.md'), '');
     await writeFile(path.join(tmp, 'dup.mdx'), '');
-    await assert.rejects(listMarkdownFiles(tmp), /Ambiguous page id 'dup'/);
+    await writeFile(path.join(tmp, 'dup.md'), '');
+    const listed = await listMarkdownFiles(tmp);
+    assert.deepEqual(
+      listed.map((f) => [f.id, path.basename(f.filePath)]),
+      [
+        ['dup', 'dup.md'],
+        ['dup', 'dup.mdx'],
+      ],
+    );
+  });
+
+  test(
+    'rejects backslashes in file or directory names (POSIX)',
+    {skip: SKIP_ON_WINDOWS},
+    async (t) => {
+      for (const rel of ['x\\..\\..\\..\\pwned.md', 'y\\..\\..\\../pwned.md', 'a\\b.mdx']) {
+        const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'llms-bslash-'));
+        t.after(() => fs.rm(tmp, {recursive: true, force: true}));
+        await writeFile(path.join(tmp, 'ok.md'), '');
+        await writeFile(path.join(tmp, rel), '');
+        await assert.rejects(listMarkdownFiles(tmp), /unsafe page id/, rel);
+      }
+    },
+  );
+
+  test('a backslash inside a skipped partial or dot name is ignored', {skip: SKIP_ON_WINDOWS}, async (t) => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'llms-bslash-skip-'));
+    t.after(() => fs.rm(tmp, {recursive: true, force: true}));
+    await writeFile(path.join(tmp, '_x\\..\\..\\p.md'), '');
+    await writeFile(path.join(tmp, '..\\..\\p.md'), '');
+    await writeFile(path.join(tmp, 'ok.md'), '');
+    assert.deepEqual((await listMarkdownFiles(tmp)).map((f) => f.id), ['ok']);
+  });
+});
+
+describe('mirror path safety', () => {
+  test('assertSafePageId accepts plain relative ids only', () => {
+    for (const id of ['intro', 'a/b', 'getting-started/running-a-node', '01-X', 'a..b', 'a/b.c']) {
+      assert.doesNotThrow(() => assertSafePageId(id, 'f'), id);
+    }
+    for (const id of ['', 'a\\b', 'x\\..\\..\\pwned', '..', 'a/..', '../a', 'a/../b', './a', 'a//b', 'a/', '/a', 'a\0b']) {
+      assert.throws(() => assertSafePageId(id, 'f'), /unsafe page id/, JSON.stringify(id));
+    }
+  });
+
+  test('resolveMirrorPath keeps every mirror inside <outDir>/<routeBase>', () => {
+    const out = path.join(os.tmpdir(), 'llms-out');
+    assert.equal(resolveMirrorPath(out, 'docs', 'a/b'), path.join(out, 'docs', 'a', 'b.md'));
+    assert.equal(resolveMirrorPath(out, 'spec', '01-X'), path.join(out, 'spec', '01-X.md'));
+    for (const id of ['../x', 'a/../../x', '../spec/x', '../../../../etc/cron.d/x', '/etc/passwd']) {
+      assert.throws(() => resolveMirrorPath(out, 'docs', id), /Refusing to write the mirror/, id);
+    }
+  });
+
+  test(
+    'postBuild never writes outside outDir for a "x\\..\\..\\..\\pwned.md" source',
+    {skip: SKIP_ON_WINDOWS},
+    async (t) => {
+      const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'llms-escape-'));
+      t.after(() => fs.rm(tmp, {recursive: true, force: true}));
+      const {siteDir, outDir} = await buildFixture(tmp);
+      // Before the fix: id "x/../../../pwned" -> <outDir>/docs/x/../../../pwned.md,
+      // i.e. <tmp>/pwned.md, one level above outDir.
+      const escapeTarget = path.join(outDir, 'docs', 'x', '..', '..', '..', 'pwned.md');
+      assert.equal(path.relative(outDir, escapeTarget).split(path.sep)[0], '..');
+      for (const [where, rel] of [
+        ['docs', 'docs/x\\..\\..\\..\\pwned.md'],
+        ['spec', 'x\\..\\..\\..\\pwned.md'],
+      ] as const) {
+        const evil = where === 'docs' ? path.join(siteDir, rel) : path.join(tmp, 'spec', rel);
+        await writeFile(evil, page(['title: Pwned'], 'SECRET_ESCAPE'));
+        try {
+          await assert.rejects(runPlugin(siteDir, outDir), /unsafe page id/);
+          await assert.rejects(fs.access(escapeTarget), `${where}: wrote ${escapeTarget}`);
+          // Validation happens before the first write: nothing was emitted.
+          await assert.rejects(fs.access(outDir), `${where}: outDir was written to`);
+        } finally {
+          await fs.rm(evil);
+        }
+      }
+    },
+  );
+});
+
+describe('specRangeLabel', () => {
+  test('spans the lowest and highest chapter number', () => {
+    assert.equal(specRangeLabel(SPEC_CHAPTERS.map((c) => c.id)), 'spec/01–10');
+    assert.equal(specRangeLabel(['02-A', '03-B', '11-APPENDIX']), 'spec/02–11');
+    assert.equal(specRangeLabel(['01-A', '10-B', '00-PREFACE']), 'spec/00–10');
+    assert.equal(specRangeLabel(['07-A']), 'spec/07');
+    assert.equal(specRangeLabel(['drafts/12-WIP', '03-B']), 'spec/03–12');
+    assert.equal(specRangeLabel(['01-A', 'appendix']), 'spec/');
+    assert.equal(specRangeLabel([]), 'spec/');
   });
 });
 
@@ -539,24 +674,253 @@ describe('llmsTxtPlugin wiring', () => {
       await fs.rm(bad);
     }
   });
+
+  // Mirror collisions are checked after drafts are dropped: a draft never
+  // claims a mirror path. (Docusaurus' own ensureNoDuplicateDocId still runs
+  // first in a real build; this only governs what this plugin writes.)
+  for (const draftExt of ['.mdx', '.md']) {
+    const publicExt = draftExt === '.md' ? '.mdx' : '.md';
+    test(`a draft ${draftExt} may share an id with a published ${publicExt}`, async () => {
+      const base = path.join(siteDir, 'docs/extras/shared');
+      await writeFile(`${base}${publicExt}`, page(['title: Shared Page'], 'PUBLIC_SHARED'));
+      await writeFile(`${base}${draftExt}`, page(['draft: true'], 'SECRET_SHARED_DRAFT'));
+      try {
+        const outDir = path.join(tmp, `out-shared${draftExt.replace('.', '-')}`);
+        await runPlugin(siteDir, outDir);
+        const mirror = await readOut(outDir, 'docs/extras/shared.md');
+        assert.ok(mirror.includes('PUBLIC_SHARED'));
+        for (const rel of await listFiles(outDir)) {
+          assert.ok(!(await readOut(outDir, rel)).includes('SECRET_SHARED_DRAFT'), rel);
+        }
+        const llms = await readOut(outDir, 'llms.txt');
+        assert.equal(llms.split(`[Shared Page](${BASE}/docs/extras/shared.md)`).length - 1, 1);
+      } finally {
+        await fs.rm(`${base}.md`, {force: true});
+        await fs.rm(`${base}.mdx`, {force: true});
+      }
+    });
+  }
+
+  for (const [label, mdxFrontMatter] of [
+    ['public .md + public .mdx', null],
+    ['public .md + unlisted .mdx', ['unlisted: true']],
+  ] as const) {
+    test(`rejects two emitted sources for one mirror path (${label})`, async () => {
+      const base = path.join(siteDir, 'docs/extras/clash');
+      await writeFile(`${base}.md`, page(null, 'PUBLIC_CLASH_MD'));
+      await writeFile(`${base}.mdx`, page(mdxFrontMatter ? [...mdxFrontMatter] : null, 'CLASH_MDX'));
+      try {
+        const outDir = path.join(tmp, `out-clash-${mdxFrontMatter ? 'unlisted' : 'public'}`);
+        await assert.rejects(runPlugin(siteDir, outDir), /clash\.md and .*clash\.mdx would both be published as/);
+        await assert.rejects(fs.access(outDir), 'nothing may be written before the check');
+      } finally {
+        await fs.rm(`${base}.md`);
+        await fs.rm(`${base}.mdx`);
+      }
+    });
+  }
 });
 
+describe('spec corpus follows the public chapter set', () => {
+  const FIRST = SPEC_CHAPTERS[0].id;
+  const SECOND = SPEC_CHAPTERS[1].id;
+
+  async function runSpecVariant(
+    t: TestContext,
+    setup: (specDir: string) => Promise<void>,
+  ) {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'llms-spec-'));
+    t.after(() => fs.rm(tmp, {recursive: true, force: true}));
+    const {siteDir, outDir} = await buildFixture(tmp);
+    await setup(path.join(tmp, 'spec'));
+    await runPlugin(siteDir, outDir);
+    const files = await listFiles(outDir);
+    const contents = new Map<string, string>();
+    for (const rel of files) {
+      contents.set(rel, await readOut(outDir, rel));
+    }
+    return {files, contents};
+  }
+
+  for (const flag of ['draft', 'unlisted'] as const) {
+    test(`chapter 01 marked ${flag}: never advertised, the next public chapter becomes canonical`, async (t) => {
+      const {files, contents} = await runSpecVariant(t, (specDir) =>
+        writeFile(path.join(specDir, `${FIRST}.md`), page([`${flag}: true`], `# ${FIRST}\n\nHIDDEN_FIRST`)),
+      );
+      assert.equal(files.includes(`spec/${FIRST}.md`), flag === 'unlisted');
+      for (const [rel, content] of contents) {
+        if (rel === `spec/${FIRST}.md`) {
+          continue; // its own unlisted mirror
+        }
+        assert.ok(!content.includes(FIRST), `${rel} mentions ${FIRST}`);
+        assert.ok(!content.includes('HIDDEN_FIRST'), `${rel} leaks the hidden chapter`);
+      }
+      const llms = contents.get('llms.txt')!;
+      const full = contents.get('llms-full.txt')!;
+      const spec = contents.get('llms-spec.txt')!;
+      const chapters = specChapterIds(spec);
+      assert.equal(chapters[0], SECOND);
+      assert.equal(chapters.length, 8); // 01, 05 (draft) and 06 (unlisted) out; 11 in
+      assert.ok(spec.startsWith('# Fixture Site — Clean-Room Validator Rewrite Specification (spec/02–11)\n\n> Complete 8-chapter specification '));
+      assert.ok(spec.includes(`\n> Canonical Site: ${BASE}/spec/${SECOND}\n`));
+      assert.ok(llms.includes(`- [Clean-Room Validator Specification Only (spec/02–11)](${BASE}/llms-spec.txt): Standalone single-file Markdown corpus of the complete 8-chapter specification `));
+      assert.match(llms, /^## Clean-Room Validator Rewrite Specification \(spec\/02–11\)$/m);
+      assert.match(full, /^### Clean-Room Validator Rewrite Specification \(spec\/02–11\)$/m);
+    });
+  }
+
+  test('no public chapter: no llms-spec.txt and no spec section or link anywhere', async (t) => {
+    const hidden = [
+      ...SPEC_CHAPTERS.map((c) => `${c.id}.md`),
+      '11-APPENDIX.mdx',
+    ].map((file, i) => ({file, flag: i % 2 === 0 ? 'unlisted' : 'draft'}));
+    const {files, contents} = await runSpecVariant(t, async (specDir) => {
+      for (const {file, flag} of hidden) {
+        await writeFile(path.join(specDir, file), page([`${flag}: true`], `HIDDEN_SPEC[${file}]`));
+      }
+    });
+    assert.ok(!files.includes('llms-spec.txt'), 'llms-spec.txt emitted with no public chapter');
+    for (const {file, flag} of hidden) {
+      assert.equal(files.includes(`spec/${stripExt(file)}.md`), flag === 'unlisted', file);
+    }
+    for (const [rel, content] of contents) {
+      assert.ok(!content.includes('llms-spec.txt'), `${rel} links llms-spec.txt`);
+      if (!rel.startsWith('spec/')) {
+        assert.ok(!content.includes('HIDDEN_SPEC'), `${rel} embeds a hidden chapter`);
+        assert.doesNotMatch(content, /\/spec\//, `${rel} links a spec page`);
+        assert.doesNotMatch(content, /Specification|spec chapters/, `${rel} advertises a spec`);
+      }
+    }
+    const llms = contents.get('llms.txt')!;
+    const full = contents.get('llms-full.txt')!;
+    const listedDocs = [...llms.matchAll(/^- \[[^\]]*\]\(https:\/\/example\.test\/site\/docs\/[^)]+\.md\)/gm)].length;
+    assert.ok(llms.includes(`- [Complete Documentation (Single-File Markdown)](${BASE}/llms-full.txt): All ${listedDocs} guide/reference pages concatenated in clean Markdown.\n`));
+    assert.ok(full.startsWith('# Fixture Site — Complete Documentation Corpus\n'));
+    assertNoEmptySections(llms, '##', 'llms.txt');
+    assertNoEmptySections(full, '###', 'llms-full.txt');
+  });
+
+  test('all ten curated chapters public: the original spec/01–10 wording', async (t) => {
+    const {contents} = await runSpecVariant(t, async (specDir) => {
+      for (const id of [SPEC_DRAFT, SPEC_UNLISTED]) {
+        await writeFile(path.join(specDir, `${id}.md`), page(null, `# ${id}\n\nSPEC[${id}]`));
+      }
+      await fs.rm(path.join(specDir, '11-APPENDIX.mdx'));
+    });
+    const llms = contents.get('llms.txt')!;
+    const full = contents.get('llms-full.txt')!;
+    const spec = contents.get('llms-spec.txt')!;
+    assert.deepEqual(specChapterIds(spec), SPEC_CHAPTERS.map((c) => c.id));
+    assert.ok(llms.includes(`\n- [Clean-Room Validator Specification Only (spec/01–10)](${BASE}/llms-spec.txt): Standalone single-file Markdown corpus of the complete 10-chapter specification used to rewrite go-zenon-v1 from scratch.\n`));
+    assert.ok(llms.includes('\n## Clean-Room Validator Rewrite Specification (spec/01–10)\n'));
+    assert.ok(spec.startsWith([
+      '# Fixture Site — Clean-Room Validator Rewrite Specification (spec/01–10)',
+      '',
+      '> Complete 10-chapter specification used to implement go-zenon-v1 from scratch with 100% Alphanet consensus parity.',
+      `> Canonical Site: ${BASE}/spec/01-PERFORMANCE-FORENSICS`,
+      `> LLM Index: ${BASE}/llms.txt`,
+      '',
+    ].join('\n')));
+    assert.ok(full.startsWith('# Fixture Site — Complete Documentation & Specification Corpus\n'));
+    assert.ok(full.includes(`\n> Spec-Only Corpus: ${BASE}/llms-spec.txt\n`));
+    assert.ok(full.includes('\n### Clean-Room Validator Rewrite Specification (spec/01–10)\n'));
+    assert.ok(contents.get('docs/intro.md')!.includes(`\nSpec Corpus: ${BASE}/llms-spec.txt\n`));
+  });
+});
+
+// Visibility-aware on purpose: marking a real page `draft` or `unlisted` is a
+// valid content change and must not fail CI. The strict, unconditional
+// expectations live in the controlled fixture tests above.
 describe('llmsTxtPlugin on the real website/docs + spec tree', () => {
-  test('mirrors and lists every curated doc and spec chapter', async (t) => {
+  test('mirrors every non-draft page and lists exactly the public ones', async (t) => {
     const siteDir = path.resolve(import.meta.dirname, '..');
     const outDir = await fs.mkdtemp(path.join(os.tmpdir(), 'llms-real-'));
     t.after(() => fs.rm(outDir, {recursive: true, force: true}));
     await runPlugin(siteDir, outDir);
+    const outFiles = await listFiles(outDir);
     const llms = await readOut(outDir, 'llms.txt');
-    const spec = await readOut(outDir, 'llms-spec.txt');
+    const full = await readOut(outDir, 'llms-full.txt');
+    const spec = outFiles.includes('llms-spec.txt') ? await readOut(outDir, 'llms-spec.txt') : '';
+
+    // One page per id: Docusaurus itself rejects an id shared by two files,
+    // and the plugin rejects two emitted ones, so keep the emitted page if any.
+    const load = async (root: string) => {
+      const byId = new Map<string, SourcePage>();
+      for (const file of await listMarkdownFiles(root)) {
+        const p = await readSourcePage(file);
+        const prior = byId.get(p.id);
+        if (!prior || prior.visibility === 'draft') {
+          byId.set(p.id, p);
+        }
+      }
+      return [...byId.values()];
+    };
+    const sources = {
+      docs: await load(path.join(siteDir, 'docs')),
+      spec: await load(path.resolve(siteDir, '..', 'spec')),
+    };
+
+    // The curated metadata must keep naming real files, whatever their visibility.
+    const docIds = new Set(sources.docs.map((p) => p.id));
     for (const id of DOC_SECTIONS.flatMap((s) => s.items)) {
-      await fs.access(path.join(outDir, `docs/${id}.md`));
-      assert.ok(llms.includes(`${BASE}/docs/${id}.md`), `llms.txt misses ${id}`);
+      assert.ok(docIds.has(id), `DOC_SECTIONS names a missing doc: ${id}`);
+    }
+    const specById = new Map(sources.spec.map((p) => [p.id, p]));
+    for (const {id} of SPEC_CHAPTERS) {
+      assert.ok(specById.has(id), `SPEC_CHAPTERS names a missing chapter: ${id}`);
+    }
+
+    // Exactly the non-draft pages are mirrored.
+    const expectedMirrors = (['docs', 'spec'] as const)
+      .flatMap((routeBase) =>
+        sources[routeBase]
+          .filter((p) => p.visibility !== 'draft')
+          .map((p) => `${routeBase}/${p.id}.md`),
+      )
+      .sort();
+    assert.deepEqual(outFiles.filter((f) => f.endsWith('.md')), expectedMirrors);
+
+    // Exactly the public pages are listed and embedded.
+    for (const routeBase of ['docs', 'spec'] as const) {
+      for (const p of sources[routeBase]) {
+        const mdUrl = `${BASE}/${routeBase}/${p.id}.md`;
+        const embedded = `| Markdown: ${mdUrl} -->`;
+        const where = `${routeBase}/${p.id} (${p.visibility})`;
+        if (p.visibility === 'public') {
+          assert.match(llms, indexEntryPattern(mdUrl), `llms.txt misses ${where}`);
+          assert.ok(full.includes(embedded), `llms-full.txt misses ${where}`);
+        } else {
+          assert.doesNotMatch(llms, indexEntryPattern(mdUrl), `llms.txt lists ${where}`);
+          assert.ok(!full.includes(embedded), `llms-full.txt embeds ${where}`);
+          assert.ok(!spec.includes(embedded), `llms-spec.txt embeds ${where}`);
+        }
+        if (p.visibility === 'draft') {
+          for (const [name, text] of [['llms.txt', llms], ['llms-full.txt', full], ['llms-spec.txt', spec]]) {
+            assert.ok(!text.includes(mdUrl), `${name} links draft ${where}`);
+          }
+        }
+      }
+    }
+
+    // llms-spec.txt holds exactly the public chapters, curated order first,
+    // and is not emitted at all when there is none.
+    const publicSpecIds = sources.spec.filter((p) => p.visibility === 'public').map((p) => p.id);
+    const curatedSpecIds = SPEC_CHAPTERS.map((c) => c.id);
+    const expectedChapters = [
+      ...curatedSpecIds.filter((id) => publicSpecIds.includes(id)),
+      ...publicSpecIds.filter((id) => !curatedSpecIds.includes(id)),
+    ];
+    assert.equal(outFiles.includes('llms-spec.txt'), expectedChapters.length > 0);
+    assert.deepEqual(specChapterIds(spec), expectedChapters);
+    if (expectedChapters.length > 0) {
+      assert.ok(spec.includes(`\n> Canonical Site: ${BASE}/spec/${expectedChapters[0]}\n`));
+      assert.ok(spec.includes(`\n> Complete ${expectedChapters.length}-chapter specification `));
     }
     for (const {id, title} of SPEC_CHAPTERS) {
-      await fs.access(path.join(outDir, `spec/${id}.md`));
-      assert.ok(llms.includes(`[${title}](${BASE}/spec/${id}.md)`), `llms.txt misses ${id}`);
-      assert.ok(spec.includes(`<!-- Spec Chapter: ${id} |`), `llms-spec.txt misses ${id}`);
+      const p = specById.get(id)!;
+      if (p.visibility === 'public' && p.frontMatter.title === undefined) {
+        assert.ok(llms.includes(`[${title}](${BASE}/spec/${id}.md)`), `llms.txt misses the title of ${id}`);
+      }
     }
   });
 });
