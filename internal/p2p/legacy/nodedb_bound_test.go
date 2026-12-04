@@ -787,3 +787,192 @@ func TestNodeDBConcurrentBoundedWritesAreConsistent(t *testing.T) {
 	}
 	checkNodeDBInvariants(t, re, eng)
 }
+
+// Seeds must be protected before the index is loaded: protecting them only
+// after open is too late, because the trim at open has already run.
+func TestNodeDBSeedsProtectedAtOpenSurviveTrim(t *testing.T) {
+	t.Parallel()
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	clk := common.NewMockClock(time.Unix(1_701_000_000, 0).UTC())
+	ids := genNodeIDs(t, 2)
+	seed, other := ids[0], ids[1]
+	ip := net.IPv4(198, 51, 100, 9)
+	opts := NodeDBOptions{
+		Limits:       NodeDBLimits{MaxNodes: 8, MaxNodesPerIP: 1},
+		ProtectedIDs: []p2p.NodeID{seed},
+	}
+
+	db, err := OpenNodeDBWithOptions(eng, clk, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The seed bonds first and another identity bonds on the same IP later;
+	// the seed is exempt from the per-IP bound, so both are kept.
+	mustBond(t, db, seed, ip, clk.Now())
+	clk.Advance(time.Minute)
+	mustBond(t, db, other, ip, clk.Now())
+	if !hasEntry(db, seed) || !hasEntry(db, other) {
+		t.Fatal("seed and its IP neighbour must both be stored")
+	}
+	_ = db.Close()
+
+	// Reopen with identical limits and the seed protected at open: the seed,
+	// the least recently active identity on its IP, keeps its bond.
+	db, err = OpenNodeDBWithOptions(eng, clk, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !db.HasBondWithIP(seed, ip, DiscV4BondExpiration) {
+		t.Fatal("protected seed lost its bond to the trim at open")
+	}
+	if n, ok := db.Node(seed); !ok || !n.IP.Equal(ip) {
+		t.Fatalf("protected seed endpoint lost at open: ok=%v node=%+v", ok, n)
+	}
+	if !hasEntry(db, other) || db.Len() != 2 {
+		t.Fatalf("reopen changed the nodeDB: Len=%d", db.Len())
+	}
+	checkNodeDBInvariants(t, db, eng)
+	_ = db.Close()
+
+	// Control: the former wiring (open, then ProtectNode) loses the seed.
+	db, err = NewNodeDBWithLimits(eng, clk, opts.Limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.ProtectNode(seed)
+	if hasEntry(db, seed) {
+		t.Fatal("control: an unprotected open was expected to trim the older seed")
+	}
+	if !hasEntry(db, other) {
+		t.Fatal("control: the newer identity must be kept")
+	}
+	checkNodeDBInvariants(t, db, eng)
+}
+
+// 0.0.0.0 and :: identify no host. They must share the capped unknown-IP
+// bucket instead of being exempt like loopback and private addresses.
+func TestNodeDBUnspecifiedIPsUseCappedUnknownBucket(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		ips  []net.IP
+	}{
+		{"IPv4 0.0.0.0", []net.IP{net.IPv4zero}},
+		{"IPv6 ::", []net.IP{net.IPv6unspecified}},
+		{"IPv4 and IPv6 share one bucket", []net.IP{net.IPv4zero, net.IPv6unspecified}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			eng := storage.NewMemEngine()
+			defer eng.Close()
+			clk := common.NewMockClock(time.Unix(1_701_100_000, 0).UTC())
+			const perIP = 3
+			db := newBoundedNodeDB(t, eng, clk, 64, perIP)
+
+			bonded := genNodeIDs(t, 12)
+			for i, id := range bonded {
+				mustBond(t, db, id, tc.ips[i%len(tc.ips)], clk.Now())
+				clk.Advance(time.Second)
+			}
+			// An endpoint-only write with an unspecified IP is charged there too.
+			for i, id := range genNodeIDs(t, 4) {
+				n := &p2p.Enode{ID: id, IP: tc.ips[i%len(tc.ips)], UDP: 1, TCP: 1}
+				if err := db.UpdateNode(n); err != nil {
+					t.Fatal(err)
+				}
+				clk.Advance(time.Second)
+			}
+			if got := db.Len(); got != perIP {
+				t.Fatalf("Len = %d, want %d: unspecified IPs escaped the unknown-IP bound", got, perIP)
+			}
+			db.mu.RLock()
+			inBucket := len(db.byIP[nodeDBNoIP])
+			for id, e := range db.entries {
+				if !e.capped || e.ipKey != nodeDBNoIP || e.group != nodeDBNoIP {
+					db.mu.RUnlock()
+					t.Fatalf("%s: capped=%v ipKey=%q group=%q, want the capped unknown-IP bucket", id.ShortHex(), e.capped, e.ipKey, e.group)
+				}
+			}
+			db.mu.RUnlock()
+			if inBucket != perIP {
+				t.Fatalf("unknown-IP bucket holds %d, want %d", inBucket, perIP)
+			}
+			checkNodeDBInvariants(t, db, eng)
+
+			// Control: loopback stays exempt.
+			for _, id := range genNodeIDs(t, 2*perIP) {
+				mustBond(t, db, id, net.IPv4(127, 0, 0, 1), clk.Now())
+			}
+			if got := db.Len(); got != 3*perIP {
+				t.Fatalf("Len = %d after loopback bonds, want %d", got, 3*perIP)
+			}
+			checkNodeDBInvariants(t, db, eng)
+		})
+	}
+}
+
+// A findnode failure, ping or endpoint refresh that lands after its NodeID was
+// evicted must not recreate it as an orphan in the unknown-IP bucket.
+func TestNodeDBLateUpdatesDoNotRecreateEvictedNodes(t *testing.T) {
+	t.Parallel()
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	clk := common.NewMockClock(time.Unix(1_701_200_000, 0).UTC())
+	db := newBoundedNodeDB(t, eng, clk, 16, 1)
+
+	// The unknown-IP bucket (per-IP bound 1) holds one identity.
+	unknown := genNodeIDs(t, 1)[0]
+	if err := db.UpdateNode(&p2p.Enode{ID: unknown, IP: net.IPv4zero, UDP: 1, TCP: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// x bonds, then a newer identity on its IP evicts it.
+	ids := genNodeIDs(t, 2)
+	x, y := ids[0], ids[1]
+	ip := net.IPv4(203, 0, 113, 7)
+	mustBond(t, db, x, ip, clk.Now())
+	clk.Advance(time.Second)
+	mustBond(t, db, y, ip, clk.Now())
+	if hasEntry(db, x) {
+		t.Fatal("setup: x should have been evicted by y")
+	}
+
+	// Late writes for x from a findnode or ping that was in flight.
+	if evicted, err := db.RecordFindFail(x); err != nil || evicted {
+		t.Fatalf("late RecordFindFail = (%v, %v), want (false, nil)", evicted, err)
+	}
+	if err := db.UpdateLastPing(x, clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if present, err := db.refreshNode(&p2p.Enode{ID: x, IP: ip, UDP: 1, TCP: 1}); err != nil || present {
+		t.Fatalf("refreshNode of evicted node = (%v, %v), want (false, nil)", present, err)
+	}
+	if hasEntry(db, x) || db.FindFails(x) != 0 || !db.LastPing(x).IsZero() {
+		t.Fatal("late update recreated the evicted identity")
+	}
+	if onDisk, _ := nodeIDsOnDisk(t, eng); len(onDisk) != 2 {
+		t.Fatalf("engine holds %d identities, want 2", len(onDisk))
+	}
+	if !hasEntry(db, unknown) || !db.HasBondWithIP(y, ip, DiscV4BondExpiration) {
+		t.Fatal("late update for an evicted node evicted another identity")
+	}
+	checkNodeDBInvariants(t, db, eng)
+
+	// Persisted identities are still updated.
+	if _, err := db.RecordFindFail(y); err != nil || db.FindFails(y) != 1 {
+		t.Fatalf("RecordFindFail on a stored node: fails=%d err=%v", db.FindFails(y), err)
+	}
+	clk.Advance(time.Second)
+	if err := db.UpdateLastPing(y, clk.Now()); err != nil || !db.LastPing(y).Equal(clk.Now()) {
+		t.Fatalf("UpdateLastPing on a stored node: %v (err %v)", db.LastPing(y), err)
+	}
+	if present, err := db.refreshNode(&p2p.Enode{ID: y, IP: ip, UDP: 7, TCP: 7}); err != nil || !present {
+		t.Fatalf("refreshNode of stored node = (%v, %v)", present, err)
+	}
+	if n, ok := db.Node(y); !ok || n.UDP != 7 {
+		t.Fatalf("refreshNode did not update the endpoint: %+v", n)
+	}
+	checkNodeDBInvariants(t, db, eng)
+}

@@ -38,9 +38,9 @@ const (
 	// nodeDBCompactAfterDeletes is the number of evicted or expired NodeIDs
 	// after which ExpireNodes compacts the "n:" range to reclaim tombstones.
 	nodeDBCompactAfterDeletes = 1024
-	// nodeDBLoadFlushDeletes bounds the NodeIDs deleted per batch while an
-	// oversized nodeDB is trimmed at open.
-	nodeDBLoadFlushDeletes = 1024
+	// nodeDBDeleteBatchSize bounds the NodeIDs deleted per atomic batch when
+	// an oversized nodeDB is trimmed at open and when ExpireNodes deletes.
+	nodeDBDeleteBatchSize = 1024
 )
 
 // ErrNodeDBFull is returned when a new NodeID cannot be persisted because the
@@ -52,6 +52,16 @@ var ErrNodeDBFull = errors.New("legacy nodedb: at capacity with no evictable ent
 type NodeDBLimits struct {
 	MaxNodes      int
 	MaxNodesPerIP int
+}
+
+// NodeDBOptions configures OpenNodeDBWithOptions.
+type NodeDBOptions struct {
+	// Limits bounds the persisted nodeDB.
+	Limits NodeDBLimits
+	// ProtectedIDs are the configured seeds. They are protected before the
+	// persisted index is loaded, so trimming an existing nodeDB at open never
+	// deletes a seed's stored endpoint or bond. ProtectNode can add more later.
+	ProtectedIDs []p2p.NodeID
 }
 
 var (
@@ -82,13 +92,14 @@ func canonicalNodeIP(ip net.IP) net.IP {
 }
 
 // nodeDBNoIP is the per-IP key and origin group of NodeIDs persisted without
-// any known IP (for example an orphan :lastping or :findfail record).
+// any known IP (an unspecified address, or an orphan :lastping or :findfail
+// record left by an older build).
 const nodeDBNoIP = "none"
 
 // nodeDBIPKey returns the per-IP accounting key of ip: the full IPv4 address,
 // or the IPv6 /64 that a single host typically controls.
 func nodeDBIPKey(ip net.IP) string {
-	if ip == nil {
+	if ip == nil || ip.IsUnspecified() {
 		return nodeDBNoIP
 	}
 	if ip4 := ip.To4(); ip4 != nil {
@@ -103,7 +114,7 @@ func nodeDBIPKey(ip net.IP) string {
 // nodeDBOriginGroup returns the eviction diversity group of ip: IPv4 /16 or
 // IPv6 /48, the same grouping the libp2p PeerDB uses.
 func nodeDBOriginGroup(ip net.IP) string {
-	if ip == nil {
+	if ip == nil || ip.IsUnspecified() {
 		return nodeDBNoIP
 	}
 	if ip4 := ip.To4(); ip4 != nil {
@@ -134,12 +145,16 @@ type nodeDBEntry struct {
 }
 
 // accountingIP is the IP the entry is charged to: the IP that completed its
-// bond when known, otherwise its stored endpoint IP.
+// bond when known, otherwise its stored endpoint IP. An unspecified address
+// (0.0.0.0 or ::) identifies no host, so it counts as unknown (nil) and the
+// entry is charged to the capped unknown-IP bucket rather than exempted.
 func (e *nodeDBEntry) accountingIP() net.IP {
-	if e.bondIP != nil {
-		return e.bondIP
+	for _, ip := range []net.IP{e.bondIP, e.nodeIP} {
+		if ip != nil && !ip.IsUnspecified() {
+			return ip
+		}
 	}
-	return e.nodeIP
+	return nil
 }
 
 func (e *nodeDBEntry) lastActive() int64 {
@@ -185,7 +200,12 @@ type NodeDB struct {
 	protected map[p2p.NodeID]struct{}
 	seq       uint64
 
+	// deletesSinceCompact counts NodeIDs deleted since the "n:" range was last
+	// compacted. compacting marks the single compaction allowed in flight, and
+	// compactWG lets Close wait for it so the caller can close the engine.
 	deletesSinceCompact int
+	compacting          bool
+	compactWG           sync.WaitGroup
 }
 
 // NewNodeDB opens or initializes a Discovery v4 nodeDB on engine with the
@@ -199,12 +219,20 @@ func NewNodeDB(engine storage.KVEngine, clock common.Clock) (*NodeDB, error) {
 // explicit capacity limits. An existing nodeDB that exceeds them is trimmed
 // with the same per-IP and origin-diverse policy before it is returned.
 func NewNodeDBWithLimits(engine storage.KVEngine, clock common.Clock, limits NodeDBLimits) (*NodeDB, error) {
+	return OpenNodeDBWithOptions(engine, clock, NodeDBOptions{Limits: limits})
+}
+
+// OpenNodeDBWithOptions opens or initializes a Discovery v4 nodeDB on engine.
+// opts.ProtectedIDs are protected before the persisted index is loaded, so the
+// trim of an existing nodeDB that exceeds opts.Limits never evicts them.
+func OpenNodeDBWithOptions(engine storage.KVEngine, clock common.Clock, opts NodeDBOptions) (*NodeDB, error) {
 	if engine == nil {
 		engine = storage.NewMemEngine()
 	}
 	if clock == nil {
 		clock = common.NewRealClock()
 	}
+	limits := opts.Limits
 	if limits.MaxNodes <= 0 {
 		limits.MaxNodes = NodeDBMaxNodes
 	}
@@ -219,7 +247,10 @@ func NewNodeDBWithLimits(engine storage.KVEngine, clock common.Clock, limits Nod
 		entries:       make(map[p2p.NodeID]*nodeDBEntry),
 		byIP:          make(map[string]map[p2p.NodeID]*nodeDBEntry),
 		byGroup:       make(map[string]map[p2p.NodeID]*nodeDBEntry),
-		protected:     make(map[p2p.NodeID]struct{}),
+		protected:     make(map[p2p.NodeID]struct{}, len(opts.ProtectedIDs)),
+	}
+	for _, id := range opts.ProtectedIDs {
+		db.protected[id] = struct{}{}
 	}
 	if err := db.ensureVersion(); err != nil {
 		return nil, err
@@ -230,7 +261,13 @@ func NewNodeDBWithLimits(engine storage.KVEngine, clock common.Clock, limits Nod
 	return db, nil
 }
 
+// ensureVersion writes the schema version to a new nodeDB. On a version
+// mismatch it drops every stale "n:" record with a range deletion and writes
+// the current version in the same atomic batch, so a crash never leaves stale
+// records under the current version, then compacts the dropped range.
 func (db *NodeDB) ensureVersion() error {
+	upper := storage.PrefixUpperBound(nodeDBItemPrefix)
+	reset := false
 	val, closer, err := db.engine.Get(nodeDBVersionKey)
 	if err == nil {
 		ver, n := binary.Varint(val)
@@ -238,10 +275,7 @@ func (db *NodeDB) ensureVersion() error {
 		if n > 0 && ver == NodeDBVersion {
 			return nil
 		}
-		// Version mismatch: clear stale node entries before upgrading version.
-		if err := db.clearAllNodesLocked(); err != nil {
-			return err
-		}
+		reset = true
 	} else if !errors.Is(err, storage.ErrNotFound) {
 		return fmt.Errorf("legacy nodedb: reading version: %w", err)
 	}
@@ -250,37 +284,29 @@ func (db *NodeDB) ensureVersion() error {
 	n := binary.PutVarint(buf[:], NodeDBVersion)
 	batch := db.engine.NewBatch()
 	defer func() { _ = batch.Close() }()
-	if err := batch.Set(nodeDBVersionKey, buf[:n]); err != nil {
-		return err
-	}
-	return batch.Commit(false)
-}
-
-func (db *NodeDB) clearAllNodesLocked() error {
-	upper := storage.PrefixUpperBound(nodeDBItemPrefix)
-	iter, err := db.engine.NewIter(nodeDBItemPrefix, upper)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = iter.Close() }()
-
-	batch := db.engine.NewBatch()
-	defer func() { _ = batch.Close() }()
-
-	for iter.First(); iter.Valid(); iter.Next() {
-		k := make([]byte, len(iter.Key()))
-		copy(k, iter.Key())
-		if err := batch.Delete(k); err != nil {
+	if reset {
+		if err := batch.DeleteRange(nodeDBItemPrefix, upper); err != nil {
 			return err
 		}
 	}
-	if err := iter.Error(); err != nil {
+	if err := batch.Set(nodeDBVersionKey, buf[:n]); err != nil {
 		return err
 	}
-	if batch.Count() == 0 {
-		return nil
+	if err := batch.Commit(false); err != nil {
+		return fmt.Errorf("legacy nodedb: writing version: %w", err)
 	}
-	return batch.Commit(false)
+	if reset {
+		db.compactAtOpen(nodeDBCompactAfterDeletes)
+	}
+	return nil
+}
+
+// compactAtOpen compacts the "n:" range after open deleted records. A failure
+// leaves the deletions counted so the first ExpireNodes retries it.
+func (db *NodeDB) compactAtOpen(deleted int) {
+	if err := db.engine.Compact(nodeDBItemPrefix, storage.PrefixUpperBound(nodeDBItemPrefix)); err != nil {
+		db.deletesSinceCompact += max(deleted, nodeDBCompactAfterDeletes)
+	}
 }
 
 // splitNodeKey parses "n:" || id[64] || ":<field>" into id and ":<field>".
@@ -293,49 +319,63 @@ func splitNodeKey(k []byte) (id p2p.NodeID, suffix []byte, ok bool) {
 	return id, k[idEnd:], true
 }
 
+// applyField records one persisted "n:<id><suffix>" value in e.
+func (e *nodeDBEntry) applyField(suffix, v []byte) {
+	switch {
+	case bytes.Equal(suffix, nodeDBDiscoverRoot):
+		e.hasDiscover = true
+		if n, err := decodeEnodeRLP(append([]byte(nil), v...)); err == nil {
+			e.nodeIP = canonicalNodeIP(n.IP)
+		}
+	case bytes.Equal(suffix, nodeDBBondIPSuffix):
+		e.bondIP = canonicalNodeIP(append([]byte(nil), v...))
+	case bytes.Equal(suffix, nodeDBLastPingSuffix):
+		if sec, n := binary.Varint(v); n > 0 {
+			e.lastPing = sec
+		}
+	case bytes.Equal(suffix, nodeDBLastPongSuffix):
+		if sec, n := binary.Varint(v); n > 0 {
+			e.lastPong = sec
+		}
+	}
+}
+
 // loadLocked rebuilds the in-memory index from the persisted "n:" keys and
 // trims a nodeDB written without bounds (or with larger ones) down to the
 // configured limits. Memory stays bounded while loading an oversized nodeDB:
 // per-IP limits apply as each NodeID is read, and the index is trimmed back to
-// maxNodes whenever it reaches twice that size. Trimmed NodeIDs are deleted in
-// atomic batches, so a crash part-way leaves a valid nodeDB that the next open
-// keeps trimming.
+// maxNodes whenever it reaches twice that size.
+//
+// Trimmed NodeIDs are deleted in atomic batches of at most
+// nodeDBDeleteBatchSize identities, so a failure or crash part-way leaves a
+// valid nodeDB that the next open keeps trimming. Whenever a batch is due the
+// scan stops at a NodeID boundary and closes its iterator before committing,
+// then resumes from that key; the final compaction also runs with no iterator
+// open. An open iterator pins the pre-trim LSM version, which would keep the
+// deleted records' files on disk.
 func (db *NodeDB) loadLocked() error {
 	upper := storage.PrefixUpperBound(nodeDBItemPrefix)
-	iter, err := db.engine.NewIter(nodeDBItemPrefix, upper)
-	if err != nil {
-		return fmt.Errorf("legacy nodedb: loading index: %w", err)
-	}
-	defer func() { _ = iter.Close() }()
-
 	var (
 		cur     *nodeDBEntry
 		pending []p2p.NodeID
 		deleted int
 	)
 	flush := func() error {
-		if len(pending) == 0 {
-			return nil
-		}
-		batch := db.engine.NewBatch()
-		defer func() { _ = batch.Close() }()
-		for _, id := range pending {
-			if err := db.deleteKeysToBatchLocked(batch, id); err != nil {
-				return err
+		for len(pending) > 0 {
+			chunk := pending[:min(len(pending), nodeDBDeleteBatchSize)]
+			n, err := db.deleteIDsLocked(chunk)
+			deleted += n
+			if err != nil {
+				return fmt.Errorf("legacy nodedb: trimming at open: %w", err)
 			}
+			pending = pending[len(chunk):]
 		}
-		if batch.Count() > 0 {
-			if err := batch.Commit(false); err != nil {
-				return err
-			}
-		}
-		deleted += len(pending)
-		pending = pending[:0]
+		pending = nil
 		return nil
 	}
-	finish := func() error {
+	finish := func() {
 		if cur == nil {
-			return nil
+			return
 		}
 		e := cur
 		cur = nil
@@ -355,49 +395,45 @@ func (db *NodeDB) loadLocked() error {
 				pending = append(pending, v.id)
 			}
 		}
-		if len(pending) >= nodeDBLoadFlushDeletes {
-			return flush()
+	}
+	// scan indexes keys from lower until the end of the range (resume == nil)
+	// or until a deletion batch is due at a NodeID boundary, returning the
+	// first key of the next NodeID. Its iterator is closed when it returns.
+	scan := func(lower []byte) (resume []byte, err error) {
+		iter, err := db.engine.NewIter(lower, upper)
+		if err != nil {
+			return nil, err
 		}
-		return nil
+		defer func() { _ = iter.Close() }()
+		for iter.First(); iter.Valid(); iter.Next() {
+			k := iter.Key()
+			id, suffix, ok := splitNodeKey(k)
+			if !ok {
+				continue
+			}
+			if cur == nil || cur.id != id {
+				finish()
+				if len(pending) >= nodeDBDeleteBatchSize {
+					return append([]byte(nil), k...), nil
+				}
+				cur = &nodeDBEntry{id: id}
+			}
+			cur.applyField(suffix, iter.Value())
+		}
+		return nil, iter.Error()
 	}
 
-	for iter.First(); iter.Valid(); iter.Next() {
-		k := iter.Key()
-		id, suffix, ok := splitNodeKey(k)
-		if !ok {
-			continue
+	for lower := nodeDBItemPrefix; lower != nil; {
+		resume, err := scan(lower)
+		if err != nil {
+			return fmt.Errorf("legacy nodedb: loading index: %w", err)
 		}
-		if cur == nil || cur.id != id {
-			if err := finish(); err != nil {
-				return err
-			}
-			cur = &nodeDBEntry{id: id}
+		if err := flush(); err != nil {
+			return err
 		}
-		v := iter.Value()
-		switch {
-		case bytes.Equal(suffix, nodeDBDiscoverRoot):
-			cur.hasDiscover = true
-			if n, err := decodeEnodeRLP(append([]byte(nil), v...)); err == nil {
-				cur.nodeIP = canonicalNodeIP(n.IP)
-			}
-		case bytes.Equal(suffix, nodeDBBondIPSuffix):
-			cur.bondIP = canonicalNodeIP(append([]byte(nil), v...))
-		case bytes.Equal(suffix, nodeDBLastPingSuffix):
-			if sec, n := binary.Varint(v); n > 0 {
-				cur.lastPing = sec
-			}
-		case bytes.Equal(suffix, nodeDBLastPongSuffix):
-			if sec, n := binary.Varint(v); n > 0 {
-				cur.lastPong = sec
-			}
-		}
+		lower = resume
 	}
-	if err := iter.Error(); err != nil {
-		return fmt.Errorf("legacy nodedb: loading index: %w", err)
-	}
-	if err := finish(); err != nil {
-		return err
-	}
+	finish()
 	for _, v := range db.trimLocked(db.maxNodes) {
 		pending = append(pending, v.id)
 	}
@@ -405,15 +441,18 @@ func (db *NodeDB) loadLocked() error {
 		return err
 	}
 	if deleted > 0 {
-		_ = db.engine.Compact(nodeDBItemPrefix, upper)
+		db.compactAtOpen(deleted)
 	}
 	return nil
 }
 
-// classifyLocked derives e's protection, per-IP key and origin group.
+// classifyLocked derives e's protection, per-IP key and origin group. An entry
+// without a usable IP, including one whose only IP is unspecified (0.0.0.0 or
+// ::), is charged to the capped unknown-IP bucket; isLegacyExemptIP would
+// otherwise exempt the unspecified addresses.
 func (db *NodeDB) classifyLocked(e *nodeDBEntry) {
 	_, e.protected = db.protected[e.id]
-	ip := e.accountingIP()
+	ip := e.accountingIP() // nil for unspecified addresses
 	e.ipKey = nodeDBIPKey(ip)
 	e.group = nodeDBOriginGroup(ip)
 	e.capped = !e.protected && (ip == nil || !isLegacyExemptIP(ip))
@@ -793,6 +832,30 @@ func (db *NodeDB) UpdateNode(n *p2p.Enode) error {
 	})
 }
 
+// refreshNode updates the stored endpoint of n only while n.ID is still
+// persisted, and reports whether it was. Unlike UpdateNode it never admits a
+// new NodeID, so a refresh that runs after n.ID was evicted or expired cannot
+// recreate it with only :discover and evict another identity in its place.
+func (db *NodeDB) refreshNode(n *p2p.Enode) (bool, error) {
+	if n == nil {
+		return false, errors.New("legacy nodedb: nil node")
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return false, storage.ErrClosed
+	}
+	if db.entries[n.ID] == nil {
+		return false, nil
+	}
+	return true, db.writeLocked(n.ID, true, func(e *nodeDBEntry) {
+		e.hasDiscover = true
+		e.nodeIP = canonicalNodeIP(n.IP)
+	}, func(b storage.KVBatch) error {
+		return b.Set(makeNodeKey(n.ID, nodeDBDiscoverRoot), encodeEnodeRLP(n))
+	})
+}
+
 // RecordBond atomically persists a completed ping->pong bond with n: its
 // endpoint (:discover), :lastping, :lastpong, the bonding IP (:bondip, when
 // bondIP is non-nil) and a reset :findfail counter. A new NodeID is admitted
@@ -884,6 +947,43 @@ func (db *NodeDB) deleteNodeLocked(id p2p.NodeID) error {
 	return nil
 }
 
+// deleteIDsLocked deletes every key of ids in atomic batches of at most
+// nodeDBDeleteBatchSize NodeIDs, unlinking each batch's entries from the index
+// (when still linked) once it commits. It returns how many NodeIDs were
+// deleted before any error; each batch removes whole identities, so a failure
+// part-way never leaves a partial one. The caller accounts the deletions.
+func (db *NodeDB) deleteIDsLocked(ids []p2p.NodeID) (int, error) {
+	deleted := 0
+	for len(ids) > 0 {
+		chunk := ids[:min(len(ids), nodeDBDeleteBatchSize)]
+		if err := db.deleteBatchLocked(chunk); err != nil {
+			return deleted, err
+		}
+		for _, id := range chunk {
+			if e := db.entries[id]; e != nil {
+				db.unlinkLocked(e)
+			}
+		}
+		deleted += len(chunk)
+		ids = ids[len(chunk):]
+	}
+	return deleted, nil
+}
+
+func (db *NodeDB) deleteBatchLocked(ids []p2p.NodeID) error {
+	batch := db.engine.NewBatch()
+	defer func() { _ = batch.Close() }()
+	for _, id := range ids {
+		if err := db.deleteKeysToBatchLocked(batch, id); err != nil {
+			return err
+		}
+	}
+	if batch.Count() == 0 {
+		return nil
+	}
+	return batch.Commit(false)
+}
+
 // LastPing returns the last recorded ping time for id (zero if absent).
 func (db *NodeDB) LastPing(id p2p.NodeID) time.Time {
 	db.mu.RLock()
@@ -898,15 +998,27 @@ func (db *NodeDB) LastPing(id p2p.NodeID) time.Time {
 	return time.Unix(sec, 0).UTC()
 }
 
-// UpdateLastPing stores the last ping timestamp for id.
+// UpdateLastPing stores the last ping timestamp for id if id is persisted. It
+// never admits a new NodeID: a ping to an unknown, evicted or expired peer is
+// not stored, so a late ping cannot recreate an identity as an orphan
+// :lastping record and evict another one from the unknown-IP bucket.
 func (db *NodeDB) UpdateLastPing(id p2p.NodeID, t time.Time) error {
+	_, err := db.touchLastPing(id, t)
+	return err
+}
+
+// touchLastPing is UpdateLastPing that also reports whether id was persisted.
+func (db *NodeDB) touchLastPing(id p2p.NodeID, t time.Time) (bool, error) {
 	sec := t.UTC().Unix()
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.closed {
-		return storage.ErrClosed
+		return false, storage.ErrClosed
 	}
-	return db.writeLocked(id, true, func(e *nodeDBEntry) {
+	if db.entries[id] == nil {
+		return false, nil
+	}
+	return true, db.writeLocked(id, true, func(e *nodeDBEntry) {
 		e.lastPing = sec
 	}, func(b storage.KVBatch) error {
 		return setInt64(b, makeNodeKey(id, nodeDBLastPingSuffix), sec)
@@ -1026,12 +1138,18 @@ func (db *NodeDB) FindFails(id p2p.NodeID) int {
 }
 
 // RecordFindFail increments id's findnode failure counter and evicts id from
-// NodeDB when failures reach >= NodeDBMaxFails (5) (spec/08 §1.2).
+// NodeDB when failures reach >= NodeDBMaxFails (5) (spec/08 §1.2). A failure
+// for a NodeID that is not persisted (never bonded, or evicted or expired
+// while the findnode was in flight) is not stored: recreating it as an orphan
+// :findfail record could evict another identity from the unknown-IP bucket.
 func (db *NodeDB) RecordFindFail(id p2p.NodeID) (evicted bool, err error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.closed {
 		return false, storage.ErrClosed
+	}
+	if db.entries[id] == nil {
+		return false, nil
 	}
 	fails := int(db.fetchInt64Locked(makeNodeKey(id, nodeDBFindFailSuffix))) + 1
 	if fails >= NodeDBMaxFails {
@@ -1052,16 +1170,19 @@ func (db *NodeDB) RecordFindFail(id p2p.NodeID) (evicted bool, err error) {
 // ExpireNodes removes any node whose last pong (or unbonded orphan last ping) is
 // older than maxAge (24h), covering every NodeID with "n:<id>:*" keys including
 // orphan entries without ":discover", while preserving unbonded seeds (spec/08 §1.2).
-// It decides from the bounded in-memory index, deletes in one atomic batch, and
-// compacts the "n:" range once enough NodeIDs have been deleted since the last
-// compaction.
+// It decides from the bounded in-memory index, deletes in atomic batches of at
+// most nodeDBDeleteBatchSize whole identities, and compacts the "n:" range once
+// enough NodeIDs have been deleted since the last compaction.
+//
+// It returns the number of NodeIDs deleted even with a non-nil error: a failed
+// deletion batch keeps the batches committed before it, and a failed
+// compaction keeps every deletion and is retried by the next call.
 func (db *NodeDB) ExpireNodes(maxAge time.Duration, seedIDs map[p2p.NodeID]struct{}) (int, error) {
 	n, err := db.expireNodes(maxAge, seedIDs)
 	if err != nil {
-		return 0, err
+		return n, err
 	}
-	db.compactIfNeeded()
-	return n, nil
+	return n, db.compactIfNeeded()
 }
 
 func (db *NodeDB) expireNodes(maxAge time.Duration, seedIDs map[p2p.NodeID]struct{}) (int, error) {
@@ -1098,39 +1219,47 @@ func (db *NodeDB) expireNodes(maxAge time.Duration, seedIDs map[p2p.NodeID]struc
 	if len(toDelete) == 0 {
 		return 0, nil
 	}
-
-	batch := db.engine.NewBatch()
-	defer func() { _ = batch.Close() }()
-	for _, e := range toDelete {
-		if err := db.deleteKeysToBatchLocked(batch, e.id); err != nil {
-			return 0, err
-		}
+	ids := make([]p2p.NodeID, len(toDelete))
+	for i, e := range toDelete {
+		ids[i] = e.id
 	}
-	if batch.Count() > 0 {
-		if err := batch.Commit(false); err != nil {
-			return 0, err
-		}
-	}
-	for _, e := range toDelete {
-		db.unlinkLocked(e)
-	}
-	db.deletesSinceCompact += len(toDelete)
-	return len(toDelete), nil
+	n, err := db.deleteIDsLocked(ids)
+	db.deletesSinceCompact += n
+	return n, err
 }
 
 // compactIfNeeded compacts the "n:" range once nodeDBCompactAfterDeletes NodeIDs
 // have been deleted since the last compaction, so eviction churn does not leave
 // the backing store growing with tombstones. The compaction itself runs without
-// holding db.mu so discovery lookups are not blocked by it.
-func (db *NodeDB) compactIfNeeded() {
+// holding db.mu so discovery lookups are not blocked by it. At most one
+// compaction runs at a time (a call while one is in flight returns at once),
+// Close waits for it to finish, and a failed compaction keeps its deletions
+// counted so the next call retries it.
+func (db *NodeDB) compactIfNeeded() error {
 	db.mu.Lock()
-	if db.closed || db.deletesSinceCompact < nodeDBCompactAfterDeletes {
+	if db.closed || db.compacting || db.deletesSinceCompact < nodeDBCompactAfterDeletes {
 		db.mu.Unlock()
-		return
+		return nil
 	}
+	claimed := db.deletesSinceCompact
 	db.deletesSinceCompact = 0
+	db.compacting = true
+	db.compactWG.Add(1)
 	db.mu.Unlock()
-	_ = db.engine.Compact(nodeDBItemPrefix, storage.PrefixUpperBound(nodeDBItemPrefix))
+
+	err := db.engine.Compact(nodeDBItemPrefix, storage.PrefixUpperBound(nodeDBItemPrefix))
+
+	db.mu.Lock()
+	db.compacting = false
+	if err != nil {
+		db.deletesSinceCompact += claimed
+	}
+	db.mu.Unlock()
+	db.compactWG.Done()
+	if err != nil {
+		return fmt.Errorf("legacy nodedb: compacting: %w", err)
+	}
+	return nil
 }
 
 // QuerySeeds returns up to n recently bonded nodes from NodeDB.
@@ -1177,11 +1306,15 @@ func (db *NodeDB) QuerySeeds(n int, maxAge time.Duration) []*p2p.Enode {
 	return out
 }
 
-// Close marks the NodeDB closed. Does not close caller-owned external KVEngine
-// unless closeEngine is requested via CloseEngine.
+// Close marks the NodeDB closed and waits for an in-flight compaction to
+// finish, so the caller may close its KVEngine as soon as Close returns. It
+// never closes the caller-owned KVEngine.
 func (db *NodeDB) Close() error {
 	db.mu.Lock()
 	db.closed = true
 	db.mu.Unlock()
+	// compactWG.Add only runs under db.mu while the nodeDB is open, so no new
+	// compaction can start once closed is set.
+	db.compactWG.Wait()
 	return nil
 }

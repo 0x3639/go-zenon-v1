@@ -247,7 +247,11 @@ func (s *LegacyServer) Start(ctx context.Context) error {
 	var disc *DiscoveryV4
 	var nodeDB *NodeDB
 	if !s.cfg.NoDiscovery {
-		nodeDB, err = NewNodeDB(s.cfg.NodeDBEngine, s.clock)
+		// Seeds are protected before the persisted nodeDB is loaded, so its
+		// trim to the capacity bounds at open never evicts a seed's bond.
+		nodeDB, err = OpenNodeDBWithOptions(s.cfg.NodeDBEngine, s.clock, NodeDBOptions{
+			ProtectedIDs: seedNodeIDs(parsedSeeds, s.selfID),
+		})
 		if err != nil {
 			_ = ln.Close()
 			s.mu.Unlock()
