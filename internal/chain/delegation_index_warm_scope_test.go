@@ -1,0 +1,667 @@
+package chain
+
+import (
+	"fmt"
+	"maps"
+	"math/rand"
+	"testing"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+)
+
+// LUP-139 (#10): attaching a balance store to a warm DelegationIndex must not
+// lose the balances that its retained undo history still needs.
+
+// warmScopeHarness drives a subject DelegationIndex (whose balance store the
+// test attaches or detaches) next to an oracle DelegationIndex that is never
+// scoped and therefore keeps complete balances and unscoped undo records. Both
+// receive identical patches and rollbacks, and vs mirrors the canonical chain
+// so the full-scan readers can check the live frontier.
+type warmScopeHarness struct {
+	t       *testing.T
+	vs      *storage.VersionedStore
+	idx     *DelegationIndex
+	oracle  *DelegationIndex
+	pillars []string
+	hashes  map[uint64]types.Hash
+	height  uint64
+	salt    uint64
+	// lazyRead applies scoped patches with a nil reader BEFORE vs.Add, so idx
+	// loads first-delegation balances lazily from the attached store's
+	// pre-patch view. Otherwise patches follow the production order: vs.Add,
+	// then ApplyPatchWithReader with the pre-patch view.
+	lazyRead bool
+}
+
+func newWarmScopeHarness(t *testing.T, window uint64, pillars []string) *warmScopeHarness {
+	t.Helper()
+	eng := storage.NewMemEngine()
+	t.Cleanup(func() { _ = eng.Close() })
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	t.Cleanup(func() { _ = vs.Close() })
+	return &warmScopeHarness{
+		t:       t,
+		vs:      vs,
+		idx:     NewDelegationIndexWithUndoWindow(window),
+		oracle:  NewDelegationIndexWithUndoWindow(window),
+		pillars: pillars,
+		hashes:  make(map[uint64]types.Hash),
+		salt:    1,
+	}
+}
+
+func (h *warmScopeHarness) storeAttached() bool {
+	h.idx.mu.RLock()
+	defer h.idx.mu.RUnlock()
+	return h.idx.balanceStore != nil
+}
+
+func (h *warmScopeHarness) apply(build func(p *storage.Patch)) uint64 {
+	h.t.Helper()
+	h.height++
+	hash := testDelMomHash(h.height, h.salt)
+	p := storage.NewPatch()
+	build(p)
+	testPutFrontier(p, h.height, hash)
+
+	if err := h.oracle.ApplyPatch(h.height, p); err != nil {
+		h.t.Fatalf("oracle.ApplyPatch(h=%d): %v", h.height, err)
+	}
+	if !h.storeAttached() || h.lazyRead {
+		if err := h.idx.ApplyPatch(h.height, p); err != nil {
+			h.t.Fatalf("idx.ApplyPatch(h=%d): %v", h.height, err)
+		}
+		if err := h.vs.Add(h.height, hash, p); err != nil {
+			h.t.Fatalf("vs.Add(h=%d): %v", h.height, err)
+		}
+	} else {
+		pre := h.vs.AcquireView()
+		if pre == nil {
+			h.t.Fatalf("vs.AcquireView returned nil")
+		}
+		if err := h.vs.Add(h.height, hash, p); err != nil {
+			pre.Release()
+			h.t.Fatalf("vs.Add(h=%d): %v", h.height, err)
+		}
+		err := h.idx.ApplyPatchWithReader(h.height, p, pre)
+		pre.Release()
+		if err != nil {
+			h.t.Fatalf("idx.ApplyPatchWithReader(h=%d): %v", h.height, err)
+		}
+	}
+	h.hashes[h.height] = hash
+	return h.height
+}
+
+func (h *warmScopeHarness) rollbackTo(target uint64) {
+	h.t.Helper()
+	if err := h.idx.RollbackTo(target); err != nil {
+		h.t.Fatalf("idx.RollbackTo(%d): %v", target, err)
+	}
+	if err := h.oracle.RollbackTo(target); err != nil {
+		h.t.Fatalf("oracle.RollbackTo(%d): %v", target, err)
+	}
+	if err := h.vs.PopTo(target); err != nil {
+		h.t.Fatalf("vs.PopTo(%d): %v", target, err)
+	}
+	for hgt := target + 1; hgt <= h.height; hgt++ {
+		delete(h.hashes, hgt)
+	}
+	h.height = target
+	h.salt++ // re-applied heights land on a fresh fork hash
+}
+
+func (h *warmScopeHarness) frontier(height uint64) types.HashHeight {
+	return types.HashHeight{Hash: h.hashes[height], Height: height}
+}
+
+// assertScopedRAM checks the scoped invariant on idx: znnBalances holds exactly
+// the non-zero balances of current delegators, and each equals the true balance
+// kept by the never-scoped oracle.
+func (h *warmScopeHarness) assertScopedRAM(label string) {
+	h.t.Helper()
+	h.idx.mu.RLock()
+	defer h.idx.mu.RUnlock()
+	h.oracle.mu.RLock()
+	defer h.oracle.mu.RUnlock()
+	for addr, bal := range h.idx.znnBalances {
+		if _, delegated := h.idx.backerToPillar[addr]; !delegated {
+			h.t.Fatalf("%s: non-delegating %s cached in znnBalances (bal=%s)", label, addr, bal)
+		}
+		if bal.IsZero() {
+			h.t.Fatalf("%s: zero balance cached for %s", label, addr)
+		}
+	}
+	for addr := range h.idx.backerToPillar {
+		if got, want := h.idx.znnBalances[addr], h.oracle.znnBalances[addr]; got != want {
+			h.t.Fatalf("%s: delegator %s balance = %s, want %s", label, addr, got, want)
+		}
+	}
+}
+
+// assertMatchesOracle compares every frontier reader of idx against the oracle
+// at every retained height, plus the full scan of vs at the live frontier.
+func (h *warmScopeHarness) assertMatchesOracle(label string) {
+	h.t.Helper()
+	if h.idx.Height() != h.height || h.oracle.Height() != h.height {
+		h.t.Fatalf("%s: heights idx=%d oracle=%d, want %d", label, h.idx.Height(), h.oracle.Height(), h.height)
+	}
+	if gb, wb := h.idx.BaseHeight(), h.oracle.BaseHeight(); gb != wb {
+		h.t.Fatalf("%s: BaseHeight idx=%d oracle=%d", label, gb, wb)
+	}
+	if h.height > 0 {
+		verifyIndexMatchesFullScan(h.t, label, h.vs, h.idx, h.pillars)
+	}
+	for hgt := max(h.idx.BaseHeight(), 1); hgt <= h.height; hgt++ {
+		hh := h.frontier(hgt)
+		at := fmt.Sprintf("%s @h=%d", label, hgt)
+
+		gotDels, okG := h.idx.DelegationsForFrontier(hh)
+		wantDels, okW := h.oracle.DelegationsForFrontier(hh)
+		if okG != okW {
+			h.t.Fatalf("%s: DelegationsForFrontier ok idx=%v oracle=%v", at, okG, okW)
+		}
+		assertDelegationsEqual(h.t, at+" delegations", gotDels, wantDels)
+
+		for _, name := range h.pillars {
+			got, okG := h.idx.GetPillarBackersForFrontier(hh, name)
+			want, okW := h.oracle.GetPillarBackersForFrontier(hh, name)
+			if !okG || !okW {
+				h.t.Fatalf("%s: GetPillarBackersForFrontier(%q) ok idx=%v oracle=%v", at, name, okG, okW)
+			}
+			assertBackersEqual(h.t, fmt.Sprintf("%s backers(%q)", at, name), got, want)
+		}
+
+		gotAll, okG := h.idx.SnapshotAllBackersForFrontier(hh)
+		wantAll, okW := h.oracle.SnapshotAllBackersForFrontier(hh)
+		if !okG || !okW {
+			h.t.Fatalf("%s: SnapshotAllBackersForFrontier ok idx=%v oracle=%v", at, okG, okW)
+		}
+		if !maps.Equal(gotAll.PillarsByHash, wantAll.PillarsByHash) {
+			h.t.Fatalf("%s: PillarsByHash\n got=%+v\nwant=%+v", at, gotAll.PillarsByHash, wantAll.PillarsByHash)
+		}
+		if !maps.Equal(gotAll.ActivePillars, wantAll.ActivePillars) {
+			h.t.Fatalf("%s: ActivePillars got=%v want=%v", at, gotAll.ActivePillars, wantAll.ActivePillars)
+		}
+		if !maps.Equal(gotAll.BackerPillar, wantAll.BackerPillar) {
+			h.t.Fatalf("%s: BackerPillar got=%v want=%v", at, gotAll.BackerPillar, wantAll.BackerPillar)
+		}
+		if !maps.Equal(gotAll.BackerBalance, wantAll.BackerBalance) {
+			h.t.Fatalf("%s: BackerBalance got=%v want=%v", at, gotAll.BackerBalance, wantAll.BackerBalance)
+		}
+	}
+}
+
+func (h *warmScopeHarness) assertBackersAt(label string, height uint64, pillar string, want map[types.Address]common.Uint256) {
+	h.t.Helper()
+	got, ok := h.idx.GetPillarBackersForFrontier(h.frontier(height), pillar)
+	if !ok {
+		h.t.Fatalf("%s: GetPillarBackersForFrontier(h=%d, %q) missed", label, height, pillar)
+	}
+	assertBackersEqual(h.t, fmt.Sprintf("%s backers(h=%d, %q)", label, height, pillar), got, want)
+}
+
+func (h *warmScopeHarness) assertSnapshotBalanceAt(label string, height uint64, addr types.Address, wantPillar string, wantBal common.Uint256) {
+	h.t.Helper()
+	snap, ok := h.idx.SnapshotAllBackersForFrontier(h.frontier(height))
+	if !ok {
+		h.t.Fatalf("%s: SnapshotAllBackersForFrontier(h=%d) missed", label, height)
+	}
+	if p, delegated := snap.BackerPillar[addr]; !delegated || p != wantPillar {
+		h.t.Fatalf("%s: snapshot h=%d BackerPillar[%s] = (%q, %v), want (%q, true)", label, height, addr, p, delegated, wantPillar)
+	}
+	if got := snap.BackerBalance[addr]; got != wantBal {
+		h.t.Fatalf("%s: snapshot h=%d BackerBalance[%s] = %s, want %s", label, height, addr, got, wantBal)
+	}
+}
+
+func (h *warmScopeHarness) assertWeight(label, pillar string, want common.Uint256) {
+	h.t.Helper()
+	dels, ok := h.idx.DelegationsForFrontier(h.frontier(h.height))
+	if !ok {
+		h.t.Fatalf("%s: DelegationsForFrontier(h=%d) missed", label, h.height)
+	}
+	for _, d := range dels {
+		if d.Name == pillar {
+			if d.Weight != want {
+				h.t.Fatalf("%s: %q weight = %s, want %s", label, pillar, d.Weight, want)
+			}
+			return
+		}
+	}
+	h.t.Fatalf("%s: pillar %q not active at h=%d (%+v)", label, pillar, h.height, dels)
+}
+
+func (h *warmScopeHarness) cacheLen(label string, want int) {
+	h.t.Helper()
+	if got := h.idx.ZnnBalanceCacheLen(); got != want {
+		h.t.Fatalf("%s: ZnnBalanceCacheLen = %d, want %d", label, got, want)
+	}
+}
+
+func lup139Pillar(name string, producer byte) PillarInfoRecord {
+	return PillarInfoRecord{
+		Name:                  name,
+		BlockProducingAddress: testDelAddr(0x3a, uint32(producer)),
+		RewardWithdrawAddress: testDelAddr(0x3b, uint32(producer)),
+		StakeAddress:          testDelAddr(0x3c, uint32(producer)),
+		Amount:                common.FromUint64(15_000 * 100_000_000),
+		RegistrationTime:      1000,
+	}
+}
+
+var (
+	lup139A = testDelAddr(0x39, 1)
+	lup139B = testDelAddr(0x39, 2)
+	lup139C = testDelAddr(0x39, 3)
+)
+
+func lupZnn(v uint64) common.Uint256 { return common.FromUint64(v) }
+
+// warmUnscoped builds this unscoped history (balanceStore == nil throughout):
+//
+//	h1: Alpha + Beta registered; A=100, B=200, C=50
+//	h2: A -> Alpha, B -> Alpha                       (Alpha 300)
+//	h3: A 100 -> 150                                 (Alpha 350)
+//	h4: A undelegates; A's balance never changes again (Alpha 200)
+//	h5: C 50 -> 60 (C never delegates)
+//	h6: B undelegates AND B 200 -> 210 in one block  (Alpha 0)
+//
+// Only A depends on znnBalances for its historical balance: no later [0x08]
+// undo entry carries it. That is the balance LUP-139 lost to pruning.
+func warmUnscoped(t *testing.T, window uint64) *warmScopeHarness {
+	t.Helper()
+	h := newWarmScopeHarness(t, window, []string{"Alpha", "Beta"})
+	h.apply(func(p *storage.Patch) {
+		testPutPillar(t, p, lup139Pillar("Alpha", 1))
+		testPutPillar(t, p, lup139Pillar("Beta", 2))
+		testPutZnn(p, lup139A, lupZnn(100))
+		testPutZnn(p, lup139B, lupZnn(200))
+		testPutZnn(p, lup139C, lupZnn(50))
+	})
+	h.apply(func(p *storage.Patch) {
+		testPutDelegation(t, p, lup139A, "Alpha")
+		testPutDelegation(t, p, lup139B, "Alpha")
+	})
+	h.apply(func(p *storage.Patch) { testPutZnn(p, lup139A, lupZnn(150)) })
+	h.apply(func(p *storage.Patch) { testDelDelegation(p, lup139A) })
+	h.apply(func(p *storage.Patch) { testPutZnn(p, lup139C, lupZnn(60)) })
+	h.apply(func(p *storage.Patch) {
+		testDelDelegation(p, lup139B)
+		testPutZnn(p, lup139B, lupZnn(210))
+	})
+	if h.storeAttached() {
+		t.Fatalf("warm-up must run unscoped")
+	}
+	if got := h.idx.ZnnBalanceCacheLen(); got != 3 {
+		t.Fatalf("unscoped warm-up ZnnBalanceCacheLen = %d, want 3 (A, B, C)", got)
+	}
+	h.assertMatchesOracle("warm-up")
+	return h
+}
+
+func (h *warmScopeHarness) assertWarmHistory(label string) {
+	h.t.Helper()
+	empty := map[types.Address]common.Uint256{}
+	h.assertBackersAt(label, 1, "Alpha", empty)
+	h.assertBackersAt(label, 2, "Alpha", map[types.Address]common.Uint256{lup139A: lupZnn(100), lup139B: lupZnn(200)})
+	h.assertBackersAt(label, 3, "Alpha", map[types.Address]common.Uint256{lup139A: lupZnn(150), lup139B: lupZnn(200)})
+	h.assertBackersAt(label, 4, "Alpha", map[types.Address]common.Uint256{lup139B: lupZnn(200)})
+	h.assertBackersAt(label, 5, "Alpha", map[types.Address]common.Uint256{lup139B: lupZnn(200)})
+	h.assertSnapshotBalanceAt(label, 2, lup139A, "Alpha", lupZnn(100))
+	h.assertSnapshotBalanceAt(label, 3, lup139A, "Alpha", lupZnn(150))
+	h.assertSnapshotBalanceAt(label, 3, lup139B, "Alpha", lupZnn(200))
+	h.assertSnapshotBalanceAt(label, 5, lup139B, "Alpha", lupZnn(200))
+}
+
+// TestDelegationIndexSetBalanceStoreWarmPreservesHistory is the LUP-139
+// regression: attaching a store to a warm unscoped index used to prune A's
+// balance, so h=3 reported A with 0 ZNN and RollbackTo(3) restored Alpha with
+// weight 200 instead of 350.
+func TestDelegationIndexSetBalanceStoreWarmPreservesHistory(t *testing.T) {
+	h := warmUnscoped(t, 0)
+
+	h.idx.SetBalanceStore(h.vs)
+	h.cacheLen("after attach", 0) // nobody delegates at h=6
+	h.assertScopedRAM("after attach")
+	h.assertWarmHistory("after attach")
+	h.assertMatchesOracle("after attach")
+
+	// Rolling back past h=6 (B undelegate + balance change) and h=5 (C, a
+	// non-delegator) must neither lose B nor leak C into the scoped cache.
+	h.rollbackTo(4)
+	h.cacheLen("RollbackTo(4)", 1)
+	h.assertScopedRAM("RollbackTo(4)")
+	h.assertWeight("RollbackTo(4)", "Alpha", lupZnn(200))
+	h.assertMatchesOracle("RollbackTo(4)")
+
+	// Rolling back past A's undelegation must restore A's exact balance.
+	h.rollbackTo(3)
+	h.cacheLen("RollbackTo(3)", 2)
+	h.assertScopedRAM("RollbackTo(3)")
+	h.assertWeight("RollbackTo(3)", "Alpha", lupZnn(350))
+	h.assertBackersAt("RollbackTo(3)", 3, "Alpha", map[types.Address]common.Uint256{lup139A: lupZnn(150), lup139B: lupZnn(200)})
+	h.assertSnapshotBalanceAt("RollbackTo(3)", 3, lup139A, "Alpha", lupZnn(150))
+	h.assertMatchesOracle("RollbackTo(3)")
+}
+
+// TestDelegationIndexSetBalanceStoreWarmSubsequentPatches keeps applying
+// scoped patches after the store is attached to the warm index, then rolls back
+// across the attach point down to before the unscoped first delegations.
+func TestDelegationIndexSetBalanceStoreWarmSubsequentPatches(t *testing.T) {
+	for _, lazy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lazyRead=%v", lazy), func(t *testing.T) {
+			h := warmUnscoped(t, 0)
+			h.lazyRead = lazy
+			h.idx.SetBalanceStore(h.vs)
+
+			// h7: A re-delegates (scoped first delegation loads 150 from the store).
+			h.apply(func(p *storage.Patch) { testPutDelegation(t, p, lup139A, "Alpha") })
+			h.assertWeight("h7", "Alpha", lupZnn(150))
+			h.cacheLen("h7", 1)
+			// h8: A 150 -> 175; C 60 -> 70 is not cached (C does not delegate).
+			h.apply(func(p *storage.Patch) {
+				testPutZnn(p, lup139A, lupZnn(175))
+				testPutZnn(p, lup139C, lupZnn(70))
+			})
+			h.assertWeight("h8", "Alpha", lupZnn(175))
+			h.cacheLen("h8", 1)
+			// h9: B re-delegates (loads 210).
+			h.apply(func(p *storage.Patch) { testPutDelegation(t, p, lup139B, "Alpha") })
+			h.assertWeight("h9", "Alpha", lupZnn(385))
+			// h10: A undelegates again (scoped).
+			h.apply(func(p *storage.Patch) { testDelDelegation(p, lup139A) })
+			h.assertWeight("h10", "Alpha", lupZnn(210))
+			h.cacheLen("h10", 1)
+			// h11: B moves Alpha -> Beta and its balance drops in the same block.
+			h.apply(func(p *storage.Patch) {
+				testPutDelegation(t, p, lup139B, "Beta")
+				testPutZnn(p, lup139B, lupZnn(205))
+			})
+			h.assertWeight("h11", "Alpha", lupZnn(0))
+			h.assertWeight("h11", "Beta", lupZnn(205))
+			h.assertScopedRAM("h11")
+			h.assertWarmHistory("h11")
+			h.assertBackersAt("h11", 8, "Alpha", map[types.Address]common.Uint256{lup139A: lupZnn(175)})
+			h.assertBackersAt("h11", 9, "Alpha", map[types.Address]common.Uint256{lup139A: lupZnn(175), lup139B: lupZnn(210)})
+			h.assertBackersAt("h11", 10, "Alpha", map[types.Address]common.Uint256{lup139B: lupZnn(210)})
+			h.assertBackersAt("h11", 11, "Beta", map[types.Address]common.Uint256{lup139B: lupZnn(205)})
+			h.assertSnapshotBalanceAt("h11", 9, lup139A, "Alpha", lupZnn(175))
+			h.assertMatchesOracle("h11")
+
+			h.rollbackTo(9)
+			h.assertWeight("RollbackTo(9)", "Alpha", lupZnn(385))
+			h.cacheLen("RollbackTo(9)", 2)
+			h.assertScopedRAM("RollbackTo(9)")
+			h.assertMatchesOracle("RollbackTo(9)")
+
+			// Across the attach point (h6) into the converted unscoped history.
+			h.rollbackTo(3)
+			h.assertWeight("RollbackTo(3)", "Alpha", lupZnn(350))
+			h.cacheLen("RollbackTo(3)", 2)
+			h.assertScopedRAM("RollbackTo(3)")
+			h.assertMatchesOracle("RollbackTo(3)")
+
+			// Forward again from the rolled-back state.
+			h.apply(func(p *storage.Patch) { testPutZnn(p, lup139A, lupZnn(160)) })
+			h.apply(func(p *storage.Patch) { testPutDelegation(t, p, lup139C, "Beta") })
+			h.assertWeight("re-apply", "Alpha", lupZnn(360))
+			h.assertWeight("re-apply", "Beta", lupZnn(50))
+			h.apply(func(p *storage.Patch) { testDelDelegation(p, lup139A) })
+			h.assertWeight("re-apply", "Alpha", lupZnn(200))
+			h.assertScopedRAM("re-apply")
+			h.assertMatchesOracle("re-apply")
+
+			// Past the unscoped first delegations: nothing may stay cached.
+			h.rollbackTo(1)
+			h.cacheLen("RollbackTo(1)", 0)
+			h.assertWeight("RollbackTo(1)", "Alpha", lupZnn(0))
+			h.assertScopedRAM("RollbackTo(1)")
+			h.assertMatchesOracle("RollbackTo(1)")
+		})
+	}
+}
+
+// TestDelegationIndexSetBalanceStoreDetachKeepsHistoryExact detaches the store
+// again after the warm attach: the scoped undo records stay, so historical
+// reads and rollbacks remain exact.
+func TestDelegationIndexSetBalanceStoreDetachKeepsHistoryExact(t *testing.T) {
+	h := warmUnscoped(t, 0)
+	h.idx.SetBalanceStore(h.vs)
+	h.idx.SetBalanceStore(nil)
+	if h.storeAttached() {
+		t.Fatalf("SetBalanceStore(nil) left a store attached")
+	}
+	h.cacheLen("after detach", 0)
+	h.assertWarmHistory("after detach")
+	h.assertMatchesOracle("after detach")
+
+	h.rollbackTo(3)
+	h.assertWeight("detached RollbackTo(3)", "Alpha", lupZnn(350))
+	h.assertScopedRAM("detached RollbackTo(3)")
+	h.assertMatchesOracle("detached RollbackTo(3)")
+
+	// Re-attaching is idempotent on already-scoped history.
+	h.idx.SetBalanceStore(h.vs)
+	h.assertScopedRAM("re-attach")
+	h.assertMatchesOracle("re-attach")
+	h.rollbackTo(1)
+	h.cacheLen("re-attached RollbackTo(1)", 0)
+	h.assertMatchesOracle("re-attached RollbackTo(1)")
+}
+
+// TestDelegationIndexSetBalanceStoreWarmPrunedWindow attaches after the undo
+// window has already pruned the oldest history (BaseHeight > 0).
+func TestDelegationIndexSetBalanceStoreWarmPrunedWindow(t *testing.T) {
+	h := warmUnscoped(t, 3) // retains h=4..6 (base 3)
+	if base := h.idx.BaseHeight(); base != 3 {
+		t.Fatalf("BaseHeight = %d, want 3", base)
+	}
+	h.idx.SetBalanceStore(h.vs)
+	h.assertScopedRAM("pruned attach")
+	h.assertMatchesOracle("pruned attach")
+	h.rollbackTo(3)
+	h.assertWeight("pruned RollbackTo(3)", "Alpha", lupZnn(350))
+	h.cacheLen("pruned RollbackTo(3)", 2)
+	h.assertScopedRAM("pruned RollbackTo(3)")
+	h.assertMatchesOracle("pruned RollbackTo(3)")
+}
+
+// TestDelegationIndexSetBalanceStoreFreshScopesMemory pins the production path:
+// a fresh index gets its store before RebuildFromStore and only ever caches
+// delegators' balances.
+func TestDelegationIndexSetBalanceStoreFreshScopesMemory(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	d1, d2, d3 := testDelAddr(0x3d, 1), testDelAddr(0x3d, 2), testDelAddr(0x3d, 3)
+	p := storage.NewPatch()
+	testPutPillar(t, p, lup139Pillar("Alpha", 1))
+	for i := uint32(0); i < 500; i++ {
+		testPutZnn(p, testDelAddr(0x3e, i), lupZnn(uint64(i+1)*10))
+	}
+	testPutZnn(p, d1, lupZnn(1_000))
+	testPutZnn(p, d2, lupZnn(2_000))
+	testPutDelegation(t, p, d1, "Alpha")
+	testPutDelegation(t, p, d2, "Alpha")
+	testPutDelegation(t, p, d3, "Alpha") // delegator with no ZNN
+	testPutFrontier(p, 1, testDelMomHash(1, 1))
+	if err := vs.Add(1, testDelMomHash(1, 1), p); err != nil {
+		t.Fatalf("vs.Add: %v", err)
+	}
+
+	idx := NewDelegationIndex()
+	idx.SetBalanceStore(vs)
+	if got := idx.ZnnBalanceCacheLen(); got != 0 {
+		t.Fatalf("fresh attach ZnnBalanceCacheLen = %d, want 0", got)
+	}
+	idx.mu.RLock()
+	histLen := len(idx.history)
+	idx.mu.RUnlock()
+	if histLen != 0 {
+		t.Fatalf("fresh attach history len = %d, want 0", histLen)
+	}
+
+	view := vs.AcquireView()
+	err = idx.RebuildFromStore(view)
+	view.Release()
+	if err != nil {
+		t.Fatalf("RebuildFromStore: %v", err)
+	}
+	if got := idx.ZnnBalanceCacheLen(); got != 2 {
+		t.Fatalf("scoped rebuild ZnnBalanceCacheLen = %d, want 2 (d1, d2)", got)
+	}
+	if got := idx.BackerCount(); got != 3 {
+		t.Fatalf("scoped rebuild BackerCount = %d, want 3", got)
+	}
+	verifyIndexMatchesFullScan(t, "fresh scoped rebuild", vs, idx, []string{"Alpha"})
+}
+
+// TestDelegationIndexScopedFirstDelegationAuthoritativeZeroLoad covers a stale
+// RAM balance: scoped patches skip [0x08] changes of non-delegators, so a warm
+// unscoped index fed scoped patches can still cache an outdated balance. A
+// first delegation whose store balance is zero must evict it, not count it.
+func TestDelegationIndexScopedFirstDelegationAuthoritativeZeroLoad(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+	idx := NewDelegationIndex()
+	a := testDelAddr(0x3f, 1)
+
+	commitScoped := func(height uint64, p *storage.Patch, scoped bool) {
+		t.Helper()
+		hash := testDelMomHash(height, 7)
+		testPutFrontier(p, height, hash)
+		pre := vs.AcquireView()
+		defer pre.Release()
+		if err := vs.Add(height, hash, p); err != nil {
+			t.Fatalf("vs.Add(%d): %v", height, err)
+		}
+		var r storage.KVReader
+		if scoped {
+			r = pre
+		}
+		if err := idx.ApplyPatchWithReader(height, p, r); err != nil {
+			t.Fatalf("ApplyPatchWithReader(%d): %v", height, err)
+		}
+	}
+
+	p1 := storage.NewPatch()
+	testPutPillar(t, p1, lup139Pillar("Alpha", 1))
+	testPutZnn(p1, a, lupZnn(100))
+	commitScoped(1, p1, false) // unscoped: A=100 cached
+
+	p2 := storage.NewPatch()
+	testDelZnn(p2, a)
+	commitScoped(2, p2, true) // scoped: A is not delegating, so the delete is skipped
+	if got := idx.ZnnBalanceCacheLen(); got != 1 {
+		t.Fatalf("stale setup ZnnBalanceCacheLen = %d, want 1", got)
+	}
+
+	p3 := storage.NewPatch()
+	testPutDelegation(t, p3, a, "Alpha")
+	commitScoped(3, p3, true) // store says A has 0 ZNN
+	if got := idx.ZnnBalanceCacheLen(); got != 0 {
+		t.Fatalf("zero-balance first delegation left ZnnBalanceCacheLen = %d, want 0", got)
+	}
+	verifyIndexMatchesFullScan(t, "authoritative zero load", vs, idx, []string{"Alpha"})
+
+	if err := idx.RollbackTo(2); err != nil {
+		t.Fatalf("RollbackTo(2): %v", err)
+	}
+	if err := vs.PopTo(2); err != nil {
+		t.Fatalf("vs.PopTo(2): %v", err)
+	}
+	if got := idx.BackerCount(); got != 0 {
+		t.Fatalf("RollbackTo(2) BackerCount = %d, want 0", got)
+	}
+	verifyIndexMatchesFullScan(t, "authoritative zero load RollbackTo(2)", vs, idx, []string{"Alpha"})
+}
+
+// TestDelegationIndexSetBalanceStoreWarmDifferential attaches the store at a
+// random point of a random unscoped history (with reorgs before and after) and
+// checks every retained height against the never-scoped oracle.
+func TestDelegationIndexSetBalanceStoreWarmDifferential(t *testing.T) {
+	pillars := []string{"P0", "P1", "P2"}
+	users := make([]types.Address, 8)
+	for i := range users {
+		users[i] = testDelAddr(0x40, uint32(i+1))
+	}
+	for _, tc := range []struct {
+		seed   int64
+		window uint64
+		lazy   bool
+	}{
+		{seed: 1390001, window: 0},
+		{seed: 1390002, window: 0, lazy: true},
+		{seed: 1390003, window: 6},
+		{seed: 1390004, window: 11, lazy: true},
+	} {
+		t.Run(fmt.Sprintf("seed=%d/window=%d/lazy=%v", tc.seed, tc.window, tc.lazy), func(t *testing.T) {
+			rng := rand.New(rand.NewSource(tc.seed))
+			h := newWarmScopeHarness(t, tc.window, pillars)
+			h.lazyRead = tc.lazy
+			attachAt := 25 + rng.Intn(30)
+			const steps = 90
+			for step := 0; step < steps; step++ {
+				if step == attachAt {
+					h.idx.SetBalanceStore(h.vs)
+					h.assertScopedRAM(fmt.Sprintf("step %d attach", step))
+					h.assertMatchesOracle(fmt.Sprintf("step %d attach", step))
+				}
+				label := fmt.Sprintf("step %d", step)
+				if h.height > 2 && rng.Intn(100) < 14 {
+					lo := max(h.idx.BaseHeight(), 1)
+					if lo < h.height {
+						h.rollbackTo(lo + uint64(rng.Intn(int(h.height-lo))))
+					}
+				} else {
+					h.apply(func(p *storage.Patch) {
+						for op := 1 + rng.Intn(4); op > 0; op-- {
+							addr := users[rng.Intn(len(users))]
+							switch rng.Intn(5) {
+							case 0:
+								rec := lup139Pillar(pillars[rng.Intn(len(pillars))], byte(1+rng.Intn(4)))
+								if rng.Intn(3) == 0 {
+									rec.RevokeTime = int64(2000 + h.height)
+								}
+								testPutPillar(t, p, rec)
+							case 1:
+								testPutDelegation(t, p, addr, pillars[rng.Intn(len(pillars))])
+							case 2:
+								testDelDelegation(p, addr)
+							default:
+								if rng.Intn(5) == 0 {
+									testDelZnn(p, addr)
+								} else {
+									testPutZnn(p, addr, lupZnn(uint64(1+rng.Intn(9))*100))
+								}
+							}
+						}
+					})
+				}
+				if h.storeAttached() {
+					h.assertScopedRAM(label)
+				}
+				h.assertMatchesOracle(label)
+			}
+			if !h.storeAttached() {
+				t.Fatalf("store was never attached")
+			}
+		})
+	}
+}
