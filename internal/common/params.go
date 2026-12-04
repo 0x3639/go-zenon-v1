@@ -1,6 +1,9 @@
 package common
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrInvalidProtocolParams is returned when ProtocolParamsConfig fails validation.
 var ErrInvalidProtocolParams = errors.New("invalid protocol parameters")
@@ -447,6 +450,12 @@ func (c ProtocolParamsConfig) Validate() error {
 	}
 	if c.RewardTickDurationInEpochs == 0 {
 		return ErrInvalidProtocolParams
+	}
+	// The momentum verifier converts this bound to uint64; a negative value
+	// would wrap to ~2^64 and silently disable the future-timestamp check.
+	// Zero is valid and means no future drift is tolerated.
+	if c.MaxFutureTimestampSec < 0 {
+		return fmt.Errorf("%w: MaxFutureTimestampSec %d must be >= 0", ErrInvalidProtocolParams, c.MaxFutureTimestampSec)
 	}
 	if c.PoWDifficultyPerPlasma == 0 || c.AccountBlockBasePlasma == 0 || c.PlasmaPerFusionUnit == 0 {
 		return ErrInvalidProtocolParams

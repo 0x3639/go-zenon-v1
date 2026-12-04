@@ -3,6 +3,7 @@ package common
 import (
 	"encoding/hex"
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -371,6 +372,48 @@ func TestProtocolParamsImmutabilityAndValidation(t *testing.T) {
 	for idx, fn := range invalidMutators {
 		if _, err := p1.With(fn); !errors.Is(err, ErrInvalidProtocolParams) {
 			t.Fatalf("invalidMutators[%d] err = %v, want ErrInvalidProtocolParams", idx, err)
+		}
+	}
+}
+
+// TestProtocolParamsMaxFutureTimestampSecBounds covers LUP-146 (#14): a
+// negative MaxFutureTimestampSec wraps to ~2^64 when the momentum verifier
+// converts it to uint64, disabling the future-timestamp check, so Validate
+// must reject it. Zero (no future drift tolerated) and positive values stay valid.
+func TestProtocolParamsMaxFutureTimestampSecBounds(t *testing.T) {
+	t.Parallel()
+
+	base := AlphanetParams()
+	if got := base.Config().MaxFutureTimestampSec; got != 10 {
+		t.Fatalf("Alphanet MaxFutureTimestampSec = %d, want 10", got)
+	}
+
+	for _, v := range []int64{-1, math.MinInt64} {
+		cfg := base.Config()
+		cfg.MaxFutureTimestampSec = v
+		if err := cfg.Validate(); !errors.Is(err, ErrInvalidProtocolParams) {
+			t.Fatalf("Validate() with MaxFutureTimestampSec=%d err = %v, want ErrInvalidProtocolParams", v, err)
+		}
+		if p, err := NewProtocolParams(cfg); !errors.Is(err, ErrInvalidProtocolParams) || p != nil {
+			t.Fatalf("NewProtocolParams() with MaxFutureTimestampSec=%d = (%v, %v), want (nil, ErrInvalidProtocolParams)", v, p, err)
+		}
+		if p, err := base.With(func(c *ProtocolParamsConfig) { c.MaxFutureTimestampSec = v }); !errors.Is(err, ErrInvalidProtocolParams) || p != nil {
+			t.Fatalf("With() MaxFutureTimestampSec=%d = (%v, %v), want (nil, ErrInvalidProtocolParams)", v, p, err)
+		}
+	}
+
+	for _, v := range []int64{0, 1, 10, math.MaxInt64} {
+		cfg := base.Config()
+		cfg.MaxFutureTimestampSec = v
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() with MaxFutureTimestampSec=%d err = %v, want nil", v, err)
+		}
+		p, err := base.With(func(c *ProtocolParamsConfig) { c.MaxFutureTimestampSec = v })
+		if err != nil {
+			t.Fatalf("With() MaxFutureTimestampSec=%d err = %v, want nil", v, err)
+		}
+		if got := p.Config().MaxFutureTimestampSec; got != v {
+			t.Fatalf("With() MaxFutureTimestampSec = %d, want %d", got, v)
 		}
 	}
 }
