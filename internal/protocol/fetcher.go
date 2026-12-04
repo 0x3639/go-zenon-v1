@@ -43,6 +43,9 @@ type announceEntry struct {
 	origin      p2p.NodeID
 	hash        types.Hash
 	announcedAt time.Time
+	// gen identifies the Notify call that recorded the entry, so that call's
+	// rollback never removes a newer entry for the same hash.
+	gen uint64
 }
 
 // FetcherConfig configures a tip momentum Fetcher.
@@ -84,6 +87,16 @@ type Fetcher struct {
 	announcesByPr  map[p2p.NodeID]int
 	notify         chan struct{}
 
+	// oldestAnnounce is at or before the announcedAt of every entry in
+	// announces, and zero when nothing was recorded since the last sweep.
+	// Removing an entry leaves it unchanged; an early value at worst causes
+	// one extra sweep, which recomputes it.
+	oldestAnnounce time.Time
+	announceGen    uint64
+	// stopped is set by Stop and cleared by Start. Notify records nothing
+	// and sends no requests while it is set.
+	stopped bool
+
 	tgMu sync.Mutex
 	tg   *common.TaskGroup
 }
@@ -112,16 +125,23 @@ func (f *Fetcher) Start(ctx context.Context) {
 	if f.tg != nil {
 		return
 	}
+	f.mu.Lock()
+	f.stopped = false
+	f.mu.Unlock()
 	tg := common.NewTaskGroup(ctx)
 	tg.Go(f.loop)
 	f.tg = tg
 }
 
-// Stop cancels and joins the Fetcher's background goroutine cleanly. Idempotent.
+// Stop cancels and joins the Fetcher's background goroutine cleanly. Until
+// Start is called again, Notify records no announcements. Idempotent.
 func (f *Fetcher) Stop() {
 	f.tgMu.Lock()
 	tg := f.tg
 	f.tg = nil
+	f.mu.Lock()
+	f.stopped = true
+	f.mu.Unlock()
 	f.tgMu.Unlock()
 	if tg != nil {
 		tg.Stop()
@@ -180,10 +200,7 @@ func (f *Fetcher) Enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum) (bool, er
 	f.queuedByHash[m.Hash] = struct{}{}
 	f.peerHeadCounts[key]++
 	if ent, ok := f.announces[m.Hash]; ok {
-		delete(f.announces, m.Hash)
-		if f.announcesByPr[ent.origin] > 0 {
-			f.announcesByPr[ent.origin]--
-		}
+		f.forgetAnnounceLocked(m.Hash, ent)
 	}
 	f.mu.Unlock()
 
@@ -194,108 +211,185 @@ func (f *Fetcher) Enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum) (bool, er
 // Notify handles a NewBlockHashesMsg (0x11) announcement from peerID, fetching
 // unknown hashes via RequestBlocks subject to per-peer announcement caps.
 //
+// Work per call is bounded: only the first MaxHashFetch hashes (the most one
+// NewBlockHashesMsg may carry) are inspected, and each at most once.
 // Canonical-store lookups (HasMomentum) are the expensive step, so they run
-// last and never under f.mu (LUP-187):
-//  1. Under f.mu, return at once if the peer is at FetcherMaxAnnouncesPerPeer,
-//     and drop zero, repeated, already-queued and already-announced hashes.
-//  2. Without f.mu, call HasMomentum on the remaining hashes, stopping once
-//     the peer's free announcement slots are filled.
+// last and never under f.mu (LUP-187). The hashes are walked in order, in
+// rounds:
+//  1. Under f.mu, release expired announces if the peer is at
+//     FetcherMaxAnnouncesPerPeer and stop if it still is. Otherwise take the
+//     next hashes, skipping zero, repeated, queued and already-announced ones,
+//     until there is one candidate per free slot.
+//  2. Without f.mu, drop the candidates HasMomentum reports as canonical.
 //  3. Under f.mu again, re-check duplicates and the cap (both may have changed
-//     while unlocked) before recording each announcement.
+//     while unlocked) before recording each remaining announcement.
+//
+// When a round fills fewer slots than the peer had free (candidates were
+// canonical, or another caller claimed them while f.mu was released), the
+// next round carries on with the hashes not yet inspected.
 func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
+	if len(hashes) > MaxHashFetch {
+		hashes = hashes[:MaxHashFetch]
+	}
 	if len(hashes) == 0 {
 		return 0
 	}
 
-	// Phase 1: cheap in-memory filtering under f.mu.
-	f.mu.Lock()
-	room := FetcherMaxAnnouncesPerPeer - f.announcesByPr[peerID]
-	if room <= 0 {
-		f.mu.Unlock()
-		return 0
-	}
-	candidates := make([]types.Hash, 0, min(len(hashes), room))
-	var seen map[types.Hash]struct{}
-	if len(hashes) > 1 {
-		seen = make(map[types.Hash]struct{}, len(hashes))
-	}
-	for _, h := range hashes {
-		if h == types.ZeroHash {
-			continue
+	var (
+		toFetch    []types.Hash
+		candidates []types.Hash
+		seen       map[types.Hash]struct{}
+		gen        uint64 // identifies this call's announce entries
+		next       int    // index of the first hash not yet inspected
+	)
+	for next < len(hashes) {
+		// Phase 1: cheap in-memory filtering under f.mu.
+		now := f.clock.Now()
+		f.mu.Lock()
+		if f.stopped {
+			f.forgetAnnouncesLocked(peerID, toFetch, gen)
+			f.mu.Unlock()
+			return 0
 		}
-		if _, dup := f.queuedByHash[h]; dup {
-			continue
+		if gen == 0 {
+			f.announceGen++
+			gen = f.announceGen
 		}
-		if _, dup := f.announces[h]; dup {
-			continue
-		}
-		if seen != nil {
-			if _, dup := seen[h]; dup {
+		f.releaseExpiredLocked(peerID, now)
+		room := FetcherMaxAnnouncesPerPeer - f.announcesByPr[peerID]
+		candidates = candidates[:0]
+		for len(candidates) < room && next < len(hashes) {
+			h := hashes[next]
+			next++
+			if h == types.ZeroHash || f.trackedLocked(h, now) {
 				continue
 			}
-			seen[h] = struct{}{}
-		}
-		candidates = append(candidates, h)
-	}
-	f.mu.Unlock()
-
-	// Phase 2: canonical-store lookups without f.mu. Hashes past the first
-	// `room` unknown ones could not be recorded anyway, so stop there.
-	if f.cfg.HasMomentum != nil {
-		unknown := candidates[:0]
-		for _, h := range candidates {
-			if len(unknown) >= room {
-				break
+			if len(hashes) > 1 {
+				if seen == nil {
+					seen = make(map[types.Hash]struct{}, min(len(hashes), room))
+				}
+				if _, dup := seen[h]; dup {
+					continue
+				}
+				seen[h] = struct{}{}
 			}
-			if !f.cfg.HasMomentum(h) {
-				unknown = append(unknown, h)
-			}
+			candidates = append(candidates, h)
 		}
-		candidates = unknown
-	} else if len(candidates) > room {
-		candidates = candidates[:room]
-	}
-	if len(candidates) == 0 {
-		return 0
-	}
-
-	// Phase 3: record the announcements, re-checking state changed while unlocked.
-	now := f.clock.Now()
-	toFetch := candidates[:0]
-	f.mu.Lock()
-	for _, h := range candidates {
-		if f.announcesByPr[peerID] >= FetcherMaxAnnouncesPerPeer {
+		f.mu.Unlock()
+		if len(candidates) == 0 {
 			break
 		}
-		if _, dup := f.queuedByHash[h]; dup {
+
+		// Phase 2: canonical-store lookups without f.mu.
+		unknown := candidates
+		if f.cfg.HasMomentum != nil {
+			unknown = candidates[:0]
+			for _, h := range candidates {
+				if !f.cfg.HasMomentum(h) {
+					unknown = append(unknown, h)
+				}
+			}
+		}
+		if len(unknown) == 0 {
 			continue
 		}
-		if _, dup := f.announces[h]; dup {
-			continue
+
+		// Phase 3: record the announcements, re-checking state changed while unlocked.
+		now = f.clock.Now()
+		f.mu.Lock()
+		if f.stopped {
+			f.forgetAnnouncesLocked(peerID, toFetch, gen)
+			f.mu.Unlock()
+			return 0
 		}
-		f.announces[h] = announceEntry{origin: peerID, hash: h, announcedAt: now}
-		f.announcesByPr[peerID]++
-		toFetch = append(toFetch, h)
+		for _, h := range unknown {
+			if f.announcesByPr[peerID] >= FetcherMaxAnnouncesPerPeer {
+				f.releaseExpiredLocked(peerID, now)
+				if f.announcesByPr[peerID] >= FetcherMaxAnnouncesPerPeer {
+					break
+				}
+			}
+			if f.trackedLocked(h, now) {
+				continue
+			}
+			f.announces[h] = announceEntry{origin: peerID, hash: h, announcedAt: now, gen: gen}
+			f.announcesByPr[peerID]++
+			if f.oldestAnnounce.IsZero() || now.Before(f.oldestAnnounce) {
+				f.oldestAnnounce = now
+			}
+			toFetch = append(toFetch, h)
+		}
+		f.mu.Unlock()
 	}
-	f.mu.Unlock()
 
 	if len(toFetch) > 0 && f.cfg.RequestBlocks != nil {
 		if err := f.cfg.RequestBlocks(peerID, toFetch); err != nil {
 			// Clear failed fetch attempts so another peer can announce them.
 			f.mu.Lock()
-			for _, h := range toFetch {
-				if ent, ok := f.announces[h]; ok && ent.origin == peerID {
-					delete(f.announces, h)
-					if f.announcesByPr[peerID] > 0 {
-						f.announcesByPr[peerID]--
-					}
-				}
-			}
+			f.forgetAnnouncesLocked(peerID, toFetch, gen)
 			f.mu.Unlock()
 			return 0
 		}
 	}
 	return len(toFetch)
+}
+
+// trackedLocked reports whether h is already queued or has a live announce. An
+// announce past FetcherAnnounceFetchTimeout that the ticker has not swept yet
+// is released here instead, so it cannot suppress a fresh announcement.
+// f.mu must be held.
+func (f *Fetcher) trackedLocked(h types.Hash, now time.Time) bool {
+	if _, ok := f.queuedByHash[h]; ok {
+		return true
+	}
+	ent, ok := f.announces[h]
+	if !ok {
+		return false
+	}
+	if now.Sub(ent.announcedAt) < FetcherAnnounceFetchTimeout {
+		return true
+	}
+	f.forgetAnnounceLocked(h, ent)
+	return false
+}
+
+// releaseExpiredLocked sweeps expired announces when peerID is at
+// FetcherMaxAnnouncesPerPeer and the oldest tracked announce has passed
+// FetcherAnnounceFetchTimeout, so a capped peer is judged on live entries
+// only, as upstream's releaseExpired does. The ticker sweeps once a second, so
+// without this a peer whose announces had all just expired would still be
+// refused. The sweep runs only when something may actually have expired, so
+// refused announcements from a capped peer cannot make every call walk the
+// table. f.mu must be held.
+func (f *Fetcher) releaseExpiredLocked(peerID p2p.NodeID, now time.Time) {
+	if f.announcesByPr[peerID] < FetcherMaxAnnouncesPerPeer ||
+		f.oldestAnnounce.IsZero() ||
+		now.Sub(f.oldestAnnounce) < FetcherAnnounceFetchTimeout {
+		return
+	}
+	f.sweepExpiredLocked(now)
+}
+
+// forgetAnnouncesLocked removes the announces that the Notify call gen recorded
+// for peerID. An entry that has since been replaced (it expired and was
+// announced again) belongs to a later call and is kept. f.mu must be held.
+func (f *Fetcher) forgetAnnouncesLocked(peerID p2p.NodeID, hashes []types.Hash, gen uint64) {
+	for _, h := range hashes {
+		if ent, ok := f.announces[h]; ok && ent.origin == peerID && ent.gen == gen {
+			f.forgetAnnounceLocked(h, ent)
+		}
+	}
+}
+
+// forgetAnnounceLocked removes the announce ent for h and releases its slot
+// in the origin peer's allowance. f.mu must be held.
+func (f *Fetcher) forgetAnnounceLocked(h types.Hash, ent announceEntry) {
+	delete(f.announces, h)
+	if f.announcesByPr[ent.origin] <= 1 {
+		delete(f.announcesByPr, ent.origin)
+	} else {
+		f.announcesByPr[ent.origin]--
+	}
 }
 
 // QueuedLen returns the number of momentums currently queued for import.
@@ -331,17 +425,22 @@ func (f *Fetcher) popNext() (fetchedBlock, bool) {
 func (f *Fetcher) pruneExpiredAnnounces() {
 	now := f.clock.Now()
 	f.mu.Lock()
+	f.sweepExpiredLocked(now)
+	f.mu.Unlock()
+}
+
+// sweepExpiredLocked removes every announce past FetcherAnnounceFetchTimeout
+// and recomputes oldestAnnounce from the survivors. f.mu must be held.
+func (f *Fetcher) sweepExpiredLocked(now time.Time) {
+	var oldest time.Time
 	for h, ent := range f.announces {
 		if now.Sub(ent.announcedAt) >= FetcherAnnounceFetchTimeout {
-			delete(f.announces, h)
-			if f.announcesByPr[ent.origin] <= 1 {
-				delete(f.announcesByPr, ent.origin)
-			} else {
-				f.announcesByPr[ent.origin]--
-			}
+			f.forgetAnnounceLocked(h, ent)
+		} else if oldest.IsZero() || ent.announcedAt.Before(oldest) {
+			oldest = ent.announcedAt
 		}
 	}
-	f.mu.Unlock()
+	f.oldestAnnounce = oldest
 }
 
 func (f *Fetcher) loop(ctx context.Context) {

@@ -19,7 +19,11 @@ import (
 
 // Tests for LUP-187 (#50): Fetcher.Notify must apply the per-peer cap and the
 // in-memory duplicate filters before any HasMomentum (canonical-store) lookup,
-// and must never hold f.mu while it performs one.
+// must never hold f.mu while it performs one, and must inspect at most
+// MaxHashFetch hashes per call. Hashes claimed by another caller while f.mu
+// is released must not cost the peer a free slot, expired announces must not
+// cause false rejections, and a failed request's rollback must never remove a
+// newer entry.
 
 func notifyTestHash(n uint64) types.Hash {
 	var h types.Hash
@@ -60,6 +64,9 @@ type notifyHarness struct {
 	reqMu     sync.Mutex
 	requested [][]types.Hash
 	reqErr    error
+	// onRequest, when set, runs first in RequestBlocks; a non-nil error is
+	// returned without recording the request.
+	onRequest func(p2p.NodeID, []types.Hash) error
 }
 
 func newNotifyHarness(t *testing.T) *notifyHarness {
@@ -82,7 +89,12 @@ func newNotifyHarness(t *testing.T) *notifyHarness {
 			}
 			return h.canonical[hash]
 		},
-		RequestBlocks: func(_ p2p.NodeID, hs []types.Hash) error {
+		RequestBlocks: func(peer p2p.NodeID, hs []types.Hash) error {
+			if h.onRequest != nil {
+				if err := h.onRequest(peer, hs); err != nil {
+					return err
+				}
+			}
 			h.reqMu.Lock()
 			defer h.reqMu.Unlock()
 			if h.reqErr != nil {
@@ -663,3 +675,516 @@ func TestFetcherNotifyMatchesLegacyModel(t *testing.T) {
 	}
 	t.Logf("rounds=%d nonEmpty=%d atCapRounds=%d enqueues=%d prunes=%d", rounds, nonEmpty, atCapRounds, enqueues, prunes)
 }
+
+func (h *notifyHarness) announceOf(hash types.Hash) (announceEntry, bool) {
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	ent, ok := h.f.announces[hash]
+	return ent, ok
+}
+
+// holdPeer gives peer exactly n tracked announces, hashes from..from+n-1.
+func (h *notifyHarness) holdPeer(t *testing.T, peer p2p.NodeID, from uint64, n int) {
+	t.Helper()
+	if got := h.f.Notify(peer, notifyTestHashes(from, uint64(n))); got != n {
+		t.Fatalf("setup Notify recorded %d, want %d", got, n)
+	}
+}
+
+// (e) A hash another caller claims while Notify is inside HasMomentum must not
+// use up the peer's free slot: Notify goes on to the next hash in the message.
+func TestFetcherNotifyContinuesPastConcurrentlyClaimedHash(t *testing.T) {
+	claims := []struct {
+		name  string
+		claim func(h *notifyHarness, rival p2p.NodeID, x types.Hash) error
+	}{
+		{"announced by another peer", func(h *notifyHarness, rival p2p.NodeID, x types.Hash) error {
+			if n := h.f.Notify(rival, []types.Hash{x}); n != 1 {
+				return errors.New("rival Notify did not record the claimed hash")
+			}
+			return nil
+		}},
+		{"queued by Enqueue", func(h *notifyHarness, rival p2p.NodeID, x types.Hash) error {
+			dm := &nom.DetailedMomentum{Momentum: &nom.Momentum{
+				Height: 1, PreviousHash: notifyTestHash(0), Hash: x,
+			}}
+			if ok, err := h.f.Enqueue(rival, dm); !ok || err != nil {
+				return errors.New("rival Enqueue did not queue the claimed hash")
+			}
+			return nil
+		}},
+	}
+	for _, tc := range claims {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newNotifyHarness(t)
+			peer := notifyTestPeer(1)
+			rival := notifyTestPeer(2)
+			h.holdPeer(t, peer, 1_000, FetcherMaxAnnouncesPerPeer-1) // one free slot
+			x, y := notifyTestHash(100), notifyTestHash(101)
+
+			// The rival runs on its own goroutine while this Notify is parked
+			// inside HasMomentum(x); it can only finish if f.mu is free.
+			var claimed atomic.Bool
+			h.onLookup = func(hash types.Hash) {
+				if hash != x || !claimed.CompareAndSwap(false, true) {
+					return
+				}
+				errc := make(chan error, 1)
+				go func() { errc <- tc.claim(h, rival, x) }()
+				select {
+				case err := <-errc:
+					if err != nil {
+						t.Error(err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Error("rival claim blocked while Notify was inside HasMomentum")
+				}
+			}
+
+			h.resetLookups()
+			if n := h.f.Notify(peer, []types.Hash{x, y}); n != 1 {
+				t.Fatalf("Notify recorded %d, want 1 (y, after x was claimed)", n)
+			}
+			if !claimed.Load() {
+				t.Fatal("the claim never ran")
+			}
+			if got := h.lastRequest(); !slices.Equal(got, []types.Hash{y}) {
+				t.Fatalf("requested %v, want [y]", got)
+			}
+			if ent, ok := h.announceOf(y); !ok || ent.origin != peer {
+				t.Fatalf("announce for y = (%v, %v), want origin peer", ent.origin, ok)
+			}
+			if ent, ok := h.announceOf(x); ok && ent.origin == peer {
+				t.Fatal("x was announced for peer although the rival claimed it")
+			}
+			if got := h.announcedBy(peer); got != FetcherMaxAnnouncesPerPeer {
+				t.Fatalf("peer holds %d announces, want %d", got, FetcherMaxAnnouncesPerPeer)
+			}
+			// Lookups: x and y for peer, plus at most one by the rival's path.
+			if got := h.lookups.Load(); got < 2 || got > 3 {
+				t.Fatalf("lookups = %d, want 2 or 3", got)
+			}
+		})
+	}
+}
+
+// (f) A direct caller passing more than MaxHashFetch hashes gets at most
+// MaxHashFetch inspected; the rest are ignored.
+func TestFetcherNotifyInspectsAtMostMaxHashFetch(t *testing.T) {
+	const oversized = 5_000
+
+	canonicalBatch := func(h *notifyHarness, from uint64) []types.Hash {
+		batch := notifyTestHashes(from, oversized)
+		for _, b := range batch {
+			h.canonical[b] = true
+		}
+		return batch
+	}
+
+	t.Run("canonical, one free slot", func(t *testing.T) {
+		h := newNotifyHarness(t)
+		peer := notifyTestPeer(1)
+		h.holdPeer(t, peer, 1_000, FetcherMaxAnnouncesPerPeer-1)
+		batch := canonicalBatch(h, 100_000)
+		callsBefore := h.requestCalls()
+		h.resetLookups()
+		if n := h.f.Notify(peer, batch); n != 0 {
+			t.Fatalf("Notify recorded %d, want 0", n)
+		}
+		if got := h.lookups.Load(); got != MaxHashFetch {
+			t.Fatalf("lookups = %d for a %d-hash slice, want %d", got, oversized, MaxHashFetch)
+		}
+		if got := h.requestCalls(); got != callsBefore {
+			t.Fatalf("RequestBlocks called %d times for canonical hashes", got-callsBefore)
+		}
+	})
+
+	t.Run("canonical, fresh peer", func(t *testing.T) {
+		h := newNotifyHarness(t)
+		h.resetLookups()
+		if n := h.f.Notify(notifyTestPeer(1), canonicalBatch(h, 100_000)); n != 0 {
+			t.Fatalf("Notify recorded %d, want 0", n)
+		}
+		if got := h.lookups.Load(); got != MaxHashFetch {
+			t.Fatalf("lookups = %d for a %d-hash slice, want %d", got, oversized, MaxHashFetch)
+		}
+	})
+
+	t.Run("at cap", func(t *testing.T) {
+		h := newNotifyHarness(t)
+		peer := notifyTestPeer(1)
+		h.fillPeer(t, peer, 1_000)
+		h.resetLookups()
+		if n := h.f.Notify(peer, canonicalBatch(h, 100_000)); n != 0 {
+			t.Fatalf("Notify recorded %d, want 0", n)
+		}
+		if got := h.lookups.Load(); got != 0 {
+			t.Fatalf("lookups = %d at cap, want 0", got)
+		}
+	})
+
+	t.Run("hashes past MaxHashFetch are ignored", func(t *testing.T) {
+		h := newNotifyHarness(t)
+		batch := notifyTestHashes(100_000, oversized)
+		for _, b := range batch[:MaxHashFetch] {
+			h.canonical[b] = true
+		}
+		h.resetLookups()
+		if n := h.f.Notify(notifyTestPeer(1), batch); n != 0 {
+			t.Fatalf("Notify recorded %d hashes from past index %d, want 0", n, MaxHashFetch)
+		}
+		if got := h.lookups.Load(); got != MaxHashFetch {
+			t.Fatalf("lookups = %d, want %d", got, MaxHashFetch)
+		}
+		if got := h.requestCalls(); got != 0 {
+			t.Fatalf("RequestBlocks called %d times", got)
+		}
+	})
+
+	t.Run("unknown, fresh peer", func(t *testing.T) {
+		h := newNotifyHarness(t)
+		batch := notifyTestHashes(100_000, oversized)
+		h.resetLookups()
+		if n := h.f.Notify(notifyTestPeer(1), batch); n != FetcherMaxAnnouncesPerPeer {
+			t.Fatalf("Notify recorded %d, want %d", n, FetcherMaxAnnouncesPerPeer)
+		}
+		if got := h.lookups.Load(); got != FetcherMaxAnnouncesPerPeer {
+			t.Fatalf("lookups = %d, want %d", got, FetcherMaxAnnouncesPerPeer)
+		}
+		if got := h.lastRequest(); !slices.Equal(got, batch[:FetcherMaxAnnouncesPerPeer]) {
+			t.Fatal("requested hashes differ from the first cap-many announced")
+		}
+	})
+}
+
+// (g) Announces past FetcherAnnounceFetchTimeout that the 1s ticker has not
+// swept yet must neither keep a peer capped nor suppress a fresh announcement.
+func TestFetcherNotifyReleasesExpiredAnnounces(t *testing.T) {
+	t.Run("all expired at cap", func(t *testing.T) {
+		h := newNotifyHarness(t)
+		peer := notifyTestPeer(1)
+		h.fillPeer(t, peer, 1_000)
+		h.advance(FetcherAnnounceFetchTimeout)
+		fresh := notifyTestHash(50_000)
+		h.resetLookups()
+		if n := h.f.Notify(peer, []types.Hash{fresh}); n != 1 {
+			t.Fatalf("Notify after expiry recorded %d, want 1", n)
+		}
+		if got := h.lookups.Load(); got != 1 {
+			t.Fatalf("lookups = %d, want 1", got)
+		}
+		if got := h.lastRequest(); !slices.Equal(got, []types.Hash{fresh}) {
+			t.Fatalf("requested %v, want [fresh]", got)
+		}
+		if got := h.announcedBy(peer); got != 1 {
+			t.Fatalf("peer holds %d announces, want 1 (expired ones released)", got)
+		}
+		if got := h.totalAnnounced(); got != 1 {
+			t.Fatalf("%d announces tracked, want 1", got)
+		}
+	})
+
+	t.Run("only expired entries are released", func(t *testing.T) {
+		h := newNotifyHarness(t)
+		peer := notifyTestPeer(1)
+		const half = FetcherMaxAnnouncesPerPeer / 2
+		h.holdPeer(t, peer, 1_000, half)
+		h.advance(3 * time.Second)
+		h.holdPeer(t, peer, 2_000, half)
+		h.advance(FetcherAnnounceFetchTimeout - 3*time.Second) // first half expired
+		h.resetLookups()
+		if n := h.f.Notify(peer, notifyTestHashes(50_000, 200)); n != half {
+			t.Fatalf("Notify recorded %d, want %d", n, half)
+		}
+		if got := h.lookups.Load(); got != half {
+			t.Fatalf("lookups = %d, want %d", got, half)
+		}
+		if got := h.announcedBy(peer); got != FetcherMaxAnnouncesPerPeer {
+			t.Fatalf("peer holds %d announces, want %d", got, FetcherMaxAnnouncesPerPeer)
+		}
+		if _, ok := h.announceOf(notifyTestHash(2_000)); !ok {
+			t.Fatal("a live announce was released")
+		}
+	})
+
+	t.Run("live entries keep the peer capped", func(t *testing.T) {
+		h := newNotifyHarness(t)
+		peer := notifyTestPeer(1)
+		h.fillPeer(t, peer, 1_000)
+		h.advance(FetcherAnnounceFetchTimeout - time.Nanosecond)
+		h.resetLookups()
+		if n := h.f.Notify(peer, notifyTestHashes(50_000, 10)); n != 0 {
+			t.Fatalf("Notify recorded %d before expiry, want 0", n)
+		}
+		if got := h.lookups.Load(); got != 0 {
+			t.Fatalf("lookups = %d at cap, want 0", got)
+		}
+		if got := h.announcedBy(peer); got != FetcherMaxAnnouncesPerPeer {
+			t.Fatalf("peer holds %d announces, want %d", got, FetcherMaxAnnouncesPerPeer)
+		}
+	})
+
+	t.Run("expired announce by another peer does not suppress the hash", func(t *testing.T) {
+		h := newNotifyHarness(t)
+		peer := notifyTestPeer(1)
+		rival := notifyTestPeer(2)
+		x := notifyTestHash(77)
+		if n := h.f.Notify(rival, []types.Hash{x}); n != 1 {
+			t.Fatalf("rival Notify recorded %d, want 1", n)
+		}
+		h.advance(FetcherAnnounceFetchTimeout)
+		if n := h.f.Notify(peer, []types.Hash{x}); n != 1 {
+			t.Fatalf("Notify of a hash whose announce expired recorded %d, want 1", n)
+		}
+		if ent, ok := h.announceOf(x); !ok || ent.origin != peer {
+			t.Fatalf("announce for x = (%v, %v), want origin peer", ent.origin, ok)
+		}
+		if got := h.announcedBy(rival); got != 0 {
+			t.Fatalf("rival holds %d announces, want 0", got)
+		}
+	})
+}
+
+// (h) A failed RequestBlocks rolls back only the entries its own call
+// recorded: if the announce expired and was recorded again meanwhile, the
+// newer entry survives.
+func TestFetcherNotifyRollbackKeepsNewerEntry(t *testing.T) {
+	h := newNotifyHarness(t)
+	peer := notifyTestPeer(1)
+	x := notifyTestHash(88)
+
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h.onRequest = func(p2p.NodeID, []types.Hash) error {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+			return errors.New("send failed")
+		}
+		return nil
+	}
+
+	done := make(chan int, 1)
+	go func() { done <- h.f.Notify(peer, []types.Hash{x}) }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first Notify never reached RequestBlocks")
+	}
+
+	// The first request is still in flight when its announce expires, is
+	// swept, and the same peer announces x again.
+	h.advance(FetcherAnnounceFetchTimeout)
+	h.f.pruneExpiredAnnounces()
+	reannouncedAt := h.f.clock.Now()
+	if n := h.f.Notify(peer, []types.Hash{x}); n != 1 {
+		close(release)
+		t.Fatalf("second Notify recorded %d, want 1", n)
+	}
+
+	close(release)
+	select {
+	case n := <-done:
+		if n != 0 {
+			t.Fatalf("failed Notify returned %d, want 0", n)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("first Notify did not finish")
+	}
+
+	ent, ok := h.announceOf(x)
+	if !ok {
+		t.Fatal("the late rollback removed the newer announce")
+	}
+	if ent.origin != peer || !ent.announcedAt.Equal(reannouncedAt) {
+		t.Fatalf("announce = (%v, %v), want the second call's entry", ent.origin, ent.announcedAt)
+	}
+	if got := h.announcedBy(peer); got != 1 {
+		t.Fatalf("peer holds %d announces, want 1", got)
+	}
+}
+
+// (i) After Stop, Notify records nothing and sends no request, including when
+// Stop lands while Notify is between rounds.
+func TestFetcherNotifyAfterStop(t *testing.T) {
+	t.Run("stopped before the call", func(t *testing.T) {
+		h := newNotifyHarness(t)
+		h.f.Stop()
+		h.resetLookups()
+		if n := h.f.Notify(notifyTestPeer(1), notifyTestHashes(1, 5)); n != 0 {
+			t.Fatalf("Notify after Stop recorded %d, want 0", n)
+		}
+		if got := h.lookups.Load(); got != 0 {
+			t.Fatalf("lookups = %d after Stop, want 0", got)
+		}
+		if got := h.requestCalls(); got != 0 {
+			t.Fatalf("RequestBlocks called %d times after Stop", got)
+		}
+		if got := h.totalAnnounced(); got != 0 {
+			t.Fatalf("%d announces recorded after Stop, want 0", got)
+		}
+	})
+
+	t.Run("stop during a later round rolls back earlier rounds", func(t *testing.T) {
+		h := newNotifyHarness(t)
+		peer := notifyTestPeer(1)
+		const held = FetcherMaxAnnouncesPerPeer - 2
+		h.holdPeer(t, peer, 1_000, held)
+		callsBefore := h.requestCalls()
+
+		u0, c1, u2 := notifyTestHash(10), notifyTestHash(11), notifyTestHash(12)
+		h.canonical[c1] = true
+		// Round 1 takes u0 and c1 and records u0; round 2 takes u2.
+		h.onLookup = func(hash types.Hash) {
+			if hash == u2 {
+				h.f.Stop()
+			}
+		}
+		if n := h.f.Notify(peer, []types.Hash{u0, c1, u2}); n != 0 {
+			t.Fatalf("Notify stopped mid-call recorded %d, want 0", n)
+		}
+		if got := h.requestCalls(); got != callsBefore {
+			t.Fatalf("RequestBlocks called %d times after Stop", got-callsBefore)
+		}
+		if _, ok := h.announceOf(u0); ok {
+			t.Fatal("announce recorded before Stop was not rolled back")
+		}
+		if got := h.announcedBy(peer); got != held {
+			t.Fatalf("peer holds %d announces, want %d", got, held)
+		}
+	})
+
+	t.Run("Start re-enables Notify", func(t *testing.T) {
+		var requests atomic.Int32
+		f := NewFetcher(FetcherConfig{
+			RequestBlocks: func(p2p.NodeID, []types.Hash) error {
+				requests.Add(1)
+				return nil
+			},
+		})
+		f.Start(t.Context())
+		f.Stop()
+		if n := f.Notify(notifyTestPeer(1), notifyTestHashes(1, 2)); n != 0 {
+			t.Fatalf("Notify after Stop recorded %d, want 0", n)
+		}
+		f.Start(t.Context())
+		t.Cleanup(f.Stop)
+		if n := f.Notify(notifyTestPeer(1), notifyTestHashes(1, 2)); n != 2 {
+			t.Fatalf("Notify after restart recorded %d, want 2", n)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("RequestBlocks called %d times, want 1", got)
+		}
+	})
+}
+
+// (j) Concurrent Notify calls from several peers over overlapping hashes keep
+// the bookkeeping consistent: per-peer counts match the table, no peer exceeds
+// its cap, and every tracked announce was requested from its origin.
+func TestFetcherNotifyConcurrentInvariants(t *testing.T) {
+	const (
+		peers      = 6
+		callers    = 3 // goroutines per peer
+		calls      = 150
+		poolSize   = 1_500
+		failModulo = 11
+	)
+	pool := notifyTestHashes(1, poolSize)
+	canonical := make(map[types.Hash]bool, poolSize/5)
+	for i, ph := range pool {
+		if i%5 == 0 {
+			canonical[ph] = true
+		}
+	}
+
+	var clockNs atomic.Int64
+	clockNs.Store(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano())
+	var reqMu sync.Mutex
+	requested := make(map[p2p.NodeID]map[types.Hash]int)
+	var reqCalls atomic.Int64
+	f := NewFetcher(FetcherConfig{
+		Clock:       notifyFuncClock(func() time.Time { return time.Unix(0, clockNs.Load()).UTC() }),
+		HasMomentum: func(x types.Hash) bool { return canonical[x] },
+		RequestBlocks: func(peer p2p.NodeID, hs []types.Hash) error {
+			if reqCalls.Add(1)%failModulo == 0 {
+				return errors.New("send failed")
+			}
+			reqMu.Lock()
+			defer reqMu.Unlock()
+			m := requested[peer]
+			if m == nil {
+				m = make(map[types.Hash]int)
+				requested[peer] = m
+			}
+			for _, x := range hs {
+				m[x]++
+			}
+			return nil
+		},
+	})
+
+	var wg sync.WaitGroup
+	for p := 0; p < peers; p++ {
+		for c := 0; c < callers; c++ {
+			wg.Add(1)
+			go func(peer p2p.NodeID, seed int64) {
+				defer wg.Done()
+				rng := rand.New(rand.NewSource(seed))
+				for i := 0; i < calls; i++ {
+					n := 1 + rng.Intn(16)
+					if rng.Intn(10) == 0 {
+						n = 1 + rng.Intn(2*MaxHashFetch)
+					}
+					batch := make([]types.Hash, n)
+					for j := range batch {
+						batch[j] = pool[rng.Intn(poolSize)]
+					}
+					f.Notify(peer, batch)
+					switch rng.Intn(40) {
+					case 0:
+						clockNs.Add(int64(FetcherAnnounceFetchTimeout / 2))
+					case 1:
+						f.pruneExpiredAnnounces()
+					}
+				}
+			}(notifyTestPeer(uint64(p)), int64(1_000*p+c))
+		}
+	}
+	wg.Wait()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	counts := make(map[p2p.NodeID]int)
+	for x, ent := range f.announces {
+		if ent.hash != x {
+			t.Fatalf("announce keyed %x holds hash %x", x[:], ent.hash[:])
+		}
+		if canonical[x] {
+			t.Fatalf("canonical hash %x was announced", x[:])
+		}
+		counts[ent.origin]++
+		if requested[ent.origin][x] == 0 {
+			t.Fatalf("announce %x by its origin was never successfully requested", x[:])
+		}
+	}
+	for peer, n := range f.announcesByPr {
+		if n <= 0 {
+			t.Fatalf("announcesByPr holds non-positive count %d", n)
+		}
+		if n > FetcherMaxAnnouncesPerPeer {
+			t.Fatalf("peer holds %d announces, cap %d", n, FetcherMaxAnnouncesPerPeer)
+		}
+		if counts[peer] != n {
+			t.Fatalf("announcesByPr = %d, table holds %d for the peer", n, counts[peer])
+		}
+	}
+	if len(counts) != len(f.announcesByPr) {
+		t.Fatalf("%d peers in the table, %d in announcesByPr", len(counts), len(f.announcesByPr))
+	}
+	t.Logf("tracked=%d peers=%d requests=%d", len(f.announces), len(counts), reqCalls.Load())
+}
+
+type notifyFuncClock func() time.Time
+
+func (c notifyFuncClock) Now() time.Time { return c() }
