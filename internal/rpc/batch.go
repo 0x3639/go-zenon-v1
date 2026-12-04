@@ -210,9 +210,36 @@ func extractFirstJSONValue(trimmed []byte, maxDepth int) ([]byte, error) {
 	return nil, jsonx.ErrInvalidJSON
 }
 
+// callRunner produces the outcome of one well-formed call to a registered
+// method. HandlePayload runs the handler; rejectPayload substitutes a fixed
+// error without running anything.
+type callRunner func(ctx context.Context, fn HandlerFunc, params json.RawMessage) (any, error)
+
+func invokeHandler(ctx context.Context, fn HandlerFunc, params json.RawMessage) (any, error) {
+	return fn(ctx, params)
+}
+
 // HandlePayload parses and executes a single or batch JSON-RPC 2.0 payload.
 // Returns (responseJSON, hasResponse). Notifications return (nil, false).
 func (d *Dispatcher) HandlePayload(ctx context.Context, raw []byte) ([]byte, bool) {
+	return d.handlePayload(ctx, raw, invokeHandler)
+}
+
+// rejectPayload returns the reply HandlePayload would give for raw if every
+// call that would run a handler failed with code/msg instead, without running
+// any handler. It applies the same envelope classification and batch limits:
+// notifications and incoming response envelopes stay silent, an "id":null call
+// is answered with id null, malformed requests and empty or over-limit batches
+// get the usual -32600/-32601 errors, and a batch reply honours maxRespBytes
+// (-32003 on the tail).
+func (d *Dispatcher) rejectPayload(raw []byte, code int, msg string) ([]byte, bool) {
+	rejection := &RPCError{Code: code, Message: msg}
+	return d.handlePayload(context.Background(), raw, func(context.Context, HandlerFunc, json.RawMessage) (any, error) {
+		return nil, rejection
+	})
+}
+
+func (d *Dispatcher) handlePayload(ctx context.Context, raw []byte, run callRunner) ([]byte, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return MarshalErrorResponse(nil, ErrCodeParseError, "empty request body"), true
@@ -226,7 +253,7 @@ func (d *Dispatcher) HandlePayload(ctx context.Context, raw []byte) ([]byte, boo
 
 	switch firstVal[0] {
 	case '{':
-		resp, hasResp := d.executeOneRaw(ctx, firstVal)
+		resp, hasResp := d.executeOneRaw(ctx, firstVal, run)
 		if !hasResp {
 			return nil, false
 		}
@@ -237,14 +264,14 @@ func (d *Dispatcher) HandlePayload(ctx context.Context, raw []byte) ([]byte, boo
 		return out, true
 
 	case '[':
-		return d.executeBatchRaw(ctx, firstVal)
+		return d.executeBatchRaw(ctx, firstVal, run)
 
 	default:
 		return MarshalErrorResponse(nil, ErrCodeInvalidRequest, "invalid request: expected JSON object or array"), true
 	}
 }
 
-func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RPCResponse, bool) {
+func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage, run callRunner) (RPCResponse, bool) {
 	var req struct {
 		ID     json.RawMessage `json:"id,omitempty"`
 		Method json.RawMessage `json:"method,omitempty"`
@@ -324,7 +351,7 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RP
 		}, true
 	}
 
-	result, err := fn(ctx, req.Params)
+	result, err := run(ctx, fn, req.Params)
 	if isNotification {
 		return RPCResponse{}, false
 	}
@@ -342,17 +369,38 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RP
 	}, true
 }
 
-func (d *Dispatcher) executeBatchRaw(ctx context.Context, raw []byte) ([]byte, bool) {
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(raw, &rawItems); err != nil {
+// scanBatchItems decodes the elements of the JSON array raw one at a time and
+// stops as soon as it sees element limit+1, so an over-limit batch is refused
+// after O(limit) work instead of materialising every element first.
+func scanBatchItems(raw []byte, limit int) (items []json.RawMessage, tooMany bool, err error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if _, err := dec.Token(); err != nil { // '['
+		return nil, false, err
+	}
+	for dec.More() {
+		if len(items) == limit {
+			return nil, true, nil
+		}
+		var item json.RawMessage
+		if err := dec.Decode(&item); err != nil {
+			return nil, false, err
+		}
+		items = append(items, item)
+	}
+	return items, false, nil
+}
+
+func (d *Dispatcher) executeBatchRaw(ctx context.Context, raw []byte, run callRunner) ([]byte, bool) {
+	rawItems, tooMany, err := scanBatchItems(raw, d.maxBatch)
+	if err != nil {
 		return MarshalErrorResponse(nil, ErrCodeParseError, fmt.Sprintf("parse batch: %s", sanitizeJSONErr(err))), true
 	}
 	// Spec/08 §3.1: batch call count must be in [1..1,000] (-32600 otherwise).
+	if tooMany {
+		return MarshalErrorResponse(nil, ErrCodeInvalidRequest, fmt.Sprintf("batch exceeds maximum of %d calls", d.maxBatch)), true
+	}
 	if len(rawItems) == 0 {
 		return MarshalErrorResponse(nil, ErrCodeInvalidRequest, "empty batch request"), true
-	}
-	if len(rawItems) > d.maxBatch {
-		return MarshalErrorResponse(nil, ErrCodeInvalidRequest, fmt.Sprintf("batch exceeds maximum of %d calls", d.maxBatch)), true
 	}
 
 	var buf bytes.Buffer
@@ -412,7 +460,7 @@ func (d *Dispatcher) executeBatchRaw(ctx context.Context, raw []byte) ([]byte, b
 			continue
 		}
 
-		resp, hasResp := d.executeOneRaw(ctx, itemTrimmed)
+		resp, hasResp := d.executeOneRaw(ctx, itemTrimmed, run)
 		if !hasResp {
 			continue
 		}

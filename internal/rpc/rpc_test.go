@@ -2498,13 +2498,49 @@ func readWSText(t *testing.T, c *testWSClient) []byte {
 
 func expectWSOverload(t *testing.T, raw []byte, wantID string) {
 	t.Helper()
+	expectWSError(t, raw, rpc.ErrCodeLimitExceeded, wantID)
+}
+
+// expectWSError asserts raw is a single JSON-RPC error with code and id.
+func expectWSError(t *testing.T, raw []byte, code int, wantID string) {
+	t.Helper()
 	var resp rpc.RPCResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		t.Fatalf("unmarshal %s: %v", raw, err)
 	}
-	if resp.Error == nil || resp.Error.Code != rpc.ErrCodeLimitExceeded || string(resp.ID) != wantID {
-		t.Fatalf("response = %s, want -32005 overload with id %s", raw, wantID)
+	if resp.Error == nil || resp.Error.Code != code || string(resp.ID) != wantID {
+		t.Fatalf("response = %s, want error %d with id %s", raw, code, wantID)
 	}
+}
+
+// expectWSBatchErrors asserts raw is a batch reply holding exactly one error
+// with code per wanted id, in order.
+func expectWSBatchErrors(t *testing.T, raw []byte, code int, wantIDs ...string) {
+	t.Helper()
+	var batch []rpc.RPCResponse
+	if err := json.Unmarshal(raw, &batch); err != nil || len(batch) != len(wantIDs) {
+		t.Fatalf("batch reply = %s (err=%v), want %d errors %d", raw, err, len(wantIDs), code)
+	}
+	for i, wantID := range wantIDs {
+		if batch[i].Error == nil || batch[i].Error.Code != code || string(batch[i].ID) != wantID {
+			t.Fatalf("batch reply[%d] = %s, want error %d with id %s", i, raw, code, wantID)
+		}
+	}
+}
+
+// countWSCallGoroutines counts goroutines inside (*wsConn).runCall, i.e. live
+// WS call workers, in a full goroutine dump.
+func countWSCallGoroutines() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	return bytes.Count(buf, []byte("rpc.(*wsConn).runCall("))
 }
 
 func expectWSResult(t *testing.T, raw []byte, wantID, wantResult string) {
@@ -2568,7 +2604,8 @@ func newWSGlobalGateDispatcher(started chan<- struct{}, release <-chan struct{})
 // call refused by that cap gets -32005 with its own id (singles and batches)
 // even when its own connection has free per-connection slots.
 func TestWSGlobalConcurrencyCapAcrossConnections(t *testing.T) {
-	defer rpc.SetWSCallBackpressureTimeout(100 * time.Millisecond)()
+	// Registered before the server starts, so cleanup stops the server first.
+	t.Cleanup(rpc.SetWSCallBackpressureTimeout(100 * time.Millisecond))
 
 	if rpc.DefaultMaxConcurrentWSRequests != 256 || rpc.DefaultConfig().MaxConcurrentWSRequests != rpc.DefaultMaxConcurrentWSRequests {
 		t.Fatalf("default MaxConcurrentWSRequests = (%d, %d), want 256",
@@ -2595,6 +2632,9 @@ func TestWSGlobalConcurrencyCapAcrossConnections(t *testing.T) {
 	waitStarted(t, started, globalCap)
 	if got := rpc.WSGlobalCallsInFlight(srv); got != globalCap {
 		t.Fatalf("WSGlobalCallsInFlight = %d, want %d", got, globalCap)
+	}
+	if got := countWSCallGoroutines(); got != globalCap {
+		t.Fatalf("live WS call goroutines = %d, want %d blocked holders", got, globalCap)
 	}
 
 	// A holder has 63 free per-connection slots, but the global cap still refuses it.
@@ -2641,7 +2681,8 @@ func TestWSGlobalConcurrencyCapAcrossConnections(t *testing.T) {
 // on the global gate, when a client holding a global slot disconnects, or when
 // the server stops with a call in flight.
 func TestWSGlobalConcurrencyCapReleasesSlotsOnTimeoutDisconnectAndShutdown(t *testing.T) {
-	defer rpc.SetWSCallBackpressureTimeout(20 * time.Millisecond)()
+	// Registered before the server starts, so cleanup stops the server first.
+	t.Cleanup(rpc.SetWSCallBackpressureTimeout(20 * time.Millisecond))
 
 	started := make(chan struct{}, 16)
 	release := make(chan struct{}, 16)
@@ -2696,9 +2737,12 @@ func TestWSGlobalConcurrencyCapReleasesSlotsOnTimeoutDisconnectAndShutdown(t *te
 
 // TestWSSlowReadersDoNotStarveGlobalCallSlots verifies the LUP-205 slow-reader
 // fix. Several clients pipeline large-response calls and never read, so their
-// response queues fill and every one of their per-connection workers parks in
-// sendResponse. Those parked workers must hold no global slot: another client
-// still gets served, instead of -32005, after the 500 ms backpressure window.
+// reply queues fill. Each such connection must then wait for reply room in its
+// read loop, before admission, instead of parking up to 64 call goroutines
+// behind its full queue: live call goroutines across all connections stay
+// within MaxConcurrentWSRequests, the stalled connections hold no call slot or
+// call goroutine, another client is served without -32005 while they stay
+// open, and each of them resumes as soon as its client reads.
 func TestWSSlowReadersDoNotStarveGlobalCallSlots(t *testing.T) {
 	const (
 		globalCap     = 8
@@ -2706,6 +2750,11 @@ func TestWSSlowReadersDoNotStarveGlobalCallSlots(t *testing.T) {
 		callsPerConn  = 2048
 		responseBytes = 16 * 1024
 	)
+	// Keep the stalled connections open for the whole test: the liveness
+	// checks below must not race the default 10s write deadline. Registered
+	// before the server starts, so cleanup stops the server first.
+	t.Cleanup(rpc.SetWSWriteTimeout(2 * time.Minute))
+
 	bigResult := strings.Repeat("z", responseBytes)
 	var handled [slowConns]atomic.Int64
 	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
@@ -2720,6 +2769,7 @@ func TestWSSlowReadersDoNotStarveGlobalCallSlots(t *testing.T) {
 		return "pong", nil
 	})
 	srv := startWSGlobalGateServer(t, disp, globalCap)
+	baseGoroutines := runtime.NumGoroutine()
 
 	var writers sync.WaitGroup
 	slow := make([]*testWSClient, slowConns)
@@ -2731,11 +2781,11 @@ func TestWSSlowReadersDoNotStarveGlobalCallSlots(t *testing.T) {
 		writers.Add(1)
 		go func(c *testWSClient, method string) {
 			defer writers.Done()
-			_ = c.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			_ = c.conn.SetWriteDeadline(time.Now().Add(time.Minute))
 			for id := 1; id <= callsPerConn; id++ {
 				req := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":%q}`, id, method)
 				if err := c.writeMaskedFrame(0x1, true, []byte(req)); err != nil {
-					return // the server stopped reading, or the test closed the conn
+					return // the test closed the conn
 				}
 			}
 		}(slow[i], fmt.Sprintf("test.big%d", i))
@@ -2748,11 +2798,15 @@ func TestWSSlowReadersDoNotStarveGlobalCallSlots(t *testing.T) {
 	}()
 
 	// Wait until every slow connection stops making progress for well over
-	// the backpressure window, without having handled all of its calls.
+	// the backpressure window, sampling live call goroutines on every poll.
 	var last [slowConns]int64
+	maxCallGoroutines := 0
 	stableSince := time.Now()
 	deadline := time.Now().Add(30 * time.Second)
 	for {
+		if n := countWSCallGoroutines(); n > maxCallGoroutines {
+			maxCallGoroutines = n
+		}
 		changed := false
 		for i := range last {
 			if n := handled[i].Load(); n != last[i] {
@@ -2769,19 +2823,39 @@ func TestWSSlowReadersDoNotStarveGlobalCallSlots(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Logf("slow connections stalled after handling %v calls", last)
+	extraGoroutines := runtime.NumGoroutine() - baseGoroutines
+	t.Logf("slow connections stalled after handling %v calls; peak live call goroutines %d; %d extra goroutines",
+		last, maxCallGoroutines, extraGoroutines)
 	for i, n := range last {
 		if n >= callsPerConn {
-			t.Fatalf("slow conn %d handled all %d calls; its response queue never filled", i, n)
+			t.Fatalf("slow conn %d handled all %d calls; its reply queue never filled", i, n)
+		}
+		if n < int64(rpc.WSOutboundQueueCap) {
+			t.Fatalf("slow conn %d stalled after %d calls, before its %d-reply queue filled", i, n, rpc.WSOutboundQueueCap)
 		}
 	}
 
-	// The slow readers' parked workers must not hold any global slot.
+	// (a) Live call goroutines never exceeded the global cap, and a stalled
+	// connection parks none at all: it waits for reply room in its read loop.
+	if maxCallGoroutines > globalCap {
+		t.Fatalf("peak live WS call goroutines = %d, want <= MaxConcurrentWSRequests (%d)", maxCallGoroutines, globalCap)
+	}
+	if n := countWSCallGoroutines(); n != 0 {
+		t.Fatalf("stalled slow connections hold %d live call goroutines, want 0", n)
+	}
+	if limit := 4 * slowConns; extraGoroutines > limit {
+		t.Fatalf("%d extra goroutines with %d stalled connections, want <= %d (read loop, writer and client writer each), not up to %d parked workers each",
+			extraGoroutines, slowConns, limit, rpc.MaxWSCallsPerConn)
+	}
 	if got := rpc.WSGlobalCallsInFlight(srv); got != 0 {
-		t.Fatalf("WSGlobalCallsInFlight with slow readers parked in sendResponse = %d, want 0", got)
+		t.Fatalf("WSGlobalCallsInFlight with stalled slow readers = %d, want 0", got)
+	}
+	// (b) The slow connections are open, not reaped by write deadlines.
+	if got := srv.ActiveConnections(); got != slowConns {
+		t.Fatalf("ActiveConnections with stalled slow readers = %d, want %d", got, slowConns)
 	}
 
-	// Another client still gets through, for more calls than the global cap.
+	// Another client gets through, for more calls than the global cap.
 	fast := dialWSGlobalGate(t, srv)
 	for i := 0; i < 2*globalCap; i++ {
 		sendWSText(t, fast, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test.ping"}`, 9000+i))
@@ -2799,14 +2873,117 @@ func TestWSSlowReadersDoNotStarveGlobalCallSlots(t *testing.T) {
 		t.Fatalf("fast client got %d distinct responses, want %d", len(seen), 2*globalCap)
 	}
 
-	// Confirm the scenario: stalling short of callsPerConn means each slow
-	// connection's read loop is blocked with all 64 per-connection workers
-	// parked in sendResponse behind a full response queue, so it handled at
-	// least queue depth + 64 calls.
-	minParked := int64(rpc.WSOutboundQueueCap + rpc.MaxWSCallsPerConn)
-	for i, n := range last {
-		if n < minParked {
-			t.Fatalf("slow conn %d stalled after %d calls, want >= %d (full queue + 64 parked workers)", i, n, minParked)
+	// The slow connections stayed open, and stalled, while it was served.
+	if got := srv.ActiveConnections(); got != slowConns+1 {
+		t.Fatalf("ActiveConnections after the fast client's calls = %d, want %d", got, slowConns+1)
+	}
+	for i := range handled {
+		if n := handled[i].Load(); n != last[i] {
+			t.Fatalf("slow conn %d went from %d to %d calls while its client was not reading", i, last[i], n)
 		}
+	}
+
+	// Each slow connection is live, not wedged: once its client reads, its
+	// queued replies arrive intact and its read loop admits calls again.
+	for i, c := range slow {
+		resumeBy := time.Now().Add(10 * time.Second)
+		for handled[i].Load() <= last[i] {
+			if time.Now().After(resumeBy) {
+				t.Fatalf("slow conn %d did not resume after its client started reading", i)
+			}
+			raw := readWSText(t, c)
+			var resp rpc.RPCResponse
+			if err := json.Unmarshal(raw, &resp); err != nil || resp.Error != nil || resp.Result != bigResult {
+				t.Fatalf("slow conn %d reply while resuming = %.120s (err=%v)", i, raw, err)
+			}
+		}
+	}
+}
+
+// TestWSOverloadRepliesFollowDispatchClassification verifies that a payload
+// refused for overload is answered exactly as normal dispatch would classify
+// it: incoming response envelopes and notifications stay silent, an "id":null
+// call gets -32005 with id null, empty and over-limit batches get -32600, and
+// a valid batch gets -32005 per call that expects a reply.
+func TestWSOverloadRepliesFollowDispatchClassification(t *testing.T) {
+	// Registered before the server starts, so cleanup stops the server first.
+	t.Cleanup(rpc.SetWSCallBackpressureTimeout(20 * time.Millisecond))
+
+	started := make(chan struct{}, 4)
+	release := make(chan struct{}, 4)
+	srv := startWSGlobalGateServer(t, newWSGlobalGateDispatcher(started, release), 1)
+	holder := dialWSGlobalGate(t, srv)
+	sendWSText(t, holder, `{"jsonrpc":"2.0","id":1,"method":"test.block"}`)
+	waitStarted(t, started, 1)
+
+	// Replies are queued in read order, so each expected frame also proves
+	// that the payloads sent before it produced none.
+	c := dialWSGlobalGate(t, srv)
+	sendWSText(t, c, `{"jsonrpc":"2.0","id":1,"result":"ok"}`)
+	sendWSText(t, c, `{"jsonrpc":"2.0","id":2,"error":{"code":-1,"message":"x"}}`)
+	sendWSText(t, c, `{"jsonrpc":"2.0","method":"test.ping"}`)
+	sendWSText(t, c, `{"jsonrpc":"2.0","id":null,"method":"test.ping"}`)
+	expectWSOverload(t, readWSText(t, c), "null")
+
+	sendWSText(t, c, `[]`)
+	expectWSError(t, readWSText(t, c), rpc.ErrCodeInvalidRequest, "null")
+	call := `{"jsonrpc":"2.0","id":1,"method":"test.ping"}`
+	overLimit := "[" + strings.Repeat(call+",", rpc.MaxBatchCalls) + call + "]"
+	sendWSText(t, c, overLimit)
+	expectWSError(t, readWSText(t, c), rpc.ErrCodeInvalidRequest, "null")
+	sendWSText(t, c, `[{"jsonrpc":"2.0","id":5,"result":"ok"},{"jsonrpc":"2.0","method":"test.ping"},{"jsonrpc":"2.0","id":null,"method":"test.ping"},{"jsonrpc":"2.0","id":"b6","method":"test.ping"}]`)
+	expectWSBatchErrors(t, readWSText(t, c), rpc.ErrCodeLimitExceeded, "null", `"b6"`)
+	sendWSText(t, c, `[{"jsonrpc":"2.0","id":7,"result":"ok"},{"jsonrpc":"2.0","method":"test.ping"}]`)
+	sendWSText(t, c, `{"jsonrpc":"2.0","id":8,"method":"test.ping"}`)
+	expectWSOverload(t, readWSText(t, c), "8")
+
+	if got := rpc.WSGlobalCallsInFlight(srv); got != 1 {
+		t.Fatalf("overload replies changed WSGlobalCallsInFlight to %d, want 1", got)
+	}
+	release <- struct{}{}
+	expectWSResult(t, readWSText(t, holder), "1", "done")
+	waitWSGlobalCallsInFlight(t, srv, 0)
+
+	// Normal dispatch classifies the same envelopes the same way.
+	sendWSText(t, c, `{"jsonrpc":"2.0","id":1,"result":"ok"}`)
+	sendWSText(t, c, `{"jsonrpc":"2.0","method":"test.ping"}`)
+	sendWSText(t, c, `{"jsonrpc":"2.0","id":null,"method":"test.ping"}`)
+	expectWSResult(t, readWSText(t, c), "null", "pong")
+}
+
+// TestWSHandlerPanicIsRecoveredAndConnectionStaysUsable verifies that a
+// panicking handler neither crashes the node nor leaks a slot: the call gets
+// -32603 with its id (each call of a batch likewise, a notification nothing),
+// and the same connection keeps serving calls under a global cap of one.
+func TestWSHandlerPanicIsRecoveredAndConnectionStaysUsable(t *testing.T) {
+	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+	disp.RegisterMethod("test.panic", func(context.Context, json.RawMessage) (any, error) {
+		panic("handler panic")
+	})
+	disp.RegisterMethod("test.ping", func(context.Context, json.RawMessage) (any, error) {
+		return "pong", nil
+	})
+	srv := startWSGlobalGateServer(t, disp, 1)
+	c := dialWSGlobalGate(t, srv)
+
+	sendWSText(t, c, `{"jsonrpc":"2.0","id":1,"method":"test.panic"}`)
+	expectWSError(t, readWSText(t, c), rpc.ErrCodeInternalError, "1")
+	sendWSText(t, c, `{"jsonrpc":"2.0","id":2,"method":"test.ping"}`)
+	expectWSResult(t, readWSText(t, c), "2", "pong")
+
+	sendWSText(t, c, `{"jsonrpc":"2.0","method":"test.panic"}`)
+	sendWSText(t, c, `[{"jsonrpc":"2.0","id":3,"method":"test.panic"},{"jsonrpc":"2.0","method":"test.panic"},{"jsonrpc":"2.0","id":"p4","method":"test.ping"}]`)
+	expectWSBatchErrors(t, readWSText(t, c), rpc.ErrCodeInternalError, "3", `"p4"`)
+
+	// More panics than the connection has call slots: none may leak.
+	for i := 0; i < rpc.MaxWSCallsPerConn+8; i++ {
+		sendWSText(t, c, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test.panic"}`, 100+i))
+		expectWSError(t, readWSText(t, c), rpc.ErrCodeInternalError, fmt.Sprint(100+i))
+	}
+	waitWSGlobalCallsInFlight(t, srv, 0)
+	sendWSText(t, c, `{"jsonrpc":"2.0","id":5,"method":"test.ping"}`)
+	expectWSResult(t, readWSText(t, c), "5", "pong")
+	if got := srv.ActiveConnections(); got != 1 {
+		t.Fatalf("ActiveConnections after handler panics = %d, want 1", got)
 	}
 }

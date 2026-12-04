@@ -297,11 +297,11 @@ func TestWSPipelinedOverloadPreservesExactIDs(t *testing.T) {
 	}
 }
 
-// TestWSCallSlotAdmissionNeverLeaksSlots covers acquireCallSlot and
-// dispatchCall directly (LUP-205): an admitted call holds exactly one
-// per-connection and one global slot, a refused call holds neither, both
-// stages share one backpressure window, and the global slot is returned even
-// when the handler panics.
+// TestWSCallSlotAdmissionNeverLeaksSlots covers acquireCallSlot and runCall
+// directly (LUP-205): an admitted call holds exactly one per-connection and one
+// global slot, a refused call holds neither, both stages share one
+// backpressure window, and a panicking handler is answered with -32603 while
+// every slot and the reply reservation come back.
 func TestWSCallSlotAdmissionNeverLeaksSlots(t *testing.T) {
 	origTimeout := wsCallBackpressureTimeout
 	defer func() { wsCallBackpressureTimeout = origTimeout }()
@@ -309,9 +309,11 @@ func TestWSCallSlotAdmissionNeverLeaksSlots(t *testing.T) {
 
 	newConn := func(perConn, global int) *wsConn {
 		return &wsConn{
-			callSem:  make(chan struct{}, perConn),
-			closedCh: make(chan struct{}),
-			server:   &WSServer{callGate: make(chan struct{}, global)},
+			respCh:    make(chan []byte, 4),
+			respSlots: make(chan struct{}, 4),
+			callSem:   make(chan struct{}, perConn),
+			closedCh:  make(chan struct{}),
+			server:    &WSServer{callGate: make(chan struct{}, global)},
 		}
 	}
 	held := func(c *wsConn) (int, int) { return len(c.callSem), len(c.server.callGate) }
@@ -331,8 +333,7 @@ func TestWSCallSlotAdmissionNeverLeaksSlots(t *testing.T) {
 	if conn, global := held(c); conn != 1 || global != 1 {
 		t.Fatalf("global-gate timeout leaked slots: held = (%d, %d), want (1, 1)", conn, global)
 	}
-	c.releaseGlobalCallSlot()
-	c.releaseConnCallSlot()
+	c.releaseCallSlots()
 	if conn, global := held(c); conn != 0 || global != 0 {
 		t.Fatalf("after release held = (%d, %d), want (0, 0)", conn, global)
 	}
@@ -396,7 +397,8 @@ func TestWSCallSlotAdmissionNeverLeaksSlots(t *testing.T) {
 		t.Fatalf("shared-budget timeout held = (%d, %d), want (0, 1)", conn, global)
 	}
 
-	// A panicking handler still returns both slots via the deferred releases.
+	// A panicking handler is recovered inside runCall, as serveConn runs it:
+	// the call gets -32603 with its id and nothing leaks.
 	wsCallBackpressureTimeout = 30 * time.Millisecond
 	disp := NewDispatcher(MaxBatchCalls, MaxBatchResponseBytes)
 	disp.RegisterMethod("test.panic", func(context.Context, json.RawMessage) (any, error) {
@@ -404,20 +406,32 @@ func TestWSCallSlotAdmissionNeverLeaksSlots(t *testing.T) {
 	})
 	c = newConn(1, 1)
 	c.dispatcher = disp
+	if !c.reserveResponseSlot(ctx) {
+		t.Fatalf("reserve reply slot before panic failed")
+	}
 	if admitted, alive := c.acquireCallSlot(ctx); !admitted || !alive {
 		t.Fatalf("acquire before panic = (%v, %v), want (true, true)", admitted, alive)
 	}
 	func() {
-		defer func() {
-			if r := recover(); r == nil {
-				t.Fatalf("expected handler panic to propagate")
-			}
-		}()
-		defer c.releaseConnCallSlot()
-		c.dispatchCall(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"test.panic"}`))
+		defer c.releaseCallSlots()
+		c.runCall(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"test.panic"}`))
 	}()
 	if conn, global := held(c); conn != 0 || global != 0 {
 		t.Fatalf("panicking handler leaked slots: held = (%d, %d), want (0, 0)", conn, global)
+	}
+	select {
+	case raw := <-c.respCh:
+		c.releaseResponseSlot() // what the writer does on dequeue
+		var resp RPCResponse
+		if err := json.Unmarshal(raw, &resp); err != nil || resp.Error == nil ||
+			resp.Error.Code != ErrCodeInternalError || string(resp.ID) != "1" {
+			t.Fatalf("panic reply = %s (err=%v), want -32603 with id 1", raw, err)
+		}
+	default:
+		t.Fatalf("panicking handler queued no -32603 reply")
+	}
+	if n := len(c.respSlots); n != 0 {
+		t.Fatalf("panicking handler leaked %d reply reservations", n)
 	}
 
 	// A conn without a server (unit-test construction) only uses its own quota.
@@ -425,9 +439,241 @@ func TestWSCallSlotAdmissionNeverLeaksSlots(t *testing.T) {
 	if admitted, alive := bare.acquireCallSlot(ctx); !admitted || !alive {
 		t.Fatalf("serverless acquire = (%v, %v), want (true, true)", admitted, alive)
 	}
-	bare.releaseGlobalCallSlot()
-	bare.releaseConnCallSlot()
+	bare.releaseCallSlots()
 	if len(bare.callSem) != 0 {
 		t.Fatalf("serverless release left %d per-conn slots held", len(bare.callSem))
+	}
+}
+
+// TestWSReplyReservationNeverBlocksCallWorkers covers the LUP-205 reply
+// reservation directly: with every reply slot reserved and nothing draining
+// the queue, admitted calls still finish and return their call slots; the next
+// reservation (the read loop's backpressure point) waits while holding no call
+// slot; and a call with no reply returns its reservation.
+func TestWSReplyReservationNeverBlocksCallWorkers(t *testing.T) {
+	const queueCap = 4
+	disp := NewDispatcher(MaxBatchCalls, MaxBatchResponseBytes)
+	disp.RegisterMethod("test.ping", func(context.Context, json.RawMessage) (any, error) {
+		return "pong", nil
+	})
+	c := &wsConn{
+		respCh:     make(chan []byte, queueCap),
+		respSlots:  make(chan struct{}, queueCap),
+		callSem:    make(chan struct{}, MaxWSCallsPerConn),
+		closedCh:   make(chan struct{}),
+		server:     &WSServer{callGate: make(chan struct{}, 2)},
+		dispatcher: disp,
+	}
+	ctx := context.Background()
+
+	// Fill the whole queue with no writer running: every worker still exits.
+	var workers sync.WaitGroup
+	for id := 1; id <= queueCap; id++ {
+		if !c.reserveResponseSlot(ctx) {
+			t.Fatalf("reserve %d/%d failed", id, queueCap)
+		}
+		if admitted, alive := c.acquireCallSlot(ctx); !admitted || !alive {
+			t.Fatalf("acquire %d = (%v, %v), want (true, true)", id, admitted, alive)
+		}
+		workers.Add(1)
+		go func(id int) {
+			defer workers.Done()
+			defer c.releaseCallSlots()
+			c.runCall(ctx, []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test.ping"}`, id)))
+		}(id)
+	}
+	done := make(chan struct{})
+	go func() { workers.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("call workers blocked handing replies to a full, undrained queue")
+	}
+	if len(c.respCh) != queueCap || len(c.respSlots) != queueCap || len(c.callSem) != 0 || len(c.server.callGate) != 0 {
+		t.Fatalf("after full queue: queued=%d reserved=%d conn=%d global=%d, want %d/%d/0/0",
+			len(c.respCh), len(c.respSlots), len(c.callSem), len(c.server.callGate), queueCap, queueCap)
+	}
+
+	// The read loop's next reservation waits, holding no call slot, until the
+	// writer dequeues a reply.
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	reserved := c.reserveResponseSlot(waitCtx)
+	cancel()
+	if reserved {
+		t.Fatalf("reserved a reply slot beyond the queue capacity")
+	}
+	<-c.respCh
+	c.releaseResponseSlot() // what the writer does on dequeue
+	if !c.reserveResponseSlot(ctx) {
+		t.Fatalf("reserve after the writer dequeued a reply failed")
+	}
+
+	// A call with no reply (notification) returns its reservation.
+	c.releaseResponseSlot()
+	before := len(c.respSlots)
+	if !c.reserveResponseSlot(ctx) {
+		t.Fatalf("reserve for notification failed")
+	}
+	if admitted, alive := c.acquireCallSlot(ctx); !admitted || !alive {
+		t.Fatalf("acquire for notification = (%v, %v), want (true, true)", admitted, alive)
+	}
+	func() {
+		defer c.releaseCallSlots()
+		c.runCall(ctx, []byte(`{"jsonrpc":"2.0","method":"test.ping"}`))
+	}()
+	if got := len(c.respSlots); got != before {
+		t.Fatalf("notification left %d reservations, want %d", got, before)
+	}
+
+	// A connection that closes while the read loop waits for room is not alive.
+	c.respSlots <- struct{}{}
+	close(c.closedCh)
+	if c.reserveResponseSlot(ctx) {
+		t.Fatalf("reserve on a full queue of a closed connection succeeded")
+	}
+}
+
+// TestRejectPayloadMatchesDispatchClassification checks that rejectPayload,
+// used for WS overload and handler-panic replies, answers every payload exactly
+// as HandlePayload does when each handler fails with the same error, without
+// running any handler; and that its batch scan honours the configured
+// MaxBatchCalls with bounded work and the configured MaxBatchResponseBytes.
+func TestRejectPayloadMatchesDispatchClassification(t *testing.T) {
+	const msg = "overloaded"
+	ctx := context.Background()
+	var ran atomic.Int64
+	newDisp := func(maxBatch, maxRespBytes int) *Dispatcher {
+		d := NewDispatcher(maxBatch, maxRespBytes)
+		d.RegisterMethod("test.ping", func(context.Context, json.RawMessage) (any, error) {
+			ran.Add(1)
+			return nil, &RPCError{Code: ErrCodeLimitExceeded, Message: msg}
+		})
+		return d
+	}
+	check := func(d *Dispatcher, payload string) ([]byte, bool) {
+		t.Helper()
+		want, wantHas := d.HandlePayload(ctx, []byte(payload))
+		ran.Store(0)
+		got, gotHas := d.rejectPayload([]byte(payload), ErrCodeLimitExceeded, msg)
+		if n := ran.Load(); n != 0 {
+			t.Fatalf("rejectPayload(%.80s) ran %d handlers", payload, n)
+		}
+		if gotHas != wantHas || !bytes.Equal(got, want) {
+			t.Fatalf("rejectPayload(%.80s) = (%s, %v), dispatch = (%s, %v)", payload, got, gotHas, want, wantHas)
+		}
+		return got, gotHas
+	}
+	single := func(raw []byte) RPCResponse {
+		t.Helper()
+		var resp RPCResponse
+		if err := json.Unmarshal(raw, &resp); err != nil || resp.Error == nil {
+			t.Fatalf("reply %s (err=%v), want one JSON-RPC error", raw, err)
+		}
+		return resp
+	}
+
+	d := newDisp(3, MaxBatchResponseBytes)
+	for _, p := range []string{
+		`{"jsonrpc":"2.0","id":"s","method":"test.ping"}`,
+		`{"jsonrpc":"2.0","id":1}`,
+		`{"jsonrpc":"2.0","id":{},"method":"test.ping"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"nope"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"test.ping"} trailing`,
+		`123`,
+		`[1,{"jsonrpc":"2.0","id":9,"method":"test.ping"}]`,
+	} {
+		check(d, p)
+	}
+
+	// The classification cases the overload path must get right.
+	if raw, has := check(d, `{"jsonrpc":"2.0","id":1,"result":"ok"}`); has {
+		t.Fatalf("incoming response envelope answered: %s", raw)
+	}
+	if raw, has := check(d, `{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"x"}}`); has {
+		t.Fatalf("incoming error envelope answered: %s", raw)
+	}
+	if raw, has := check(d, `{"jsonrpc":"2.0","method":"test.ping"}`); has {
+		t.Fatalf("notification answered: %s", raw)
+	}
+	raw, _ := check(d, `{"jsonrpc":"2.0","id":null,"method":"test.ping"}`)
+	if resp := single(raw); resp.Error.Code != ErrCodeLimitExceeded || string(resp.ID) != "null" {
+		t.Fatalf("id:null call reply = %s, want -32005 with id null", raw)
+	}
+	raw, _ = check(d, `[]`)
+	if resp := single(raw); resp.Error.Code != ErrCodeInvalidRequest {
+		t.Fatalf("empty batch reply = %s, want -32600", raw)
+	}
+	raw, _ = check(d, `[1,2,3,4]`)
+	if resp := single(raw); resp.Error.Code != ErrCodeInvalidRequest || resp.Error.Message != "batch exceeds maximum of 3 calls" {
+		t.Fatalf("over-limit batch reply = %s, want -32600 for the configured maximum of 3", raw)
+	}
+	raw, _ = check(d, `[{"jsonrpc":"2.0","id":1,"method":"test.ping"},{"jsonrpc":"2.0","method":"test.ping"},{"jsonrpc":"2.0","id":2,"result":"ok"}]`)
+	var batch []RPCResponse
+	if err := json.Unmarshal(raw, &batch); err != nil || len(batch) != 1 || batch[0].Error.Code != ErrCodeLimitExceeded || string(batch[0].ID) != "1" {
+		t.Fatalf("mixed batch reply = %s (err=%v), want only id 1's -32005", raw, err)
+	}
+	if raw, has := check(d, `[{"jsonrpc":"2.0","method":"test.ping"},{"jsonrpc":"2.0","id":2,"result":"ok"}]`); has {
+		t.Fatalf("batch of notifications and response envelopes answered: %s", raw)
+	}
+
+	// The batch reply honours MaxBatchResponseBytes: once the next -32005 would
+	// cross it, that item and the rest get -32003, ids preserved.
+	small := newDisp(MaxBatchCalls, 300)
+	var calls []string
+	for id := 1; id <= 10; id++ {
+		calls = append(calls, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test.ping"}`, id))
+	}
+	raw, _ = check(small, "["+strings.Join(calls, ",")+"]")
+	batch = nil
+	if err := json.Unmarshal(raw, &batch); err != nil || len(batch) != 10 {
+		t.Fatalf("capped batch reply = %s (err=%v), want 10 errors", raw, err)
+	}
+	limited, truncatedAt := 0, -1
+	for i, r := range batch {
+		if string(r.ID) != fmt.Sprint(i+1) {
+			t.Fatalf("capped batch reply[%d] id = %s, want %d", i, r.ID, i+1)
+		}
+		switch {
+		case r.Error.Code == ErrCodeLimitExceeded && truncatedAt < 0:
+			limited++
+		case r.Error.Code == ErrCodeResponseTooLarge:
+			if truncatedAt < 0 {
+				truncatedAt = i
+			}
+		default:
+			t.Fatalf("capped batch reply[%d] = %+v after truncation at %d", i, r.Error, truncatedAt)
+		}
+	}
+	if limited == 0 || truncatedAt < 0 {
+		t.Fatalf("capped batch reply = %s, want -32005 then -32003 once 300 B is reached", raw)
+	}
+	prefix, _ := json.Marshal(batch[:limited])
+	if len(prefix) > 300 {
+		t.Fatalf("-32005 part of the capped reply is %d B, over the 300 B cap", len(prefix))
+	}
+
+	// Over-limit batches are refused after bounded work: a 2,000,001-element
+	// array allocates about as little as a 1,001-element one, where decoding
+	// every element first would allocate well over 50 MB.
+	huge := []byte("[" + strings.Repeat("0,", 2_000_000) + "0]")
+	full := newDisp(MaxBatchCalls, MaxBatchResponseBytes)
+	for name, run := range map[string]func() ([]byte, bool){
+		"rejectPayload": func() ([]byte, bool) { return full.rejectPayload(huge, ErrCodeLimitExceeded, msg) },
+		"HandlePayload": func() ([]byte, bool) { return full.HandlePayload(ctx, huge) },
+	} {
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		raw, has := run()
+		runtime.ReadMemStats(&after)
+		if !has {
+			t.Fatalf("%s(huge batch) gave no reply", name)
+		}
+		if resp := single(raw); resp.Error.Code != ErrCodeInvalidRequest {
+			t.Fatalf("%s(huge batch) = %s, want -32600", name, raw)
+		}
+		if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 4<<20 {
+			t.Fatalf("%s(huge batch) allocated %d B, want bounded by MaxBatchCalls (< 4 MiB)", name, alloc)
+		}
 	}
 }
