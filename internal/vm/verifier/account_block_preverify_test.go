@@ -230,6 +230,47 @@ func TestPreverifiedHashSnapshotMirrorsComputeHashEquivalences(t *testing.T) {
 	}
 }
 
+// The test above takes the snapshot with a non-nil descendant and swaps in a
+// nil one afterwards. This one takes the snapshot with a nil descendant
+// already in place, so PreverifyAccountBlock itself (not just matchesHash)
+// must handle the nil entry and record it as ZeroHash.
+func TestPreverifiedHashSnapshotTakenWithNilDescendant(t *testing.T) {
+	t.Parallel()
+	blk := newHashInputsTestBlock()
+	blk.DescendantBlocks = []*nom.AccountBlock{nil, blk.DescendantBlocks[1]}
+	blk.Hash = blk.ComputeHash()
+	pv := PreverifyAccountBlock(blk)
+	if !pv.HashOK {
+		t.Fatal("block with a nil descendant must preverify with HashOK")
+	}
+	if !pv.matchesHash(blk) {
+		t.Fatal("unmodified block with a nil descendant must hit matchesHash")
+	}
+
+	blk.DescendantBlocks[0] = &nom.AccountBlock{} // Hash == ZeroHash
+	if blk.ComputeHash() != blk.Hash {
+		t.Fatal("nil and zero-hash descendants must hash identically")
+	}
+	if !pv.matchesHash(blk) {
+		t.Fatal("swapping a nil descendant for a zero-hash one must keep matchesHash")
+	}
+	ctx := (*Context)(nil).WithPreverified(pv)
+	if err := hashStep(ctx, blk); err != nil {
+		t.Fatalf("hash-equivalent descendant swap: %v", err)
+	}
+
+	blk.DescendantBlocks[0] = &nom.AccountBlock{Hash: types.Hash{0x01}}
+	if blk.ComputeHash() == blk.Hash {
+		t.Fatal("a non-zero descendant hash must change the ComputeHash result")
+	}
+	if pv.matchesHash(blk) {
+		t.Fatal("matchesHash must miss once the nil slot holds a non-zero hash")
+	}
+	if err := hashStep(ctx, blk); !errors.Is(err, vmerr.ErrABHashInvalid) {
+		t.Fatalf("got %v, want ErrABHashInvalid", err)
+	}
+}
+
 // A PreverifiedBlock not built by PreverifyAccountBlock has no hash snapshot,
 // so its exported HashOK is never trusted.
 func TestHandBuiltPreverifiedBlockNeverReusesHashOK(t *testing.T) {
@@ -292,25 +333,38 @@ func TestPreverifiedSigAndPoWSnapshotsAreNotAliased(t *testing.T) {
 		})
 	}
 
+	// Each case flips bits until the block fails PoW, so the expected verdict
+	// is fixed. At Difficulty 8 a flip passes PoW with probability ~1/8, so a
+	// few flips suffice; the cap only stops a broken CheckPoWNonce (one that
+	// always passes) from hanging the test until the package timeout.
+	const maxPoWFlips = 256
+	flipUntilPoWFails := func(t *testing.T, b *nom.AccountBlock, flip func(i int)) {
+		t.Helper()
+		for i := 0; pow.CheckPoWNonce(b); i++ {
+			if i == maxPoWFlips {
+				t.Fatalf("block still passes PoW after %d bit flips; CheckPoWNonce looks broken", maxPoWFlips)
+			}
+			flip(i)
+		}
+	}
 	powCases := []struct {
 		name   string
-		mutate func(b *nom.AccountBlock)
+		mutate func(t *testing.T, b *nom.AccountBlock)
 	}{
-		{"Nonce bytes in place", func(b *nom.AccountBlock) {
-			// Flip nonce bits until the nonce fails PoW, so the expected verdict is fixed.
-			for i := 0; pow.CheckPoWNonce(b); i++ {
+		{"Nonce bytes in place", func(t *testing.T, b *nom.AccountBlock) {
+			flipUntilPoWFails(t, b, func(i int) {
 				b.Nonce.Data[i%nom.NonceSize] ^= byte(1 << (i / nom.NonceSize % 8))
-			}
+			})
 		}},
-		{"Address in place", func(b *nom.AccountBlock) {
-			for i := 0; pow.CheckPoWNonce(b); i++ {
+		{"Address in place", func(t *testing.T, b *nom.AccountBlock) {
+			flipUntilPoWFails(t, b, func(i int) {
 				b.Address[1+i%(types.AddressSize-1)] ^= byte(1 << (i / types.AddressSize % 8))
-			}
+			})
 		}},
-		{"PreviousHash in place", func(b *nom.AccountBlock) {
-			for i := 0; pow.CheckPoWNonce(b); i++ {
+		{"PreviousHash in place", func(t *testing.T, b *nom.AccountBlock) {
+			flipUntilPoWFails(t, b, func(i int) {
 				b.PreviousHash[i%types.HashSize] ^= byte(1 << (i / types.HashSize % 8))
-			}
+			})
 		}},
 	}
 	for _, tc := range powCases {
@@ -320,7 +374,7 @@ func TestPreverifiedSigAndPoWSnapshotsAreNotAliased(t *testing.T) {
 			if !pv.PoWOK || !pv.matchesPoW(blk) {
 				t.Fatal("base block must preverify with a matching PoWOK")
 			}
-			tc.mutate(blk)
+			tc.mutate(t, blk)
 			if pv.matchesPoW(blk) {
 				t.Fatal("matchesPoW must miss after an in-place change")
 			}
