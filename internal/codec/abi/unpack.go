@@ -98,6 +98,11 @@ func (args Arguments) UnpackValues(data []byte) ([]any, error) {
 	if len(args) == 0 {
 		return nil, nil
 	}
+	// Reject an unaddressable head before decoding anything, so index below can
+	// never wrap past math.MaxInt into a negative or aliased head offset.
+	if _, err := args.headSize(); err != nil {
+		return nil, err
+	}
 
 	out := make([]any, len(args))
 	index := 0
@@ -107,7 +112,16 @@ func (args Arguments) UnpackValues(data []byte) ([]any, error) {
 			return nil, fmt.Errorf("abi: unpacking arg %d (%s): %w", i, arg.Type.String(), err)
 		}
 		out[i] = val
-		index += arg.Type.headBytes()
+		// Already bounded by headSize above; re-checked so the index arithmetic
+		// stays locally safe if that up-front check is ever moved.
+		hb, err := arg.Type.headBytes()
+		if err != nil {
+			return nil, fmt.Errorf("abi: unpacking arg %d (%s): %w", i, arg.Type.String(), err)
+		}
+		if hb > math.MaxInt-index {
+			return nil, fmt.Errorf("abi: unpacking arg %d (%s): %w: index %d+%d", i, arg.Type.String(), ErrHeadSizeOverflow, index, hb)
+		}
+		index += hb
 	}
 	return out, nil
 }

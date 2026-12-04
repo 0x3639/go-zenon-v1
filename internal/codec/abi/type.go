@@ -40,6 +40,11 @@ var (
 	ErrInvalidVariableData    = errors.New("abi: invalid variable data")
 	ErrMethodNotFound         = errors.New("abi: method not found")
 	ErrVariableNotFound       = errors.New("abi: variable not found")
+
+	// ErrHeadSizeOverflow reports a tuple head whose byte size (the sum of every
+	// argument's head footprint, or a head offset into the tail) does not fit in
+	// int. It wraps ErrInvalidType because the schema itself is unaddressable.
+	ErrHeadSizeOverflow = fmt.Errorf("%w: tuple head size overflows int", ErrInvalidType)
 )
 
 var (
@@ -121,7 +126,10 @@ func NewType(t string) (Type, error) {
 		if err != nil || sz <= 0 {
 			return Type{}, fmt.Errorf("%w: invalid array size in %q", ErrInvalidType, t)
 		}
-		elemWordBytes := elem.headBytes()
+		elemWordBytes, err := elem.headBytes()
+		if err != nil {
+			return Type{}, err
+		}
 		if elemWordBytes <= 0 {
 			elemWordBytes = 32
 		}
@@ -287,9 +295,20 @@ func (t Type) isDynamicElem() bool {
 // headBytes returns the byte footprint of t in a tuple head.
 // For ArrayTy (both static and dynamic elements under Quirk 1), the head contains
 // t.Size 32-byte slots (values for static elements, root-relative offsets for dynamic elements).
-func (t Type) headBytes() int {
-	if t.T == ArrayTy {
-		return t.Size * 32
+//
+// NewType already bounds T[N] to N <= math.MaxInt/32, but Type's fields are
+// exported, so the bound is re-checked here for programmatically built types
+// instead of letting t.Size*32 wrap. Callers summing several heads must use
+// Arguments.headSize, which checks the aggregate.
+func (t Type) headBytes() (int, error) {
+	if t.T != ArrayTy {
+		return 32, nil
 	}
-	return 32
+	if t.Size < 0 {
+		return 0, fmt.Errorf("%w: negative array size %d in %q", ErrInvalidType, t.Size, t.String())
+	}
+	if t.Size > math.MaxInt/32 {
+		return 0, fmt.Errorf("%w: array %q has %d head slots", ErrHeadSizeOverflow, t.String(), t.Size)
+	}
+	return t.Size * 32, nil
 }

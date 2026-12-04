@@ -3,12 +3,17 @@ package abi
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/big"
 	"reflect"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
+
+// maxPackHeadPrealloc caps the capacity hint Pack reserves for the tuple head.
+// Real embedded-contract heads are a few hundred bytes.
+const maxPackHeadPrealloc = 4 << 10
 
 var (
 	twoTo256 = new(big.Int).Lsh(big.NewInt(1), 256)
@@ -67,12 +72,16 @@ func (args Arguments) Pack(values ...any) ([]byte, error) {
 		return nil, fmt.Errorf("abi: argument count mismatch: got %d, want %d", len(values), len(args))
 	}
 
-	headSize := 0
-	for _, arg := range args {
-		headSize += arg.Type.headBytes()
+	headSize, err := args.headSize()
+	if err != nil {
+		return nil, err
 	}
 
-	head := make([]byte, 0, headSize)
+	// headSize bounds the schema, not the values: one in-range T[N] can still
+	// claim up to ~math.MaxInt head bytes, and pre-allocating that would panic
+	// (makeslice: cap out of range) or attempt a huge allocation before packValue
+	// rejects the value. Cap the hint; append grows head as packed bytes arrive.
+	head := make([]byte, 0, min(headSize, maxPackHeadPrealloc))
 	var tail []byte
 
 	for i, arg := range args {
@@ -87,6 +96,9 @@ func (args Arguments) Pack(values ...any) ([]byte, error) {
 			return nil, fmt.Errorf("abi: packing arg %d (%s): %w", i, arg.Type.String(), err)
 		}
 		if arg.Type.requiresLengthPrefix() {
+			if len(tail) > math.MaxInt-headSize {
+				return nil, fmt.Errorf("abi: packing arg %d (%s): %w: offset %d+%d", i, arg.Type.String(), ErrHeadSizeOverflow, headSize, len(tail))
+			}
 			off := packWordUint64(uint64(headSize + len(tail)))
 			head = append(head, off[:]...)
 			tail = append(tail, p...)
