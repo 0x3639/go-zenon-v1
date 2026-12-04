@@ -31,8 +31,25 @@ type SporkHeightChecker interface {
 // a registered v2 engine, ConsensusSwitcher fails closed with
 // ErrConsensusV2NotConfigured and reports MaxReorgDepth == 0.
 //
-// Lock rank: L5 (consensusMu). Never holds mu while invoking engine methods.
+// v2 publication invariant (LUP-152): while the switcher is running, the v2
+// slot read by EngineAt/VerifySeal/MaxReorgDepth/Version is either nil or an
+// engine whose Start this switcher has completed successfully. A v2 engine is
+// started BEFORE it is published, and an engine whose Start fails, or whose
+// Start is overtaken by a concurrent Stop, is never published, so post-cutover
+// dispatch fails closed instead of reaching an unstarted engine. While the
+// switcher is stopped, a registered v2 is routable exactly like the (equally
+// stopped) v1 anchor.
+//
+// Lock rank: L5 (consensusMu). lifeMu is acquired before mu and serializes
+// Start and RegisterV2EngineErr; it is held across engine Start/Stop calls, so
+// engines must not call back into Start/RegisterV2Engine(Err) from their own
+// Start/Stop. Stop never takes lifeMu, so shutdown is never blocked behind a
+// slow engine Start; runGen lets an in-flight start detect a concurrent Stop,
+// and Start waits for an in-flight Stop's engine teardown (stopping) so an
+// engine is never restarted while it is still being stopped. Never holds mu
+// while invoking engine methods.
 type ConsensusSwitcher struct {
+	lifeMu    sync.Mutex
 	mu        sync.RWMutex
 	v1        ConsensusEngine
 	v2        ConsensusEngine
@@ -42,6 +59,8 @@ type ConsensusSwitcher struct {
 	running   bool
 	v2Started bool
 	runCtx    context.Context
+	runGen    uint64        // bumped whenever running is set or cleared
+	stopping  chan struct{} // non-nil while Stop is stopping engines; closed when done
 }
 
 // Compile-time interface checks.
@@ -117,6 +136,7 @@ func (s *ConsensusSwitcher) FinalizedHeightFor(frontierHeight uint64) uint64 {
 // (e.g., a future Narwhal & Tusk DAG-BFT engine). If the switcher is already
 // started, stops any previously started v2 engine and starts the new v2 engine
 // cleanly (P3-08). Passing nil clears v2 so post-cutover operations fail closed.
+// Lifecycle errors are discarded; use RegisterV2EngineErr to observe them.
 func (s *ConsensusSwitcher) RegisterV2Engine(v2 ConsensusEngine) {
 	_ = s.RegisterV2EngineErr(v2)
 }
@@ -124,43 +144,100 @@ func (s *ConsensusSwitcher) RegisterV2Engine(v2 ConsensusEngine) {
 // RegisterV2EngineErr installs or replaces the post-ConsensusV2Spork engine and
 // returns any lifecycle error from starting a late-registered v2 engine while
 // the switcher is already running (P3-08).
+//
+// While the switcher is running, the previously published v2 (if any) is
+// unpublished and stopped first, then the new engine is started and published
+// only once its Start has succeeded (LUP-152). Until then post-cutover dispatch
+// fails closed with ErrConsensusV2NotConfigured. If v2.Start fails, the error
+// is returned and no v2 remains registered. If the switcher is stopped while
+// v2.Start is in flight, v2 is stopped, left unregistered, and
+// ErrConsensusV2StartAborted is returned. Registrations are serialized with
+// each other and with Start.
 func (s *ConsensusSwitcher) RegisterV2EngineErr(v2 ConsensusEngine) error {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+
 	s.mu.Lock()
-	oldV2 := s.v2
-	oldStarted := s.v2Started
-	wasRunning := s.running
-	runCtx := s.runCtx
-	if oldV2 == v2 {
+	// lifeMu excludes Start, so s.v2 is either a registered engine on a stopped
+	// switcher or a started engine on a running one: re-registering it is a no-op.
+	if s.v2 == v2 {
 		s.mu.Unlock()
 		return nil
 	}
-	s.v2 = v2
+	oldV2, oldStarted := s.v2, s.v2Started
+	wasRunning := s.running
+	runCtx := s.runCtx
+	gen := s.runGen
+	// Unpublish the old engine before stopping it. The new engine is published
+	// immediately only when no Start is needed (switcher stopped, or clearing).
+	if wasRunning && v2 != nil {
+		s.v2 = nil
+	} else {
+		s.v2 = v2
+	}
 	s.v2Started = false
 	s.mu.Unlock()
 
 	if oldV2 != nil && oldStarted {
 		_ = oldV2.Stop()
 	}
-	if wasRunning && v2 != nil {
-		if runCtx == nil {
-			runCtx = context.Background()
-		}
-		if err := v2.Start(runCtx); err != nil {
-			return err
-		}
-		var stopLate bool
-		s.mu.Lock()
-		if s.running && s.v2 == v2 {
-			s.v2Started = true
-		} else {
-			stopLate = true
-		}
-		s.mu.Unlock()
-		if stopLate {
-			_ = v2.Stop()
-		}
+	if !wasRunning || v2 == nil {
+		return nil
+	}
+
+	// Do not start v2 at all if Stop already ran while oldV2 was stopping.
+	if !s.isCurrentRun(gen) {
+		return ErrConsensusV2StartAborted
+	}
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+	if err := v2.Start(runCtx); err != nil {
+		// v2 was never published: post-cutover dispatch keeps failing closed.
+		return err
+	}
+	if !s.publishStartedV2(gen, v2) {
+		// Stop ran while v2.Start was in flight and could not see v2: stop it
+		// here and keep it unpublished.
+		_ = v2.Stop()
+		return ErrConsensusV2StartAborted
 	}
 	return nil
+}
+
+// isCurrentRun reports whether the run identified by gen is still active, i.e.
+// no Stop (or failed Start) has ended it.
+func (s *ConsensusSwitcher) isCurrentRun(gen uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.running && s.runGen == gen
+}
+
+// publishStartedV2 publishes v2, whose Start has just succeeded, as the
+// dispatchable v2 engine if the run identified by gen is still active. It
+// returns false (publishing nothing) if a concurrent Stop ended that run.
+func (s *ConsensusSwitcher) publishStartedV2(gen uint64, v2 ConsensusEngine) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.running || s.runGen != gen {
+		return false
+	}
+	s.v2 = v2
+	s.v2Started = true
+	return true
+}
+
+// endRunLocked marks the run identified by gen stopped and reports whether it
+// did so; false means a concurrent Stop already ended that run (and stopped
+// v1). Callers hold s.mu.
+func (s *ConsensusSwitcher) endRunLocked(gen uint64) bool {
+	if s.runGen != gen {
+		return false
+	}
+	s.running = false
+	s.runCtx = nil
+	s.runGen++
+	return true
 }
 
 // Name returns "consensus-switcher".
@@ -207,13 +284,35 @@ func (s *ConsensusSwitcher) Version() uint64 {
 }
 
 // Start starts v1 (and v2 if registered) and installs the switcher's
-// spork-aware FinalityWatermark hook on any attached MomentumPool. If v2.Start
-// fails, v1 is stopped cleanly.
+// spork-aware FinalityWatermark hook on any attached MomentumPool.
+//
+// A registered v2 is withheld from dispatch until its Start succeeds, so
+// post-cutover dispatch fails closed while v2 is starting (LUP-152). If v2.Start
+// fails, v1 is stopped cleanly and the failed v2 is unregistered so it can never
+// be dispatched; callers must register a working v2 before starting again. If a
+// concurrent Stop overtakes Start, any engine started here is stopped and the
+// switcher stays stopped with v2 still registered (as after Start then Stop).
+// Start first waits (bounded by ctx) for an in-flight Stop to finish stopping
+// the engines, and is serialized with RegisterV2EngineErr.
 func (s *ConsensusSwitcher) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+
 	s.mu.Lock()
+	for s.stopping != nil {
+		// Let an in-flight Stop finish stopping v1/v2 before restarting them.
+		stopping := s.stopping
+		s.mu.Unlock()
+		select {
+		case <-stopping:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		s.mu.Lock()
+	}
 	if s.running {
 		s.mu.Unlock()
 		return nil
@@ -222,29 +321,50 @@ func (s *ConsensusSwitcher) Start(ctx context.Context) error {
 	mp := s.pool
 	s.running = true
 	s.runCtx = ctx
+	s.runGen++
+	gen := s.runGen
+	// Withhold the registered v2 from dispatch until v2.Start succeeds.
+	s.v2 = nil
+	s.v2Started = false
 	s.mu.Unlock()
 
 	if err := v1.Start(ctx); err != nil {
 		s.mu.Lock()
-		s.running = false
-		s.runCtx = nil
+		s.endRunLocked(gen)
+		s.v2 = v2 // v2 was never started: keep its registration.
 		s.mu.Unlock()
 		return err
 	}
+	if !s.isCurrentRun(gen) {
+		// A concurrent Stop overtook v1.Start and may have stopped v1 before it
+		// finished starting: stop it again (LegacyDposV1.Stop is idempotent)
+		// and keep v2, which was never started, registered.
+		_ = v1.Stop()
+		s.mu.Lock()
+		s.v2 = v2
+		s.mu.Unlock()
+		return nil
+	}
 	if v2 != nil {
 		if err := v2.Start(ctx); err != nil {
-			_ = v1.Stop()
 			s.mu.Lock()
-			s.running = false
-			s.runCtx = nil
+			ended := s.endRunLocked(gen)
 			s.mu.Unlock()
+			if ended {
+				_ = v1.Stop()
+			}
+			// The failed v2 stays unregistered (s.v2 == nil): fail closed.
 			return err
 		}
-		s.mu.Lock()
-		if s.running && s.v2 == v2 {
-			s.v2Started = true
+		if !s.publishStartedV2(gen, v2) {
+			// A concurrent Stop ran while v2.Start was in flight and could not
+			// see v2: stop it here, then keep it registered as Stop would.
+			_ = v2.Stop()
+			s.mu.Lock()
+			s.v2 = v2
+			s.mu.Unlock()
+			return nil
 		}
-		s.mu.Unlock()
 	}
 
 	if mp == nil {
@@ -258,7 +378,10 @@ func (s *ConsensusSwitcher) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop stops v2 (if started) and v1. Idempotent.
+// Stop stops v2 (if started) and v1. Idempotent. Stop never waits for an
+// in-flight Start or RegisterV2EngineErr: an engine whose Start is still in
+// flight is not visible to Stop and is stopped by that call once its Start
+// returns (LUP-152).
 func (s *ConsensusSwitcher) Stop() error {
 	s.mu.Lock()
 	if !s.running {
@@ -270,7 +393,19 @@ func (s *ConsensusSwitcher) Stop() error {
 	s.running = false
 	s.v2Started = false
 	s.runCtx = nil
+	s.runGen++
+	stopping := make(chan struct{})
+	s.stopping = stopping
 	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		if s.stopping == stopping {
+			s.stopping = nil
+		}
+		s.mu.Unlock()
+		close(stopping)
+	}()
 
 	var firstErr error
 	if v2 != nil && v2Started {
