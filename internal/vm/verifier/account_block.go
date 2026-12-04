@@ -28,10 +28,12 @@ const (
 )
 
 // PreverifiedBlock caches Stage-2 stateless cryptographic verdicts bound to an
-// exact *nom.AccountBlock pointer and immutable snapshots of its verified
-// non-hashed/PoW fields so Stage-4 sequential verification skips redundant
-// SHA3-256, Ed25519, and PoW math while preserving exact spec/05 §3.1–§3.2
-// error precedence and preventing cache poisoning via copies or mutations.
+// exact *nom.AccountBlock pointer and immutable snapshots of every input each
+// verdict depends on (the full ComputeHash preimage fields, PublicKey and
+// Signature, and the PoW fields), so Stage-4 sequential verification skips
+// redundant SHA3-256, Ed25519, and PoW math while preserving exact
+// spec/05 §3.1–§3.2 error precedence and preventing cache poisoning via
+// copies or in-place mutations.
 type PreverifiedBlock struct {
 	Block     *nom.AccountBlock
 	BlockHash types.Hash
@@ -40,6 +42,9 @@ type PreverifiedBlock struct {
 	SigOK     bool
 	PoWOK     bool
 
+	// hashSnap is set only by PreverifyAccountBlock alongside PreverifyHash;
+	// a PreverifiedBlock built any other way never reuses HashOK.
+	hashSnap     *accountBlockHashSnapshot
 	pubKeySnap   []byte
 	sigSnap      []byte
 	addrSnap     types.Address
@@ -48,11 +53,108 @@ type PreverifiedBlock struct {
 	nonceSnap    nom.Nonce
 }
 
+// accountBlockHashInputs holds the fixed-width AccountBlock fields that enter
+// the ComputeHash preimage (spec/03 §2.3). It is comparable, so matchesHash
+// checks all of them with a single ==.
+type accountBlockHashInputs struct {
+	version              uint64
+	chainIdentifier      uint64
+	blockType            uint64
+	previousHash         types.Hash
+	height               uint64
+	momentumAcknowledged types.HashHeight
+	address              types.Address
+	toAddress            types.Address
+	amount               common.Uint256
+	tokenStandard        types.ZenonTokenStandard
+	fromBlockHash        types.Hash
+	fusedPlasma          uint64
+	difficulty           uint64
+	nonce                nom.Nonce
+}
+
+func accountBlockHashInputsOf(block *nom.AccountBlock) accountBlockHashInputs {
+	return accountBlockHashInputs{
+		version:              block.Version,
+		chainIdentifier:      block.ChainIdentifier,
+		blockType:            block.BlockType,
+		previousHash:         block.PreviousHash,
+		height:               block.Height,
+		momentumAcknowledged: block.MomentumAcknowledged,
+		address:              block.Address,
+		toAddress:            block.ToAddress,
+		amount:               block.Amount,
+		tokenStandard:        block.TokenStandard,
+		fromBlockHash:        block.FromBlockHash,
+		fusedPlasma:          block.FusedPlasma,
+		difficulty:           block.Difficulty,
+		nonce:                block.Nonce,
+	}
+}
+
+// accountBlockHashSnapshot is a deep copy of every AccountBlock field that
+// enters ComputeHash, taken when HashOK was computed. If a hashed field is
+// later changed in place without a matching Hash update, matchesHash misses
+// and verification recomputes the hash instead of trusting a stale verdict.
+//
+// Hash is bound separately through PreverifiedBlock.BlockHash. BasePlasma,
+// TotalPlasma, ChangesHash, PublicKey, and Signature are not in the preimage
+// and cannot change the ComputeHash result, so they are not captured here.
+type accountBlockHashSnapshot struct {
+	fixed accountBlockHashInputs
+	// descendantHashes records DescendantBlocks exactly as ComputeHash reads
+	// them: one Hash per element, in order, with a nil element recorded as
+	// types.ZeroHash.
+	descendantHashes []types.Hash
+	// data is a private copy of Data. ComputeHash hashes nil and empty Data
+	// identically, and bytes.Equal treats them as equal too.
+	data []byte
+}
+
+func newAccountBlockHashSnapshot(block *nom.AccountBlock) *accountBlockHashSnapshot {
+	s := &accountBlockHashSnapshot{
+		fixed: accountBlockHashInputsOf(block),
+		data:  bytes.Clone(block.Data),
+	}
+	if len(block.DescendantBlocks) > 0 {
+		s.descendantHashes = make([]types.Hash, len(block.DescendantBlocks))
+		for i, d := range block.DescendantBlocks {
+			if d != nil {
+				s.descendantHashes[i] = d.Hash
+			}
+		}
+	}
+	return s
+}
+
+func (s *accountBlockHashSnapshot) matches(block *nom.AccountBlock) bool {
+	if s == nil || block == nil {
+		return false
+	}
+	if s.fixed != accountBlockHashInputsOf(block) {
+		return false
+	}
+	if len(s.descendantHashes) != len(block.DescendantBlocks) {
+		return false
+	}
+	for i, d := range block.DescendantBlocks {
+		var h types.Hash
+		if d != nil {
+			h = d.Hash
+		}
+		if h != s.descendantHashes[i] {
+			return false
+		}
+	}
+	return bytes.Equal(s.data, block.Data)
+}
+
 func (pv *PreverifiedBlock) matchesHash(block *nom.AccountBlock) bool {
 	return pv != nil && block != nil &&
 		pv.Block == block &&
 		pv.BlockHash == block.Hash &&
-		pv.ValidMask&PreverifyHash != 0
+		pv.ValidMask&PreverifyHash != 0 &&
+		pv.hashSnap.matches(block)
 }
 
 func (pv *PreverifiedBlock) matchesSig(block *nom.AccountBlock) bool {
@@ -93,6 +195,7 @@ func PreverifyAccountBlock(block *nom.AccountBlock) *PreverifiedBlock {
 		nonceSnap:    block.Nonce,
 	}
 	if block.Hash != types.ZeroHash {
+		pv.hashSnap = newAccountBlockHashSnapshot(block)
 		pv.HashOK = block.ComputeHash() == block.Hash
 		pv.ValidMask |= PreverifyHash
 	}
