@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -389,18 +390,21 @@ func TestValidateRejectsWrappedQsrShareTotals(t *testing.T) {
 	wrapped := []struct {
 		name                       string
 		sentinel, liquidity, stake uint64
-		wantField                  string // first field over 100, in check order
+		// wantAnyField lists every field over 100. With several offenders the
+		// error may name any of them, so the test does not depend on check
+		// order; single-offender cases pin the exact field.
+		wantAnyField []string
 	}{
-		{"MaxUint64+101+0", maxU64, 101, 0, "SentinelQsrSharePct"},
-		{"0+MaxUint64+101", 0, maxU64, 101, "LiquidityQsrSharePct"},
-		{"101+0+MaxUint64", 101, 0, maxU64, "SentinelQsrSharePct"},
-		{"0+101+MaxUint64", 0, 101, maxU64, "LiquidityQsrSharePct"},
-		{"three-field MaxUint64+MaxUint64+102", maxU64, maxU64, 102, "SentinelQsrSharePct"},
-		{"three-field 2^63+(2^63-1)+101", 1 << 63, 1<<63 - 1, 101, "SentinelQsrSharePct"},
-		{"only sentinel over 100", maxU64 - 99, 100, 100, "SentinelQsrSharePct"},
-		{"only liquidity over 100", 100, maxU64 - 99, 100, "LiquidityQsrSharePct"},
-		{"only stake over 100", 100, 100, maxU64 - 99, "StakeQsrSharePct"},
-		{"only stake over 100 (MaxUint64)", 50, 51, maxU64, "StakeQsrSharePct"},
+		{"MaxUint64+101+0", maxU64, 101, 0, []string{"SentinelQsrSharePct", "LiquidityQsrSharePct"}},
+		{"0+MaxUint64+101", 0, maxU64, 101, []string{"LiquidityQsrSharePct", "StakeQsrSharePct"}},
+		{"101+0+MaxUint64", 101, 0, maxU64, []string{"SentinelQsrSharePct", "StakeQsrSharePct"}},
+		{"0+101+MaxUint64", 0, 101, maxU64, []string{"LiquidityQsrSharePct", "StakeQsrSharePct"}},
+		{"three-field MaxUint64+MaxUint64+102", maxU64, maxU64, 102, []string{"SentinelQsrSharePct", "LiquidityQsrSharePct", "StakeQsrSharePct"}},
+		{"three-field 2^63+(2^63-1)+101", 1 << 63, 1<<63 - 1, 101, []string{"SentinelQsrSharePct", "LiquidityQsrSharePct", "StakeQsrSharePct"}},
+		{"only sentinel over 100", maxU64 - 99, 100, 100, []string{"SentinelQsrSharePct"}},
+		{"only liquidity over 100", 100, maxU64 - 99, 100, []string{"LiquidityQsrSharePct"}},
+		{"only stake over 100", 100, 100, maxU64 - 99, []string{"StakeQsrSharePct"}},
+		{"only stake over 100 (MaxUint64)", 50, 51, maxU64, []string{"StakeQsrSharePct"}},
 	}
 	for _, tc := range wrapped {
 		t.Run(tc.name, func(t *testing.T) {
@@ -422,8 +426,8 @@ func TestValidateRejectsWrappedQsrShareTotals(t *testing.T) {
 			if !errors.Is(err, ErrInvalidProtocolParams) {
 				t.Fatalf("Validate() err = %v, want ErrInvalidProtocolParams", err)
 			}
-			if !strings.Contains(err.Error(), tc.wantField) {
-				t.Fatalf("Validate() err = %q, want it to name %s", err, tc.wantField)
+			if !slices.ContainsFunc(tc.wantAnyField, func(f string) bool { return strings.Contains(err.Error(), f) }) {
+				t.Fatalf("Validate() err = %q, want it to name one of %v", err, tc.wantAnyField)
 			}
 			if p, err := NewProtocolParams(cfg); p != nil || !errors.Is(err, ErrInvalidProtocolParams) {
 				t.Fatalf("NewProtocolParams() = (%v, %v), want (nil, ErrInvalidProtocolParams)", p, err)
