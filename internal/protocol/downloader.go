@@ -57,6 +57,10 @@ var (
 	ErrSyncStalled        = errors.New("protocol: sync session stalled")
 	ErrSyncOriginRejected = errors.New("protocol: sync session origin peer rejected")
 	ErrSyncCancelled      = errors.New("protocol: sync cancelled")
+	// ErrSyncLocalImportFailure ends a sync session whose import failed on a
+	// local index, cache, or storage error (chain.ErrLocalStateFailure). The
+	// origin peer is not penalized; a later session retries.
+	ErrSyncLocalImportFailure = errors.New("protocol: sync session aborted by local import failure")
 )
 
 // SyncPeer is the minimal peer abstraction consumed by Downloader.
@@ -1136,6 +1140,12 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 					}
 					if IsImportDeferred(res.err) || errors.Is(res.err, context.Canceled) || errors.Is(res.err, context.DeadlineExceeded) {
 						return false, res.err
+					}
+					if errors.Is(res.err, chain.ErrLocalStateFailure) {
+						// The batch was rejected for a local reason and canonical
+						// state is intact: end the session without dropping or
+						// marking the origin peer.
+						return false, errors.Join(ErrSyncLocalImportFailure, res.err)
 					}
 					if d.cfg.CurrentHead != nil {
 						_, curH = d.cfg.CurrentHead()

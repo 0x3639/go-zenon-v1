@@ -68,12 +68,19 @@ type testNode struct {
 
 func newTestNode(t testing.TB, funded []testKey) *testNode {
 	t.Helper()
+	return newTestNodeWithEngines(t, funded, storage.NewMemEngine(), storage.NewMemEngine())
+}
+
+// newTestNodeWithEngines is newTestNode over caller-supplied NomStore and
+// ChainCache engines (for example fault-injecting wrappers). The node owns
+// and closes both engines.
+func newTestNodeWithEngines(t testing.TB, funded []testKey, nomEng, cacheEng storage.KVEngine) *testNode {
+	t.Helper()
 
 	prod := makeKey(1)
 	sporkK := makeKey(2)
 	params := common.AlphanetParams().WithGenesis(int64(testGenesisTs), sporkK.addr)
 
-	nomEng := storage.NewMemEngine()
 	hot := storage.NewHotStateCache(4 << 20)
 	opts := storage.DefaultVersionedOptions()
 	opts.HotCache = hot
@@ -81,7 +88,6 @@ func newTestNode(t testing.TB, funded []testKey) *testNode {
 	if err != nil {
 		t.Fatalf("NewVersionedStore: %v", err)
 	}
-	cacheEng := storage.NewMemEngine()
 	cc, err := cache.NewChainCache(cacheEng)
 	if err != nil {
 		t.Fatalf("NewChainCache: %v", err)

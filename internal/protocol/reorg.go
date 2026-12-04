@@ -180,14 +180,16 @@ func (rm *ReorgManager) EffectiveMaxReorgDepth(frontierHeight, finalizedHeight u
 // isValidationRejection reports whether err is a consensus/validation rejection
 // that warrants recording the candidate hash and quarantining OriginPeer
 // (strictly excluding ErrVerifierInternal, ImportDeferredError, context errors,
-// and unknown-spork fail-closed halts).
+// unknown-spork fail-closed halts, uncertain canonical state, and local
+// index/cache/storage failures).
 func isValidationRejection(err error) bool {
 	if err == nil {
 		return false
 	}
 	if IsImportDeferred(err) || errors.Is(err, vmerr.ErrVerifierInternal) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, chain.ErrUnknownActiveSpork) || errors.Is(err, chain.ErrCanonicalStateUncertain) {
+		errors.Is(err, chain.ErrUnknownActiveSpork) || errors.Is(err, chain.ErrCanonicalStateUncertain) ||
+		errors.Is(err, chain.ErrLocalStateFailure) {
 		return false
 	}
 	if vmerr.IsValidationError(err) ||
@@ -527,6 +529,12 @@ func (rm *ReorgManager) applyBatchInternal(
 		// Import candidate side-chain sequentially (Stage 2/3/4 or direct),
 		// deferring InsertMomentum/OnMomentumCommitted callbacks until after L1!
 		imported, failedIdx, insNotify, importErr := rm.importContiguousLocked(ctx, sideChain, nowUnix, true)
+		if errors.Is(importErr, chain.ErrCanonicalStateUncertain) {
+			// Fail-stop (spec/02 §7): canonical state is uncertain, so perform
+			// zero further canonical writes. Do NOT restore the old canonical
+			// branch on top of possibly corrupt indexes; the caller halts the node.
+			return ReorgOutcome{}, nil, nil, importErr
+		}
 		if importErr != nil || rm.mp.Height() <= ourHeight {
 			if importErr == nil {
 				importErr = ErrBatchInconclusive

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -1519,6 +1520,127 @@ func (idx *DelegationIndex) ApplyPatchWithReader(height uint64, patch *storage.P
 	}
 	idx.recordRecentHashAndPruneLocked(height, nextHash)
 	idx.snap.Store(nextSnap)
+	return nil
+}
+
+// DelegationStage applies a run of contiguous momentum patches to a private
+// copy of a DelegationIndex anchored at a pinned base frontier. Nothing is
+// visible to readers (lock-free snapshots, RLock readers, or Identifier) until
+// Publish, so discarding a stage (a rejected batch) leaves the live index
+// exactly as it was. ApplyPatchWithReader runs the same code as the live
+// index, so a published stage is identical to applying the patches in place.
+type DelegationStage struct {
+	idx  *DelegationIndex
+	base types.HashHeight
+	work *DelegationIndex
+}
+
+// BeginStage opens a private stage on top of base. It fails with
+// ErrIndexOutOfSync unless idx currently reflects exactly base (Height, Hash).
+// The stage is a deep copy of idx's mutable state (O(pillars + backers +
+// undoWindow)), taken once per coalesced batch.
+func (idx *DelegationIndex) BeginStage(base types.HashHeight) (*DelegationStage, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if idx.height != base.Height || idx.hash != base.Hash {
+		return nil, fmt.Errorf("%w: delegation index at (%d,%s), want base (%d,%s)",
+			ErrIndexOutOfSync, idx.height, idx.hash, base.Height, base.Hash)
+	}
+	return &DelegationStage{
+		idx:  idx,
+		base: base,
+		work: idx.cloneRLocked(),
+	}, nil
+}
+
+// cloneRLocked returns a deep copy of idx sharing no mutable state with idx.
+// Immutable values (snapshots, undo entry slices, pillar records) are shared.
+// Caller holds idx.mu (read or write).
+func (idx *DelegationIndex) cloneRLocked() *DelegationIndex {
+	c := &DelegationIndex{
+		undoWindow:     idx.undoWindow,
+		balanceStore:   idx.balanceStore,
+		baseHeight:     idx.baseHeight,
+		baseHash:       idx.baseHash,
+		height:         idx.height,
+		hash:           idx.hash,
+		pillarsByHash:  make(map[types.Hash]PillarInfoRecord, len(idx.pillarsByHash)),
+		activePillars:  make(map[string]*activePillarState, len(idx.activePillars)),
+		backerToPillar: make(map[types.Address]string, len(idx.backerToPillar)),
+		pillarBackers:  make(map[string]map[types.Address]struct{}, len(idx.pillarBackers)),
+		znnBalances:    make(map[types.Address]common.Uint256, len(idx.znnBalances)),
+		history:        slices.Clone(idx.history),
+		recentHashes:   slices.Clone(idx.recentHashes),
+		snapshots:      make(map[uint64]*delegationSnapshot, len(idx.snapshots)),
+	}
+	for k, v := range idx.pillarsByHash {
+		c.pillarsByHash[k] = v
+	}
+	for k, v := range idx.activePillars {
+		st := *v
+		c.activePillars[k] = &st
+	}
+	for k, v := range idx.backerToPillar {
+		c.backerToPillar[k] = v
+	}
+	for name, set := range idx.pillarBackers {
+		cp := make(map[types.Address]struct{}, len(set))
+		for a := range set {
+			cp[a] = struct{}{}
+		}
+		c.pillarBackers[name] = cp
+	}
+	for k, v := range idx.znnBalances {
+		c.znnBalances[k] = v
+	}
+	for k, v := range idx.snapshots {
+		c.snapshots[k] = v
+	}
+	c.snap.Store(idx.snap.Load())
+	return c
+}
+
+// ApplyPatchWithReader applies patch at height to the stage's private copy
+// (same semantics and validation as DelegationIndex.ApplyPatchWithReader).
+// On error the stage must be discarded.
+func (s *DelegationStage) ApplyPatchWithReader(height uint64, patch *storage.Patch, r storage.KVReader) error {
+	return s.work.ApplyPatchWithReader(height, patch, r)
+}
+
+// Identifier returns the frontier (Hash, Height) the stage has reached.
+func (s *DelegationStage) Identifier() types.HashHeight {
+	return s.work.Identifier()
+}
+
+// Publish atomically installs the staged state into the live index under
+// idx.mu and publishes its frontier snapshot. It fails with ErrIndexOutOfSync
+// (leaving the live index unchanged) if the live index moved off the stage's
+// base after BeginStage. The stage must not be used after Publish.
+func (s *DelegationStage) Publish() error {
+	idx, w := s.idx, s.work
+	if w.height == s.base.Height && w.hash == s.base.Hash {
+		return nil
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.height != s.base.Height || idx.hash != s.base.Hash {
+		return fmt.Errorf("%w: delegation index moved to (%d,%s) before publishing stage on (%d,%s)",
+			ErrIndexOutOfSync, idx.height, idx.hash, s.base.Height, s.base.Hash)
+	}
+	idx.baseHeight = w.baseHeight
+	idx.baseHash = w.baseHash
+	idx.height = w.height
+	idx.hash = w.hash
+	idx.pillarsByHash = w.pillarsByHash
+	idx.activePillars = w.activePillars
+	idx.backerToPillar = w.backerToPillar
+	idx.pillarBackers = w.pillarBackers
+	idx.znnBalances = w.znnBalances
+	idx.history = w.history
+	idx.recentHashes = w.recentHashes
+	idx.snapshots = w.snapshots
+	idx.snap.Store(w.snap.Load())
+	s.work = nil
 	return nil
 }
 

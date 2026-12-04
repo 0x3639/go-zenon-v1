@@ -80,11 +80,18 @@ type protoTestEnv struct {
 
 func newProtoTestEnv(t *testing.T, funded []pKey) *protoTestEnv {
 	t.Helper()
+	return newProtoTestEnvWithEngines(t, funded, storage.NewMemEngine(), storage.NewMemEngine())
+}
+
+// newProtoTestEnvWithEngines is newProtoTestEnv over caller-supplied NomStore
+// and ChainCache engines (for example fault-injecting wrappers). The env owns
+// and closes both engines.
+func newProtoTestEnvWithEngines(t *testing.T, funded []pKey, nomEng, cacheEng storage.KVEngine) *protoTestEnv {
+	t.Helper()
 	prod := makePKey(1)
 	sporkK := makePKey(2)
 	params := common.AlphanetParams().WithGenesis(int64(protoTestGenesisTs), sporkK.addr)
 
-	nomEng := storage.NewMemEngine()
 	hot := storage.NewHotStateCache(4 << 20)
 	opts := storage.DefaultVersionedOptions()
 	opts.HotCache = hot
@@ -92,7 +99,6 @@ func newProtoTestEnv(t *testing.T, funded []pKey) *protoTestEnv {
 	if err != nil {
 		t.Fatalf("NewVersionedStore: %v", err)
 	}
-	cacheEng := storage.NewMemEngine()
 	cc, err := cache.NewChainCache(cacheEng)
 	if err != nil {
 		t.Fatalf("NewChainCache: %v", err)
