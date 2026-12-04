@@ -96,6 +96,24 @@ func (m mapErr) Unwrap() []error {
 	return out
 }
 
+// isOnlyErr is a non-comparable, slice-backed error with no Unwrap method. It
+// matches errors.Is targets solely through its custom Is method, so errors.Is
+// never descends into its elements: an element matches only if it is the
+// target itself. Every classification target is a pointer, so the element ==
+// target comparison cannot panic.
+type isOnlyErr []error
+
+func (e isOnlyErr) Error() string { return "is-only " + sliceErr(e).Error() }
+
+func (e isOnlyErr) Is(target error) bool {
+	for _, m := range e {
+		if m == target {
+			return true
+		}
+	}
+	return false
+}
+
 // hashPanics reports whether using err as a map[error] key panics.
 func hashPanics(err error) (panicked bool) {
 	defer func() { panicked = recover() != nil }()
@@ -132,6 +150,7 @@ func TestNonComparableFixturesAreUnhashable(t *testing.T) {
 		unwrapOneErr{cause: ErrABHashInvalid},
 		funcErr(func() error { return nil }),
 		mapErr{"k": io.EOF},
+		isOnlyErr{ErrABHashInvalid},
 	}
 	for _, err := range unhashable {
 		if !hashPanics(err) {
@@ -217,6 +236,19 @@ func TestIsValidationErrorNonComparableErrorsLUP226(t *testing.T) {
 		{"unwrap-one verdict", unwrapOneErr{cause: ErrABSignatureMissing, tags: []string{"peer"}}, true},
 		{"unwrap-one non-verdict", unwrapOneErr{cause: io.EOF, tags: []string{"peer"}}, false},
 		{"unwrap-one nil cause", unwrapOneErr{}, false},
+
+		// Custom Is(error) bool on a non-comparable value with no Unwrap method.
+		{"is-only verdict", isOnlyErr{ErrABHashInvalid}, true},
+		{"is-only verdict + internal", isOnlyErr{ErrABHashInvalid, ErrVerifierInternal}, false},
+		{"is-only internal + verdict", isOnlyErr{ErrVerifierInternal, ErrABHashInvalid}, false},
+		{"is-only non-verdict", isOnlyErr{io.EOF}, false},
+		{"is-only empty", isOnlyErr{}, false},
+		{"is-only does not unwrap its elements", isOnlyErr{fmt.Errorf("w: %w", ErrABHashInvalid)}, false},
+		{"is-only auto-receive hash sentinel", isOnlyErr{ErrAutoReceiveHashMismatch}, true},
+		{"wrapped is-only verdict", fmt.Errorf("w: %w", isOnlyErr{ErrMHashInvalid}), true},
+		{"join with is-only verdict", errors.Join(io.EOF, isOnlyErr{ErrMSignatureInvalid}), true},
+		{"body wraps is-only verdict", UncommittedBodyError(isOnlyErr{ErrABPoWInvalid}), true},
+		{"body wraps is-only verdict + internal", UncommittedBodyError(isOnlyErr{ErrABPoWInvalid, ErrVerifierInternal}), false},
 
 		// Other non-comparable kinds.
 		{"funcErr verdict", funcErr(func() error { return ErrABSequencerNotNext }), true},
@@ -313,6 +345,7 @@ func TestBodyAndInternalClassifiersNonComparableLUP226(t *testing.T) {
 		unwrapOneErr{cause: ErrABHashInvalid},
 		funcErr(func() error { return io.EOF }),
 		mapErr{"k": io.EOF},
+		isOnlyErr{io.EOF},
 	}
 	for _, in := range inputs {
 		in := in
@@ -374,4 +407,128 @@ func TestClassificationTargetsArePointersLUP226(t *testing.T) {
 			t.Fatalf("classification target %q has kind %s, want pointer (LUP-226)", target.Error(), k)
 		}
 	}
+}
+
+// TestIsValidationErrorCustomIsNonComparableLUP226 covers a non-comparable
+// error that matches only through a custom Is(error) bool method (no Unwrap),
+// for all 74 verdicts: a verdict match classifies as validation, and a match
+// on ErrVerifierInternal as well takes precedence (non-validation).
+func TestIsValidationErrorCustomIsNonComparableLUP226(t *testing.T) {
+	t.Parallel()
+
+	var probe error = isOnlyErr{ErrABHashInvalid}
+	if _, ok := probe.(interface{ Unwrap() error }); ok {
+		t.Fatalf("isOnlyErr must not implement Unwrap() error")
+	}
+	if _, ok := probe.(interface{ Unwrap() []error }); ok {
+		t.Fatalf("isOnlyErr must not implement Unwrap() []error")
+	}
+	if _, ok := probe.(interface{ Is(error) bool }); !ok {
+		t.Fatalf("isOnlyErr must implement Is(error) bool")
+	}
+	if reflect.TypeOf(probe).Comparable() {
+		t.Fatalf("isOnlyErr must not be comparable")
+	}
+	if !hashPanics(probe) {
+		t.Fatalf("isOnlyErr must panic when hashed")
+	}
+
+	verdicts := AllVerifierVerdicts()
+	if len(verdicts) != 74 {
+		t.Fatalf("AllVerifierVerdicts() len = %d, want 74", len(verdicts))
+	}
+	for _, v := range verdicts {
+		if !isValidationErrorNoPanic(t, isOnlyErr{v}) {
+			t.Fatalf("IsValidationError(isOnlyErr{%q}) = false, want true", v.Error())
+		}
+		if !isValidationErrorNoPanic(t, isOnlyErr{io.EOF, v}) {
+			t.Fatalf("IsValidationError(isOnlyErr{EOF, %q}) = false, want true", v.Error())
+		}
+		if isValidationErrorNoPanic(t, isOnlyErr{v, ErrVerifierInternal}) {
+			t.Fatalf("IsValidationError(isOnlyErr{%q, ErrVerifierInternal}) = true, want false", v.Error())
+		}
+		if isValidationErrorNoPanic(t, isOnlyErr{ErrVerifierInternal, v}) {
+			t.Fatalf("IsValidationError(isOnlyErr{ErrVerifierInternal, %q}) = true, want false", v.Error())
+		}
+	}
+}
+
+// TestAutoReceiveErrorNilReceiversLUP226 covers the nil-receiver guards on the
+// two exported auto-receive error types: a typed nil of either type, bare or
+// wrapped, must not panic in Error, Unwrap, or the classifiers, and is
+// classified by its type.
+func TestAutoReceiveErrorNilReceiversLUP226(t *testing.T) {
+	t.Parallel()
+
+	var nilMismatch *AutoReceiveMismatchError
+	var nilFailedGen *AutoReceiveFailedGenerationMismatchError
+
+	mustNotPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("%s panicked: %v", name, r)
+			}
+		}()
+		fn()
+	}
+
+	mustNotPanic("nil-receiver methods", func() {
+		if got := nilMismatch.Error(); got != "<nil>" {
+			t.Fatalf("(*AutoReceiveMismatchError)(nil).Error() = %q, want %q", got, "<nil>")
+		}
+		if got := nilMismatch.Unwrap(); got != nil {
+			t.Fatalf("(*AutoReceiveMismatchError)(nil).Unwrap() = %v, want nil", got)
+		}
+		if got := nilFailedGen.Error(); got != "<nil>" {
+			t.Fatalf("(*AutoReceiveFailedGenerationMismatchError)(nil).Error() = %q, want %q", got, "<nil>")
+		}
+		if got := nilFailedGen.Unwrap(); got != nil {
+			t.Fatalf("(*AutoReceiveFailedGenerationMismatchError)(nil).Unwrap() = %v, want nil", got)
+		}
+	})
+
+	// fmt recovers a nil-pointer panic in Error and prints "<nil>"; the guard
+	// keeps that output unchanged.
+	for _, err := range []error{nilMismatch, nilFailedGen} {
+		if got := fmt.Sprint(err); got != "<nil>" {
+			t.Fatalf("fmt.Sprint(%T(nil)) = %q, want %q", err, got, "<nil>")
+		}
+	}
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"typed-nil mismatch", nilMismatch, true},
+		{"wrapped typed-nil mismatch", fmt.Errorf("w: %w", nilMismatch), true},
+		{"sliceErr of typed-nil mismatch", sliceErr{io.EOF, nilMismatch}, true},
+		{"body wraps typed-nil mismatch", UncommittedBodyError(nilMismatch), true},
+		{"typed-nil failed-generation", nilFailedGen, false},
+		{"wrapped typed-nil failed-generation", fmt.Errorf("w: %w", nilFailedGen), false},
+		{"sliceErr verdict + typed-nil failed-generation", sliceErr{ErrABHashInvalid, nilFailedGen}, false},
+		{"body wraps typed-nil failed-generation", UncommittedBodyError(nilFailedGen), false},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isValidationErrorNoPanic(t, tc.err); got != tc.want {
+				t.Fatalf("IsValidationError(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	mustNotPanic("sibling classifiers", func() {
+		if IsInternalError(nilMismatch) || IsInternalError(nilFailedGen) {
+			t.Fatalf("typed-nil auto-receive errors must not be internal errors")
+		}
+		if !IsBodyDeliveryError(UncommittedBodyError(nilMismatch)) {
+			t.Fatalf("UncommittedBodyError(typed-nil mismatch) must be a body-delivery error")
+		}
+		if got := UncommittedBodyError(nilFailedGen); got != error(nilFailedGen) || IsBodyDeliveryError(got) {
+			t.Fatalf("UncommittedBodyError(typed-nil failed-generation) must return its input unchanged")
+		}
+	})
 }
