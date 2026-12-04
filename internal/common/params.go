@@ -1,6 +1,9 @@
 package common
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrInvalidProtocolParams is returned when ProtocolParamsConfig fails validation.
 var ErrInvalidProtocolParams = errors.New("invalid protocol parameters")
@@ -489,6 +492,24 @@ func (c ProtocolParamsConfig) Validate() error {
 	}
 	if c.SentinelLockTimeSec <= 0 || c.SentinelRevokeThresholdSec <= 0 || c.SentinelRevokeThresholdSec >= c.SentinelLockTimeSec {
 		return ErrInvalidProtocolParams
+	}
+	// Bound each ZNN share before summing: the shares are uint64, so an
+	// unbounded field could wrap the sum modulo 2^64 back to exactly 100
+	// (e.g. MaxUint64 + 101 + 0 + 0). With every share <= 100 the sum is at
+	// most 400 and cannot overflow.
+	znnShares := [...]struct {
+		name string
+		pct  uint64
+	}{
+		{"PillarDelegationZnnSharePct", c.PillarDelegationZnnSharePct},
+		{"PillarProducingZnnSharePct", c.PillarProducingZnnSharePct},
+		{"SentinelZnnSharePct", c.SentinelZnnSharePct},
+		{"LiquidityZnnSharePct", c.LiquidityZnnSharePct},
+	}
+	for _, s := range znnShares {
+		if s.pct > 100 {
+			return fmt.Errorf("%w: %s = %d exceeds 100", ErrInvalidProtocolParams, s.name, s.pct)
+		}
 	}
 	if c.PillarDelegationZnnSharePct+c.PillarProducingZnnSharePct+c.SentinelZnnSharePct+c.LiquidityZnnSharePct != 100 {
 		return ErrInvalidProtocolParams
