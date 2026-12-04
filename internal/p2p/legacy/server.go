@@ -29,6 +29,17 @@ const (
 	discWriteTimeout              = 200 * time.Millisecond
 )
 
+// Inbound handshake admission limits (LUP-177).
+const (
+	// DefaultLegacyMaxPendingPerIP caps concurrent inbound handshakes from one
+	// non-exempt source (IPv4 address or IPv6 /64), so a single host opening
+	// idle TCP sockets cannot occupy the shared pending pool.
+	DefaultLegacyMaxPendingPerIP = 2
+	// DefaultLegacyMaxAcceptConns is the pending inbound handshake capacity used
+	// when MaxPendingPeers is unset (0), mirroring go-zenon's maxAcceptConns.
+	DefaultLegacyMaxAcceptConns = 50
+)
+
 // MaxLegacyInbound returns the maximum number of inbound peers permitted while
 // reserving outbound capacity: max(1, maxPeers - min(minPeers, maxPeers/2)).
 func MaxLegacyInbound(minPeers, maxPeers int) int {
@@ -120,6 +131,17 @@ type ServerConfig struct {
 	NoDiscovery          bool
 	Clock                common.Clock
 	Logger               common.Logger
+
+	// MaxPendingPerIP bounds concurrent inbound handshakes per source IPv4
+	// address or IPv6 /64 (0 selects DefaultLegacyMaxPendingPerIP). It is
+	// clamped to at most MaxPendingPeers/2 (minimum 1) so one source can never
+	// hold every pending slot. Loopback, private and link-local sources are
+	// exempt unless EnforceLoopbackIPCap is set.
+	MaxPendingPerIP int
+	// HandshakeTimeout is the total budget for the encryption handshake plus
+	// the base protocol handshake, inbound and outbound (0 selects
+	// RLPxHandshakeTimeout).
+	HandshakeTimeout time.Duration
 }
 
 // LegacyServer implements p2p.Server over Pre-EIP-8 RLPx TCP + Discovery v4 UDP.
@@ -131,8 +153,12 @@ type LegacyServer struct {
 	logger     common.Logger
 	maxInbound int
 
-	pendingSem chan struct{}
-	dialSem    chan struct{}
+	pendingSem      chan struct{}
+	maxPendingPerIP int
+	dialSem         chan struct{}
+
+	// listenerHook, when set before Start, wraps the TCP listener (tests only).
+	listenerHook func(net.Listener) net.Listener
 
 	mu              sync.RWMutex
 	listener        net.Listener
@@ -143,6 +169,7 @@ type LegacyServer struct {
 	recentPeers     map[p2p.NodeID]recentLegacyPeer
 	inboundCount    int
 	inboundIPCounts map[string]int
+	pendingByIP     map[string]int
 	dialing         map[p2p.NodeID]struct{}
 	dialState       map[p2p.NodeID]legacyDialState
 	handshaking     map[net.Conn]struct{}
@@ -173,7 +200,13 @@ func NewServer(cfg ServerConfig) (*LegacyServer, error) {
 		cfg.MaxInboundPerIP = DefaultLegacyMaxInboundPerIP
 	}
 	if cfg.MaxPendingPeers <= 0 {
-		cfg.MaxPendingPeers = p2p.DefaultMaxPendingPeers
+		cfg.MaxPendingPeers = DefaultLegacyMaxAcceptConns
+	}
+	if cfg.MaxPendingPerIP <= 0 {
+		cfg.MaxPendingPerIP = DefaultLegacyMaxPendingPerIP
+	}
+	if cfg.HandshakeTimeout <= 0 {
+		cfg.HandshakeTimeout = RLPxHandshakeTimeout
 	}
 	if cfg.MaxActiveDials <= 0 {
 		cfg.MaxActiveDials = DefaultLegacyMaxActiveDials
@@ -195,6 +228,7 @@ func NewServer(cfg ServerConfig) (*LegacyServer, error) {
 	}
 
 	maxIn := MaxLegacyInbound(cfg.MinPeers, cfg.MaxPeers)
+	maxPendingPerIP := max(1, min(cfg.MaxPendingPerIP, cfg.MaxPendingPeers/2))
 
 	return &LegacyServer{
 		cfg:             cfg,
@@ -204,10 +238,12 @@ func NewServer(cfg ServerConfig) (*LegacyServer, error) {
 		logger:          cfg.Logger,
 		maxInbound:      maxIn,
 		pendingSem:      make(chan struct{}, cfg.MaxPendingPeers),
+		maxPendingPerIP: maxPendingPerIP,
 		dialSem:         make(chan struct{}, cfg.MaxActiveDials),
 		peers:           make(map[p2p.NodeID]*legacyPeer),
 		recentPeers:     make(map[p2p.NodeID]recentLegacyPeer),
 		inboundIPCounts: make(map[string]int),
+		pendingByIP:     make(map[string]int),
 		dialing:         make(map[p2p.NodeID]struct{}),
 		dialState:       make(map[p2p.NodeID]legacyDialState),
 		handshaking:     make(map[net.Conn]struct{}),
@@ -230,6 +266,9 @@ func (s *LegacyServer) Start(ctx context.Context) error {
 	if err != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("legacy p2p: listen TCP %q: %w", s.cfg.ListenAddr, err)
+	}
+	if s.listenerHook != nil {
+		ln = s.listenerHook(ln)
 	}
 
 	var parsedSeeds []*p2p.Enode
@@ -544,7 +583,7 @@ func (s *LegacyServer) dialEnodeWithPolicy(en *p2p.Enode, respectCooldown bool) 
 		if err != nil {
 			return
 		}
-		admitted = s.setupConn(ctx, conn, en.ID, false)
+		admitted = s.setupConn(ctx, conn, en.ID, false, nil)
 	})
 	if !spawned {
 		s.mu.Lock()
@@ -710,6 +749,17 @@ func (s *LegacyServer) maintainPeersOnce(ctx context.Context) {
 	}
 }
 
+// acceptLoop admits inbound TCP connections into the handshake phase.
+//
+// Admission is bounded in two tiers (LUP-177):
+//   - per source: at most maxPendingPerIP concurrent handshakes per IPv4
+//     address / IPv6 /64 (loopback/private/link-local exempt unless
+//     EnforceLoopbackIPCap). Excess connections are closed immediately, so one
+//     host opening idle sockets can hold only its own share of the pool;
+//   - globally: MaxPendingPeers concurrent handshakes. When every slot is busy
+//     the loop waits for one instead of dropping the connection (as go-zenon's
+//     listenLoop does); slots always recycle within HandshakeTimeout because the
+//     whole handshake shares one deadline and admitted peers release their slot.
 func (s *LegacyServer) acceptLoop(ctx context.Context) {
 	for {
 		conn, err := s.listener.Accept()
@@ -725,20 +775,74 @@ func (s *LegacyServer) acceptLoop(ctx context.Context) {
 			}
 			continue
 		}
+		originKey, counted := s.pendingOriginKey(conn.RemoteAddr())
+		if counted && !s.reservePendingOrigin(originKey) {
+			_ = conn.Close()
+			continue
+		}
 		select {
 		case s.pendingSem <- struct{}{}:
-			c := conn
-			if !s.tg.Go(func(hctx context.Context) {
-				defer func() { <-s.pendingSem }()
-				_ = s.setupConn(hctx, c, p2p.NodeID{}, true)
-			}) {
-				<-s.pendingSem
-				_ = c.Close()
-			}
-		default:
+		case <-ctx.Done():
+			s.releasePendingOrigin(originKey, counted)
 			_ = conn.Close()
+			return
+		}
+		var once sync.Once
+		release := func() {
+			once.Do(func() {
+				<-s.pendingSem
+				s.releasePendingOrigin(originKey, counted)
+			})
+		}
+		c := conn
+		if !s.tg.Go(func(hctx context.Context) {
+			defer release()
+			_ = s.setupConn(hctx, c, p2p.NodeID{}, true, release)
+		}) {
+			release()
+			_ = c.Close()
 		}
 	}
+}
+
+// pendingOriginKey returns the key that inbound handshake concurrency is
+// limited by: the IPv4 address, or the /64 prefix for IPv6 (a single host
+// usually controls a whole /64). counted is false for exempt sources.
+func (s *LegacyServer) pendingOriginKey(addr net.Addr) (key string, counted bool) {
+	ip := extractRemoteIP(addr)
+	if ip == nil {
+		return "", false
+	}
+	if !s.cfg.EnforceLoopbackIPCap && isLegacyExemptIP(ip) {
+		return "", false
+	}
+	if ip.To4() == nil {
+		return ip.Mask(net.CIDRMask(64, 128)).String() + "/64", true
+	}
+	return ip.String(), true
+}
+
+func (s *LegacyServer) reservePendingOrigin(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingByIP[key] >= s.maxPendingPerIP {
+		return false
+	}
+	s.pendingByIP[key]++
+	return true
+}
+
+func (s *LegacyServer) releasePendingOrigin(key string, counted bool) {
+	if !counted {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingByIP[key] <= 1 {
+		delete(s.pendingByIP, key)
+		return
+	}
+	s.pendingByIP[key]--
 }
 
 func (s *LegacyServer) localProtoHandshake() p2p.ProtoHandshake {
@@ -773,7 +877,12 @@ func (s *LegacyServer) matchProtocols(remoteCaps []p2p.Cap) []p2p.Protocol {
 	return matched
 }
 
-func (s *LegacyServer) setupConn(ctx context.Context, conn net.Conn, dialTarget p2p.NodeID, inbound bool) bool {
+// setupConn runs the encryption and base protocol handshakes under one shared
+// HandshakeTimeout deadline and, on success, registers and runs the peer until
+// it disconnects. onAdmitted (may be nil) is invoked once the peer has been
+// admitted, so the caller can release its pending-handshake slot instead of
+// holding it for the lifetime of the session.
+func (s *LegacyServer) setupConn(ctx context.Context, conn net.Conn, dialTarget p2p.NodeID, inbound bool, onAdmitted func()) bool {
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
@@ -789,14 +898,17 @@ func (s *LegacyServer) setupConn(ctx context.Context, conn net.Conn, dialTarget 
 	}
 	defer untrackHandshake()
 
+	// One total deadline for the encryption handshake AND the base protocol
+	// handshake (go-zenon handshakeTimeout parity); lifted by SetHandshakeComplete.
+	hsDeadline := time.Now().Add(s.cfg.HandshakeTimeout)
 	var (
 		rc  *RLPxConn
 		err error
 	)
 	if inbound {
-		rc, err = DoEncHandshakeServer(conn, s.cfg.Key)
+		rc, err = doEncHandshakeServer(conn, s.cfg.Key, hsDeadline)
 	} else {
-		rc, err = DoEncHandshakeClient(conn, s.cfg.Key, dialTarget)
+		rc, err = doEncHandshakeClient(conn, s.cfg.Key, dialTarget, hsDeadline)
 	}
 	if err != nil {
 		_ = conn.Close()
@@ -918,6 +1030,9 @@ func (s *LegacyServer) setupConn(ctx context.Context, conn net.Conn, dialTarget 
 	s.recordRecentPeerLocked(peer.info(), s.clock.Now())
 	s.peerWG.Add(1)
 	s.mu.Unlock()
+	if onAdmitted != nil {
+		onAdmitted()
+	}
 
 	defer func() {
 		s.mu.Lock()

@@ -38,6 +38,14 @@ const (
 	RLPxReadTimeout  = 30 * time.Second
 	RLPxWriteTimeout = 20 * time.Second
 	RLPxPingInterval = 15 * time.Second
+
+	// RLPxHandshakeTimeout is the single total budget for the encryption
+	// handshake (authMsg/authResp) AND the base protocol handshake (0x00) in
+	// both directions, matching go-zenon's handshakeTimeout (p2p/rlpx.go). The
+	// per-frame RLPxReadTimeout/RLPxWriteTimeout only apply after
+	// SetHandshakeComplete, so an idle or trickling peer cannot hold a pending
+	// handshake slot for longer than this (LUP-177).
+	RLPxHandshakeTimeout = 5 * time.Second
 )
 
 var (
@@ -173,6 +181,11 @@ type RLPxConn struct {
 	outMAC    crypto.KeccakSponge
 
 	maxFrameSize atomic.Uint32
+	// handshakeDeadline (UnixNano, 0 = none) caps every frame read/write
+	// deadline until SetHandshakeComplete, so the base protocol handshake
+	// shares the encryption handshake's total budget instead of getting a
+	// fresh 30s/20s per frame.
+	handshakeDeadline atomic.Int64
 }
 
 // RemoteID returns the authenticated 64-byte secp256k1 NodeID of the peer.
@@ -181,9 +194,24 @@ func (c *RLPxConn) RemoteID() p2p.NodeID {
 }
 
 // SetHandshakeComplete raises the frame size cap from HandshakeFrameSize (2,057B)
-// to MaxFrameSize (10,485,769B). MUST be called only after protoHandshake + checkPeer succeed.
+// to MaxFrameSize (10,485,769B) and lifts the total handshake deadline so the
+// normal per-frame read/write timeouts apply. MUST be called only after
+// protoHandshake + checkPeer succeed.
 func (c *RLPxConn) SetHandshakeComplete() {
+	c.handshakeDeadline.Store(0)
 	c.maxFrameSize.Store(MaxFrameSize)
+}
+
+// frameDeadline returns now+timeout, capped at the total handshake deadline
+// while the handshake is still in progress.
+func (c *RLPxConn) frameDeadline(timeout time.Duration) time.Time {
+	d := time.Now().Add(timeout)
+	if hd := c.handshakeDeadline.Load(); hd != 0 {
+		if limit := time.Unix(0, hd); limit.Before(d) {
+			return limit
+		}
+	}
+	return d
 }
 
 // MaxFrameLimit returns the currently active maximum frame size limit.
@@ -262,7 +290,13 @@ func newRLPxConnFromSecrets(
 }
 
 // DoEncHandshakeClient performs the Pre-EIP-8 RLPx initiator handshake over conn.
+// The encryption handshake and every frame exchanged before SetHandshakeComplete
+// share one RLPxHandshakeTimeout budget.
 func DoEncHandshakeClient(conn net.Conn, localKey *p2p.PrivateKey, remoteID p2p.NodeID) (*RLPxConn, error) {
+	return doEncHandshakeClient(conn, localKey, remoteID, time.Now().Add(RLPxHandshakeTimeout))
+}
+
+func doEncHandshakeClient(conn net.Conn, localKey *p2p.PrivateKey, remoteID p2p.NodeID, deadline time.Time) (*RLPxConn, error) {
 	if localKey == nil {
 		return nil, p2p.ErrInvalidPrivateKey
 	}
@@ -317,7 +351,7 @@ func DoEncHandshakeClient(conn net.Conn, localKey *p2p.PrivateKey, remoteID p2p.
 		return nil, fmt.Errorf("%w: unexpected auth wire length %d", ErrRLPxHandshakeFailed, len(encAuthMsg))
 	}
 
-	_ = conn.SetDeadline(time.Now().Add(RLPxWriteTimeout))
+	_ = conn.SetDeadline(deadline)
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 
 	if _, err := conn.Write(encAuthMsg); err != nil {
@@ -349,18 +383,29 @@ func DoEncHandshakeClient(conn net.Conn, localKey *p2p.PrivateKey, remoteID p2p.
 	}
 	defer clear(ecdhe[:])
 
-	return newRLPxConnFromSecrets(conn, remoteID, true, ecdhe, initNonce, respNonce, encAuthMsg, encAuthResp[:])
+	rc, err := newRLPxConnFromSecrets(conn, remoteID, true, ecdhe, initNonce, respNonce, encAuthMsg, encAuthResp[:])
+	if err != nil {
+		return nil, err
+	}
+	rc.armHandshakeDeadline(deadline)
+	return rc, nil
 }
 
 // DoEncHandshakeServer performs the Pre-EIP-8 RLPx responder handshake over conn.
+// The encryption handshake and every frame exchanged before SetHandshakeComplete
+// share one RLPxHandshakeTimeout budget.
 func DoEncHandshakeServer(conn net.Conn, localKey *p2p.PrivateKey) (*RLPxConn, error) {
+	return doEncHandshakeServer(conn, localKey, time.Now().Add(RLPxHandshakeTimeout))
+}
+
+func doEncHandshakeServer(conn net.Conn, localKey *p2p.PrivateKey, deadline time.Time) (*RLPxConn, error) {
 	if localKey == nil {
 		return nil, p2p.ErrInvalidPrivateKey
 	}
 	localScalar := localKey.Bytes()
 	defer clear(localScalar[:])
 
-	_ = conn.SetDeadline(time.Now().Add(RLPxWriteTimeout))
+	_ = conn.SetDeadline(deadline)
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 
 	var encAuthMsg [authWireLen]byte
@@ -436,7 +481,22 @@ func DoEncHandshakeServer(conn net.Conn, localKey *p2p.PrivateKey) (*RLPxConn, e
 	}
 	defer clear(ecdhe[:])
 
-	return newRLPxConnFromSecrets(conn, remoteID, false, ecdhe, initNonce, respNonce, encAuthMsg[:], encAuthResp)
+	rc, err := newRLPxConnFromSecrets(conn, remoteID, false, ecdhe, initNonce, respNonce, encAuthMsg[:], encAuthResp)
+	if err != nil {
+		return nil, err
+	}
+	rc.armHandshakeDeadline(deadline)
+	return rc, nil
+}
+
+// armHandshakeDeadline makes the remaining pre-SetHandshakeComplete frame I/O
+// (base protocol handshake, rejection discMsgs) share the encryption
+// handshake's deadline. A zero deadline leaves frame I/O uncapped.
+func (c *RLPxConn) armHandshakeDeadline(deadline time.Time) {
+	if deadline.IsZero() {
+		return
+	}
+	c.handshakeDeadline.Store(deadline.UnixNano())
 }
 
 func updateMAC(mac *crypto.KeccakSponge, macBlk cipher.Block, seed []byte) [16]byte {
@@ -517,7 +577,7 @@ func (c *RLPxConn) writeMsgLocked(msg p2p.Msg, timeout time.Duration) error {
 	fseed := c.outMAC.CloneSum()
 	frameMAC := updateMAC(&c.outMAC, c.macEncBlk, fseed[0:16])
 
-	_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
+	_ = c.conn.SetWriteDeadline(c.frameDeadline(timeout))
 	var wireHeader [32]byte
 	copy(wireHeader[0:16], encHdr[:])
 	copy(wireHeader[16:32], hdrMAC[:])
@@ -580,7 +640,7 @@ func (c *RLPxConn) ReadMsg() (p2p.Msg, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	_ = c.conn.SetReadDeadline(time.Now().Add(RLPxReadTimeout))
+	_ = c.conn.SetReadDeadline(c.frameDeadline(RLPxReadTimeout))
 
 	var wireHdr [32]byte
 	if _, err := io.ReadFull(c.conn, wireHdr[:]); err != nil {
