@@ -2,12 +2,10 @@ package rpc
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -668,9 +666,15 @@ func (a *incomingAmount) UnmarshalJSON(data []byte) error {
 }
 
 // ParseIncomingAccountBlockJSON parses an incoming AccountBlock JSON parameter
-// (e.g. ledger.publishRawTransaction) iteratively with O(1) Go stack depth,
-// enforcing MaxDescendantDepth (10,000) and MaxAmountDigits (77) (spec/08 §3.2,
-// spec/02 §7).
+// (e.g. ledger.publishRawTransaction), enforcing MaxDescendantDepth (10,000),
+// at most maxIncomingAccountBlocks (10,000) blocks in the whole descendant
+// tree, and MaxAmountDigits (77) (spec/08 §3.2, spec/02 §7).
+//
+// Descendant blocks are traversed iteratively with an explicit heap stack, so
+// the Go stack does not grow with descendant nesting. Other nested values, such
+// as containers under unknown fields, are still decoded recursively by
+// encoding/json; their nesting is bounded by the jsonx.CheckDepth limit of
+// 10,000 applied to the whole input first.
 func ParseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, error) {
 	blk, negAmt, err := parseIncomingAccountBlockJSON(raw)
 	if err != nil {
@@ -695,7 +699,27 @@ func parseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, bool
 	if err := jsonx.CheckDepth(raw, jsonx.MaxDescendantDepth); err != nil {
 		return nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: account block JSON invalid or exceeds max depth: %v", err)}
 	}
+	return parseAccountBlockTree(newDescendantSource(raw))
+}
 
+// maxIncomingAccountBlocks caps the blocks, the root included, that one
+// incoming account block JSON value may carry in its descendant tree. The
+// depth check bounds nesting but not width: without this cap a request of a
+// few MiB could list hundreds of thousands of descendants, each costing a
+// decode and a *nom.AccountBlock. Each frame's element count is charged
+// against the cap before its child slice is allocated.
+//
+// No acceptable request comes near it. ledger.publishRawTransaction, the only
+// caller, takes user blocks, and the verifier refuses any user block that has
+// descendants (ErrABDescendantMustBeZero). Descendants are produced by the VM
+// for contract receives (at most MaxDescendantDepth of them, with no
+// grandchildren) and never arrive through this parser. Upstream go-zenon has no
+// count limit; 10,000 matches jsonx.MaxDescendantDepth.
+const maxIncomingAccountBlocks = 10_000
+
+// parseAccountBlockTree decodes the account block in src.buf, which must
+// already have passed jsonx.CheckDepth, together with its descendant tree.
+func parseAccountBlockTree(src *descendantSource) (*nom.AccountBlock, bool, error) {
 	type wireHashHeight struct {
 		Hash   types.Hash `json:"hash"`
 		Height uint64     `json:"height"`
@@ -738,14 +762,14 @@ func parseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, bool
 	// contract requires decoders to copy what they keep, and the returned
 	// list holds offsets only.
 	var (
-		cuts  []containerSpan
+		cuts  []descendantCut
 		shell []byte
 	)
-	parseOne := func(src *descendantSource, start, end int) (*nom.AccountBlock, descendantList, bool, error) {
+	parseOne := func(src *descendantSource, start jsonPos, end int) (*nom.AccountBlock, descendantList, bool, error) {
 		cuts = src.descendantArrays(cuts[:0], start, end)
-		item := src.buf[start:end]
+		item := src.buf[start.off:end]
 		if len(cuts) > 0 {
-			shell = src.appendShell(shell[:0], start, end, cuts)
+			shell = src.appendShell(shell[:0], start.off, end, cuts)
 			item = shell
 		}
 		var w wireBlock
@@ -793,8 +817,7 @@ func parseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, bool
 		return blk, src.selectedDescendants(cuts, w.DescendantBlocks), w.Amount.negative, nil
 	}
 
-	rootSrc := newDescendantSource(raw)
-	root, rootDescs, rootNeg, err := parseOne(rootSrc, 0, len(raw))
+	root, rootDescs, rootNeg, err := parseOne(src, jsonPos{}, len(src.buf))
 	if err != nil {
 		return nil, false, err
 	}
@@ -811,23 +834,28 @@ func parseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, bool
 	if !rootDescs.empty() {
 		stack = append(stack, frame{parent: root, descs: rootDescs, depth: 1})
 	}
+	remaining := maxIncomingAccountBlocks - 1 // the root is already parsed
 	for len(stack) > 0 {
 		top := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		if top.depth > jsonx.MaxDescendantDepth {
 			return nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid argument 0: descendantBlocks exceeds max depth 10000"}
 		}
+		if top.descs.count > remaining {
+			return nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid argument 0: descendantBlocks exceeds max total blocks 10000"}
+		}
+		remaining -= top.descs.count
 		src := top.descs.src
 		top.parent.DescendantBlocks = make([]*nom.AccountBlock, 0, top.descs.count)
-		for pos := top.descs.first(); pos >= 0; {
+		for pos := top.descs.first(); pos.off >= 0; {
 			descEnd := src.valueEnd(pos)
 			// Element spans carry no surrounding whitespace, so only a 4-byte
 			// element can be null. Checking the length first also spares the
 			// race detector a range check over every subtree.
-			if descEnd-pos == len("null") && isJSONNull(src.buf[pos:descEnd]) {
+			if descEnd.off-pos.off == len("null") && isJSONNull(src.buf[pos.off:descEnd.off]) {
 				return nil, false, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid argument 0: descendant block must not be null"}
 			}
-			child, grandDescs, _, err := parseOne(src, pos, descEnd)
+			child, grandDescs, _, err := parseOne(src, pos, descEnd.off)
 			if err != nil {
 				return nil, false, err
 			}
@@ -855,8 +883,9 @@ func parseIncomingAccountBlockJSON(raw json.RawMessage) (*nom.AccountBlock, bool
 //
 //  1. newDescendantSource makes one structural pass over the (already
 //     validated) input and records the end offset of every object/array of at
-//     least minIndexedContainer bytes, so skipping a nested subtree later
-//     costs one binary search instead of a rescan.
+//     least minIndexedContainer bytes. Offsets travel as jsonPos, which
+//     carries the index position of the next indexed container, so skipping
+//     a nested subtree later costs one index read: no rescan, no search.
 //  2. descendantArrays walks a block's top-level members and finds those
 //     encoding/json binds to the descendantBlocks field (see
 //     isDescendantBlocksKey) whose value is an array.
@@ -879,8 +908,35 @@ const minIndexedContainer = 64
 // descendantBlocksField is the JSON name of wireBlock.DescendantBlocks.
 const descendantBlocksField = "descendantBlocks"
 
+// containerSpan is an indexed object/array, buf[start:end]. next is the index
+// position of the first container that starts at or after end, that is, just
+// past every container indexed inside this one.
 type containerSpan struct {
-	start, end int
+	start, end, next int
+}
+
+// jsonPos is an offset into a descendantSource together with idx, the index
+// position of the first indexed container that starts at or after off.
+//
+// Carrying idx with every offset is what makes skipping O(1): an indexed
+// container at off is index[idx], found without a search. Offsets are not
+// visited in order (frames are popped last-in first-out, so the traversal
+// returns to arrays that lie before ones it has already parsed, and each
+// element is skipped once when its list is counted and again when it is
+// parsed), so one forward cursor would not do; each jsonPos is derived from
+// the position it was reached from instead. Every step keeps idx exact:
+// whitespace, punctuation, strings and scalars contain no container; entering
+// indexed container idx gives idx+1; skipping it gives its next; and an
+// unindexed container holds nothing indexed, so idx stays.
+type jsonPos struct {
+	off, idx int
+}
+
+// descendantCut is the array value of one descendantBlocks member of a block:
+// buf[start.off:end].
+type descendantCut struct {
+	start jsonPos
+	end   int
 }
 
 // descendantSource is a validated JSON document plus the index of its large
@@ -888,39 +944,46 @@ type containerSpan struct {
 type descendantSource struct {
 	buf   []byte
 	index []containerSpan
+	// work counts the index entries valueEnd reads plus the container bytes
+	// it rescans: a deterministic measure of skipping cost, used by tests.
+	work int
 }
 
 // descendantList is the JSON array whose elements are one block's
 // descendants. The zero value means the block has none.
 type descendantList struct {
-	src        *descendantSource
-	start, end int // the array is src.buf[start:end]
-	count      int // number of elements, > 0 when src != nil
+	src   *descendantSource
+	start jsonPos // the array's '['
+	end   int     // offset just past the array's ']'
+	// count is the number of elements, > 0 when src != nil. Counting stops
+	// past maxIncomingAccountBlocks, which is enough to reject the list.
+	count int
 }
 
 func (l descendantList) empty() bool { return l.src == nil }
 
-// first returns the offset of the first element, or -1 when there is none.
-func (l descendantList) first() int {
+// first returns the position of the first element, or off -1 when there is
+// none.
+func (l descendantList) first() jsonPos {
 	if l.src == nil {
-		return -1
+		return jsonPos{off: -1}
 	}
-	i := skipJSONSpace(l.src.buf, l.start+1)
+	i := skipJSONSpace(l.src.buf, l.start.off+1)
 	if i >= l.end || l.src.buf[i] == ']' {
-		return -1
+		return jsonPos{off: -1}
 	}
-	return i
+	return jsonPos{off: i, idx: l.src.enter(l.start)}
 }
 
-// next returns the offset of the element after the one ending at elemEnd, or
-// -1 after the last element.
-func (l descendantList) next(elemEnd int) int {
+// next returns the position of the element after the one ending at elemEnd,
+// or off -1 after the last element.
+func (l descendantList) next(elemEnd jsonPos) jsonPos {
 	buf := l.src.buf
-	i := skipJSONSpace(buf, elemEnd)
+	i := skipJSONSpace(buf, elemEnd.off)
 	if i >= l.end || buf[i] != ',' {
-		return -1
+		return jsonPos{off: -1}
 	}
-	return skipJSONSpace(buf, i+1)
+	return jsonPos{off: skipJSONSpace(buf, i+1), idx: elemEnd.idx}
 }
 
 // newDescendantSource indexes buf, which must already be valid JSON
@@ -943,6 +1006,12 @@ func newDescendantSource(buf []byte) *descendantSource {
 			open = open[:len(open)-1]
 			if i+1-index[at].start >= minIndexedContainer {
 				index[at].end = i + 1
+				// The next container recorded is the first to start after
+				// this one ends. In valid JSON later truncations (below) only
+				// drop containers recorded after this point (an enclosing
+				// container is larger, so it is kept), and whatever takes
+				// position next starts later still.
+				index[at].next = len(index)
 			} else {
 				// Everything recorded after a small container lies inside it and
 				// is smaller still, so dropping the tail keeps index sorted.
@@ -958,19 +1027,39 @@ func newDescendantSource(buf []byte) *descendantSource {
 	return &descendantSource{buf: buf, index: index}
 }
 
-// valueEnd returns the end offset of the JSON value starting at buf[pos].
-func (s *descendantSource) valueEnd(pos int) int {
+// indexed reports whether the container at p is in the index, as index[p.idx].
+func (s *descendantSource) indexed(p jsonPos) bool {
+	return p.idx < len(s.index) && s.index[p.idx].start == p.off
+}
+
+// enter returns the idx of positions just inside the container at p: the
+// containers indexed inside an indexed container follow it in the index, and
+// an unindexed one holds none.
+func (s *descendantSource) enter(p jsonPos) int {
+	if s.indexed(p) {
+		return p.idx + 1
+	}
+	return p.idx
+}
+
+// valueEnd returns the position just past the JSON value starting at p.
+func (s *descendantSource) valueEnd(p jsonPos) jsonPos {
 	buf := s.buf
+	pos := p.off
 	if pos >= len(buf) {
-		return len(buf)
+		return jsonPos{off: len(buf), idx: p.idx}
 	}
 	switch buf[pos] {
 	case '"':
-		return jsonStringEnd(buf, pos)
+		return jsonPos{off: jsonStringEnd(buf, pos), idx: p.idx}
 	case '{', '[':
-		if i, ok := slices.BinarySearchFunc(s.index, pos, func(c containerSpan, p int) int { return cmp.Compare(c.start, p) }); ok {
-			return s.index[i].end
+		if s.indexed(p) {
+			s.work++
+			c := s.index[p.idx]
+			return jsonPos{off: c.end, idx: c.next}
 		}
+		// Smaller than minIndexedContainer, so nothing inside is indexed
+		// either and p.idx still names the next indexed container.
 		depth := 0
 		for i := pos; i < len(buf); i++ {
 			switch buf[i] {
@@ -981,34 +1070,37 @@ func (s *descendantSource) valueEnd(pos int) int {
 			case '}', ']':
 				depth--
 				if depth == 0 {
-					return i + 1
+					s.work += i + 1 - pos
+					return jsonPos{off: i + 1, idx: p.idx}
 				}
 			}
 		}
-		return len(buf)
+		s.work += len(buf) - pos
+		return jsonPos{off: len(buf), idx: p.idx}
 	default: // number, true, false or null
 		i := pos
 		for i < len(buf) {
 			switch buf[i] {
 			case ',', '}', ']', ' ', '\t', '\r', '\n':
-				return i
+				return jsonPos{off: i, idx: p.idx}
 			}
 			i++
 		}
-		return i
+		return jsonPos{off: i, idx: p.idx}
 	}
 }
 
-// descendantArrays appends to cuts, in document order, the spans of the array
-// values of the top-level members of the object at buf[start:end] that bind
-// to the descendantBlocks field. Nothing is appended when the value is not an
+// descendantArrays appends to cuts, in document order, the array values of
+// the top-level members of the object at buf[start.off:end] that bind to the
+// descendantBlocks field. Nothing is appended when the value is not an
 // object.
-func (s *descendantSource) descendantArrays(cuts []containerSpan, start, end int) []containerSpan {
+func (s *descendantSource) descendantArrays(cuts []descendantCut, start jsonPos, end int) []descendantCut {
 	buf := s.buf
-	i := skipJSONSpace(buf, start)
+	i := skipJSONSpace(buf, start.off)
 	if i >= end || buf[i] != '{' {
 		return cuts
 	}
+	idx := s.enter(jsonPos{off: i, idx: start.idx})
 	i = skipJSONSpace(buf, i+1)
 	for i < end && buf[i] == '"' {
 		keyEnd := jsonStringEnd(buf, i)
@@ -1021,11 +1113,13 @@ func (s *descendantSource) descendantArrays(cuts []containerSpan, start, end int
 		if i >= end {
 			return cuts
 		}
-		valEnd := s.valueEnd(i)
+		val := jsonPos{off: i, idx: idx}
+		valEnd := s.valueEnd(val)
 		if buf[i] == '[' && isDescendantBlocksKey(key) {
-			cuts = append(cuts, containerSpan{start: i, end: valEnd})
+			cuts = append(cuts, descendantCut{start: val, end: valEnd.off})
 		}
-		i = skipJSONSpace(buf, valEnd)
+		idx = valEnd.idx
+		i = skipJSONSpace(buf, valEnd.off)
 		if i < end && buf[i] == ',' {
 			i = skipJSONSpace(buf, i+1)
 		}
@@ -1035,10 +1129,10 @@ func (s *descendantSource) descendantArrays(cuts []containerSpan, start, end int
 
 // appendShell appends buf[start:end] to out with each cuts[k] (ascending,
 // non-overlapping, inside the range) replaced by the marker [k].
-func (s *descendantSource) appendShell(out []byte, start, end int, cuts []containerSpan) []byte {
+func (s *descendantSource) appendShell(out []byte, start, end int, cuts []descendantCut) []byte {
 	prev := start
 	for k, c := range cuts {
-		out = append(out, s.buf[prev:c.start]...)
+		out = append(out, s.buf[prev:c.start.off]...)
 		out = append(out, '[')
 		out = strconv.AppendInt(out, int64(k), 10)
 		out = append(out, ']')
@@ -1049,14 +1143,25 @@ func (s *descendantSource) appendShell(out []byte, start, end int, cuts []contai
 
 // selectedDescendants maps the DescendantBlocks value decoded from a shell
 // back to the original array it stands for.
-func (s *descendantSource) selectedDescendants(cuts []containerSpan, decoded []json.RawMessage) descendantList {
+//
+// With repeated descendantBlocks keys the decoded marker names the last array
+// (none after a later null), and that array's elements are parsed afresh, so
+// the last array wins whole. That is what decoding into []json.RawMessage has
+// always done here, and the parity oracle in the tests (the pre-LUP-198
+// parser) checks against exactly that. Upstream go-zenon decodes into
+// []*AccountBlockMarshal instead, where encoding/json reuses the earlier
+// array's element structs and merges a later element into them field by
+// field. That existing difference is outside the oracle's scope; it only
+// affects requests ledger.publishRawTransaction refuses anyway, since a user
+// block must have no descendants.
+func (s *descendantSource) selectedDescendants(cuts []descendantCut, decoded []json.RawMessage) descendantList {
 	if len(decoded) == 0 {
 		return descendantList{}
 	}
 	if len(decoded) == 1 {
 		if k, ok := parseShellMarker(decoded[0]); ok && k < len(cuts) {
 			l := descendantList{src: s, start: cuts[k].start, end: cuts[k].end}
-			for pos := l.first(); pos >= 0; pos = l.next(s.valueEnd(pos)) {
+			for pos := l.first(); pos.off >= 0 && l.count <= maxIncomingAccountBlocks; pos = l.next(s.valueEnd(pos)) {
 				l.count++
 			}
 			if l.count == 0 {
@@ -1082,7 +1187,7 @@ func (s *descendantSource) selectedDescendants(cuts []containerSpan, decoded []j
 		arr = append(arr, d...)
 	}
 	arr = append(arr, ']')
-	return descendantList{src: newDescendantSource(arr), start: 0, end: len(arr), count: len(decoded)}
+	return descendantList{src: newDescendantSource(arr), end: len(arr), count: len(decoded)}
 }
 
 // parseShellMarker parses the decimal index written by appendShell.

@@ -2,16 +2,17 @@ package rpc
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"reflect"
-	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/codec/jsonx"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
@@ -109,12 +110,16 @@ var descendantParityCases = []struct {
 	{"key upper camel", `{"version":1,"DescendantBlocks":[{"version":2}]}`, ""},
 	{"key all caps", `{"version":1,"DESCENDANTBLOCKS":[{"version":2}]}`, ""},
 	{"key lower", `{"version":1,"descendantblocks":[{"version":2}]}`, ""},
-	{"key escaped letter", `{"version":1,"descendantBlocks":[{"version":2}]}`, ""},
-	{"key fully escaped", `{"version":1,"descendantBlocks":[{"version":2}]}`, ""},
-	{"key kelvin sign raw", "{\"version\":1,\"descendantBlocKs\":[{\"version\":2}]}", ""},
-	{"key kelvin sign escaped", `{"version":1,"descendantBlocKs":[{"version":2}]}`, ""},
-	{"key long s raw", "{\"version\":1,\"deſcendantBlocks\":[{\"version\":2}]}", ""},
-	{"key long s escaped", `{"version":1,"deſcendantBlocks":[{"version":2}]}`, ""},
+	// Backquoted fixtures below hold literal JSON \uXXXX escapes; the "raw"
+	// ones are Go-quoted, so their non-ASCII rune reaches the parser as UTF-8.
+	{"key escaped letter", `{"version":1,"descendant\u0042locks":[{"version":2}]}`, ""},
+	{"key escaped first letter", `{"version":1,"\u0064escendantBlocks":[{"version":2}]}`, ""},
+	{"key fully escaped", `{"version":1,"\u0064\u0065\u0073\u0063\u0065\u006e\u0064\u0061\u006E\u0074\u0042\u006c\u006F\u0063\u006B\u0073":[{"version":2}]}`, ""},
+	{"key kelvin sign raw", "{\"version\":1,\"descendantBloc\u212as\":[{\"version\":2}]}", ""},
+	{"key kelvin sign escaped", `{"version":1,"descendantBloc\u212As":[{"version":2}]}`, ""},
+	{"key long s raw", "{\"version\":1,\"de\u017fcendantBlocks\":[{\"version\":2}]}", ""},
+	{"key long s escaped", `{"version":1,"de\u017Fcendantblocks":[{"version":2}]}`, ""},
+	{"key escaped duplicate wins", `{"version":1,"descendantBlocks":[{"version":2}],"descendant\u0042locks":[{"version":3}]}`, ""},
 	{"key with underscore is unknown", `{"version":1,"descendant_blocks":[null,{}]}`, ""},
 	{"key with dash is unknown", `{"version":1,"descendant-blocks":[1]}`, ""},
 	{"key prefix is unknown", `{"version":1,"descendantBlock":[1]}`, ""},
@@ -122,7 +127,10 @@ var descendantParityCases = []struct {
 	{"key with escaped quote is unknown", `{"version":1,"descendantBlocks\"":[1]}`, ""},
 	{"key with invalid utf8 is unknown", "{\"version\":1,\"descendantBlock\xff\":[1]}", ""},
 
-	// Duplicate keys: the last value wins, exactly as encoding/json decides.
+	// Duplicate keys: the last value wins, exactly as encoding/json decides
+	// for []json.RawMessage, and the winning array is parsed whole. This pins
+	// v1's own behaviour (see selectedDescendants); upstream go-zenon merges a
+	// later array's elements into the earlier ones field by field instead.
 	{"duplicate array then array", `{"version":1,"descendantBlocks":[{"version":2}],"descendantBlocks":[{"version":3},{"version":4}]}`, ""},
 	{"duplicate array then null", `{"version":1,"descendantBlocks":[null],"descendantBlocks":null}`, ""},
 	{"duplicate null then array", `{"version":1,"descendantBlocks":null,"descendantBlocks":[{"version":3}]}`, ""},
@@ -239,9 +247,9 @@ type descGen struct {
 }
 
 var descKeySpellings = []string{
-	`"descendantBlocks"`, `"descendantBlocks"`, `"descendantBlocks"`,
-	`"DescendantBlocks"`, `"DESCENDANTBLOCKS"`, `"descendantBlocks"`,
-	`"descendantBlocKs"`, "\"deſcendantBlocks\"",
+	`"descendantBlocks"`, `"descendant\u0042locks"`, `"\u0064escendantBlocks"`,
+	`"DescendantBlocks"`, `"DESCENDANTBLOCKS"`, `"descendantblocks"`,
+	`"descendantBloc\u212As"`, "\"de\u017fcendantBlocks\"",
 	`"descendant_blocks"`, `"descendantBlock"`,
 }
 
@@ -459,8 +467,12 @@ func FuzzParseIncomingAccountBlockJSONDescendantParity(f *testing.F) {
 		f.Add(g.document())
 	}
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		if len(raw) > 32<<10 {
-			t.Skip("the legacy oracle is quadratic; keep inputs small")
+		// The legacy oracle is quadratic, and it has no block budget. Every
+		// descendant element takes at least two bytes (itself and a comma or
+		// bracket), so 16 KiB holds at most 8,192 and stays under
+		// maxIncomingAccountBlocks, where the two parsers must agree.
+		if len(raw) > 16<<10 {
+			t.Skip("keep inputs small and within the block budget")
 		}
 		requireDescendantParity(t, "fuzz", raw)
 	})
@@ -512,7 +524,8 @@ func TestIsDescendantBlocksKeyMatchesEncodingJSON(t *testing.T) {
 		}
 	}
 	name := []rune(descendantBlocksField)
-	subst := []rune{'_', '-', ' ', 'K', 'ſ', 'İ', 'ı', 'ß', '�', 'x', '0'}
+	// Kelvin sign, long s, dotted I, dotless i, sharp s, replacement char.
+	subst := []rune{'_', '-', ' ', '\u212a', '\u017f', '\u0130', '\u0131', '\u00df', '\ufffd', 'x', '0'}
 	for c := 'a'; c <= 'z'; c++ {
 		subst = append(subst, c, c-'a'+'A')
 	}
@@ -568,7 +581,7 @@ func TestIsDescendantBlocksKeyMatchesEncodingJSON(t *testing.T) {
 // when the decoded DescendantBlocks value is not one of the shell markers.
 func TestSelectedDescendantsUnboundArrayFallback(t *testing.T) {
 	src := newDescendantSource([]byte(`{"descendantBlocks":[{"version":1}]}`))
-	cuts := src.descendantArrays(nil, 0, len(src.buf))
+	cuts := src.descendantArrays(nil, jsonPos{}, len(src.buf))
 	if len(cuts) != 1 {
 		t.Fatalf("descendantArrays = %v, want one span", cuts)
 	}
@@ -583,16 +596,16 @@ func TestSelectedDescendantsUnboundArrayFallback(t *testing.T) {
 			t.Fatalf("count = %d, want %d", l.count, len(decoded))
 		}
 		var got []json.RawMessage
-		for pos := l.first(); pos >= 0; {
+		for pos := l.first(); pos.off >= 0; {
 			end := l.src.valueEnd(pos)
-			got = append(got, json.RawMessage(l.src.buf[pos:end]))
+			got = append(got, json.RawMessage(l.src.buf[pos.off:end.off]))
 			pos = l.next(end)
 		}
 		if !reflect.DeepEqual(got, decoded) {
 			t.Fatalf("fallback elements = %q, want %q", got, decoded)
 		}
 	}
-	if l := src.selectedDescendants(cuts, []json.RawMessage{json.RawMessage(`0`)}); l.count != 1 || string(src.buf[l.start:l.end]) != `[{"version":1}]` {
+	if l := src.selectedDescendants(cuts, []json.RawMessage{json.RawMessage(`0`)}); l.count != 1 || string(src.buf[l.start.off:l.end]) != `[{"version":1}]` {
 		t.Fatalf("marker 0 = %+v, want the cut array", l)
 	}
 	if l := src.selectedDescendants(nil, nil); !l.empty() {
@@ -600,9 +613,17 @@ func TestSelectedDescendantsUnboundArrayFallback(t *testing.T) {
 	}
 }
 
+// lowerBoundIndex is the reference for jsonPos.idx: the position of the first
+// indexed container starting at or after off, found by binary search.
+func lowerBoundIndex(index []containerSpan, off int) int {
+	i, _ := slices.BinarySearchFunc(index, off, func(c containerSpan, p int) int { return cmp.Compare(c.start, p) })
+	return i
+}
+
 // TestDescendantSourceValueEnd checks the indexed skip against a plain scan
-// for every container of generated documents, and that truncated input
-// cannot make the helpers panic.
+// for every container of generated documents, that every jsonPos the helpers
+// derive carries the exact index position a binary search would find, and
+// that truncated input cannot make the helpers panic.
 func TestDescendantSourceValueEnd(t *testing.T) {
 	g := &descGen{r: rand.New(rand.NewPCG(7, 198))}
 	plainEnd := func(buf []byte, pos int) int {
@@ -633,9 +654,12 @@ func TestDescendantSourceValueEnd(t *testing.T) {
 		}
 		src := newDescendantSource(raw)
 		indexed += len(src.index)
-		for i := 1; i < len(src.index); i++ {
-			if src.index[i-1].start >= src.index[i].start {
+		for i, c := range src.index {
+			if i > 0 && src.index[i-1].start >= c.start {
 				t.Fatalf("index not sorted: %v", src.index)
+			}
+			if want := lowerBoundIndex(src.index, c.end); c.next != want {
+				t.Fatalf("index[%d].next = %d, want %d in %s", i, c.next, want, raw)
 			}
 		}
 		for i := 0; i < len(raw); i++ {
@@ -643,19 +667,57 @@ func TestDescendantSourceValueEnd(t *testing.T) {
 			case '"':
 				i = jsonStringEnd(raw, i) - 1
 			case '{', '[':
-				if got, want := src.valueEnd(i), plainEnd(raw, i); got != want {
-					t.Fatalf("valueEnd(%d) = %d, want %d in %s", i, got, want, raw)
+				p := jsonPos{off: i, idx: lowerBoundIndex(src.index, i)}
+				got := src.valueEnd(p)
+				if want := plainEnd(raw, i); got.off != want {
+					t.Fatalf("valueEnd(%d) = %d, want %d in %s", i, got.off, want, raw)
 				}
+				if want := lowerBoundIndex(src.index, got.off); got.idx != want {
+					t.Fatalf("valueEnd(%d).idx = %d, want %d in %s", i, got.idx, want, raw)
+				}
+				if got, want := src.enter(p), lowerBoundIndex(src.index, i+1); got != want {
+					t.Fatalf("enter(%d) = %d, want %d in %s", i, got, want, raw)
+				}
+			}
+		}
+		// Every position the traversal helpers derive from the root down,
+		// through every descendantBlocks array, is exact too.
+		var lists []descendantList
+		for _, c := range src.descendantArrays(nil, jsonPos{}, len(raw)) {
+			lists = append(lists, descendantList{src: src, start: c.start, end: c.end})
+		}
+		for len(lists) > 0 {
+			l := lists[len(lists)-1]
+			lists = lists[:len(lists)-1]
+			if want := lowerBoundIndex(src.index, l.start.off); l.start.idx != want {
+				t.Fatalf("array at %d has idx %d, want %d in %s", l.start.off, l.start.idx, want, raw)
+			}
+			for pos := l.first(); pos.off >= 0; {
+				if want := lowerBoundIndex(src.index, pos.off); pos.idx != want {
+					t.Fatalf("element at %d has idx %d, want %d in %s", pos.off, pos.idx, want, raw)
+				}
+				end := src.valueEnd(pos)
+				for _, c := range src.descendantArrays(nil, pos, end.off) {
+					lists = append(lists, descendantList{src: src, start: c.start, end: c.end})
+				}
+				pos = l.next(end)
 			}
 		}
 	}
 	if indexed == 0 {
 		t.Fatal("no container reached minIndexedContainer; the index path is untested")
 	}
-	for _, bad := range []string{`{"a":[`, `{"a":"`, `]]}}`, `{"descendantBlocks":[{"x":`, `"\`, `{"descendantBlocks"`, `{"descendantBlocks":`} {
+	for _, bad := range []string{`{"a":[`, `{"a":"`, `]]}}`, `{"descendantBlocks":[{"x":`, `"\`, `{"descendantBlocks"`, `{"descendantBlocks":`, `{"descendantBlocks":[` + strings.Repeat(`{"a":1},`, 20)} {
 		src := newDescendantSource([]byte(bad))
-		_ = src.valueEnd(0)
-		_ = src.appendShell(nil, 0, len(bad), src.descendantArrays(nil, 0, len(bad)))
+		_ = src.valueEnd(jsonPos{})
+		cuts := src.descendantArrays(nil, jsonPos{}, len(bad))
+		_ = src.appendShell(nil, 0, len(bad), cuts)
+		for _, c := range cuts {
+			l := descendantList{src: src, start: c.start, end: c.end}
+			for pos := l.first(); pos.off >= 0; pos = l.next(src.valueEnd(pos)) {
+				_ = src.descendantArrays(nil, pos, src.valueEnd(pos).off)
+			}
+		}
 	}
 }
 
@@ -675,31 +737,58 @@ func deepDescendantPayload(depth, leafData int) []byte {
 	return b.Bytes()
 }
 
-// measureParse returns the fastest wall time and the matching allocation of
-// runs calls to parseIncomingAccountBlockJSON.
-func measureParse(t *testing.T, raw []byte, runs int) (*nom.AccountBlock, time.Duration, uint64) {
-	t.Helper()
-	var (
-		best  time.Duration
-		alloc uint64
-		blk   *nom.AccountBlock
-	)
-	for i := 0; i < runs; i++ {
-		runtime.GC()
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		start := time.Now()
-		b, _, err := parseIncomingAccountBlockJSON(raw)
-		elapsed := time.Since(start)
-		runtime.ReadMemStats(&after)
-		if err != nil {
-			t.Fatalf("parse: %v", err)
+// wideDescendantPayload is a root with siblings leaf descendants:
+// 1+siblings blocks.
+func wideDescendantPayload(siblings int) []byte {
+	var b bytes.Buffer
+	b.WriteString(`{"version":1,"descendantBlocks":[`)
+	for i := 0; i < siblings; i++ {
+		if i > 0 {
+			b.WriteByte(',')
 		}
-		if i == 0 || elapsed < best {
-			best, alloc, blk = elapsed, after.TotalAlloc-before.TotalAlloc, b
-		}
+		fmt.Fprintf(&b, `{"height":%d}`, i+1)
 	}
-	return blk, best, alloc
+	b.WriteString(`]}`)
+	return b.Bytes()
+}
+
+// spineDescendantPayload nests levels blocks below the root, each holding two
+// leaves and then the next level, and gives the deepest block extra leaves:
+// 1+3*levels+extra blocks, nested at most 2*levels+3 deep as JSON.
+func spineDescendantPayload(levels, extra int) []byte {
+	var b bytes.Buffer
+	b.WriteString(`{"version":1`)
+	for i := 0; i < levels; i++ {
+		b.WriteString(`,"descendantBlocks":[{"height":1},{"height":2},{"version":2`)
+	}
+	if extra > 0 {
+		b.WriteString(`,"descendantBlocks":[`)
+		for j := 0; j < extra; j++ {
+			if j > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`{"height":3}`)
+		}
+		b.WriteByte(']')
+	}
+	b.WriteByte('}')
+	for i := 0; i < levels; i++ {
+		b.WriteString(`]}`)
+	}
+	return b.Bytes()
+}
+
+// flatDescendantPayload is a root listing n numbers as descendants.
+func flatDescendantPayload(n int) []byte {
+	b := make([]byte, 0, 40+2*n)
+	b = append(b, `{"version":1,"descendantBlocks":[`...)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = append(b, '0')
+	}
+	return append(b, `]}`...)
 }
 
 func descendantDepth(b *nom.AccountBlock) (int, *nom.AccountBlock) {
@@ -711,38 +800,136 @@ func descendantDepth(b *nom.AccountBlock) (int, *nom.AccountBlock) {
 	return depth, b
 }
 
-// TestParseIncomingAccountBlockJSONDeepDescendantsLinear is the LUP-198
-// regression: 4,900 nested descendant levels around a 3 MiB leaf (4.3 MiB on
-// the wire, under the 5 MiB HTTP body cap) previously took 13.5 s of CPU and
-// allocated 20 GiB. A linear parse needs a few times the input size.
-func TestParseIncomingAccountBlockJSONDeepDescendantsLinear(t *testing.T) {
-	const (
-		depth    = 4900
-		leafData = 3 << 20
-	)
-	raw := deepDescendantPayload(depth, leafData)
-	if len(raw) < 4<<20 || len(raw) > 5<<20 {
-		t.Fatalf("payload is %d bytes, want 4–5 MiB", len(raw))
+// countBlocks returns the number of blocks in the tree rooted at b.
+func countBlocks(b *nom.AccountBlock) int {
+	n := 0
+	for stack := []*nom.AccountBlock{b}; len(stack) > 0; {
+		cur := stack[len(stack)-1]
+		stack = append(stack[:len(stack)-1], cur.DescendantBlocks...)
+		n++
 	}
-	blk, elapsed, alloc := measureParse(t, raw, 3)
-	gotDepth, leaf := descendantDepth(blk)
-	if gotDepth != depth || len(leaf.Data) != leafData || leaf.Data[0] != 0x5a {
-		t.Fatalf("parsed depth %d with %d leaf bytes, want %d and %d", gotDepth, len(leaf.Data), depth, leafData)
+	return n
+}
+
+const descendantBudgetMessage = "invalid argument 0: descendantBlocks exceeds max total blocks 10000"
+
+func requireDescendantBudgetError(t *testing.T, name string, err error) {
+	t.Helper()
+	if re, ok := err.(*RPCError); !ok || re.Code != ErrCodeInvalidParams || re.Message != descendantBudgetMessage {
+		t.Fatalf("%s: err = %#v, want {%d %q}", name, err, ErrCodeInvalidParams, descendantBudgetMessage)
 	}
-	t.Logf("%d bytes, depth %d: %v, %.1f MiB allocated", len(raw), depth, elapsed, float64(alloc)/(1<<20))
-	// About 3× the input (leaf string + base64 decode, block structs); the
-	// quadratic parser allocated about 4,700× it.
-	if limit := descAllocBudget(len(raw), depth+1); alloc > limit {
-		t.Fatalf("allocated %d bytes, want <= %d: descendant parsing is no longer linear", alloc, limit)
+}
+
+// TestParseIncomingAccountBlockJSONDescendantBudget pins the request-wide
+// block budget: a tree of exactly maxIncomingAccountBlocks blocks, the root
+// included, parses, and one more block is refused with -32602, whether it
+// widens the root's list or hangs off the deepest block of a nested tree.
+func TestParseIncomingAccountBlockJSONDescendantBudget(t *testing.T) {
+	if want := " " + strconv.Itoa(maxIncomingAccountBlocks); !strings.HasSuffix(descendantBudgetMessage, want) {
+		t.Fatalf("budget message %q does not name maxIncomingAccountBlocks (%d)", descendantBudgetMessage, maxIncomingAccountBlocks)
 	}
-	// Typically 10–30 ms (about 0.3 s under -race); the quadratic parser took
-	// 14 s without the race detector.
-	limit := 250 * time.Millisecond
-	if internalRaceDetectorEnabled {
-		limit = 5 * time.Second
+	// 3,333 levels of 3 blocks plus the root: the budget is reached 3,334
+	// frames down, far below where the root's list was charged.
+	const levels = (maxIncomingAccountBlocks - 1) / 3
+	cases := []struct {
+		name   string
+		raw    []byte
+		blocks int
+	}{
+		{"wide at limit", wideDescendantPayload(maxIncomingAccountBlocks - 1), maxIncomingAccountBlocks},
+		{"wide over limit", wideDescendantPayload(maxIncomingAccountBlocks), maxIncomingAccountBlocks + 1},
+		{"nested at limit", spineDescendantPayload(levels, 0), maxIncomingAccountBlocks},
+		{"nested over limit", spineDescendantPayload(levels, 1), maxIncomingAccountBlocks + 1},
 	}
-	if elapsed > limit {
-		t.Fatalf("took %v, want < %v", elapsed, limit)
+	for _, tc := range cases {
+		if err := jsonx.CheckDepth(tc.raw, jsonx.MaxDescendantDepth); err != nil {
+			t.Fatalf("%s: fixture fails the depth check: %v", tc.name, err)
+		}
+		blk, _, err := parseIncomingAccountBlockJSON(tc.raw)
+		if tc.blocks > maxIncomingAccountBlocks {
+			requireDescendantBudgetError(t, tc.name, err)
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if n := countBlocks(blk); n != tc.blocks {
+			t.Fatalf("%s: parsed %d blocks, want %d", tc.name, n, tc.blocks)
+		}
+	}
+
+	// The budget counts listed elements, whatever they are, and is charged
+	// before any of them is parsed: 2^18 numbers are refused by the budget,
+	// not by the first element's type error after a 2 MiB child slice.
+	_, _, err := parseIncomingAccountBlockJSON(flatDescendantPayload(1 << 18))
+	requireDescendantBudgetError(t, "flat", err)
+
+	// It is charged when a frame is popped, so errors the traversal reaches
+	// first still win, exactly as in the parser without a budget: here the
+	// root's second child is parsed before the first child's oversized list.
+	over := strings.Repeat(`{"height":1},`, maxIncomingAccountBlocks) + `{"height":1}`
+	raw := []byte(`{"version":1,"descendantBlocks":[{"version":2,"descendantBlocks":[` + over + `]},{"version":3,"hash":"zz"}]}`)
+	_, err = requireDescendantParity(t, "sibling error before budget", raw)
+	if re, ok := err.(*RPCError); !ok || re.Code != ErrCodeInvalidParams || re.Message == descendantBudgetMessage {
+		t.Fatalf("sibling error before budget: err = %#v, want the hash error", err)
+	}
+	_, _, err = parseIncomingAccountBlockJSON([]byte(`{"version":1,"descendantBlocks":[{"version":2,"descendantBlocks":[` + over + `]},{"version":3}]}`))
+	requireDescendantBudgetError(t, "budget after valid siblings", err)
+}
+
+// TestParseIncomingAccountBlockJSONDescendantLookupWorkIsLinear counts the
+// index reads and rescanned bytes spent skipping containers
+// (descendantSource.work) as the number of siblings doubles from 250 to
+// 4,000. Every sibling, its descendant list and its grandchild are big enough
+// to be indexed, so the count is lookups alone: five per sibling with O(1)
+// lookups. A search of the index per lookup would add about log2(index size)
+// reads to each, growing the cost per sibling by about 40% over this range.
+func TestParseIncomingAccountBlockJSONDescendantLookupWorkIsLinear(t *testing.T) {
+	data := strings.Repeat("A", 64)
+	work := func(siblings int) int {
+		var b bytes.Buffer
+		b.WriteString(`{"version":1,"descendantBlocks":[`)
+		for i := 0; i < siblings; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"version":1,"height":%d,"data":"%s","descendantBlocks":[{"version":2,"data":"%s"}]}`, i+1, data, data)
+		}
+		b.WriteString(`]}`)
+		raw := b.Bytes()
+		if err := jsonx.CheckDepth(raw, jsonx.MaxDescendantDepth); err != nil {
+			t.Fatalf("%d siblings: %v", siblings, err)
+		}
+		src := newDescendantSource(raw)
+		blk, _, err := parseAccountBlockTree(src)
+		if err != nil {
+			t.Fatalf("%d siblings: %v", siblings, err)
+		}
+		if n := countBlocks(blk); n != 1+2*siblings {
+			t.Fatalf("%d siblings: parsed %d blocks, want %d", siblings, n, 1+2*siblings)
+		}
+		if src.work < 5*siblings {
+			t.Fatalf("%d siblings: work %d, want >= %d: the indexed path was not taken", siblings, src.work, 5*siblings)
+		}
+		return src.work
+	}
+	sizes := []int{250, 500, 1000, 2000, 4000}
+	works := make([]int, len(sizes))
+	for i, n := range sizes {
+		works[i] = work(n)
+		if i == 0 {
+			continue
+		}
+		if ratio := float64(works[i]) / float64(works[i-1]); ratio > 2.2 {
+			t.Fatalf("lookup work grew %.3f× from %d to %d siblings (%d -> %d), want <= 2.2×", ratio, sizes[i-1], n, works[i-1], works[i])
+		}
+	}
+	last := len(sizes) - 1
+	perFirst := float64(works[0]) / float64(sizes[0])
+	perLast := float64(works[last]) / float64(sizes[last])
+	t.Logf("lookup work %v for %v siblings: %.3f per sibling at %d, %.3f at %d", works, sizes, perFirst, sizes[0], perLast, sizes[last])
+	if perLast > 1.1*perFirst {
+		t.Fatalf("lookup work per sibling grew from %.3f to %.3f over a %d× range: lookups are not O(1)", perFirst, perLast, sizes[last]/sizes[0])
 	}
 }
 
@@ -750,56 +937,98 @@ func TestParseIncomingAccountBlockJSONDeepDescendantsLinear(t *testing.T) {
 // input byte plus a few KiB per parsed block (the block structs and one
 // decode each; more under -race, where sync.Pool drops items). The quadratic
 // parser exceeded it by orders of magnitude on every nested payload here.
-func descAllocBudget(inputBytes, blocks int) uint64 {
+func descAllocBudget(inputBytes, blocks int) int64 {
 	perBlock := 4 << 10
 	if internalRaceDetectorEnabled {
 		perBlock = 16 << 10
 	}
-	return uint64(4*inputBytes + perBlock*blocks)
+	return int64(4*inputBytes + perBlock*blocks)
 }
 
-// TestParseIncomingAccountBlockJSONDescendantCostScalesLinearly compares
-// allocation at the maximum accepted nesting and at half of it, so a
-// reintroduced per-level copy fails even when absolute numbers move.
-func TestParseIncomingAccountBlockJSONDescendantCostScalesLinearly(t *testing.T) {
-	// 1 root object + 2 containers per level must stay within jsonx.MaxDescendantDepth.
-	const maxLevels = (jsonx.MaxDescendantDepth - 1) / 2
-	half := deepDescendantPayload(maxLevels/2, 64<<10)
-	full := deepDescendantPayload(maxLevels, 128<<10)
-	_, halfTime, halfAlloc := measureParse(t, half, 3)
-	blk, fullTime, fullAlloc := measureParse(t, full, 3)
-	if d, _ := descendantDepth(blk); d != maxLevels {
-		t.Fatalf("depth = %d, want %d", d, maxLevels)
+// allocPerParse returns the bytes one parseIncomingAccountBlockJSON call on
+// raw allocates, averaged by testing.Benchmark over many calls.
+func allocPerParse(t *testing.T, raw []byte) int64 {
+	t.Helper()
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_, _, _ = parseIncomingAccountBlockJSON(raw)
+		}
+	})
+	if res.N == 0 {
+		t.Fatal("testing.Benchmark ran no iterations")
 	}
-	t.Logf("depth %d (%d bytes): %v, %d B; depth %d (%d bytes): %v, %d B", maxLevels/2, len(half), halfTime, halfAlloc, maxLevels, len(full), fullTime, fullAlloc)
-	// Doubling depth and size must not quadruple cost.
-	if fullAlloc > 3*halfAlloc {
-		t.Fatalf("allocation grew %.1f× when the input doubled", float64(fullAlloc)/float64(halfAlloc))
+	return res.AllocedBytesPerOp()
+}
+
+// TestParseIncomingAccountBlockJSONDescendantAllocScalesLinearly is the
+// LUP-198 complexity regression, measured in bytes allocated per parse rather
+// than wall time: doubling nesting depth and leaf size must about double it
+// (the per-level-copy parser quadrupled it), and a list over the block budget
+// is refused without allocating its child slice. Inputs stay under 200 KiB;
+// the full-size 4.3 MiB payload and timings are in the benchmarks.
+func TestParseIncomingAccountBlockJSONDescendantAllocScalesLinearly(t *testing.T) {
+	const levels = 1000
+	half := deepDescendantPayload(levels, 16<<10)
+	full := deepDescendantPayload(2*levels, 32<<10)
+	for _, raw := range [][]byte{half, full} {
+		if _, _, err := parseIncomingAccountBlockJSON(raw); err != nil {
+			t.Fatalf("parse: %v", err)
+		}
 	}
-	if limit := descAllocBudget(len(full), maxLevels+1); fullAlloc > limit {
-		t.Fatalf("allocated %d bytes for %d input bytes, want <= %d", fullAlloc, len(full), limit)
+	halfAlloc, fullAlloc := allocPerParse(t, half), allocPerParse(t, full)
+	t.Logf("depth %d (%d bytes): %d B/op; depth %d (%d bytes): %d B/op", levels, len(half), halfAlloc, 2*levels, len(full), fullAlloc)
+	if ratio := float64(fullAlloc) / float64(halfAlloc); ratio > 2.2 {
+		t.Fatalf("allocation grew %.2f× when depth and size doubled, want <= 2.2×: descendant parsing is no longer linear", ratio)
+	}
+	if limit := descAllocBudget(len(full), 2*levels+1); fullAlloc > limit {
+		t.Fatalf("allocated %d bytes per parse for %d input bytes, want <= %d", fullAlloc, len(full), limit)
 	}
 
-	// One more level is rejected by the depth check before any block is parsed.
+	// 2^18 listed elements would need a 2 MiB child slice (80 KiB even with
+	// counting capped at the budget); the budget refuses them first, so the
+	// parse allocates only fixed-size scratch.
+	flat := flatDescendantPayload(1 << 18)
+	alloc := allocPerParse(t, flat)
+	t.Logf("refusing %d listed descendants (%d bytes): %d B/op", 1<<18, len(flat), alloc)
+	if alloc > 64<<10 {
+		t.Fatalf("refusing %d listed descendants allocated %d bytes per parse, want <= 64 KiB", 1<<18, alloc)
+	}
+}
+
+// TestParseIncomingAccountBlockJSONDeepDescendants parses the deepest chain
+// the depth check admits, checking every level; one level more is refused by
+// the depth check before any block is parsed.
+func TestParseIncomingAccountBlockJSONDeepDescendants(t *testing.T) {
+	// 1 root object + 2 containers per level must stay within jsonx.MaxDescendantDepth.
+	const maxLevels = (jsonx.MaxDescendantDepth - 1) / 2
+	raw := deepDescendantPayload(maxLevels, 1<<10)
+	blk, _, err := parseIncomingAccountBlockJSON(raw)
+	if err != nil {
+		t.Fatalf("depth %d: %v", maxLevels, err)
+	}
+	if d, leaf := descendantDepth(blk); d != maxLevels || len(leaf.Data) != 1<<10 || leaf.Data[0] != 0x5a {
+		t.Fatalf("parsed depth %d with %d leaf bytes, want %d and %d", d, len(leaf.Data), maxLevels, 1<<10)
+	}
+	for level, b := 0, blk; level < maxLevels; level, b = level+1, b.DescendantBlocks[0] {
+		if b.Height != uint64(level+1) || b.Version != 1 {
+			t.Fatalf("level %d: height %d, version %d", level, b.Height, b.Version)
+		}
+	}
+
 	tooDeep := deepDescendantPayload(maxLevels+1, 0)
-	_, _, err := parseIncomingAccountBlockJSON(tooDeep)
+	_, _, err = parseIncomingAccountBlockJSON(tooDeep)
 	if re, ok := err.(*RPCError); !ok || re.Code != ErrCodeInvalidParams || re.Message != "invalid argument 0: account block JSON invalid or exceeds max depth: jsonx: maximum JSON nesting depth exceeded" {
 		t.Fatalf("depth %d: err = %#v, want the max-depth -32602", maxLevels+1, err)
 	}
 }
 
-// TestParseIncomingAccountBlockJSONWideDescendantTree parses 4,000 siblings,
-// each a 40-level chain ending in a 512-byte leaf (164,001 blocks, 8 MiB), and
-// checks every chain.
-func TestParseIncomingAccountBlockJSONWideDescendantTree(t *testing.T) {
-	const (
-		siblings = 4000
-		levels   = 40
-		blocks   = 1 + siblings*(levels+1)
-	)
+// wideDescendantTree builds siblings chains of levels blocks under one root,
+// each ending in a leaf with leafBytes of data: 1+siblings*(levels+1) blocks.
+func wideDescendantTree(siblings, levels, leafBytes int) []byte {
 	var b bytes.Buffer
 	b.WriteString(`{"version":1,"descendantBlocks":[`)
-	leaf := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 512))
+	leaf := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, leafBytes))
 	for i := 0; i < siblings; i++ {
 		if i > 0 {
 			b.WriteByte(',')
@@ -811,8 +1040,21 @@ func TestParseIncomingAccountBlockJSONWideDescendantTree(t *testing.T) {
 		b.WriteString(strings.Repeat(`]}`, levels))
 	}
 	b.WriteString(`]}`)
-	wide := b.Bytes()
-	blk, elapsed, alloc := measureParse(t, wide, 1)
+	return b.Bytes()
+}
+
+// TestParseIncomingAccountBlockJSONWideDescendantTree parses 240 siblings,
+// each a 40-level chain ending in a 512-byte leaf (9,841 blocks, just under
+// the budget), and checks every chain.
+func TestParseIncomingAccountBlockJSONWideDescendantTree(t *testing.T) {
+	const siblings, levels = 240, 40
+	blk, _, err := parseIncomingAccountBlockJSON(wideDescendantTree(siblings, levels, 512))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countBlocks(blk); n != 1+siblings*(levels+1) {
+		t.Fatalf("parsed %d blocks, want %d", n, 1+siblings*(levels+1))
+	}
 	if len(blk.DescendantBlocks) != siblings {
 		t.Fatalf("%d children, want %d", len(blk.DescendantBlocks), siblings)
 	}
@@ -822,20 +1064,55 @@ func TestParseIncomingAccountBlockJSONWideDescendantTree(t *testing.T) {
 			t.Fatalf("chain %d: height %d, depth %d, leaf version %d with %d bytes", i, chain.Height, d, leafBlk.Version, len(leafBlk.Data))
 		}
 	}
-	t.Logf("%d bytes, %d blocks: %v, %.1f MiB allocated", len(wide), blocks, elapsed, float64(alloc)/(1<<20))
-	if limit := descAllocBudget(len(wide), blocks); alloc > limit {
-		t.Fatalf("allocated %d bytes, want <= %d", alloc, limit)
-	}
 }
 
+// BenchmarkParseIncomingAccountBlockJSONDeepDescendants is the LUP-198
+// payload: 4,900 nested descendant levels around a 3 MiB leaf, 4.3 MiB on the
+// wire (under the 5 MiB HTTP body cap). The per-level-copy parser took about
+// 14 s and allocated 20 GiB per parse; the linear one takes tens of
+// milliseconds and allocates about three times the input.
 func BenchmarkParseIncomingAccountBlockJSONDeepDescendants(b *testing.B) {
-	raw := deepDescendantPayload(4900, 3<<20)
+	const depth, leafData = 4900, 3 << 20
+	raw := deepDescendantPayload(depth, leafData)
+	blk, _, err := parseIncomingAccountBlockJSON(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if d, leaf := descendantDepth(blk); d != depth || len(leaf.Data) != leafData {
+		b.Fatalf("parsed depth %d with %d leaf bytes, want %d and %d", d, len(leaf.Data), depth, leafData)
+	}
 	b.SetBytes(int64(len(raw)))
 	b.ReportAllocs()
 	for b.Loop() {
 		if _, _, err := parseIncomingAccountBlockJSON(raw); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkParseIncomingAccountBlockJSONDescendantBudget parses trees at the
+// block budget in wide, nested and chained shapes, and refuses a 4 MiB list
+// of 2^21 descendants.
+func BenchmarkParseIncomingAccountBlockJSONDescendantBudget(b *testing.B) {
+	for _, bc := range []struct {
+		name    string
+		raw     []byte
+		wantErr bool
+	}{
+		{"wide", wideDescendantPayload(maxIncomingAccountBlocks - 1), false},
+		{"nested", spineDescendantPayload((maxIncomingAccountBlocks-1)/3, 0), false},
+		{"chains", wideDescendantTree(240, 40, 512), false},
+		{"over budget", flatDescendantPayload(2 << 20), true},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(bc.raw)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, err := parseIncomingAccountBlockJSON(bc.raw); (err != nil) != bc.wantErr {
+					b.Fatalf("err = %v, want error %v", err, bc.wantErr)
+				}
+			}
+		})
 	}
 }
 

@@ -445,7 +445,8 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 
 	// 2. ledger.publishRawTransaction([block: AccountBlock]) -> null
 	//    Enforces: non-null, !IsEmbeddedAddress, empty DescendantBlocks,
-	//    user block type, known ZTS, matching chain id, <=77 digits, <=10,000 depth.
+	//    user block type, known ZTS, matching chain id, <=77 digits, <=10,000 depth,
+	//    <=10,000 blocks in the descendant tree (root included).
 	d.RegisterMethod("ledger.publishRawTransaction", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 0, 1)
 		if err != nil {
