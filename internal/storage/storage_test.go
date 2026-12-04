@@ -1209,6 +1209,152 @@ func TestBatchCommitterBitEquivalence(t *testing.T) {
 	}
 }
 
+// TestBatchCommitterBaseAndStagedIdentifiers covers the read-only accessors
+// MomentumPool.CommitCoalescedBatch uses to verify a batch against its items
+// (LUP-141): Base is the anchored frontier, StagedIdentifiers is a private copy
+// of the staged (hash, height) sequence, and both are safe on nil or closed
+// committers.
+func TestBatchCommitterBaseAndStagedIdentifiers(t *testing.T) {
+	t.Parallel()
+
+	var nilBC *BatchCommitter
+	if !nilBC.IsClosed() {
+		t.Fatalf("nil BatchCommitter IsClosed = false, want true")
+	}
+	if got := nilBC.Base(); got != types.ZeroHashHeight {
+		t.Fatalf("nil BatchCommitter Base = %+v, want zero", got)
+	}
+	if got := nilBC.StagedIdentifiers(); got != nil {
+		t.Fatalf("nil BatchCommitter StagedIdentifiers = %+v, want nil", got)
+	}
+
+	eng := NewMemEngine()
+	defer eng.Close()
+	store, err := NewVersionedStore(eng, DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer store.Close()
+
+	// Anchor on the empty store: Base is the zero frontier.
+	bc0, err := store.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("NewBatchCommitter(empty store): %v", err)
+	}
+	if got := bc0.Base(); got != store.Frontier() || got.Height != 0 {
+		t.Fatalf("empty-store Base = %+v, want frontier %+v at height 0", got, store.Frontier())
+	}
+	bc0.Abort()
+
+	p1 := NewPatch()
+	p1.Put([]byte("k"), []byte("v1"))
+	if err := store.Add(1, testHash(1), p1); err != nil {
+		t.Fatalf("Add(1): %v", err)
+	}
+	anchor := types.HashHeight{Hash: testHash(1), Height: 1}
+
+	bc, err := store.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("NewBatchCommitter: %v", err)
+	}
+	defer bc.Abort()
+
+	// Empty batch: open, anchored on the frontier, nothing staged.
+	if bc.IsClosed() {
+		t.Fatalf("fresh BatchCommitter IsClosed = true, want false")
+	}
+	if got := bc.Base(); got != anchor {
+		t.Fatalf("Base = %+v, want %+v", got, anchor)
+	}
+	if got := bc.StagedIdentifiers(); len(got) != 0 {
+		t.Fatalf("empty batch StagedIdentifiers = %+v, want none", got)
+	}
+
+	// Multi-item batch: identifiers come back in staging order.
+	want := make([]types.HashHeight, 0, 3)
+	for h := uint64(2); h <= 4; h++ {
+		p := NewPatch()
+		p.Put([]byte("k"), []byte(fmt.Sprintf("v%d", h)))
+		if err := bc.Stage(h, testHash(100+h), p); err != nil {
+			t.Fatalf("Stage(%d): %v", h, err)
+		}
+		want = append(want, types.HashHeight{Hash: testHash(100 + h), Height: h})
+	}
+	assertIDs := func(ctx string, got []types.HashHeight) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s: StagedIdentifiers len = %d, want %d (%+v)", ctx, len(got), len(want), got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s: StagedIdentifiers[%d] = %+v, want %+v", ctx, i, got[i], want[i])
+			}
+		}
+	}
+	ids := bc.StagedIdentifiers()
+	assertIDs("after staging 2..4", ids)
+	if got := bc.Base(); got != anchor {
+		t.Fatalf("Base after staging = %+v, want unchanged %+v", got, anchor)
+	}
+
+	// Mutating a returned slice must not leak into bc or later results.
+	ids[0].Hash = testHash(999)
+	ids[1].Height = 77
+	ids[2] = types.ZeroHashHeight
+	again := bc.StagedIdentifiers()
+	assertIDs("after mutating an earlier result", again)
+	if &again[0] == &ids[0] {
+		t.Fatalf("StagedIdentifiers returned the same backing array twice")
+	}
+
+	// A rejected Stage leaves the staged sequence unchanged.
+	if err := bc.Stage(9, testHash(9), NewPatch()); !errors.Is(err, ErrHeightMismatch) {
+		t.Fatalf("Stage(9) err = %v, want ErrHeightMismatch", err)
+	}
+	assertIDs("after rejected Stage", bc.StagedIdentifiers())
+
+	// After Commit: closed, staged heights discarded, Base still the original
+	// anchor while the store frontier moved to the last staged height.
+	if err := bc.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if !bc.IsClosed() {
+		t.Fatalf("IsClosed after Commit = false, want true")
+	}
+	if got := bc.StagedIdentifiers(); got != nil {
+		t.Fatalf("StagedIdentifiers after Commit = %+v, want nil", got)
+	}
+	if got := bc.Base(); got != anchor {
+		t.Fatalf("Base after Commit = %+v, want original anchor %+v", got, anchor)
+	}
+	if f := store.Frontier(); f != want[len(want)-1] {
+		t.Fatalf("store frontier after Commit = %+v, want %+v", f, want[len(want)-1])
+	}
+
+	// After Abort: closed and empty; Abort stays idempotent.
+	bc2, err := store.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("NewBatchCommitter(2): %v", err)
+	}
+	if err := bc2.Stage(5, testHash(105), NewPatch()); err != nil {
+		t.Fatalf("bc2.Stage(5): %v", err)
+	}
+	if got := bc2.StagedIdentifiers(); len(got) != 1 || got[0] != (types.HashHeight{Hash: testHash(105), Height: 5}) {
+		t.Fatalf("bc2 StagedIdentifiers = %+v, want [(105, 5)]", got)
+	}
+	bc2.Abort()
+	bc2.Abort()
+	if !bc2.IsClosed() {
+		t.Fatalf("IsClosed after Abort = false, want true")
+	}
+	if got := bc2.StagedIdentifiers(); got != nil {
+		t.Fatalf("StagedIdentifiers after Abort = %+v, want nil", got)
+	}
+	if got, wantBase := bc2.Base(), want[len(want)-1]; got != wantBase {
+		t.Fatalf("Base after Abort = %+v, want %+v", got, wantBase)
+	}
+}
+
 func TestBatchCommitterPopAddABAAndDirtyHotCacheGuard(t *testing.T) {
 	t.Parallel()
 

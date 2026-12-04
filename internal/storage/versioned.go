@@ -1836,6 +1836,40 @@ func (bc *BatchCommitter) CurrentHeight() uint64 {
 	return bc.curHeight
 }
 
+// IsClosed reports whether bc can no longer be staged into or committed: it
+// is nil, or Commit or Abort has already run and released the anchored
+// snapshot.
+func (bc *BatchCommitter) IsClosed() bool {
+	return bc == nil || bc.done
+}
+
+// Base returns the (Hash, Height) of the committed frontier bc was anchored on
+// by NewBatchCommitter, i.e. the parent of the first staged height. The anchor
+// is fixed for bc's lifetime, so it is still the original anchor (not the new
+// frontier) after Commit or Abort. A nil bc returns types.ZeroHashHeight.
+func (bc *BatchCommitter) Base() types.HashHeight {
+	if bc == nil {
+		return types.ZeroHashHeight
+	}
+	return types.HashHeight{Hash: bc.startHash, Height: bc.startHeight}
+}
+
+// StagedIdentifiers returns the (Hash, Height) of every staged height in
+// staging order, i.e. exactly the per-height hash metadata Commit would write.
+// The slice is freshly allocated on each call, so callers may mutate it
+// without affecting bc. It returns nil when nothing is staged, when bc is nil,
+// or when bc is closed (Commit and Abort discard the staged heights).
+func (bc *BatchCommitter) StagedIdentifiers() []types.HashHeight {
+	if bc == nil || bc.done || len(bc.heights) == 0 {
+		return nil
+	}
+	ids := make([]types.HashHeight, len(bc.heights))
+	for i := range bc.heights {
+		ids[i] = types.HashHeight{Hash: bc.heights[i].hash, Height: bc.heights[i].height}
+	}
+	return ids
+}
+
 // BaseView returns the immutable MVCC FrontierView snapshot anchored when this
 // BatchCommitter was created (nil after Commit/Abort). Callers MUST NOT call
 // Release on the returned view (owned by BatchCommitter).
