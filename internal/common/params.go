@@ -1,6 +1,9 @@
 package common
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrInvalidProtocolParams is returned when ProtocolParamsConfig fails validation.
 var ErrInvalidProtocolParams = errors.New("invalid protocol parameters")
@@ -447,6 +450,23 @@ func (c ProtocolParamsConfig) Validate() error {
 	}
 	if c.RewardTickDurationInEpochs == 0 {
 		return ErrInvalidProtocolParams
+	}
+	// Signed sizing caps must be strictly positive. Zero rejects all content, and
+	// a negative value either wraps to an effectively unbounded cap when
+	// converted with uint64(...) (e.g. the pre-DP momentum content limit in
+	// verifyMomentumContent) or rejects everything when compared to a length.
+	for _, f := range [...]struct {
+		name  string
+		value int
+	}{
+		{"MaxUncommittedBlocksPerAccount", c.MaxUncommittedBlocksPerAccount},
+		{"MaxDescendantDepth", c.MaxDescendantDepth},
+		{"MaxDataLength", c.MaxDataLength},
+		{"MaxMomentumContentPreDP", c.MaxMomentumContentPreDP},
+	} {
+		if f.value <= 0 {
+			return fmt.Errorf("%w: %s must be > 0, got %d", ErrInvalidProtocolParams, f.name, f.value)
+		}
 	}
 	if c.PoWDifficultyPerPlasma == 0 || c.AccountBlockBasePlasma == 0 || c.PlasmaPerFusionUnit == 0 {
 		return ErrInvalidProtocolParams

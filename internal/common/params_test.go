@@ -3,6 +3,9 @@ package common
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"math"
+	"strings"
 	"testing"
 )
 
@@ -371,6 +374,77 @@ func TestProtocolParamsImmutabilityAndValidation(t *testing.T) {
 	for idx, fn := range invalidMutators {
 		if _, err := p1.With(fn); !errors.Is(err, ErrInvalidProtocolParams) {
 			t.Fatalf("invalidMutators[%d] err = %v, want ErrInvalidProtocolParams", idx, err)
+		}
+	}
+}
+
+// TestValidateRejectsNonPositiveSizingCaps covers LUP-151 (#19): the signed
+// int sizing caps must be strictly positive. Zero would reject every non-empty
+// pre-DP momentum, and negative values wrap to an unbounded cap via uint64().
+func TestValidateRejectsNonPositiveSizingCaps(t *testing.T) {
+	t.Parallel()
+
+	fields := []struct {
+		name string
+		want int
+		ptr  func(*ProtocolParamsConfig) *int
+	}{
+		{"MaxMomentumContentPreDP", 100, func(c *ProtocolParamsConfig) *int { return &c.MaxMomentumContentPreDP }},
+		{"MaxUncommittedBlocksPerAccount", 500, func(c *ProtocolParamsConfig) *int { return &c.MaxUncommittedBlocksPerAccount }},
+		{"MaxDescendantDepth", 10_000, func(c *ProtocolParamsConfig) *int { return &c.MaxDescendantDepth }},
+		{"MaxDataLength", 16_384, func(c *ProtocolParamsConfig) *int { return &c.MaxDataLength }},
+	}
+
+	// Alphanet defaults are positive and must pass validation.
+	base := AlphanetParams()
+	cfg := base.Config()
+	for _, f := range fields {
+		if got := *f.ptr(&cfg); got != f.want {
+			t.Fatalf("Alphanet %s = %d, want %d", f.name, got, f.want)
+		}
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Alphanet defaults Validate() = %v, want nil", err)
+	}
+	if _, err := NewProtocolParams(cfg); err != nil {
+		t.Fatalf("NewProtocolParams(Alphanet defaults) = %v, want nil", err)
+	}
+
+	for _, f := range fields {
+		for _, bad := range []int{0, -1, math.MinInt} {
+			t.Run(fmt.Sprintf("%s=%d", f.name, bad), func(t *testing.T) {
+				t.Parallel()
+
+				c := AlphanetParams().Config()
+				*f.ptr(&c) = bad
+
+				err := c.Validate()
+				if !errors.Is(err, ErrInvalidProtocolParams) {
+					t.Fatalf("Validate() = %v, want ErrInvalidProtocolParams", err)
+				}
+				if !strings.Contains(err.Error(), f.name) {
+					t.Fatalf("Validate() = %q, want error naming %s", err, f.name)
+				}
+				if p, err := NewProtocolParams(c); p != nil || !errors.Is(err, ErrInvalidProtocolParams) {
+					t.Fatalf("NewProtocolParams() = (%v, %v), want (nil, ErrInvalidProtocolParams)", p, err)
+				}
+				if _, err := base.With(func(cc *ProtocolParamsConfig) { *f.ptr(cc) = bad }); !errors.Is(err, ErrInvalidProtocolParams) {
+					t.Fatalf("With() = %v, want ErrInvalidProtocolParams", err)
+				}
+			})
+		}
+
+		// The smallest and largest positive values remain valid.
+		for _, ok := range []int{1, math.MaxInt} {
+			t.Run(fmt.Sprintf("%s=%d", f.name, ok), func(t *testing.T) {
+				t.Parallel()
+
+				c := AlphanetParams().Config()
+				*f.ptr(&c) = ok
+				if err := c.Validate(); err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+			})
 		}
 	}
 }
