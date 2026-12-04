@@ -55,7 +55,7 @@ Keep encrypted producer keyfiles backed up offline, lock `config.json` to `0600`
 
 1. **Single-Slot Serialization:** `PillarWorker` runs at most one slot task at a time, driven by `LegacyDposV1` election slots (`10s` momentum cadence).
 2. **Deterministic Content Selection:** `ContentSelector` orders candidate account blocks from `AccountPool`, executes embedded contracts & Dynamic Plasma pricing in a pooled `FlatOverlay`, and stops cleanly **250 ms before slot end** (`EndTime - 250ms` hard cancel) so a momentum is never broadcast late.
-3. **Broadcast Gate & Lock Release:** `chainInsertMu` (`L1`) is acquired only while committing the candidate momentum and released strictly **before** P2P broadcast (`StartTime + 3s` broadcast gate).
+3. **Broadcast Gate & Lock Release:** `chainInsertMu` (`L1`) is acquired only while committing the candidate momentum and released strictly **before** P2P broadcast. A momentum is committed (and then always broadcast) only if it is ready by `StartTime + 3s`; a later build is dropped without touching the local chain.
 4. **Crash Durability (`SyncWrites: true`):** Every produced and received canonical momentum is flushed and fsynced to disk in Pebble v2 before broadcast, preventing silent rollback on OOM kill, `SIGKILL`, or sudden power loss.
 5. **Unknown Spork Fail-Stop (`spec/02 §7`):** If an activated on-chain spork that this binary does not implement reaches its enforcement height, `znnd` refuses to cross the boundary and cleanly fail-stops with **exit code 2** so an outdated Pillar cannot fork onto invalid rules.
 

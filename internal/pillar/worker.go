@@ -3,6 +3,7 @@ package pillar
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -25,13 +26,23 @@ const (
 	DeadlineSupervisorInterval = 100 * time.Millisecond
 
 	// BroadcastLatenessLimit is the maximum elapsed duration past slot StartTime
-	// within which a newly produced DetailedMomentum may be broadcast (StartTime + 3s).
+	// within which a newly built momentum may be committed locally and then
+	// broadcast (StartTime + 3s). A momentum whose build finishes later is
+	// dropped WITHOUT being inserted into the local chain, mirroring go-zenon
+	// pillar/worker.go, which skips broadcaster.CreateMomentum (insert +
+	// broadcast) entirely when Now() > StartTime + 3s.
 	BroadcastLatenessLimit = 3 * time.Second
 
 	// slotQueueCapacity bounds queued external slot notifications so stale slots
 	// never accumulate unboundedly.
 	slotQueueCapacity = 1
 )
+
+// ErrMomentumTooLate reports that a slot's candidate momentum was ready only
+// after slot.StartTime + BroadcastLatenessLimit. The momentum is dropped
+// without being committed locally or broadcast, so the producer never
+// self-forks onto a block the network will not receive.
+var ErrMomentumTooLate = errors.New("pillar: momentum ready after slot broadcast cutoff; dropped without commit")
 
 // MomentumBroadcaster broadcasts newly produced DetailedMomentums to peers.
 // *protocol.ProtocolManager satisfies this interface directly.
@@ -97,7 +108,7 @@ type WorkerConfig struct {
 	MaxAutoReceivesPerSlot int
 	DeadlineMargin         time.Duration // defaults to DeadlineMargin (250ms)
 	SupervisorInterval     time.Duration // defaults to DeadlineSupervisorInterval (100ms)
-	BroadcastLatenessLimit time.Duration // defaults to BroadcastLatenessLimit (3s)
+	BroadcastLatenessLimit time.Duration // defaults to BroadcastLatenessLimit (3s); commit + broadcast cutoff
 
 	// OnSlotComplete is optionally invoked after each background slot processed
 	// by Start's slot loop (outside all internal locks).
@@ -119,7 +130,10 @@ type WorkerConfig struct {
 //   - L1 MomentumPool.AcquireInsert() held ONLY while building and committing the
 //     candidate momentum, and strictly RELEASED BEFORE deferred chain event
 //     notifications and P2P BroadcastMomentum.
-//   - StartTime + 3s broadcast lateness gate (broadcasts iff clock.Now() <= StartTime + 3s).
+//   - StartTime + 3s lateness cutoff checked under L1 immediately BEFORE the
+//     local commit: a momentum ready after StartTime + 3s (or at/after
+//     EndTime - 250ms) is dropped without being committed; every committed
+//     momentum is then broadcast (go-zenon "insert then broadcast" parity).
 type PillarWorker struct {
 	mp             *chain.MomentumPool
 	ap             *chain.AccountPool
@@ -373,10 +387,14 @@ func (w *PillarWorker) SubmitSlot(slot SlotEvent) bool {
 //     ContractUpdater across [Pillar, Stake, Sentinel, Liquidity, Accelerator]
 //     OUTSIDE L1.
 //  4. Acquires L1 MomentumPool.AcquireInsert() ONLY while building the candidate
-//     momentum and committing via AddMomentumTransactionDeferred.
+//     momentum and committing via AddMomentumTransactionDeferred. Immediately
+//     before the commit it re-reads clock.Now() and drops the momentum WITHOUT
+//     committing if now > slot.StartTime + 3s (ErrMomentumTooLate) or
+//     now >= slot.EndTime - 250ms (context.DeadlineExceeded).
 //  5. Strictly RELEASES L1 BEFORE invoking DeferredChainEvents.Notify() and
-//     BEFORE broadcasting via Broadcaster.BroadcastMomentum (and broadcasts ONLY
-//     if clock.Now() <= slot.StartTime + 3s).
+//     BEFORE broadcasting via Broadcaster.BroadcastMomentum. A committed
+//     momentum is always broadcast, so the local chain never holds an own
+//     momentum that peers were not sent.
 func isFatalChainError(err error) bool {
 	return errors.Is(err, chain.ErrCanonicalStateUncertain) || errors.Is(err, chain.ErrUnknownActiveSpork)
 }
@@ -496,29 +514,54 @@ func (w *PillarWorker) ProduceSlot(parentCtx context.Context, slot SlotEvent) (r
 	// Phase B (Acquires L1 MomentumPool.AcquireInsert() ONLY around candidate build + commit).
 	tx, sel, deferredEv, err := w.buildAndCommitUnderL1(slotCtx, slot)
 	if err != nil {
+		if errors.Is(err, ErrMomentumTooLate) {
+			res.SkippedReason = "too_late"
+		}
 		return res, err
 	}
 	res.Detailed = tx.Detailed
 	res.Selection = sel
 
-	// Phase C (STRICTLY OUTSIDE L1!): Deliver deferred chain events and apply the
-	// StartTime + 3s broadcast lateness gate.
+	// Phase C (STRICTLY OUTSIDE L1!): Deliver deferred chain events, then
+	// broadcast. The StartTime + 3s lateness cutoff was already enforced under
+	// L1 immediately before the commit; re-gating the broadcast here would let a
+	// committed momentum go unbroadcast and self-fork this node (LUP-181).
 	deferredEv.Notify()
 
-	broadcastCutoff := slot.StartTime.Add(w.broadcastLatenessLimit)
-	if !w.clock.Now().After(broadcastCutoff) {
-		if w.broadcaster != nil {
-			w.broadcaster.BroadcastMomentum(tx.Detailed, true)
-		}
-		res.Broadcasted = true
+	if w.broadcaster != nil {
+		w.broadcaster.BroadcastMomentum(tx.Detailed, true)
 	}
+	res.Broadcasted = true
 
 	return res, nil
+}
+
+// slotLateErr reports whether, at the current clock reading, it is too late to
+// commit slot's momentum: context.DeadlineExceeded at/after EndTime - 250ms
+// (when EndTime is set), or ErrMomentumTooLate after StartTime + 3s. The 3s
+// bound matches go-zenon pillar/worker.go (Now().After(StartTime + 3s) means
+// too late; the exact boundary is still on time).
+func (w *PillarWorker) slotLateErr(slot SlotEvent) error {
+	now := w.clock.Now()
+	if !slot.EndTime.IsZero() && !now.Before(slot.EndTime.Add(-w.deadlineMargin)) {
+		return context.DeadlineExceeded
+	}
+	if cutoff := slot.StartTime.Add(w.broadcastLatenessLimit); now.After(cutoff) {
+		return fmt.Errorf("%w: now=%s cutoff=%s", ErrMomentumTooLate,
+			now.UTC().Format(time.RFC3339Nano), cutoff.UTC().Format(time.RFC3339Nano))
+	}
+	return nil
 }
 
 // buildAndCommitUnderL1 acquires L1 MomentumPool.AcquireInsert(), constructs and
 // commits the candidate momentum transaction via AddMomentumTransactionDeferred,
 // and ALWAYS releases L1 before returning.
+//
+// The slot lateness cutoff is checked against clock.Now() (not only via
+// slotCtx, whose cancellation lags by up to one supervisor tick and which does
+// not track the StartTime + 3s cutoff at all) immediately before the commit, so
+// a build that finishes late is dropped without touching the local chain. It
+// is also checked before the build so a doomed build never holds L1.
 func (w *PillarWorker) buildAndCommitUnderL1(
 	slotCtx context.Context,
 	slot SlotEvent,
@@ -528,6 +571,9 @@ func (w *PillarWorker) buildAndCommitUnderL1(
 
 	if slotCtx.Err() != nil {
 		return nil, nil, nil, slotErr(slotCtx)
+	}
+	if err := w.slotLateErr(slot); err != nil {
+		return nil, nil, nil, err
 	}
 
 	buildRes, err := w.builder.SelectAndBuildMomentum(slotCtx, BuildRequest{
@@ -543,6 +589,12 @@ func (w *PillarWorker) buildAndCommitUnderL1(
 	}
 	if slotCtx.Err() != nil {
 		return nil, nil, nil, slotErr(slotCtx)
+	}
+	// LUP-181: the build may have finished past the cutoff before the
+	// supervisor tick fired (or past StartTime + 3s, which the supervisor
+	// never enforces). Drop it here, still under L1, without committing.
+	if err := w.slotLateErr(slot); err != nil {
+		return nil, nil, nil, err
 	}
 
 	deferredEv, err := w.mp.AddMomentumTransactionDeferred(buildRes.Tx)

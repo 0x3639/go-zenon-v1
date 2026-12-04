@@ -1475,7 +1475,10 @@ func TestPillarWorker_BroadcastLatenessGate_StartTimePlus3s(t *testing.T) {
 	}
 
 	// Case 2: now == StartTime + 3s + 1ms (> StartTime + 3s, still < EndTime - 250ms)
-	// -> MUST commit locally, MUST NOT broadcast!
+	// -> MUST NOT commit locally AND MUST NOT broadcast (LUP-181, go-zenon
+	// pillar/worker.go parity: a too-late momentum is never inserted, so the
+	// producer cannot self-fork onto an unbroadcast block).
+	frontierHash := tl.mp.Hash()
 	slot2Start := time.Unix(int64(genesisTs+20), 0).UTC()
 	slot2End := slot2Start.Add(10 * time.Second)
 	clk.Set(slot2Start.Add(3*time.Second + time.Millisecond))
@@ -1485,15 +1488,282 @@ func TestPillarWorker_BroadcastLatenessGate_StartTimePlus3s(t *testing.T) {
 		StartTime: slot2Start,
 		EndTime:   slot2End,
 	})
-	if err != nil {
-		t.Fatalf("ProduceSlot at +3s+1ms: %v", err)
+	if !errors.Is(err, ErrMomentumTooLate) {
+		t.Fatalf("ProduceSlot at +3s+1ms: err=%v, want ErrMomentumTooLate", err)
+	}
+	if res2 == nil || res2.SkippedReason != "too_late" || res2.Detailed != nil {
+		t.Fatalf("late slot result = %+v, want SkippedReason=too_late and no Detailed", res2)
 	}
 	if res2.Broadcasted || rb.count() != 1 {
 		t.Fatalf("broadcast MUST be suppressed past StartTime+3s: broadcasted=%v count=%d", res2.Broadcasted, rb.count())
 	}
-	if tl.mp.Height() != 3 {
-		t.Fatalf("late momentum must still commit locally: height=%d, want 3", tl.mp.Height())
+	if tl.mp.Height() != 2 || tl.mp.Hash() != frontierHash {
+		t.Fatalf("late momentum MUST NOT commit locally: height=%d hash=%s, want (2, %s)",
+			tl.mp.Height(), tl.mp.Hash(), frontierHash)
 	}
+}
+
+// lateBuildWorker wires a PillarWorker whose builder runs the real
+// ContentSelector and then invokes afterBuild (to move the mock clock) before
+// returning the built momentum to the worker.
+func lateBuildWorker(
+	t *testing.T,
+	tl *testLedger,
+	clk *common.MockClock,
+	rb MomentumBroadcaster,
+	supervisorInterval time.Duration,
+	afterBuild func(req BuildRequest),
+) (*PillarWorker, *atomic.Int32) {
+	t.Helper()
+	cs := NewContentSelector(ContentSelectorConfig{
+		MomentumPool: tl.mp,
+		AccountPool:  tl.ap,
+		MomentumVM:   tl.mvm,
+		Params:       tl.params,
+	})
+	var builds atomic.Int32
+	w, err := NewPillarWorker(WorkerConfig{
+		MomentumPool:       tl.mp,
+		AccountPool:        tl.ap,
+		MomentumVM:         tl.mvm,
+		ProducerKey:        tl.producer,
+		Params:             tl.params,
+		Broadcaster:        rb,
+		Clock:              clk,
+		SupervisorInterval: supervisorInterval,
+		Builder: &hookBuilder{
+			fn: func(ctx context.Context, req BuildRequest) (*BuildResult, error) {
+				builds.Add(1)
+				res, err := cs.SelectAndBuildMomentum(ctx, req)
+				if err == nil && afterBuild != nil {
+					afterBuild(req)
+				}
+				return res, err
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPillarWorker: %v", err)
+	}
+	return w, &builds
+}
+
+// lateBuildChainListener counts InsertMomentum callbacks (fired by
+// DeferredChainEvents.Notify after a local commit) and optionally runs a hook.
+type lateBuildChainListener struct {
+	inserts  atomic.Int32
+	onInsert func(m *nom.Momentum)
+}
+
+func (l *lateBuildChainListener) InsertMomentum(m *nom.Momentum) {
+	l.inserts.Add(1)
+	if l.onInsert != nil {
+		l.onInsert(m)
+	}
+}
+
+func (l *lateBuildChainListener) DeleteMomentum(_ *nom.Momentum) {}
+
+// TestPillarWorker_LateBuildDroppedWithoutCommit pins LUP-181 (#45): a
+// momentum whose SelectAndBuildMomentum finishes past StartTime + 3s or past
+// EndTime - 250ms MUST be dropped before AddMomentumTransactionDeferred, even
+// when the 100ms deadline supervisor has not yet cancelled slotCtx. The clock
+// is a MockClock moved from inside the builder, so every case is deterministic.
+func TestPillarWorker_LateBuildDroppedWithoutCommit(t *testing.T) {
+	const genesisTs = uint64(1_700_000_000)
+	// A supervisor interval far longer than the test guarantees the ticker
+	// never fires: only the explicit pre-commit clock check can reject.
+	const neverTick = time.Hour
+
+	slotStart := time.Unix(int64(genesisTs+10), 0).UTC()
+	slotEnd := slotStart.Add(10 * time.Second)
+	cutoff := slotStart.Add(BroadcastLatenessLimit)
+	hardDeadline := slotEnd.Add(-DeadlineMargin)
+
+	assertNoCommit := func(t *testing.T, tl *testLedger, frontier types.Hash, rb *recordingBroadcaster, listener *lateBuildChainListener) {
+		t.Helper()
+		if tl.mp.Height() != 1 || tl.mp.Hash() != frontier {
+			t.Fatalf("late build MUST NOT commit: height=%d hash=%s, want (1, %s)", tl.mp.Height(), tl.mp.Hash(), frontier)
+		}
+		if n := rb.count(); n != 0 {
+			t.Fatalf("late build MUST NOT broadcast: broadcasts=%d", n)
+		}
+		if n := listener.inserts.Load(); n != 0 {
+			t.Fatalf("late build MUST NOT emit InsertMomentum: inserts=%d", n)
+		}
+	}
+
+	newLedger := func(t *testing.T) (*testLedger, types.Hash, *lateBuildChainListener) {
+		t.Helper()
+		tl := newTestLedger(t, nil, genesisTs)
+		listener := &lateBuildChainListener{}
+		tl.mp.RegisterListener(listener)
+		t.Cleanup(func() { tl.mp.UnregisterListener(listener) })
+		return tl, tl.mp.Hash(), listener
+	}
+
+	t.Run("build_finishes_past_StartTime_plus_3s", func(t *testing.T) {
+		tl, genesisHash, listener := newLedger(t)
+		clk := common.NewMockClock(slotStart)
+		rb := &recordingBroadcaster{}
+		w, builds := lateBuildWorker(t, tl, clk, rb, neverTick, func(BuildRequest) {
+			// Past the 3s cutoff but well before EndTime - 250ms: the
+			// supervisor would never cancel this build.
+			clk.Set(cutoff.Add(time.Millisecond))
+		})
+
+		res, err := w.ProduceSlot(context.Background(), SlotEvent{
+			Producer:  tl.producer.Address,
+			StartTime: slotStart,
+			EndTime:   slotEnd,
+		})
+		if !errors.Is(err, ErrMomentumTooLate) {
+			t.Fatalf("err=%v, want ErrMomentumTooLate", err)
+		}
+		if res == nil || res.SkippedReason != "too_late" || res.Detailed != nil || res.Broadcasted {
+			t.Fatalf("res=%+v, want SkippedReason=too_late, no Detailed, not broadcast", res)
+		}
+		if builds.Load() != 1 {
+			t.Fatalf("builder calls=%d, want 1 (the late build itself)", builds.Load())
+		}
+		assertNoCommit(t, tl, genesisHash, rb, listener)
+
+		// The node is not self-forked: the next on-time slot extends the
+		// ORIGINAL frontier and is committed and broadcast normally.
+		next := slotStart.Add(10 * time.Second)
+		clk.Set(next)
+		w2, _ := lateBuildWorker(t, tl, clk, rb, neverTick, nil)
+		res2, err := w2.ProduceSlot(context.Background(), SlotEvent{
+			Producer:  tl.producer.Address,
+			StartTime: next,
+			EndTime:   next.Add(10 * time.Second),
+		})
+		if err != nil {
+			t.Fatalf("next on-time slot: %v", err)
+		}
+		if !res2.Broadcasted || rb.count() != 1 || tl.mp.Height() != 2 {
+			t.Fatalf("next slot: broadcasted=%v broadcasts=%d height=%d, want (true, 1, 2)", res2.Broadcasted, rb.count(), tl.mp.Height())
+		}
+		if res2.Detailed.Momentum.PreviousHash != genesisHash {
+			t.Fatalf("next momentum parent=%s, want original frontier %s", res2.Detailed.Momentum.PreviousHash, genesisHash)
+		}
+	})
+
+	t.Run("build_finishes_at_exact_StartTime_plus_3s_commits_and_broadcasts", func(t *testing.T) {
+		tl, genesisHash, listener := newLedger(t)
+		clk := common.NewMockClock(slotStart)
+		rb := &recordingBroadcaster{}
+		w, _ := lateBuildWorker(t, tl, clk, rb, neverTick, func(BuildRequest) {
+			clk.Set(cutoff) // exact boundary is still on time (now <= StartTime + 3s)
+		})
+
+		res, err := w.ProduceSlot(context.Background(), SlotEvent{
+			Producer:  tl.producer.Address,
+			StartTime: slotStart,
+			EndTime:   slotEnd,
+		})
+		if err != nil {
+			t.Fatalf("ProduceSlot at exact cutoff: %v", err)
+		}
+		if !res.Broadcasted || rb.count() != 1 || tl.mp.Height() != 2 || listener.inserts.Load() != 1 {
+			t.Fatalf("broadcasted=%v broadcasts=%d height=%d inserts=%d, want (true, 1, 2, 1)",
+				res.Broadcasted, rb.count(), tl.mp.Height(), listener.inserts.Load())
+		}
+		if res.Detailed.Momentum.PreviousHash != genesisHash {
+			t.Fatalf("parent=%s, want %s", res.Detailed.Momentum.PreviousHash, genesisHash)
+		}
+	})
+
+	t.Run("build_finishes_past_EndTime_minus_250ms_before_supervisor_tick", func(t *testing.T) {
+		tl, genesisHash, listener := newLedger(t)
+		clk := common.NewMockClock(slotStart)
+		rb := &recordingBroadcaster{}
+		w, _ := lateBuildWorker(t, tl, clk, rb, neverTick, func(BuildRequest) {
+			clk.Set(hardDeadline) // supervisor has not ticked; slotCtx is still live
+		})
+
+		res, err := w.ProduceSlot(context.Background(), SlotEvent{
+			Producer:  tl.producer.Address,
+			StartTime: slotStart,
+			EndTime:   slotEnd,
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err=%v, want context.DeadlineExceeded", err)
+		}
+		if res == nil || res.Detailed != nil || res.Broadcasted {
+			t.Fatalf("res=%+v, want no Detailed and not broadcast", res)
+		}
+		assertNoCommit(t, tl, genesisHash, rb, listener)
+	})
+
+	t.Run("short_slot_hard_deadline_before_3s_cutoff", func(t *testing.T) {
+		// EndTime - 250ms precedes StartTime + 3s: the hard deadline alone
+		// must reject even though the 3s cutoff has not passed.
+		tl, genesisHash, listener := newLedger(t)
+		shortEnd := slotStart.Add(2 * time.Second)
+		shortDeadline := shortEnd.Add(-DeadlineMargin)
+		clk := common.NewMockClock(slotStart)
+		rb := &recordingBroadcaster{}
+		w, _ := lateBuildWorker(t, tl, clk, rb, neverTick, func(BuildRequest) {
+			clk.Set(shortDeadline)
+		})
+
+		_, err := w.ProduceSlot(context.Background(), SlotEvent{
+			Producer:  tl.producer.Address,
+			StartTime: slotStart,
+			EndTime:   shortEnd,
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err=%v, want context.DeadlineExceeded", err)
+		}
+		assertNoCommit(t, tl, genesisHash, rb, listener)
+	})
+
+	t.Run("already_past_cutoff_skips_build_entirely", func(t *testing.T) {
+		tl, genesisHash, listener := newLedger(t)
+		clk := common.NewMockClock(cutoff.Add(time.Millisecond))
+		rb := &recordingBroadcaster{}
+		w, builds := lateBuildWorker(t, tl, clk, rb, neverTick, nil)
+
+		res, err := w.ProduceSlot(context.Background(), SlotEvent{
+			Producer:  tl.producer.Address,
+			StartTime: slotStart,
+			EndTime:   slotEnd,
+		})
+		if !errors.Is(err, ErrMomentumTooLate) || res == nil || res.SkippedReason != "too_late" {
+			t.Fatalf("res=%+v err=%v, want too_late / ErrMomentumTooLate", res, err)
+		}
+		if builds.Load() != 0 {
+			t.Fatalf("builder calls=%d, want 0 (L1 must not be held for a doomed build)", builds.Load())
+		}
+		assertNoCommit(t, tl, genesisHash, rb, listener)
+	})
+
+	t.Run("committed_momentum_is_always_broadcast_even_if_clock_crosses_cutoff_after_commit", func(t *testing.T) {
+		// Once committed locally, a momentum MUST be broadcast: crossing the
+		// cutoff during post-commit Notify() must not suppress it (that would
+		// recreate the commit-without-broadcast self-fork).
+		tl, _, listener := newLedger(t)
+		clk := common.NewMockClock(slotStart)
+		listener.onInsert = func(*nom.Momentum) { clk.Set(cutoff.Add(time.Second)) }
+		rb := &recordingBroadcaster{}
+		w, _ := lateBuildWorker(t, tl, clk, rb, neverTick, nil)
+
+		res, err := w.ProduceSlot(context.Background(), SlotEvent{
+			Producer:  tl.producer.Address,
+			StartTime: slotStart,
+			EndTime:   slotEnd,
+		})
+		if err != nil {
+			t.Fatalf("ProduceSlot: %v", err)
+		}
+		if listener.inserts.Load() != 1 || tl.mp.Height() != 2 {
+			t.Fatalf("inserts=%d height=%d, want (1, 2)", listener.inserts.Load(), tl.mp.Height())
+		}
+		if !res.Broadcasted || rb.count() != 1 {
+			t.Fatalf("committed momentum MUST be broadcast: broadcasted=%v broadcasts=%d", res.Broadcasted, rb.count())
+		}
+	})
 }
 
 // -----------------------------------------------------------------------------
