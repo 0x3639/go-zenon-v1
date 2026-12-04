@@ -948,7 +948,13 @@ func toRPCUnwrapRequest(u *bridge.UnwrapTokenRequest) rpcUnwrapTokenRequest {
 	}
 }
 
+// listAllBridgeNetworks lists every [0x05] network. ctx is polled before
+// the iterator is opened (so a cancelled request fails even with no network
+// stored), before every entry and once the walk has finished (LUP-194).
 func listAllBridgeNetworks(ctx context.Context, vctx abi_common.VmContext) ([]rpcNetworkInfo, error) {
+	if err := listCtxErr(ctx); err != nil {
+		return nil, err
+	}
 	it, err := vctx.NewStorageIter([]byte{bridge.PrefixNetworkInfo})
 	if err != nil {
 		return nil, err
@@ -957,8 +963,8 @@ func listAllBridgeNetworks(ctx context.Context, vctx abi_common.VmContext) ([]rp
 
 	var all []rpcNetworkInfo
 	for it.First(); it.Valid(); it.Next() {
-		if ctx != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+		if err := listCtxErr(ctx); err != nil {
+			return nil, err
 		}
 		sub := it.Key()
 		if len(sub) < 9 || sub[0] != bridge.PrefixNetworkInfo {
@@ -971,6 +977,9 @@ func listAllBridgeNetworks(ctx context.Context, vctx abi_common.VmContext) ([]rp
 		}
 	}
 	if err := it.Error(); err != nil {
+		return nil, err
+	}
+	if err := listCtxErr(ctx); err != nil {
 		return nil, err
 	}
 	return all, nil
@@ -1262,7 +1271,8 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 
 	// 11. embedded.bridge.getAllUnsignedWrapTokenRequests([pIdx, pSize]) -> OLDEST-FIRST (spec/08 §3.2)!
 	//     LUP-194: every request is decoded (the signature is only known after
-	//     decoding) but only the entries that can land on the page are retained.
+	//     decoding) but at most max(4096, pSize) are retained at once, whatever
+	//     pIdx is (selectSortedPage).
 	d.RegisterMethod("embedded.bridge.getAllUnsignedWrapTokenRequests", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 2, 2)
 		if err != nil {
@@ -1325,8 +1335,9 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 
 	// 13. embedded.bridge.getAllUnwrapTokenRequests([pIdx, pSize])
 	//     Newest registration height first, then ascending txHash, then logIndex.
-	//     LUP-194: every entry is decoded (height lives in the value) but only
-	//     the entries that can land on the page are retained.
+	//     LUP-194: every entry is decoded (height lives in the value) but at
+	//     most max(4096, pSize) are retained at once, whatever pIdx is
+	//     (selectSortedPage).
 	d.RegisterMethod("embedded.bridge.getAllUnwrapTokenRequests", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 2, 2)
 		if err != nil {

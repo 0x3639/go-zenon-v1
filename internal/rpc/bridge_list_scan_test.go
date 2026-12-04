@@ -58,6 +58,9 @@ type lup194Fixture struct {
 	wraps       []lup194WrapFixture
 	unwraps     []lup194UnwrapFixture
 	unwrapAddrs []types.Address
+	// tieTxHash is shared by two unwraps that also share their registration
+	// height, so only the ascending logIndex tie-break orders them.
+	tieTxHash types.Hash
 }
 
 func buildLUP194Fixture(t *testing.T) *lup194Fixture {
@@ -147,6 +150,22 @@ func buildLUP194Fixture(t *testing.T) *lup194Fixture {
 		}
 		f.unwraps = append(f.unwraps, u)
 	}
+	// Two unwraps with the same registration height (24, shared with i=8,
+	// 17, 26) AND the same transaction hash, differing only in log index:
+	// reversing the logIndex comparison swaps them on a pageSize=1 walk.
+	f.tieTxHash = types.NewHash([]byte("lup194-unwrap-logindex-tie"))
+	for _, li := range []uint32{256, 9} {
+		raw, err := bridge.ABI().PackVariable("unwrapRequest",
+			uint64(24), uint32(2), uint32(1), f.unwrapAddrs[0], "0x"+strings.Repeat("22", 20),
+			types.ZnnTokenStandard, common.FromUint64(uint64(7000+li)), fmt.Sprintf("tie-%d", li), uint8(0), uint8(0),
+		)
+		if err != nil {
+			t.Fatalf("pack tie unwrapRequest %d: %v", li, err)
+		}
+		f.unwraps = append(f.unwraps, lup194UnwrapFixture{
+			txHash: f.tieTxHash, logIndex: li, toAddress: f.unwrapAddrs[0], value: raw, decodable: true,
+		})
+	}
 	// Undecodable value that still contains unwrapAddrs[0]: passes the raw
 	// prefilter, fails to decode, and is skipped (never counted) as before.
 	f.unwraps = append(f.unwraps, lup194UnwrapFixture{
@@ -198,6 +217,7 @@ type lup194Call struct {
 	method string
 	params []any
 	legacy func(vctx abi_common.VmContext) (any, error)
+	pSize  uint32
 }
 
 func (c lup194Call) String() string {
@@ -208,37 +228,37 @@ func (c lup194Call) String() string {
 func lup194WrapAll(pIdx, pSize uint32) lup194Call {
 	return lup194Call{"embedded.bridge.getAllWrapTokenRequests", []any{pIdx, pSize}, func(v abi_common.VmContext) (any, error) {
 		return rpc.LegacyGetAllWrapTokenRequests(v, pIdx, pSize)
-	}}
+	}, pSize}
 }
 
 func lup194WrapByTo(to string, pIdx, pSize uint32) lup194Call {
 	return lup194Call{"embedded.bridge.getAllWrapTokenRequestsByToAddress", []any{to, pIdx, pSize}, func(v abi_common.VmContext) (any, error) {
 		return rpc.LegacyGetAllWrapTokenRequestsByToAddress(v, to, pIdx, pSize)
-	}}
+	}, pSize}
 }
 
 func lup194WrapByToNet(to string, nc, cid, pIdx, pSize uint32) lup194Call {
 	return lup194Call{"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId", []any{to, nc, cid, pIdx, pSize}, func(v abi_common.VmContext) (any, error) {
 		return rpc.LegacyGetAllWrapTokenRequestsByToAddressNetworkClassAndChainId(v, to, nc, cid, pIdx, pSize)
-	}}
+	}, pSize}
 }
 
 func lup194WrapUnsigned(pIdx, pSize uint32) lup194Call {
 	return lup194Call{"embedded.bridge.getAllUnsignedWrapTokenRequests", []any{pIdx, pSize}, func(v abi_common.VmContext) (any, error) {
 		return rpc.LegacyGetAllUnsignedWrapTokenRequests(v, pIdx, pSize)
-	}}
+	}, pSize}
 }
 
 func lup194UnwrapAll(pIdx, pSize uint32) lup194Call {
 	return lup194Call{"embedded.bridge.getAllUnwrapTokenRequests", []any{pIdx, pSize}, func(v abi_common.VmContext) (any, error) {
 		return rpc.LegacyGetAllUnwrapTokenRequests(v, pIdx, pSize)
-	}}
+	}, pSize}
 }
 
 func lup194UnwrapByTo(to string, pIdx, pSize uint32) lup194Call {
 	return lup194Call{"embedded.bridge.getAllUnwrapTokenRequestsByToAddress", []any{to, pIdx, pSize}, func(v abi_common.VmContext) (any, error) {
 		return rpc.LegacyGetAllUnwrapTokenRequestsByToAddress(v, to, pIdx, pSize)
-	}}
+	}, pSize}
 }
 
 type lup194Page struct {
@@ -246,19 +266,59 @@ type lup194Page struct {
 	List  []json.RawMessage `json:"list"`
 }
 
+// lup194SortedMethods are the bridge list handlers whose page is chosen by
+// selectSortedPage (their response order is not storage order).
+var lup194SortedMethods = map[string]bool{
+	"embedded.bridge.getAllUnsignedWrapTokenRequests":      true,
+	"embedded.bridge.getAllUnwrapTokenRequests":            true,
+	"embedded.bridge.getAllUnwrapTokenRequestsByToAddress": true,
+}
+
+// lup194SelectStats records the stats selectSortedPage reports through the
+// select hook for the latest call.
+type lup194SelectStats struct {
+	mu           sync.Mutex
+	calls        int
+	passes, peak int
+}
+
+func (s *lup194SelectStats) install(t *testing.T) {
+	t.Helper()
+	t.Cleanup(rpc.SetBridgeListSelectHook(func(passes, peak int) {
+		s.mu.Lock()
+		s.calls++
+		s.passes, s.peak = passes, peak
+		s.mu.Unlock()
+	}))
+}
+
+func (s *lup194SelectStats) take() (calls, passes, peak int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	calls, passes, peak = s.calls, s.passes, s.peak
+	s.calls, s.passes, s.peak = 0, 0, 0
+	return calls, passes, peak
+}
+
 // TestLUP194BridgeListPaginationParity compares every bounded bridge list
 // handler, through the dispatcher, byte for byte against the pre-LUP-194
 // full-materialization implementation on the same committed state, across
-// first/middle/last/out-of-range pages and page-size edge cases (0, 1,
-// non-divisors, exactly count, count±1, MaxPageSize) and every filter value
-// class (exact, case variant, substring, empty, absent, invalid).
+// first/middle/last/out-of-range pages and page-size edge cases (0, 1 at
+// every index, non-divisors, exactly count, count±1, MaxPageSize) and every
+// filter value class (exact, case variant, substring, empty, absent,
+// invalid). It runs under the production window cap and under tiny caps
+// that force the sorted lists to walk many windows before deep pages, and
+// checks those never hold more than max(cap, pageSize) entries.
 func TestLUP194BridgeListPaginationParity(t *testing.T) {
 	e := newLUP194Env(t)
+	t.Cleanup(rpc.SetBridgeListWindowCapForTest(0)) // restores the cap even if the test fails midway
+	var stats lup194SelectStats
+	stats.install(t)
 
-	sizes := []uint32{0, 1, 2, 3, 4, 7, 10, 16, 31, 32, 33, 34, 35, 43, 44, 1024}
-	indexes := []uint32{0, 1, 2, 3, 4, 5, 10, 11, 14, 21, 34, 42, 43, 44, 1000, math.MaxUint32}
+	sizes := []uint32{0, 1, 2, 3, 4, 7, 10, 16, 31, 32, 33, 34, 35, 37, 38, 43, 44, 1024}
+	indexes := []uint32{0, 1, 2, 3, 4, 5, 10, 11, 14, 21, 34, 42, 43, 44, 1000, 1_000_000, math.MaxUint32}
 	smallSizes := []uint32{0, 1, 2, 3, 5, 7, 1024}
-	smallIndexes := []uint32{0, 1, 2, 3, 4, 9, math.MaxUint32}
+	smallIndexes := []uint32{0, 1, 2, 3, 4, 9, 1_000_000, math.MaxUint32}
 
 	var calls []lup194Call
 	for _, s := range sizes {
@@ -284,48 +344,81 @@ func TestLUP194BridgeListPaginationParity(t *testing.T) {
 			}
 		}
 	}
-
-	nonEmpty := map[string]int{}
-	for _, c := range calls {
-		got, rpcErr := callRPC(t, e.d, c.method, c.params)
-		if rpcErr != nil {
-			t.Fatalf("%s: unexpected error %v", c, rpcErr)
-		}
-		legacy, err := c.legacy(e.vctx)
-		if err != nil {
-			t.Fatalf("%s: legacy reference error %v", c, err)
-		}
-		want, err := json.Marshal(legacy)
-		if err != nil {
-			t.Fatalf("%s: marshal legacy: %v", c, err)
-		}
-		if !bytes.Equal(got, want) {
-			t.Fatalf("%s: bounded scan diverges from full-list reference\n got: %s\nwant: %s", c, got, want)
-		}
-		var page lup194Page
-		if err := json.Unmarshal(got, &page); err != nil {
-			t.Fatalf("%s: decode page: %v", c, err)
-		}
-		if page.List == nil {
-			t.Fatalf("%s: list must be [] not null: %s", c, got)
-		}
-		if len(page.List) > 0 {
-			nonEmpty[c.method]++
-		}
+	// pageSize 1 at every index through one past the end.
+	for i := uint32(0); i <= uint32(len(e.fix.wraps)+1); i++ {
+		calls = append(calls,
+			lup194WrapAll(i, 1), lup194WrapUnsigned(i, 1), lup194UnwrapAll(i, 1),
+			lup194WrapByTo(lup194AddrA, i, 1), lup194UnwrapByTo(e.fix.unwrapAddrs[0].String(), i, 1),
+		)
 	}
 
-	// Guard against a vacuous fixture: every handler returned real pages and
-	// the full-list counts are what the fixture seeded.
-	for _, m := range []string{
-		"embedded.bridge.getAllWrapTokenRequests",
-		"embedded.bridge.getAllWrapTokenRequestsByToAddress",
-		"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId",
-		"embedded.bridge.getAllUnsignedWrapTokenRequests",
-		"embedded.bridge.getAllUnwrapTokenRequests",
-		"embedded.bridge.getAllUnwrapTokenRequestsByToAddress",
-	} {
-		if nonEmpty[m] == 0 {
-			t.Fatalf("%s never returned a non-empty page; fixture is vacuous", m)
+	for _, wcap := range []int{0, 1, 2, 5, 16} {
+		rpc.SetBridgeListWindowCapForTest(wcap)
+		limit := rpc.BridgeListWindowCap()
+		nonEmpty := map[string]int{}
+		deepWalks := map[string]int{}
+		for _, c := range calls {
+			stats.take()
+			got, rpcErr := callRPC(t, e.d, c.method, c.params)
+			if rpcErr != nil {
+				t.Fatalf("cap=%d %s: unexpected error %v", wcap, c, rpcErr)
+			}
+			selects, passes, peak := stats.take()
+			legacy, err := c.legacy(e.vctx)
+			if err != nil {
+				t.Fatalf("cap=%d %s: legacy reference error %v", wcap, c, err)
+			}
+			want, err := json.Marshal(legacy)
+			if err != nil {
+				t.Fatalf("cap=%d %s: marshal legacy: %v", wcap, c, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("cap=%d %s: bounded scan diverges from full-list reference\n got: %s\nwant: %s", wcap, c, got, want)
+			}
+			var page lup194Page
+			if err := json.Unmarshal(got, &page); err != nil {
+				t.Fatalf("cap=%d %s: decode page: %v", wcap, c, err)
+			}
+			if page.List == nil {
+				t.Fatalf("cap=%d %s: list must be [] not null: %s", wcap, c, got)
+			}
+			if len(page.List) > 0 {
+				nonEmpty[c.method]++
+			}
+			if !lup194SortedMethods[c.method] {
+				if selects != 0 {
+					t.Fatalf("cap=%d %s: storage-order listing ran %d sorted selections", wcap, c, selects)
+				}
+				continue
+			}
+			if selects > 1 {
+				t.Fatalf("cap=%d %s: %d sorted selections for one call", wcap, c, selects)
+			}
+			if bound := max(limit, int(c.pSize)); peak > bound {
+				t.Fatalf("cap=%d %s: retained %d decoded entries at once, bound max(cap, pageSize) = %d", wcap, c, peak, bound)
+			}
+			if passes > 2 {
+				deepWalks[c.method]++
+			}
+		}
+
+		// Guard against a vacuous fixture: every handler returned real pages,
+		// and under the tiny caps (each listing holds >5 matches) every
+		// sorted listing walked windows.
+		for _, m := range []string{
+			"embedded.bridge.getAllWrapTokenRequests",
+			"embedded.bridge.getAllWrapTokenRequestsByToAddress",
+			"embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId",
+			"embedded.bridge.getAllUnsignedWrapTokenRequests",
+			"embedded.bridge.getAllUnwrapTokenRequests",
+			"embedded.bridge.getAllUnwrapTokenRequestsByToAddress",
+		} {
+			if nonEmpty[m] == 0 {
+				t.Fatalf("cap=%d: %s never returned a non-empty page; fixture is vacuous", wcap, m)
+			}
+			if wcap != 0 && wcap <= 5 && lup194SortedMethods[m] && deepWalks[m] == 0 {
+				t.Fatalf("cap=%d: %s never walked a window before its page; deep path untested", wcap, m)
+			}
 		}
 	}
 	wantUnsigned := 0
@@ -356,6 +449,148 @@ func TestLUP194BridgeListPaginationParity(t *testing.T) {
 		_ = json.Unmarshal(res, &page)
 		if page.Count != tc.want {
 			t.Fatalf("%s count = %d, want %d", tc.method, page.Count, tc.want)
+		}
+	}
+}
+
+// TestLUP194UnwrapLogIndexTieBreakAcrossPageBoundary walks the unwrap
+// listings one entry per page and checks the two requests sharing both
+// registration height and transaction hash come out adjacent, in ascending
+// log index order, under the production and tiny window caps.
+func TestLUP194UnwrapLogIndexTieBreakAcrossPageBoundary(t *testing.T) {
+	e := newLUP194Env(t)
+	t.Cleanup(rpc.SetBridgeListWindowCapForTest(0)) // restores the cap even if the test fails midway
+	tie := e.fix.tieTxHash.String()
+	for _, wcap := range []int{0, 1, 2} {
+		rpc.SetBridgeListWindowCapForTest(wcap)
+		for _, method := range []string{"embedded.bridge.getAllUnwrapTokenRequests", "embedded.bridge.getAllUnwrapTokenRequestsByToAddress"} {
+			var positions []int
+			var logIndexes []uint32
+			for i := 0; ; i++ {
+				params := []any{i, 1}
+				if strings.HasSuffix(method, "ByToAddress") {
+					params = []any{e.fix.unwrapAddrs[0].String(), i, 1}
+				}
+				res, rpcErr := callRPC(t, e.d, method, params)
+				if rpcErr != nil {
+					t.Fatalf("cap=%d %s page %d: %v", wcap, method, i, rpcErr)
+				}
+				var page struct {
+					Count int `json:"count"`
+					List  []struct {
+						TransactionHash            string `json:"transactionHash"`
+						LogIndex                   uint32 `json:"logIndex"`
+						RegistrationMomentumHeight uint64 `json:"registrationMomentumHeight"`
+					} `json:"list"`
+				}
+				if err := json.Unmarshal(res, &page); err != nil {
+					t.Fatalf("cap=%d %s page %d: %v", wcap, method, i, err)
+				}
+				if len(page.List) == 0 {
+					if i != page.Count {
+						t.Fatalf("cap=%d %s: empty page %d of %d", wcap, method, i, page.Count)
+					}
+					break
+				}
+				if r := page.List[0]; r.TransactionHash == tie {
+					if r.RegistrationMomentumHeight != 24 {
+						t.Fatalf("cap=%d %s: tie entry has height %d", wcap, method, r.RegistrationMomentumHeight)
+					}
+					positions = append(positions, i)
+					logIndexes = append(logIndexes, r.LogIndex)
+				}
+			}
+			if len(positions) != 2 || positions[1] != positions[0]+1 || logIndexes[0] != 9 || logIndexes[1] != 256 {
+				t.Fatalf("cap=%d %s: tie pair at pages %v with log indexes %v, want adjacent pages with [9 256]", wcap, method, positions, logIndexes)
+			}
+		}
+	}
+}
+
+// TestLUP194DeepPageRetentionBoundedAtDefaultCap seeds more matching
+// requests than the production window cap and checks, for every sorted
+// listing, that a page far past the end is answered with one counting pass
+// that never holds more than the cap (before the fix it held every matching
+// request), and that valid pages ending past the cap match the
+// full-materialization reference byte for byte while holding at most the
+// cap.
+func TestLUP194DeepPageRetentionBoundedAtDefaultCap(t *testing.T) {
+	wcap := rpc.BridgeListWindowCap()
+	n := wcap + 904
+	to := makeKey(94).addr
+	p := storage.NewPatch()
+	for i := 0; i < n; i++ {
+		h := uint64(100 + (i*37)%(n/3)) // heavy height ties
+		id := types.NewHash([]byte("lup194-deep-wrap"), []byte{byte(i), byte(i >> 8)})
+		raw, err := bridge.ABI().PackVariable("wrapRequest", uint32(2), uint32(1), lup194AddrA, types.ZnnTokenStandard,
+			"0x"+strings.Repeat("11", 20), common.FromUint64(uint64(i)), common.FromUint64(1), "", h)
+		if err != nil {
+			t.Fatalf("pack wrap %d: %v", i, err)
+		}
+		p.Put(contractStorageKey(types.BridgeContract, bridge.WrapRequestKey(h, id)), raw)
+		tx := types.NewHash([]byte("lup194-deep-unwrap"), []byte{byte(i / 2), byte(i >> 9)})
+		raw, err = bridge.ABI().PackVariable("unwrapRequest", h, uint32(2), uint32(1), to, "0x"+strings.Repeat("22", 20),
+			types.ZnnTokenStandard, common.FromUint64(uint64(i)), "", uint8(0), uint8(0))
+		if err != nil {
+			t.Fatalf("pack unwrap %d: %v", i, err)
+		}
+		k := bridge.UnwrapRequestKey(tx, uint32(i%2))
+		p.Put(contractStorageKey(types.BridgeContract, k[:]), raw)
+	}
+	env := newRPCTestEnv(t, nil, p)
+	defer env.close()
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+	ms, rel := env.mp.GetFrontierMomentumStore()
+	defer rel()
+	vctx, err := rpc.NewBridgeVmContextForTest(ms, env.params)
+	if err != nil {
+		t.Fatalf("vctx: %v", err)
+	}
+	var stats lup194SelectStats
+	stats.install(t)
+
+	type listing func(pIdx, pSize uint32) lup194Call
+	for _, mk := range []listing{
+		lup194WrapUnsigned,
+		lup194UnwrapAll,
+		func(pIdx, pSize uint32) lup194Call { return lup194UnwrapByTo(to.String(), pIdx, pSize) },
+	} {
+		for _, tc := range []struct {
+			pIdx, pSize uint32
+			passes      int
+		}{
+			{1_000_000, 1024, 1},
+			{math.MaxUint32, 1024, 1},
+			{uint32(n/1024) + 1, 1024, 1}, // first page past the end
+			{3, 1024, 1},                  // ends exactly at the cap
+			{4, 1024, 2},                  // starts at the cap: last, partial page
+			{4, 1000, 2},                  // straddles the cap
+		} {
+			c := mk(tc.pIdx, tc.pSize)
+			stats.take()
+			got, rpcErr := callRPC(t, d, c.method, c.params)
+			selects, passes, peak := stats.take()
+			if rpcErr != nil {
+				t.Fatalf("%s: %v", c, rpcErr)
+			}
+			legacy, err := c.legacy(vctx)
+			if err != nil {
+				t.Fatalf("%s: legacy: %v", c, err)
+			}
+			want, _ := json.Marshal(legacy)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("%s: diverges from full-list reference (got %d bytes, want %d)", c, len(got), len(want))
+			}
+			var page lup194Page
+			if err := json.Unmarshal(got, &page); err != nil || page.Count != n {
+				t.Fatalf("%s: count %d (%v), want %d", c, page.Count, err, n)
+			}
+			if selects != 1 || passes != tc.passes {
+				t.Fatalf("%s: %d selections, %d passes; want 1, %d", c, selects, passes, tc.passes)
+			}
+			if peak > wcap {
+				t.Fatalf("%s: retained %d decoded entries at once, more than the %d cap (of %d matching)", c, peak, wcap, n)
+			}
 		}
 	}
 }
@@ -609,11 +844,13 @@ func TestLUP194BridgeListHandlersHonorContextCancellation(t *testing.T) {
 // TestLUP194CorruptWrapValueFailsOnlyWhenDecoded pins the one intentional
 // behaviour change, shared with upstream go-zenon's scanWrapRequests and only
 // reachable with corrupted contract storage (every [0x01] value the bridge
-// writes is a valid wrapRequest pack): an undecodable wrap value now fails a
-// listing only when that listing actually decodes it — the unfiltered list
-// counts off-page entries by key, and the toAddress listings skip values that
-// cannot contain the requested address. Listings that must decode it still
-// fail exactly as the full-materialization implementation did.
+// writes is a valid wrapRequest pack): a non-empty undecodable wrap value now
+// fails a listing only when that listing actually decodes it — the
+// unfiltered list counts off-page entries by key, and the toAddress listings
+// skip values that cannot contain the requested address. Listings that must
+// decode it still fail exactly as the full-materialization implementation
+// did. (An empty value fails every listing: see
+// TestLUP194EmptyWrapValueFailsEveryWrapListing.)
 func TestLUP194CorruptWrapValueFailsOnlyWhenDecoded(t *testing.T) {
 	p := storage.NewPatch()
 	for _, h := range []uint64{10, 11, 13, 14} {
@@ -673,6 +910,197 @@ func TestLUP194CorruptWrapValueFailsOnlyWhenDecoded(t *testing.T) {
 		var page lup194Page
 		if err := json.Unmarshal(res, &page); err != nil || page.Count != tc.count {
 			t.Fatalf("%s: got %s (%v), want count %d", tc.call, res, err, tc.count)
+		}
+	}
+}
+
+// lup194ListHandlers returns one call per embedded.bridge list handler whose
+// work is a storage scan (an invalid unwrap toAddress short-circuits without
+// touching storage, so it is not one).
+func lup194ListHandlers(unwrapTo string) []lup194Call {
+	return []lup194Call{
+		lup194WrapAll(0, 10),
+		lup194WrapByTo(lup194AddrA, 0, 10),
+		lup194WrapByTo("", 0, 10),
+		lup194WrapByToNet(lup194AddrA, 2, 1, 0, 10),
+		lup194WrapByToNet("", 2, 1, 0, 10),
+		lup194WrapUnsigned(0, 10),
+		lup194UnwrapAll(0, 10),
+		lup194UnwrapByTo(unwrapTo, 0, 10),
+		{method: "embedded.bridge.getAllNetworks", params: []any{0, 10}},
+	}
+}
+
+// TestLUP194BridgeListHandlersCancelledOnEmptyStore checks every bridge list
+// handler reports an already-cancelled or expired request context as an
+// error even when the bridge holds no entry under the listing's prefix, so
+// the scan would visit nothing: the context is polled before the iterator is
+// opened, not only per entry.
+func TestLUP194BridgeListHandlersCancelledOnEmptyStore(t *testing.T) {
+	env := newRPCTestEnv(t, nil, storage.NewPatch())
+	defer env.close()
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+	for _, c := range lup194ListHandlers(makeKey(95).addr.String()) {
+		res, rpcErr := lup194Dispatch(t, d, context.Background(), c.method, c.params)
+		if rpcErr != nil {
+			t.Fatalf("%s: live ctx: %v", c, rpcErr)
+		}
+		var page lup194Page
+		if err := json.Unmarshal(res, &page); err != nil || page.Count != 0 || len(page.List) != 0 {
+			t.Fatalf("%s: store is not empty for this listing: %s (%v)", c, res, err)
+		}
+
+		cctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		res, rpcErr = lup194Dispatch(t, d, cctx, c.method, c.params)
+		if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != context.Canceled.Error() {
+			t.Fatalf("%s: cancelled ctx over an empty prefix returned (%s, %v), want %q", c, res, rpcErr, context.Canceled)
+		}
+		dctx, dcancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		res, rpcErr = lup194Dispatch(t, d, dctx, c.method, c.params)
+		dcancel()
+		if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != context.DeadlineExceeded.Error() {
+			t.Fatalf("%s: expired ctx over an empty prefix returned (%s, %v), want %q", c, res, rpcErr, context.DeadlineExceeded)
+		}
+	}
+}
+
+// TestLUP194BridgeListHandlersCancelledAfterLastDecode cancels the request
+// context from inside the decode of the very last entry a listing decodes —
+// after which its storage walk may poll no more — and checks the handler
+// reports the cancellation instead of sorting and returning the page, on
+// single-pass and multi-pass (tiny window cap) selections. getAllNetworks,
+// which decodes nothing through the hook, is cancelled at the poll after its
+// last entry instead.
+func TestLUP194BridgeListHandlersCancelledAfterLastDecode(t *testing.T) {
+	e := newLUP194Env(t)
+	t.Cleanup(rpc.SetBridgeListWindowCapForTest(0)) // restores the cap even if the test fails midway
+	unwrapTo := e.fix.unwrapAddrs[0].String()
+
+	var decodes atomic.Int64
+	var cancelAt atomic.Int64 // cancel on this decode; 0 = never
+	var cancelFn atomic.Pointer[context.CancelFunc]
+	t.Cleanup(rpc.SetBridgeListDecodeHook(func(byte, types.Hash) {
+		if n := decodes.Add(1); n == cancelAt.Load() {
+			if f := cancelFn.Load(); f != nil {
+				(*f)()
+			}
+		}
+	}))
+
+	calls := []lup194Call{
+		lup194WrapAll(0, 1024),
+		lup194WrapAll(4, 10),
+		lup194WrapByTo(lup194AddrA, 0, 1024),
+		lup194WrapByTo("", 0, 1024),
+		lup194WrapByToNet(lup194AddrA, 2, 1, 0, 1024),
+		lup194WrapUnsigned(0, 1024),
+		lup194WrapUnsigned(5, 2),
+		lup194UnwrapAll(0, 1024),
+		lup194UnwrapAll(7, 3),
+		lup194UnwrapByTo(unwrapTo, 0, 1024),
+		lup194UnwrapByTo(unwrapTo, 3, 2),
+	}
+	for _, wcap := range []int{0, 2} {
+		rpc.SetBridgeListWindowCapForTest(wcap)
+		for _, c := range calls {
+			cancelAt.Store(0)
+			decodes.Store(0)
+			res, rpcErr := lup194Dispatch(t, e.d, context.Background(), c.method, c.params)
+			if rpcErr != nil {
+				t.Fatalf("cap=%d %s: live ctx: %v", wcap, c, rpcErr)
+			}
+			var page lup194Page
+			if err := json.Unmarshal(res, &page); err != nil || len(page.List) == 0 {
+				t.Fatalf("cap=%d %s: want a non-empty live page, got %s (%v)", wcap, c, res, err)
+			}
+			last := decodes.Load()
+			if last == 0 {
+				t.Fatalf("cap=%d %s: live call decoded nothing", wcap, c)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancelFn.Store(&cancel)
+			cancelAt.Store(last)
+			decodes.Store(0)
+			res, rpcErr = lup194Dispatch(t, e.d, ctx, c.method, c.params)
+			cancelFn.Store(nil)
+			cancel()
+			if ctx.Err() == nil || decodes.Load() != last {
+				t.Fatalf("cap=%d %s: cancelled run decoded %d entries, live run %d", wcap, c, decodes.Load(), last)
+			}
+			if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != context.Canceled.Error() {
+				t.Fatalf("cap=%d %s: cancelled during its last decode, returned (%s, %v); want %q", wcap, c, res, rpcErr, context.Canceled)
+			}
+		}
+	}
+
+	// getAllNetworks: one poll before the walk, one per network (two), then
+	// one after the walk. Cancelling at that last poll must still fail.
+	pctx := &lup194PollCtx{Context: context.Background(), allow: 3}
+	res, rpcErr := lup194Dispatch(t, e.d, pctx, "embedded.bridge.getAllNetworks", []any{0, 10})
+	if rpcErr == nil || rpcErr.Message != context.Canceled.Error() || pctx.polls.Load() != 4 {
+		t.Fatalf("getAllNetworks cancelled after its last entry: (%s, %v) after %d polls; want %q at poll 4", res, rpcErr, pctx.polls.Load(), context.Canceled)
+	}
+}
+
+// TestLUP194EmptyWrapValueFailsEveryWrapListing pins that an empty stored
+// [0x01] value — never written by the bridge, and rejected by upstream
+// go-zenon's scanEntries for every listing — fails every wrap listing with
+// the error the full-materialization implementation returned for it, also
+// when it lies off the requested page (the unfiltered list would otherwise
+// count it by key) or cannot contain the requested toAddress.
+func TestLUP194EmptyWrapValueFailsEveryWrapListing(t *testing.T) {
+	p := storage.NewPatch()
+	for _, h := range []uint64{10, 11, 13, 14} {
+		raw, err := bridge.ABI().PackVariable("wrapRequest", uint32(2), uint32(1), lup194AddrA, types.ZnnTokenStandard,
+			"0x"+strings.Repeat("11", 20), common.FromUint64(h), common.FromUint64(1), "", h)
+		if err != nil {
+			t.Fatalf("pack: %v", err)
+		}
+		p.Put(contractStorageKey(types.BridgeContract, bridge.WrapRequestKey(h, types.NewHash([]byte("lup194-empty"), []byte{byte(h)}))), raw)
+	}
+	// Key order is newest first, so the empty entry (height 12) is position 2.
+	p.Put(contractStorageKey(types.BridgeContract, bridge.WrapRequestKey(12, types.NewHash([]byte("lup194-empty-value")))), []byte{})
+
+	env := newRPCTestEnv(t, nil, p)
+	defer env.close()
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+	ms, rel := env.mp.GetFrontierMomentumStore()
+	defer rel()
+	vctx, err := rpc.NewBridgeVmContextForTest(ms, env.params)
+	if err != nil {
+		t.Fatalf("vctx: %v", err)
+	}
+	const wantMsg = "abi: invalid variable data: empty data for variable wrapRequest"
+	for _, c := range []lup194Call{
+		lup194WrapAll(0, 2), // positions 0,1: the empty entry is off-page
+		lup194WrapAll(2, 2), // positions 4..: off-page
+		lup194WrapAll(0, 1),
+		lup194WrapAll(1, 2), // positions 2,3: on the page
+		lup194WrapAll(0, 0),
+		lup194WrapAll(1_000_000, 1024),
+		lup194WrapByTo(lup194AddrB, 0, 10), // an empty value cannot contain B
+		lup194WrapByTo(lup194AddrA, 0, 10),
+		lup194WrapByTo("", 0, 10),
+		lup194WrapByToNet(lup194AddrB, 2, 1, 0, 10),
+		lup194WrapByToNet(lup194AddrA, 2, 1, 0, 10),
+		lup194WrapUnsigned(0, 10),
+		lup194WrapUnsigned(1_000_000, 1024),
+	} {
+		res, rpcErr := callRPC(t, d, c.method, c.params)
+		_, legacyErr := c.legacy(vctx)
+		if legacyErr == nil || legacyErr.Error() != wantMsg {
+			t.Fatalf("%s: legacy reference error %v, want %q", c, legacyErr, wantMsg)
+		}
+		if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != wantMsg {
+			t.Fatalf("%s: got (%s, %v), want the legacy error %q", c, res, rpcErr, wantMsg)
+		}
+	}
+	// Unwrap and network listings do not read [0x01].
+	for _, c := range []lup194Call{lup194UnwrapAll(0, 10), {method: "embedded.bridge.getAllNetworks", params: []any{0, 10}}} {
+		if _, rpcErr := callRPC(t, d, c.method, c.params); rpcErr != nil {
+			t.Fatalf("%s: %v", c, rpcErr)
 		}
 	}
 }

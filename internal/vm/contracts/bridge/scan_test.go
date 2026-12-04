@@ -129,15 +129,17 @@ func TestLUP194ScanWrapTokenRequestsCancellationAndVisitErrors(t *testing.T) {
 	if n, err := count(expired); !errors.Is(err, context.DeadlineExceeded) || n != 0 {
 		t.Fatalf("expired ctx: visits=%d err=%v, want 0, context.DeadlineExceeded", n, err)
 	}
-	for allow := 0; allow <= 9; allow++ {
+	// One poll before the iterator is opened, then one before every entry.
+	for allow := 0; allow <= 10; allow++ {
 		pc := &pollCtx{Context: context.Background(), allow: allow}
 		n, err := count(pc)
-		if allow < 9 {
-			if !errors.Is(err, context.Canceled) || n != allow || pc.polls != allow+1 {
-				t.Fatalf("allow=%d: visits=%d polls=%d err=%v; want visits=%d polls=%d context.Canceled", allow, n, pc.polls, err, allow, allow+1)
+		if allow < 10 {
+			want := max(allow-1, 0)
+			if !errors.Is(err, context.Canceled) || n != want || pc.polls != allow+1 {
+				t.Fatalf("allow=%d: visits=%d polls=%d err=%v; want visits=%d polls=%d context.Canceled", allow, n, pc.polls, err, want, allow+1)
 			}
-		} else if err != nil || n != 9 {
-			t.Fatalf("allow=%d: visits=%d err=%v, want all 9 visited", allow, n, err)
+		} else if err != nil || n != 9 || pc.polls != 10 {
+			t.Fatalf("allow=%d: visits=%d polls=%d err=%v, want all 9 visited after 10 polls", allow, n, pc.polls, err)
 		}
 	}
 	var nilCtx context.Context // documented: a nil ctx never cancels
@@ -266,5 +268,74 @@ func TestLUP194ScanUnwrapTokenRequestsOrderSkipsAndCancellation(t *testing.T) {
 	})
 	if !errors.Is(err, stop) || visits != 2 {
 		t.Fatalf("visit error: visits=%d err=%v", visits, err)
+	}
+}
+
+// An already-cancelled or expired context fails both scans even when the
+// prefix holds no entry, so no per-entry poll ever runs.
+func TestLUP194ScansCancelledOnEmptyPrefix(t *testing.T) {
+	ctx := newTestVmCtx(100, 1_700_000_000, nil)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	for _, tc := range []struct {
+		cctx context.Context
+		want error
+	}{
+		{context.Background(), nil},
+		{cancelled, context.Canceled},
+		{expired, context.DeadlineExceeded},
+	} {
+		visits := 0
+		err := ScanWrapTokenRequests(tc.cctx, ctx, func(types.Hash, []byte) error { visits++; return nil })
+		if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) || visits != 0 {
+			t.Fatalf("wrap scan over empty prefix: visits=%d err=%v, want %v", visits, err, tc.want)
+		}
+		err = ScanUnwrapTokenRequests(tc.cctx, ctx, func(types.Hash, uint32, []byte) error { visits++; return nil })
+		if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) || visits != 0 {
+			t.Fatalf("unwrap scan over empty prefix: visits=%d err=%v, want %v", visits, err, tc.want)
+		}
+	}
+}
+
+// An empty [0x01] value fails the wrap scan before visit sees it, with the
+// error decoding it returns (what ListWrapTokenRequests returns for it),
+// even for a visitor that would not decode it; entries before it in key
+// order are still visited.
+func TestLUP194ScanWrapTokenRequestsFailsOnEmptyValue(t *testing.T) {
+	ctx := newTestVmCtx(100, 1_700_000_000, nil)
+	seeded := seedLUP194Wraps(t, ctx, 6) // heights 10..14
+	emptyID := makeHash(78)
+	if err := ctx.SetStorage(WrapRequestKey(12, emptyID), []byte{}); err != nil {
+		t.Fatalf("SetStorage: %v", err)
+	}
+	_, wantErr := DecodeWrapTokenRequest(emptyID, nil)
+	if wantErr == nil {
+		t.Fatal("decoding an empty value unexpectedly succeeds")
+	}
+	newer := 0 // entries before the empty one in key order (newest first)
+	for _, r := range seeded {
+		if bytes.Compare(WrapRequestKey(r.CreationMomentumHeight, r.Id), WrapRequestKey(12, emptyID)) < 0 {
+			newer++
+		}
+	}
+	if newer == 0 || newer == len(seeded) {
+		t.Fatalf("empty entry at position %d of %d; want it in the middle", newer, len(seeded)+1)
+	}
+
+	var visited []types.Hash
+	err := ScanWrapTokenRequests(context.Background(), ctx, func(id types.Hash, value []byte) error {
+		if len(value) == 0 {
+			t.Fatalf("visit saw the empty value of %s", id)
+		}
+		visited = append(visited, id)
+		return nil
+	})
+	if err == nil || err.Error() != wantErr.Error() || len(visited) != newer {
+		t.Fatalf("scan: visited %d, err=%v; want %d visited then %q", len(visited), err, newer, wantErr)
+	}
+	if _, err := ListWrapTokenRequests(ctx); err == nil || err.Error() != wantErr.Error() {
+		t.Fatalf("ListWrapTokenRequests err=%v, want %q", err, wantErr)
 	}
 }

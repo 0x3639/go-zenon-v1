@@ -673,20 +673,28 @@ func ListWrapTokenRequests(ctx abi_common.VmContext) ([]*WrapTokenRequest, error
 // skipped, as ListWrapTokenRequests skips them. value is only valid for the
 // duration of the call.
 //
-// cctx is polled before every entry; once it is cancelled or past its
-// deadline the walk stops and returns cctx.Err(). A nil cctx never cancels.
-// The walk also stops at the first error visit returns and returns it.
+// An entry with an empty value fails the walk, before visit sees it, with
+// the error decoding it returns — the error ListWrapTokenRequests always
+// returned for it — so every listing built on the walk fails on it whether
+// or not it would have decoded that entry (upstream go-zenon's scanEntries
+// likewise fails every wrap listing on an empty value).
+//
+// cctx is polled before the iterator is opened and before every entry; once
+// it is cancelled or past its deadline the walk stops and returns
+// cctx.Err(), even over an empty prefix. A nil cctx never cancels. The walk
+// also stops at the first error visit returns and returns it.
 func ScanWrapTokenRequests(cctx context.Context, ctx abi_common.VmContext, visit func(id types.Hash, value []byte) error) error {
+	if cErr := scanCtxErr(cctx); cErr != nil {
+		return cErr
+	}
 	it, err := ctx.NewStorageIter([]byte{PrefixWrapRequest})
 	if err != nil {
 		return err
 	}
 	for ok := it.First(); ok; ok = it.Next() {
-		if cctx != nil {
-			if cErr := cctx.Err(); cErr != nil {
-				_ = it.Close()
-				return cErr
-			}
+		if cErr := scanCtxErr(cctx); cErr != nil {
+			_ = it.Close()
+			return cErr
 		}
 		k := it.Key()
 		if len(k) < 1+types.HashSize {
@@ -694,7 +702,16 @@ func ScanWrapTokenRequests(cctx context.Context, ctx abi_common.VmContext, visit
 		}
 		var id types.Hash
 		copy(id[:], k[len(k)-types.HashSize:])
-		if vErr := visit(id, it.Value()); vErr != nil {
+		value := it.Value()
+		if len(value) == 0 {
+			_, dErr := DecodeWrapTokenRequest(id, value)
+			if dErr == nil {
+				dErr = errEmptyWrapRequestValue
+			}
+			_ = it.Close()
+			return dErr
+		}
+		if vErr := visit(id, value); vErr != nil {
 			_ = it.Close()
 			return vErr
 		}
@@ -706,6 +723,18 @@ func ScanWrapTokenRequests(cctx context.Context, ctx abi_common.VmContext, visit
 	}
 	return closeErr
 }
+
+// scanCtxErr is cctx.Err(), or nil for a nil cctx.
+func scanCtxErr(cctx context.Context) error {
+	if cctx == nil {
+		return nil
+	}
+	return cctx.Err()
+}
+
+// errEmptyWrapRequestValue fails a wrap request scan over an empty value
+// should decoding it ever stop failing on its own.
+var errEmptyWrapRequestValue = errors.New("bridge: empty wrap request value")
 
 // DecodeWrapTokenRequest decodes one packed [0x01] value handed out by
 // ScanWrapTokenRequests exactly as ListWrapTokenRequests decodes it.
@@ -724,20 +753,22 @@ func DecodeWrapTokenRequest(id types.Hash, value []byte) (*WrapTokenRequest, err
 // entries with an empty value are skipped. value is only valid for the
 // duration of the call. Iterator close errors are not reported.
 //
-// cctx is polled before every entry; once it is cancelled or past its
-// deadline the walk stops and returns cctx.Err(). A nil cctx never cancels.
-// The walk also stops at the first error visit returns and returns it.
+// cctx is polled before the iterator is opened and before every entry; once
+// it is cancelled or past its deadline the walk stops and returns
+// cctx.Err(), even over an empty prefix. A nil cctx never cancels. The walk
+// also stops at the first error visit returns and returns it.
 func ScanUnwrapTokenRequests(cctx context.Context, ctx abi_common.VmContext, visit func(txHash types.Hash, logIndex uint32, value []byte) error) error {
+	if cErr := scanCtxErr(cctx); cErr != nil {
+		return cErr
+	}
 	it, err := ctx.NewStorageIter([]byte{PrefixUnwrapRequest})
 	if err != nil {
 		return err
 	}
 	defer it.Close()
 	for it.First(); it.Valid(); it.Next() {
-		if cctx != nil {
-			if cErr := cctx.Err(); cErr != nil {
-				return cErr
-			}
+		if cErr := scanCtxErr(cctx); cErr != nil {
+			return cErr
 		}
 		k := it.Key()
 		if len(k) < 1+types.HashSize+4 || k[0] != PrefixUnwrapRequest {
