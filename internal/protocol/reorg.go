@@ -361,29 +361,39 @@ func (rm *ReorgManager) applyBatchInternal(
 	}
 
 	// Check local transient cooldown for far-acknowledged embedded receives
-	// (30s ImportDeferredError without quarantining peer; spec/08 §2.2).
-	if inCD, rem := rm.embCache.InCooldown(batch[0].Momentum.Hash); inCD {
-		return ReorgOutcome{}, &ImportDeferredError{
-			MomentumHash: batch[0].Momentum.Hash,
-			RetryAfter:   rem,
+	// (30s ImportDeferredError without quarantining peer; spec/08 §2.2) on
+	// EVERY candidate, not only batch[0] (LUP-193). A cooled-down candidate at
+	// index 0 defers the whole batch. One at index k > 0 bounds the fast path
+	// to the valid prefix batch[:k]; the side-chain path re-checks its own
+	// candidates under L1 before any rollback (see applyLocked below).
+	deferIdx, deferErr := rm.firstDeferredCandidate(batch)
+	if deferIdx == 0 {
+		return ReorgOutcome{}, deferErr
+	}
+	fastBatch, fastPre := batch, pre
+	if deferIdx > 0 {
+		fastBatch = batch[:deferIdx]
+		if pre != nil {
+			fastPre = pre[:deferIdx]
 		}
 	}
 
 	// P6-08: Run Stage-2 parallel stateless pre-verification and Stage-3 MVCC
-	// prefetch strictly OUTSIDE L1 AcquireInsert() on the fast frontier-extension path!
+	// prefetch strictly OUTSIDE L1 AcquireInsert() on the fast frontier-extension
+	// path, over the importable prefix only (never the cooled-down candidate).
 	var readAhead *pipeline.ReadAheadCache
 	if rm.pipe != nil &&
-		batch[0].Momentum.Height == rm.mp.Height()+1 &&
-		batch[0].Momentum.PreviousHash == rm.mp.Hash() {
-		if pre == nil {
+		fastBatch[0].Momentum.Height == rm.mp.Height()+1 &&
+		fastBatch[0].Momentum.PreviousHash == rm.mp.Hash() {
+		if fastPre == nil {
 			var preErr error
-			pre, preErr = rm.pipe.Preverify(ctx, batch)
+			fastPre, preErr = rm.pipe.Preverify(ctx, fastBatch)
 			if preErr != nil {
 				return ReorgOutcome{}, preErr
 			}
 		}
-		if len(batch) <= pipeline.DefaultMaxBatchSize {
-			if ra, raErr := rm.pipe.Prefetch(ctx, batch); raErr == nil {
+		if len(fastBatch) <= pipeline.DefaultMaxBatchSize {
+			if ra, raErr := rm.pipe.Prefetch(ctx, fastBatch); raErr == nil {
 				readAhead = ra
 			}
 		}
@@ -399,9 +409,12 @@ func (rm *ReorgManager) applyBatchInternal(
 		ourHash := rm.mp.Hash()
 		finalizedHeight := rm.mp.FinalizedHeight()
 
-		// Fast path: batch directly extends the live canonical frontier.
+		// Fast path: batch directly extends the live canonical frontier. The
+		// non-atomic fast path commits the valid prefix before the first
+		// cooled-down candidate, then reports the deferral for that candidate
+		// without re-executing it (LUP-193).
 		if batch[0].Momentum.Height == ourHeight+1 && batch[0].Momentum.PreviousHash == ourHash {
-			imported, failedIdx, notifyFn, err := rm.importFastPathLocked(ctx, batch, pre, readAhead, nowUnix)
+			imported, failedIdx, notifyFn, err := rm.importFastPathLocked(ctx, fastBatch, fastPre, readAhead, nowUnix)
 			outcome := ReorgOutcome{
 				Imported:  imported,
 				Reorged:   false,
@@ -409,7 +422,10 @@ func (rm *ReorgManager) applyBatchInternal(
 				NewHash:   rm.mp.Hash(),
 			}
 			if err != nil {
-				return outcome, notifyFn, nil, rm.classifyImportError(originPeer, batch, failedIdx, ourHeight, err)
+				return outcome, notifyFn, nil, rm.classifyImportError(originPeer, fastBatch, failedIdx, ourHeight, err)
+			}
+			if deferErr != nil {
+				return outcome, notifyFn, nil, deferErr
 			}
 			return outcome, notifyFn, nil, nil
 		}
@@ -506,6 +522,15 @@ func (rm *ReorgManager) applyBatchInternal(
 		}
 		releaseFork()
 
+		// Side-chain import is all-or-nothing, so a cooled-down candidate
+		// anywhere in sideChain dooms the attempt. Defer BEFORE snapshotting or
+		// rolling back canonical state, so a redelivered side-chain costs zero
+		// rollback/restore churn during the cooldown (LUP-193). Already-canonical
+		// prefix momentums (batch[:divIdx]) are never re-executed and are skipped.
+		if _, sideDeferErr := rm.firstDeferredCandidate(sideChain); sideDeferErr != nil {
+			return ReorgOutcome{}, nil, nil, sideDeferErr
+		}
+
 		// Snapshot canonical momentums (forkHH.Height+1 .. ourHeight) AND full
 		// AccountPool uncommitted state BEFORE mutating canonical storage!
 		canonicalSnap, err := rm.snapshotCanonicalRangeLocked(forkHH.Height+1, ourHeight)
@@ -582,6 +607,22 @@ func (rm *ReorgManager) applyBatchInternal(
 		rm.ap.PruneStaleUncommitted(pruneReq)
 	}
 	return outcome, err
+}
+
+// firstDeferredCandidate returns the index of the first candidate in batch
+// whose hash is inside its local deferred-import cooldown, together with the
+// matching *ImportDeferredError, or (-1, nil) when no candidate is cooling down.
+// It never refreshes a cooldown and never quarantines the serving peer.
+func (rm *ReorgManager) firstDeferredCandidate(batch []*nom.DetailedMomentum) (int, *ImportDeferredError) {
+	for i, dm := range batch {
+		if inCD, rem := rm.embCache.InCooldown(dm.Momentum.Hash); inCD {
+			return i, &ImportDeferredError{
+				MomentumHash: dm.Momentum.Hash,
+				RetryAfter:   rem,
+			}
+		}
+	}
+	return -1, nil
 }
 
 func (rm *ReorgManager) classifyImportError(
