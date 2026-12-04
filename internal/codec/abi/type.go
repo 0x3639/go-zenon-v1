@@ -41,9 +41,10 @@ var (
 	ErrMethodNotFound         = errors.New("abi: method not found")
 	ErrVariableNotFound       = errors.New("abi: variable not found")
 
-	// ErrHeadSizeOverflow reports a tuple head whose byte size (the sum of every
-	// argument's head footprint, or a head offset into the tail) does not fit in
-	// int. It wraps ErrInvalidType because the schema itself is unaddressable.
+	// ErrHeadSizeOverflow reports an encoding whose byte size does not fit in
+	// int: a fixed array's own head (N*32), a tuple head (the sum of every
+	// argument's head footprint), a head offset into the tail, or a packed
+	// buffer. It wraps ErrInvalidType because such an encoding is unaddressable.
 	ErrHeadSizeOverflow = fmt.Errorf("%w: tuple head size overflows int", ErrInvalidType)
 )
 
@@ -123,7 +124,12 @@ func NewType(t string) (Type, error) {
 			}
 		}
 		sz, err := strconv.Atoi(sizeStr)
-		if err != nil || sz <= 0 {
+		if err != nil {
+			// sizeStr is a non-empty run of digits, so Atoi only fails with
+			// strconv.ErrRange: the size cannot even be represented as an int.
+			return Type{}, fmt.Errorf("%w: array size overflow in %q", ErrHeadSizeOverflow, t)
+		}
+		if sz <= 0 {
 			return Type{}, fmt.Errorf("%w: invalid array size in %q", ErrInvalidType, t)
 		}
 		elemWordBytes, err := elem.headBytes()
@@ -134,7 +140,9 @@ func NewType(t string) (Type, error) {
 			elemWordBytes = 32
 		}
 		if sz > math.MaxInt/elemWordBytes || sz > math.MaxInt/32 {
-			return Type{}, fmt.Errorf("%w: array size overflow in %q", ErrInvalidType, t)
+			// Same sentinel headBytes and Arguments.headSize use, so callers can
+			// match one error for "this head cannot be addressed".
+			return Type{}, fmt.Errorf("%w: array size overflow in %q", ErrHeadSizeOverflow, t)
 		}
 
 		return Type{
@@ -304,11 +312,45 @@ func (t Type) headBytes() (int, error) {
 	if t.T != ArrayTy {
 		return 32, nil
 	}
-	if t.Size < 0 {
-		return 0, fmt.Errorf("%w: negative array size %d in %q", ErrInvalidType, t.Size, t.String())
+	if t.Size <= 0 {
+		// NewType rejects T[0] too; a zero-slot array would occupy no head.
+		return 0, fmt.Errorf("%w: invalid array size %d in %q", ErrInvalidType, t.Size, t.String())
 	}
 	if t.Size > math.MaxInt/32 {
 		return 0, fmt.Errorf("%w: array %q has %d head slots", ErrHeadSizeOverflow, t.String(), t.Size)
 	}
 	return t.Size * 32, nil
+}
+
+// checkSequence verifies the invariants NewType establishes for T[] and T[N]
+// before forEachUnpack allocates from them. Elem and Size are exported, so a
+// Type can be built by hand or edited after NewType: shrinking Size on a
+// NewType("uint8[1099511627776]") result keeps the 1 TiB goType, so the input
+// length check against t.Size would no longer bound reflect.New(t.goType).
+func (t Type) checkSequence() error {
+	if t.Elem == nil {
+		return fmt.Errorf("%w: %q has no element type", ErrInvalidType, t.String())
+	}
+	var want reflect.Kind
+	switch t.T {
+	case ArrayTy:
+		if t.Size <= 0 {
+			return fmt.Errorf("%w: invalid array size %d in %q", ErrInvalidType, t.Size, t.String())
+		}
+		want = reflect.Array
+	case SliceTy:
+		want = reflect.Slice
+	default:
+		return fmt.Errorf("%w: %q is not a slice or array type", ErrInvalidType, t.String())
+	}
+	if t.goType == nil || t.goType.Kind() != want {
+		return fmt.Errorf("%w: %q has Go type %v, want a Go %v", ErrInvalidType, t.String(), t.goType, want)
+	}
+	if want == reflect.Array && t.goType.Len() != t.Size {
+		return fmt.Errorf("%w: %q has Size %d but Go type %v", ErrInvalidType, t.String(), t.Size, t.goType)
+	}
+	if t.goType.Elem() != t.Elem.goType {
+		return fmt.Errorf("%w: %q has Go element type %v, want %v", ErrInvalidType, t.String(), t.goType.Elem(), t.Elem.goType)
+	}
+	return nil
 }

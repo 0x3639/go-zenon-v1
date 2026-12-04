@@ -11,9 +11,21 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
-// maxPackHeadPrealloc caps the capacity hint Pack reserves for the tuple head.
-// Real embedded-contract heads are a few hundred bytes.
+// maxPackHeadPrealloc caps the capacity hint Pack reserves for the tuple head,
+// and packSequenceElements for a T[] or T[N] body. Real embedded-contract
+// heads are a few hundred bytes.
 const maxPackHeadPrealloc = 4 << 10
+
+// sumLen returns a+b for two non-negative encoding lengths, or an error
+// wrapping ErrHeadSizeOverflow instead of wrapping past math.MaxInt (where an
+// offset word would be corrupted, or append would panic with "len out of
+// range"). Pack and packSequenceElements check every buffer they grow or join.
+func sumLen(a, b int) (int, error) {
+	if b > math.MaxInt-a {
+		return 0, fmt.Errorf("%w: %d+%d bytes", ErrHeadSizeOverflow, a, b)
+	}
+	return a + b, nil
+}
 
 var (
 	twoTo256 = new(big.Int).Lsh(big.NewInt(1), 256)
@@ -96,17 +108,30 @@ func (args Arguments) Pack(values ...any) ([]byte, error) {
 			return nil, fmt.Errorf("abi: packing arg %d (%s): %w", i, arg.Type.String(), err)
 		}
 		if arg.Type.requiresLengthPrefix() {
-			if len(tail) > math.MaxInt-headSize {
-				return nil, fmt.Errorf("abi: packing arg %d (%s): %w: offset %d+%d", i, arg.Type.String(), ErrHeadSizeOverflow, headSize, len(tail))
+			off, err := sumLen(headSize, len(tail))
+			if err != nil {
+				return nil, fmt.Errorf("abi: packing arg %d (%s): offset: %w", i, arg.Type.String(), err)
 			}
-			off := packWordUint64(uint64(headSize + len(tail)))
-			head = append(head, off[:]...)
+			if _, err := sumLen(len(head), 32); err != nil {
+				return nil, fmt.Errorf("abi: packing arg %d (%s): head: %w", i, arg.Type.String(), err)
+			}
+			if _, err := sumLen(len(tail), len(p)); err != nil {
+				return nil, fmt.Errorf("abi: packing arg %d (%s): tail: %w", i, arg.Type.String(), err)
+			}
+			word := packWordUint64(uint64(off))
+			head = append(head, word[:]...)
 			tail = append(tail, p...)
 		} else {
+			if _, err := sumLen(len(head), len(p)); err != nil {
+				return nil, fmt.Errorf("abi: packing arg %d (%s): head: %w", i, arg.Type.String(), err)
+			}
 			head = append(head, p...)
 		}
 	}
 
+	if _, err := sumLen(len(head), len(tail)); err != nil {
+		return nil, fmt.Errorf("abi: joining head and tail: %w", err)
+	}
 	return append(head, tail...), nil
 }
 
@@ -241,6 +266,9 @@ func packValue(t Type, v reflect.Value) ([]byte, error) {
 		return out, nil
 
 	case SliceTy:
+		if t.Elem == nil {
+			return nil, fmt.Errorf("%w: %q has no element type", ErrInvalidType, t.String())
+		}
 		if v.Kind() != reflect.Slice {
 			return nil, fmt.Errorf("cannot pack %s as %s", v.Type(), t.String())
 		}
@@ -250,12 +278,19 @@ func packValue(t Type, v reflect.Value) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		out := make([]byte, 0, 32+len(body))
+		outLen, err := sumLen(32, len(body))
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, 0, outLen)
 		out = append(out, lenWord[:]...)
 		out = append(out, body...)
 		return out, nil
 
 	case ArrayTy:
+		if t.Elem == nil {
+			return nil, fmt.Errorf("%w: %q has no element type", ErrInvalidType, t.String())
+		}
 		if v.Kind() != reflect.Array && v.Kind() != reflect.Slice {
 			return nil, fmt.Errorf("cannot pack %s as %s", v.Type(), t.String())
 		}
@@ -271,26 +306,51 @@ func packValue(t Type, v reflect.Value) ([]byte, error) {
 }
 
 func packSequenceElements(elem Type, v reflect.Value, n int) ([]byte, error) {
+	// Every element occupies at least one 32-byte slot (its value, or the
+	// offset of a dynamic element), so no encoding exists unless n*32 fits.
+	// n is the declared T[N] size or the value's own length: a slice of
+	// zero-sized values (make([]struct{}, math.MaxInt)) is free to build.
+	if n > math.MaxInt/32 {
+		return nil, fmt.Errorf("%w: %d elements need more than %d bytes of slots", ErrHeadSizeOverflow, n, math.MaxInt)
+	}
+	slotBytes := n * 32
+
 	if elem.isDynamicElem() {
-		headOffset := uint64(n) * 32
 		var offsets []byte
 		var tails []byte
 		for i := 0; i < n; i++ {
-			off := packWordUint64(headOffset + uint64(len(tails)))
-			offsets = append(offsets, off[:]...)
+			off, err := sumLen(slotBytes, len(tails))
+			if err != nil {
+				return nil, fmt.Errorf("element %d: offset: %w", i, err)
+			}
+			word := packWordUint64(uint64(off))
+			offsets = append(offsets, word[:]...)
 			p, err := packValue(elem, v.Index(i))
 			if err != nil {
 				return nil, fmt.Errorf("element %d: %w", i, err)
 			}
+			if _, err := sumLen(len(tails), len(p)); err != nil {
+				return nil, fmt.Errorf("element %d: %w", i, err)
+			}
 			tails = append(tails, p...)
+		}
+		if _, err := sumLen(len(offsets), len(tails)); err != nil {
+			return nil, fmt.Errorf("joining offsets and elements: %w", err)
 		}
 		return append(offsets, tails...), nil
 	}
 
-	out := make([]byte, 0, n*32)
+	// slotBytes is what the elements should pack to, not what they have
+	// proven to: a length-matched make([]struct{}, n) fails on element 0, so
+	// reserving n*32 up front would attempt a multi-GiB allocation (or panic)
+	// before that error. Cap the hint; append grows out as elements pack.
+	out := make([]byte, 0, min(slotBytes, maxPackHeadPrealloc))
 	for i := 0; i < n; i++ {
 		p, err := packValue(elem, v.Index(i))
 		if err != nil {
+			return nil, fmt.Errorf("element %d: %w", i, err)
+		}
+		if _, err := sumLen(len(out), len(p)); err != nil {
 			return nil, fmt.Errorf("element %d: %w", i, err)
 		}
 		out = append(out, p...)

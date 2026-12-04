@@ -206,6 +206,11 @@ func unpackElement(t Type, index int, output []byte) (any, error) {
 
 // forEachUnpack decodes a slice (T[]) or fixed array (T[N]) enforcing Quirk 1 and Quirk 5 (Issue #269).
 func forEachUnpack(t Type, output []byte, start, size int) (any, error) {
+	// The size check below bounds t.Size (or the decoded slice length), but the
+	// allocation uses t.goType and the loops use t.Elem: they must agree first.
+	if err := t.checkSequence(); err != nil {
+		return nil, err
+	}
 	if size < 0 || start < 0 || start > len(output) {
 		return nil, fmt.Errorf("abi: invalid slice/array bounds start=%d size=%d len=%d", start, size, len(output))
 	}

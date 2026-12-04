@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -272,6 +273,7 @@ func TestABIProgrammaticArrayHeadBytesChecked(t *testing.T) {
 	}{
 		{"MaxInt", math.MaxInt, true},
 		{"max+1", maxArr + 1, true},
+		{"zero", 0, false},
 		{"negative", -1, false},
 		{"MinInt", math.MinInt, false},
 	}
@@ -327,8 +329,13 @@ func TestABIMultiDimensionalArraysStillRejected(t *testing.T) {
 // hint: a schema with an in-range but enormous head must not allocate it
 // before packValue rejects the value. Not parallel, so MemStats is ours.
 func TestABIPackLargeFixedArrayDoesNotPreallocateHead(t *testing.T) {
-	n := min(1<<30, maxArr) // 32 GiB head on 64-bit platforms
+	// 32 GiB head on 64-bit. maxArr-1 leaves room for the string's word on
+	// 32-bit, where 1<<30 > maxArr and uint8[maxArr] alone is MaxInt-31 bytes.
+	n := min(1<<30, maxArr-1)
 	args := argsOf(t, fmt.Sprintf("uint8[%d]", n), "string")
+	if _, err := args.headSize(); err != nil {
+		t.Fatalf("headSize: %v; the schema must be in range to reach packValue", err)
+	}
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -386,5 +393,249 @@ func TestABIHeadSizeSmallSchemasUnchanged(t *testing.T) {
 	}
 	if vals[0] != "hi" || vals[1] != [3]uint64{1, 2, 3} || string(vals[2].([]byte)) != "\xaa" {
 		t.Fatalf("round trip mismatch: %#v", vals)
+	}
+}
+
+// allocDuring returns how many bytes f allocated. Callers must not be
+// parallel, so the MemStats delta is theirs.
+func allocDuring(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// TestABIPackZeroSizedElementsDoNotPreallocate: a value whose length matches
+// T[N] (or sets the length of T[]) but whose elements are zero-sized costs
+// nothing to build, so packSequenceElements must not reserve n*32 bytes for
+// it before element 0 fails to pack. n*32 itself must not wrap either: before
+// the fix, a uint8[] of math.MaxInt zero-sized elements panicked in makeslice.
+// Not parallel: it reads MemStats.
+func TestABIPackZeroSizedElementsDoNotPreallocate(t *testing.T) {
+	n := min(1<<30, maxArr-1) // 32 GiB of slots on 64-bit
+	cases := []struct {
+		name     string
+		typ      string
+		val      any
+		wantElem string // "" means the slot count itself must overflow
+	}{
+		{"uint8[n] length-matched", fmt.Sprintf("uint8[%d]", n), make([]struct{}, n), "element 0: cannot pack struct {} as uint8"},
+		{"bytes32[n] length-matched", fmt.Sprintf("bytes32[%d]", n), make([]struct{}, n), "element 0: cannot pack struct {} as bytes32"},
+		{"string[n] length-matched", fmt.Sprintf("string[%d]", n), make([]struct{}, n), "element 0: cannot pack struct {} as string"},
+		{"uint8[] of n", "uint8[]", make([]struct{}, n), "element 0: cannot pack struct {} as uint8"},
+		{"uint8[] of maxArr", "uint8[]", make([]struct{}, maxArr), "element 0: cannot pack struct {} as uint8"},
+		{"uint8[] of maxArr+1", "uint8[]", make([]struct{}, maxArr+1), ""},
+		{"uint8[] of MaxInt", "uint8[]", make([]struct{}, math.MaxInt), ""},
+		{"string[] of MaxInt", "string[]", make([]struct{}, math.MaxInt), ""},
+	}
+	for _, tc := range cases {
+		args := argsOf(t, tc.typ)
+		var err error
+		grew := allocDuring(func() {
+			mustNotPanic(t, tc.name, func() { _, err = args.Pack(tc.val) })
+		})
+		if grew > 1<<20 {
+			t.Fatalf("%s: Pack allocated %d bytes for a value it rejected", tc.name, grew)
+		}
+		if tc.wantElem == "" {
+			requireHeadOverflow(t, tc.name, err)
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.wantElem) {
+			t.Fatalf("%s: Pack = %v; want %q", tc.name, err, tc.wantElem)
+		}
+		if errors.Is(err, ErrInvalidType) {
+			t.Fatalf("%s: a value type error must not be reported as an invalid schema: %v", tc.name, err)
+		}
+	}
+}
+
+// TestABIPackSequencesBeyondPreallocUnchanged checks that capping the
+// sequence capacity hint does not change the encoding of sequences larger than
+// it (maxPackHeadPrealloc/32 = 128 slots).
+func TestABIPackSequencesBeyondPreallocUnchanged(t *testing.T) {
+	t.Parallel()
+
+	const n = 3*maxPackHeadPrealloc/32 + 5
+	fixed := make([]uint64, n)
+	strs := make([]string, n)
+	for i := range fixed {
+		fixed[i] = uint64(i) * 0x0101
+		strs[i] = strings.Repeat("z", i%40)
+	}
+	args := argsOf(t, fmt.Sprintf("uint64[%d]", n), "uint64[]", "string[]")
+	packed, err := args.Pack(fixed, fixed, strs)
+	if err != nil {
+		t.Fatalf("Pack: %v", err)
+	}
+
+	// Hand-built expectation: the uint64[n] slots, then offsets for the two
+	// slices, then each slice's length word and body.
+	word := func(v uint64) []byte { w := packWordUint64(v); return w[:] }
+	var want, u64Body, strBody []byte
+	for _, v := range fixed {
+		want = append(want, word(v)...)
+		u64Body = append(u64Body, word(v)...)
+	}
+	var offs, tails []byte
+	for _, s := range strs {
+		offs = append(offs, word(uint64(n*32+len(tails)))...)
+		tails = append(tails, word(uint64(len(s)))...)
+		tails = append(tails, padRight32([]byte(s))...)
+	}
+	strBody = append(offs, tails...)
+	headSize := n*32 + 64
+	u64Tail := append(word(n), u64Body...)
+	want = append(want, word(uint64(headSize))...)
+	want = append(want, word(uint64(headSize+len(u64Tail)))...)
+	want = append(want, u64Tail...)
+	want = append(want, word(n)...)
+	want = append(want, strBody...)
+	if !reflect.DeepEqual(packed, want) {
+		t.Fatalf("encoding changed: got %d bytes, want %d", len(packed), len(want))
+	}
+
+	vals, err := args.UnpackValues(packed)
+	if err != nil {
+		t.Fatalf("UnpackValues: %v", err)
+	}
+	var wantArr [n]uint64
+	copy(wantArr[:], fixed)
+	if vals[0] != wantArr || !reflect.DeepEqual(vals[1], fixed) || !reflect.DeepEqual(vals[2], strs) {
+		t.Fatalf("round trip mismatch")
+	}
+}
+
+// TestABIUnpackRejectsInconsistentSequenceMetadata covers T[N] and T[]
+// Types whose exported Size or Elem disagree with the unexported goType that
+// forEachUnpack allocates from. Each case previously either allocated far
+// beyond the input (Size shrunk after NewType) or panicked in reflect.
+// Not parallel: it reads MemStats.
+func TestABIUnpackRejectsInconsistentSequenceMetadata(t *testing.T) {
+	big := min(1<<40, maxArr) // a 1 TiB goType on 64-bit
+	shrunk := mustType(t, fmt.Sprintf("uint8[%d]", big))
+	shrunk.Size = 1
+	grown := mustType(t, "uint8[1]")
+	grown.Size = 2
+	zero := mustType(t, "uint8[1]")
+	zero.Size = 0
+
+	u8, u16, str := mustType(t, "uint8"), mustType(t, "uint16"), mustType(t, "string")
+	word := func(v uint64) []byte { w := packWordUint64(v); return w[:] }
+	arrayData := make([]byte, 4*32)
+	sliceData := append(append(word(32), word(1)...), word(7)...) // offset 32, length 1, [7]
+
+	cases := []struct {
+		name  string
+		typ   Type
+		data  []byte
+		value any
+	}{
+		{"array Size 0", zero, arrayData, [0]uint8{}},
+		{"programmatic array Size 0", Type{T: ArrayTy, Elem: &u8, goType: reflect.ArrayOf(0, u8.goType)}, arrayData, [0]uint8{}},
+		{"array Size shrunk below goType length", shrunk, arrayData, [1]uint8{}},
+		{"array Size grown past goType length", grown, arrayData, [2]uint8{}},
+		{"array nil goType", Type{T: ArrayTy, Size: 1, Elem: &u8}, arrayData, [1]uint8{}},
+		{"array nil Elem", Type{T: ArrayTy, Size: 1, goType: reflect.ArrayOf(1, u8.goType)}, arrayData, [1]uint8{}},
+		{"array goType is a slice", Type{T: ArrayTy, Size: 1, Elem: &u8, goType: reflect.SliceOf(u8.goType)}, arrayData, [1]uint8{}},
+		{"array goType element mismatch", Type{T: ArrayTy, Size: 1, Elem: &u8, goType: reflect.ArrayOf(1, u16.goType)}, arrayData, [1]uint8{}},
+		{"string array goType element mismatch", Type{T: ArrayTy, Size: 1, Elem: &str, goType: reflect.ArrayOf(1, u8.goType)}, append(word(32), word(0)...), [1]string{}},
+		{"slice nil goType", Type{T: SliceTy, Elem: &u8}, sliceData, []uint8{7}},
+		{"slice nil Elem", Type{T: SliceTy, goType: reflect.SliceOf(u8.goType)}, sliceData, []uint8{7}},
+		{"slice goType is an array", Type{T: SliceTy, Elem: &u8, goType: reflect.ArrayOf(1, u8.goType)}, sliceData, []uint8{7}},
+		{"slice goType element mismatch", Type{T: SliceTy, Elem: &u8, goType: reflect.SliceOf(u16.goType)}, sliceData, []uint8{7}},
+	}
+	for _, tc := range cases {
+		tc.typ.stringKind = tc.name
+		if err := tc.typ.checkSequence(); !errors.Is(err, ErrInvalidType) {
+			t.Fatalf("%s: checkSequence = %v; want ErrInvalidType", tc.name, err)
+		}
+
+		args := Arguments{{Name: "x", Type: tc.typ}}
+		var err error
+		grew := allocDuring(func() {
+			mustNotPanic(t, tc.name+" UnpackValues", func() { _, err = args.UnpackValues(tc.data) })
+		})
+		if grew > 1<<20 {
+			t.Fatalf("%s: UnpackValues allocated %d bytes for %d input bytes", tc.name, grew, len(tc.data))
+		}
+		if !errors.Is(err, ErrInvalidType) || errors.Is(err, ErrHeadSizeOverflow) {
+			t.Fatalf("%s: UnpackValues = %v; want ErrInvalidType (not a head overflow)", tc.name, err)
+		}
+
+		// Pack never reads goType, but must not dereference a nil Elem or
+		// accept a zero-slot array head.
+		mustNotPanic(t, tc.name+" Pack", func() { _, err = args.Pack(tc.value) })
+		if (tc.typ.Elem == nil || (tc.typ.T == ArrayTy && tc.typ.Size == 0)) && !errors.Is(err, ErrInvalidType) {
+			t.Fatalf("%s: Pack = %v; want ErrInvalidType", tc.name, err)
+		}
+	}
+
+	// Every sequence NewType builds satisfies checkSequence.
+	for _, s := range []string{"uint8[3]", "int256[2]", "bool[1]", "address[]", "tokenStandard[2]", "hash[4]", "bytes32[]", "bytes1[2]", "string[2]", "bytes[]", "uint64[]"} {
+		if err := mustType(t, s).checkSequence(); err != nil {
+			t.Fatalf("checkSequence(%s) = %v; want nil", s, err)
+		}
+	}
+	// And it never vouches for a non-sequence Type.
+	if err := (Type{T: UintTy, Size: 8, Elem: &u8, goType: reflect.ArrayOf(1, u8.goType)}).checkSequence(); !errors.Is(err, ErrInvalidType) {
+		t.Fatalf("checkSequence(uint8 with Elem) = %v; want ErrInvalidType", err)
+	}
+}
+
+// TestABINewTypeArrayOverflowSentinel: NewType reports a T[N] whose head
+// cannot be addressed with the same ErrHeadSizeOverflow that headBytes and
+// Arguments.headSize use, while malformed sizes stay plain ErrInvalidType.
+func TestABINewTypeArrayOverflowSentinel(t *testing.T) {
+	t.Parallel()
+
+	for _, s := range []string{
+		fmt.Sprintf("uint8[%d]", maxArr+1),
+		fmt.Sprintf("string[%d]", maxArr+1),
+		fmt.Sprintf("hash[%d]", math.MaxInt),
+		"address[99999999999999999999999999]", // does not fit int at all
+	} {
+		_, err := NewType(s)
+		requireHeadOverflow(t, s, err)
+	}
+	for _, s := range []string{"uint8[0]", "uint8[00]", "uint8[01]", "uint8[-1]", "uint8[x]", "uint8[1x]"} {
+		_, err := NewType(s)
+		if !errors.Is(err, ErrInvalidType) || errors.Is(err, ErrHeadSizeOverflow) {
+			t.Fatalf("NewType(%q) = %v; want ErrInvalidType without ErrHeadSizeOverflow", s, err)
+		}
+	}
+	if typ := mustType(t, u8Max); typ.Size != maxArr {
+		t.Fatalf("NewType(%s).Size = %d", u8Max, typ.Size)
+	}
+}
+
+// TestABISumLenBoundary pins the checked length addition Pack and
+// packSequenceElements use before growing or joining buffers.
+func TestABISumLenBoundary(t *testing.T) {
+	t.Parallel()
+
+	for _, c := range [][3]int{
+		{0, 0, 0},
+		{1, 2, 3},
+		{math.MaxInt - 1, 1, math.MaxInt},
+		{1, math.MaxInt - 1, math.MaxInt},
+		{0, math.MaxInt, math.MaxInt},
+		{math.MaxInt, 0, math.MaxInt},
+		{math.MaxInt - 31, 31, math.MaxInt},
+	} {
+		if got, err := sumLen(c[0], c[1]); err != nil || got != c[2] {
+			t.Fatalf("sumLen(%d, %d) = %d, %v; want %d", c[0], c[1], got, err, c[2])
+		}
+	}
+	for _, c := range [][2]int{
+		{math.MaxInt, 1},
+		{1, math.MaxInt},
+		{math.MaxInt - 31, 32},
+		{math.MaxInt/2 + 1, math.MaxInt/2 + 1},
+		{math.MaxInt, math.MaxInt},
+	} {
+		_, err := sumLen(c[0], c[1])
+		requireHeadOverflow(t, fmt.Sprintf("sumLen(%d, %d)", c[0], c[1]), err)
 	}
 }
