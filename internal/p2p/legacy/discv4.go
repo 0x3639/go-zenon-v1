@@ -368,6 +368,21 @@ type pongReply struct {
 	fromPort int
 }
 
+type neighborsReply struct {
+	pkt      neighborsPacket
+	fromIP   net.IP
+	fromPort int
+}
+
+// tcpClaim is the TCP port a peer signed (From.TCP) in a PING it sent from the
+// UDP endpoint (ip, udp) at time at.
+type tcpClaim struct {
+	ip  net.IP
+	udp uint16
+	tcp uint16
+	at  time.Time
+}
+
 // DiscoveryV4 implements Legacy DevP2P UDP peer discovery (spec/08 §1.2).
 type DiscoveryV4 struct {
 	key              *p2p.PrivateKey
@@ -389,11 +404,17 @@ type DiscoveryV4 struct {
 	buckets      [257][]*p2p.Enode
 	pending      []*pendingReply
 	preBondPings map[p2p.NodeID]time.Time
+	tcpClaims    map[p2p.NodeID]tcpClaim
 	lastFindNode map[p2p.NodeID]findNodeBucket
 	started      bool
 	stopped      bool
 
 	tg *common.TaskGroup
+
+	// probeHook, if set, is called when an asynchronous revalidation probe starts
+	// (finished=false) and when it ends (finished=true, with the Ping error). It
+	// is a test hook: it must be set before Start and stays nil in production.
+	probeHook func(target *p2p.Enode, finished bool, err error)
 }
 
 type findNodeBucket struct {
@@ -453,7 +474,11 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		}
 		seedIDs[s.ID] = struct{}{}
 		seeds = append(seeds, s)
-		_ = db.UpdateNode(s)
+		// A configured seed is not proof of its endpoint: it must not replace a
+		// port-verified bond from an earlier run, and a seed whose port differs
+		// from a stored bond is never treated as bonded (LUP-175). Bonding with
+		// the seed's endpoint needs a fresh Ping->Pong.
+		_, _ = db.UpdateNodeIfUnbonded(s, DiscV4BondExpiration)
 	}
 
 	fnCooldown := cfg.FindNodeCooldown
@@ -484,6 +509,7 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		findNodeCooldown: fnCooldown,
 		findNodeBurst:    fnBurst,
 		preBondPings:     make(map[p2p.NodeID]time.Time),
+		tcpClaims:        make(map[p2p.NodeID]tcpClaim),
 		lastFindNode:     make(map[p2p.NodeID]findNodeBucket),
 	}
 	if d.selfTCP == 0 {
@@ -558,81 +584,123 @@ func (d *DiscoveryV4) Stop() error {
 	return nil
 }
 
-// AddNode inserts or refreshes a node in the Kademlia routing table (16/bucket).
-// When a bucket is full, unbonded candidate entries are evicted before any bonded entry.
+// AddNode inserts or refreshes a node in the Kademlia routing table (16/bucket)
+// and stores it in NodeDB. When a bucket is full, unbonded entries are evicted
+// before any bonded entry.
+//
+// A live bond vouches only for its stored, Pong-verified endpoint, so n never
+// replaces it: for an ID with a live bond AddNode refreshes the stored record
+// instead (LUP-175).
 func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
 	if n == nil || n.ID == d.selfID || n.ID.IsZero() {
 		return
 	}
+	if stored, gen, ok := d.db.BondedNode(n.ID, DiscV4BondExpiration); ok {
+		d.refreshBonded(stored, gen)
+		return
+	}
+	stillUnbonded := func() bool {
+		_, _, bonded := d.db.BondedNode(n.ID, DiscV4BondExpiration)
+		return !bonded
+	}
+	if d.upsertTable(n, stillUnbonded) {
+		_, _ = d.db.UpdateNodeIfUnbonded(n, DiscV4BondExpiration)
+	}
+}
+
+// refreshBonded moves stored, the NodeDB record of a live bond read at bond
+// generation gen, to the front of its bucket. It changes nothing (and writes
+// nothing to NodeDB, which already holds stored) once the bond has moved on,
+// e.g. when a concurrent Pong migrated the peer to another port, so a stale
+// cached refresh can never put an old endpoint back (LUP-175). It reports
+// whether the table was updated.
+func (d *DiscoveryV4) refreshBonded(stored *p2p.Enode, gen uint64) bool {
+	return d.upsertTable(stored, func() bool {
+		return d.db.BondCurrent(stored.ID, stored.IP, stored.UDP, gen)
+	})
+}
+
+// isBondedEntry reports whether table entry n is the endpoint of a live bond.
+func (d *DiscoveryV4) isBondedEntry(n *p2p.Enode) bool {
+	return d.db.HasBondWithEndpoint(n.ID, n.IP, n.UDP, DiscV4BondExpiration)
+}
+
+// upsertTable moves n to the front of its bucket, replacing any entry with the
+// same ID, or inserts it there. A full bucket evicts an unbonded entry, else its
+// tail. valid is evaluated under d.mu right before each mutation, and the change
+// is dropped if it returns false. Because valid may read NodeDB, the lock order
+// is d.mu then NodeDB.mu; NodeDB never calls back into DiscoveryV4.
+func (d *DiscoveryV4) upsertTable(n *p2p.Enode, valid func() bool) bool {
 	dist := LogDist(d.selfHash, n.ID.KeccakHash())
 	if dist <= 0 || dist >= len(d.buckets) {
-		return
+		return false
 	}
 
 	d.mu.Lock()
-	b := d.buckets[dist]
-	for i, existing := range b {
-		if existing.ID == n.ID {
-			copy(b[1:i+1], b[0:i])
-			b[0] = n
-			d.buckets[dist] = b
-			d.mu.Unlock()
-			_ = d.db.UpdateNode(n)
-			return
-		}
-	}
-	if len(b) < DiscV4BucketSize {
-		d.buckets[dist] = append([]*p2p.Enode{n}, b...)
+	if !valid() {
 		d.mu.Unlock()
-		_ = d.db.UpdateNode(n)
-		return
+		return false
 	}
-	snap := append([]*p2p.Enode(nil), b...)
+	if d.bumpLocked(dist, n) {
+		d.mu.Unlock()
+		return true
+	}
+	snap := append([]*p2p.Enode(nil), d.buckets[dist]...)
 	d.mu.Unlock()
 
 	// Prefer evicting an unbonded bucket entry (searching from tail toward head)
-	// before ever evicting a bonded entry.
+	// before ever evicting a bonded entry. NodeDB is consulted without d.mu held.
 	var unbondedVictim p2p.NodeID
 	hasUnbondedVictim := false
 	for i := len(snap) - 1; i >= 0; i-- {
-		cand := snap[i]
-		if !d.db.HasBondWithIP(cand.ID, cand.IP, DiscV4BondExpiration) {
-			unbondedVictim = cand.ID
+		if !d.isBondedEntry(snap[i]) {
+			unbondedVictim = snap[i].ID
 			hasUnbondedVictim = true
 			break
 		}
 	}
 
 	d.mu.Lock()
-	b = d.buckets[dist]
+	defer d.mu.Unlock()
+	if !valid() {
+		return false
+	}
+	if d.bumpLocked(dist, n) {
+		return true
+	}
+	b := d.buckets[dist]
+	evictIdx := len(b) - 1
+	if hasUnbondedVictim {
+		for i := len(b) - 1; i >= 0; i-- {
+			if b[i].ID == unbondedVictim {
+				evictIdx = i
+				break
+			}
+		}
+	}
+	copy(b[1:evictIdx+1], b[0:evictIdx])
+	b[0] = n
+	d.buckets[dist] = b
+	return true
+}
+
+// bumpLocked moves n's ID to the front of bucket dist with n as its entry, or
+// inserts n at the front if the bucket has room. It reports whether it did
+// either. d.mu must be held.
+func (d *DiscoveryV4) bumpLocked(dist int, n *p2p.Enode) bool {
+	b := d.buckets[dist]
 	for i, existing := range b {
 		if existing.ID == n.ID {
 			copy(b[1:i+1], b[0:i])
 			b[0] = n
-			d.buckets[dist] = b
-			d.mu.Unlock()
-			_ = d.db.UpdateNode(n)
-			return
+			return true
 		}
 	}
 	if len(b) < DiscV4BucketSize {
-		b = append([]*p2p.Enode{n}, b...)
-	} else {
-		evictIdx := len(b) - 1
-		if hasUnbondedVictim {
-			for i := len(b) - 1; i >= 0; i-- {
-				if b[i].ID == unbondedVictim {
-					evictIdx = i
-					break
-				}
-			}
-		}
-		copy(b[1:evictIdx+1], b[0:evictIdx])
-		b[0] = n
+		d.buckets[dist] = append([]*p2p.Enode{n}, b...)
+		return true
 	}
-	d.buckets[dist] = b
-	d.mu.Unlock()
-	_ = d.db.UpdateNode(n)
+	return false
 }
 
 // addCandidateNode records a third-party Enode learned via PacketNeighbors ONLY if its
@@ -802,6 +870,65 @@ func (d *DiscoveryV4) clearPreBondPing(id p2p.NodeID) {
 	d.mu.Unlock()
 }
 
+// noteTCPClaim remembers the TCP port sender signed in a PING from its UDP
+// endpoint. Such a PING can race the commit of our own Ping to that endpoint:
+// it may arrive before the bond is visible, when the probe it would start is
+// deduplicated against that very Ping. So handlePacket notes the claim before it
+// reads NodeDB, and ping re-reads the claims after it commits; one of the two
+// always applies the claim. Claims expire after DiscV4Expiration, a PING's own
+// lifetime, and at most DiscV4MaxPreBondPings are kept.
+func (d *DiscoveryV4) noteTCPClaim(sender *p2p.Enode, now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, ok := d.tcpClaims[sender.ID]; !ok && len(d.tcpClaims) >= DiscV4MaxPreBondPings {
+		var oldestID p2p.NodeID
+		var oldest time.Time
+		first := true
+		for id, c := range d.tcpClaims {
+			if now.Sub(c.at) >= DiscV4Expiration {
+				oldestID, first = id, false
+				break
+			}
+			if first || c.at.Before(oldest) {
+				oldestID, oldest, first = id, c.at, false
+			}
+		}
+		delete(d.tcpClaims, oldestID)
+	}
+	d.tcpClaims[sender.ID] = tcpClaim{ip: canonicalNodeIP(sender.IP), udp: sender.UDP, tcp: sender.TCP, at: now}
+}
+
+// claimedTCP returns the TCP port ep.ID signed in a PING from ep's UDP endpoint
+// within DiscV4Expiration, if any.
+func (d *DiscoveryV4) claimedTCP(ep *p2p.Enode, now time.Time) (uint16, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	c, ok := d.tcpClaims[ep.ID]
+	if !ok || !endpointIs(ep, c.ip, c.udp) {
+		return 0, false
+	}
+	if age := now.Sub(c.at); age < 0 || age >= DiscV4Expiration {
+		return 0, false
+	}
+	return c.tcp, true
+}
+
+// applyTCPClaim applies a PING's signed TCP port to the bond just committed at
+// stored (generation gen) if that PING came from the same UDP endpoint (see
+// noteTCPClaim): it confirms a matching port, and revalidates a different one
+// with a probe, just as handlePacket does for a bonded sender.
+func (d *DiscoveryV4) applyTCPClaim(stored *p2p.Enode, gen uint64) {
+	tcp, ok := d.claimedTCP(stored, d.clock.Now())
+	if !ok {
+		return
+	}
+	if tcp == stored.TCP {
+		_ = d.db.ConfirmPeerTCP(stored.ID, stored.IP, stored.UDP, gen, tcp)
+		return
+	}
+	d.probe(&p2p.Enode{ID: stored.ID, IP: stored.IP, UDP: stored.UDP, TCP: tcp}, true)
+}
+
 func (d *DiscoveryV4) allowFindNodeReply(id p2p.NodeID, now time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -856,10 +983,30 @@ func (d *DiscoveryV4) allowFindNodeReply(id p2p.NodeID, now time.Time) bool {
 }
 
 // Ping sends a Discovery v4 ping to n and awaits the matching pong within 500ms.
-// On success, records IP-bound LastPong in NodeDB and adds n to the routing table.
+// On success it records a port-verified bond with n's UDP endpoint in NodeDB
+// (see NodeDB.CommitBond) and adds that endpoint to the routing table. The TCP
+// port in n is not trusted over a peer-confirmed one.
 func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
-	if n == nil || n.ID == d.selfID {
-		return errors.New("discv4: invalid ping target")
+	_, _, err := d.ping(ctx, n, false)
+	return err
+}
+
+// ping implements Ping and returns the stored record and bond generation that
+// the Pong committed. tcpConfirmed reports that n.TCP comes from n's own signed
+// PING (From.TCP), not from a caller or a relayed record; only then may it
+// replace a peer-confirmed TCP port.
+//
+// The Pong must come back from exactly the pinged (IP, UDP) endpoint: its
+// source IP and port are required, and must equal n's (if n.IP is unspecified,
+// the bond records the IP the Pong came from). Requiring the port is stricter
+// than upstream discv4, which matches Pongs on ID and IP only, and it means a
+// peer behind a NAT that rewrites its reply source port cannot bond at the port
+// it advertised. We accept that so a completed Ping proves the whole UDP
+// endpoint a bond later vouches for, and a valid reply token arriving from
+// another port proves nothing (LUP-175).
+func (d *DiscoveryV4) ping(ctx context.Context, n *p2p.Enode, tcpConfirmed bool) (*p2p.Enode, uint64, error) {
+	if n == nil || n.ID == d.selfID || n.UDP == 0 {
+		return nil, 0, errors.New("discv4: invalid ping target")
 	}
 	now := d.clock.Now()
 	exp := uint64(now.Add(DiscV4Expiration).Unix())
@@ -872,10 +1019,11 @@ func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 	rlpBody := encodePingRLP(req)
 	pkt, mac, err := EncodeDiscV4Packet(d.key, PacketPing, rlpBody)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 
 	wantIP := canonicalNodeIP(n.IP)
+	wantPort := int(n.UDP)
 	var pongIPMu sync.Mutex
 	var matchedIP net.IP
 
@@ -884,27 +1032,21 @@ func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 		if !ok || !bytes.Equal(rep.pkt.ReplyTok[:], mac[:]) {
 			return false
 		}
-		if wantIP != nil && !wantIP.IsUnspecified() && rep.fromIP != nil && !wantIP.Equal(rep.fromIP) {
+		if rep.fromIP == nil || (wantIP != nil && !wantIP.IsUnspecified() && !wantIP.Equal(rep.fromIP)) {
 			return false
 		}
-		// The Pong must come back from the exact UDP endpoint that was pinged, so a
-		// successful Ping proves n's port as well as its IP (LUP-175).
-		if n.UDP != 0 && rep.fromPort != 0 && rep.fromPort != int(n.UDP) {
+		if rep.fromPort == 0 || rep.fromPort != wantPort {
 			return false
 		}
 		pongIPMu.Lock()
-		if rep.fromIP != nil {
-			matchedIP = rep.fromIP
-		} else {
-			matchedIP = wantIP
-		}
+		matchedIP = rep.fromIP
 		pongIPMu.Unlock()
 		return true
 	})
 	defer d.cancelPending(pr)
 
 	if _, err := d.conn.WriteToUDP(pkt, n.UDPAddr()); err != nil {
-		return err
+		return nil, 0, err
 	}
 	pingSentAt := d.clock.Now()
 	if _, known := d.db.Node(n.ID); known {
@@ -919,41 +1061,32 @@ func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 	select {
 	case <-pr.doneCh:
 		if pr.err != nil {
-			return pr.err
+			return nil, 0, pr.err
 		}
 		pongIPMu.Lock()
 		bondIP := matchedIP
 		pongIPMu.Unlock()
-		if bondIP == nil {
-			bondIP = wantIP
-		}
-		d.clearPreBondPing(n.ID)
 		_ = d.db.UpdateLastPing(n.ID, pingSentAt)
-		_ = d.db.UpdateLastPongFromIP(n.ID, bondIP, d.clock.Now())
-		d.AddNode(n)
-		return nil
+		stored, gen, err := d.db.CommitBond(&p2p.Enode{ID: n.ID, IP: bondIP, UDP: n.UDP, TCP: n.TCP}, tcpConfirmed, d.clock.Now())
+		if err != nil {
+			return nil, 0, err
+		}
+		// Clear the probe dedup entry only once the bond is visible, then pick up
+		// any PING from this endpoint that the entry deduplicated meanwhile.
+		d.clearPreBondPing(n.ID)
+		d.refreshBonded(stored, gen)
+		d.applyTCPClaim(stored, gen)
+		return stored, gen, nil
 	case <-timer.C:
-		return ErrDiscTimeout
+		return nil, 0, ErrDiscTimeout
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, 0, ctx.Err()
 	}
-}
-
-// storedBondedNode returns id's NodeDB endpoint when id still holds a live
-// (DiscV4BondExpiration) Pong-verified bond from the stored record's IP. That
-// stored record is the only endpoint a cached bond vouches for.
-func (d *DiscoveryV4) storedBondedNode(id p2p.NodeID) (*p2p.Enode, bool) {
-	stored, ok := d.db.Node(id)
-	if !ok || !d.db.HasBondWithIP(id, stored.IP, DiscV4BondExpiration) {
-		return nil, false
-	}
-	return stored, true
 }
 
 // sameUDPEndpoint reports whether a and b name the same discovery endpoint (ID, IP, UDP port).
 func sameUDPEndpoint(a, b *p2p.Enode) bool {
-	aIP := canonicalNodeIP(a.IP)
-	return a.ID == b.ID && a.UDP == b.UDP && aIP != nil && aIP.Equal(canonicalNodeIP(b.IP))
+	return a.ID == b.ID && endpointIs(a, b.IP, b.UDP)
 }
 
 // Bond ensures a valid IP-bound ping->pong bond exists with n, guarded by DiscV4MaxBondingPingPongs (16).
@@ -966,30 +1099,74 @@ func sameUDPEndpoint(a, b *p2p.Enode) bool {
 //
 // Bond may block on a Ping round trip, so it must never run on readLoop.
 func (d *DiscoveryV4) Bond(ctx context.Context, n *p2p.Enode) error {
-	_, _, err := d.bond(ctx, n)
+	_, _, _, err := d.bond(ctx, n)
 	return err
 }
 
-// bond implements Bond. It returns the verified endpoint callers must address and
-// whether a fresh Ping->Pong just completed.
-func (d *DiscoveryV4) bond(ctx context.Context, n *p2p.Enode) (*p2p.Enode, bool, error) {
+// bond implements Bond. It returns the verified endpoint callers must address,
+// its bond generation, and whether a fresh Ping->Pong just completed.
+func (d *DiscoveryV4) bond(ctx context.Context, n *p2p.Enode) (*p2p.Enode, uint64, bool, error) {
 	if n == nil || n.ID == d.selfID {
-		return nil, false, errors.New("discv4: invalid bond target")
+		return nil, 0, false, errors.New("discv4: invalid bond target")
 	}
-	if stored, ok := d.storedBondedNode(n.ID); ok && sameUDPEndpoint(stored, n) {
-		d.AddNode(stored)
-		return stored, false, nil
+	if stored, gen, ok := d.db.BondedNode(n.ID, DiscV4BondExpiration); ok && sameUDPEndpoint(stored, n) {
+		d.refreshBonded(stored, gen)
+		return stored, gen, false, nil
 	}
 	select {
 	case d.bondSem <- struct{}{}:
 		defer func() { <-d.bondSem }()
 	case <-ctx.Done():
-		return nil, false, ctx.Err()
+		return nil, 0, false, ctx.Err()
 	}
-	if err := d.Ping(ctx, n); err != nil {
-		return nil, false, err
+	stored, gen, err := d.ping(ctx, n, false)
+	if err != nil {
+		return nil, 0, false, err
 	}
-	return n, true, nil
+	return stored, gen, true, nil
+}
+
+// probe starts an asynchronous revalidation Ping of target, a UDP endpoint that
+// was claimed for target.ID but not yet verified: the source of the ID's own
+// inbound PING (tcpConfirmed, as target.TCP is then the peer-signed From.TCP), or
+// a port advertised for a bonded ID in a NEIGHBORS record. Only a Pong from
+// target lets it replace the stored endpoint. Probes run in the TaskGroup, off
+// readLoop (a synchronous Ping there could never read its own Pong), are
+// deduplicated per ID for DiscV4RespTimeout through preBondPings, and are bounded
+// by inboundSem; excess probes are dropped. It reports whether a probe started.
+func (d *DiscoveryV4) probe(target *p2p.Enode, tcpConfirmed bool) bool {
+	d.mu.Lock()
+	tg, stopped := d.tg, d.stopped
+	d.mu.Unlock()
+	if tg == nil || stopped {
+		return false
+	}
+	if !d.recordPreBondPing(target.ID, d.clock.Now(), DiscV4RespTimeout) {
+		return false
+	}
+	select {
+	case d.inboundSem <- struct{}{}:
+	default:
+		return false // inbound bond capacity full; drop the probe
+	}
+	hook := d.probeHook
+	if hook != nil {
+		hook(target, false, nil)
+	}
+	if !tg.Go(func(ctx context.Context) {
+		_, _, err := d.ping(ctx, target, tcpConfirmed)
+		<-d.inboundSem
+		if hook != nil {
+			hook(target, true, err)
+		}
+	}) {
+		<-d.inboundSem
+		if hook != nil {
+			hook(target, true, p2p.ErrServerStopped)
+		}
+		return false
+	}
+	return true
 }
 
 // FindNode queries n for nodes closest to target, bonding first if needed.
@@ -1002,11 +1179,13 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 	// after a fresh Ping->Pong. A relayed record that reuses a bonded ID and IP with
 	// other ports therefore never redirects FINDNODE, and the findfail count that a
 	// timeout records, to an unverified port.
-	ep, freshBond, err := d.bond(ctx, n)
+	ep, gen, freshBond, err := d.bond(ctx, n)
 	if err != nil {
 		return nil, err
 	}
 	n = ep
+	wantIP := canonicalNodeIP(n.IP)
+	wantPort := int(n.UDP)
 
 	exp := uint64(d.clock.Now().Add(DiscV4Expiration).Unix())
 	req := encodeFindNodeRLP(findNodePacket{
@@ -1022,10 +1201,16 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		replied   bool
 	)
 	pr := d.registerPending(n.ID, PacketNeighbors, func(v any) bool {
-		nb, ok := v.(neighborsPacket)
+		rep, ok := v.(neighborsReply)
 		if !ok {
 			return false
 		}
+		// Only the verified endpoint that FINDNODE went to may answer it; a signed
+		// NEIGHBORS arriving from any other (IP, port) is ignored.
+		if rep.fromPort != wantPort || !sameIP(wantIP, rep.fromIP) {
+			return false
+		}
+		nb := rep.pkt
 		select {
 		case gotReply <- struct{}{}:
 		default:
@@ -1050,7 +1235,7 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 	defer d.cancelPending(pr)
 
 	if _, err := d.sendPacket(n.UDPAddr(), PacketFindNode, req); err != nil {
-		_, _ = d.db.RecordFindFail(n.ID)
+		d.chargeFindFail(n, gen)
 		return nil, err
 	}
 
@@ -1092,19 +1277,32 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 	colMu.Unlock()
 
 	if !gotAnyReply {
-		_, _ = d.db.RecordFindFail(n.ID)
+		d.chargeFindFail(n, gen)
 		return nil, ErrDiscTimeout
 	}
 	for i, node := range out {
 		// A relayed record for a node we hold a live bond with is only a rumour. Use
 		// our stored endpoint instead, so the table, Lookup results and peer dials
-		// never pick up ports (or an IP) that the relaying peer made up.
-		if stored, ok := d.storedBondedNode(node.ID); ok {
+		// never pick up ports (or an IP) that the relaying peer made up. If it
+		// advertises another UDP port on the bonded IP, the peer may have moved:
+		// probe that port in the background, and adopt it only if it answers.
+		if stored, _, ok := d.db.BondedNode(node.ID, DiscV4BondExpiration); ok {
+			if node.UDP != 0 && node.UDP != stored.UDP && sameIP(stored.IP, node.IP) {
+				d.probe(&p2p.Enode{ID: node.ID, IP: stored.IP, UDP: node.UDP, TCP: node.TCP}, false)
+			}
 			out[i] = stored
 		}
 		d.addCandidateNode(out[i])
 	}
 	return out, nil
+}
+
+// chargeFindFail records a FINDNODE failure against ep, the bonded endpoint the
+// request went to at bond generation gen. NodeDB charges it only if ep and gen
+// are still current, so a timeout that predates a port migration or re-bond
+// never counts against, or evicts, the peer's newer endpoint.
+func (d *DiscoveryV4) chargeFindFail(ep *p2p.Enode, gen uint64) {
+	_, _, _ = d.db.RecordFindFailIfCurrent(ep.ID, ep.IP, ep.UDP, gen)
 }
 
 // Lookup performs an iterative Kademlia (alpha=3) lookup for target.
@@ -1216,17 +1414,6 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 		}
 		fromIP := canonicalNodeIP(fromAddr.IP)
 		now := d.clock.Now()
-		pong := pongPacket{
-			To: rpcEndpoint{
-				IP:  fromIP,
-				UDP: uint16(fromAddr.Port),
-				TCP: req.From.TCP,
-			},
-			ReplyTok:   mac,
-			Expiration: uint64(now.Add(DiscV4Expiration).Unix()),
-		}
-		_, _ = d.sendPacket(fromAddr, PacketPong, encodePongRLP(pong))
-
 		senderNode := &p2p.Enode{
 			ID:  fromID,
 			IP:  fromIP,
@@ -1237,35 +1424,42 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 			senderNode.TCP = senderNode.UDP
 		}
 
-		// Require an IP-bound 24h bond with this exact endpoint before persisting
-		// LastPing or refreshing the routing table. The fast refresh applies only
-		// when the sender's IP, UDP source port and signed TCP port all match the
-		// stored bonded record.
-		if stored, ok := d.storedBondedNode(fromID); ok && sameUDPEndpoint(stored, senderNode) && stored.TCP == senderNode.TCP {
+		// Require a live port-verified bond with this exact endpoint before
+		// persisting LastPing or refreshing the routing table: the sender's IP, UDP
+		// source port and signed TCP port must all match the stored bonded record.
+		// That signed TCP port then counts as peer-confirmed.
+		//
+		// Otherwise this is an unbonded sender, or a bonded ID whose endpoint
+		// changed (a replayed ping from a spoofed source port, or a peer that
+		// genuinely moved). Revalidate senderNode with a reciprocal Ping->Pong before
+		// it can enter or overwrite the table and NodeDB (LUP-175). Its TCP port is
+		// the one the sender signed.
+		//
+		// Either way the PING's effects are in place before our Pong leaves, so a
+		// sender that sees the Pong never observes them missing. (UDP never ordered
+		// our Pong ahead of the probe's PING at the receiver anyway.) The signed TCP
+		// port is noted first, in case our own Ping to this endpoint is committing
+		// concurrently (see noteTCPClaim).
+		d.noteTCPClaim(senderNode, now)
+		stored, gen, bonded := d.db.BondedNode(fromID, DiscV4BondExpiration)
+		if bonded && sameUDPEndpoint(stored, senderNode) && stored.TCP == senderNode.TCP {
 			_ = d.db.UpdateLastPing(fromID, now)
-			d.AddNode(stored)
-			return
+			_ = d.db.ConfirmPeerTCP(fromID, stored.IP, stored.UDP, gen, senderNode.TCP)
+			d.refreshBonded(stored, gen)
+		} else {
+			d.probe(senderNode, true)
 		}
-		// Unbonded sender, or a bonded ID whose endpoint changed (a replayed ping
-		// from a spoofed source port, or a peer that genuinely moved). Revalidate
-		// senderNode with a reciprocal Ping->Pong before it can enter or overwrite
-		// the table and NodeDB (LUP-175). The probe runs off readLoop: a synchronous
-		// Ping here could never read its own Pong. Pending probes are tracked in
-		// bounded memory (preBondPings).
-		if !d.recordPreBondPing(fromID, now, DiscV4RespTimeout) {
-			return
+
+		pong := pongPacket{
+			To: rpcEndpoint{
+				IP:  fromIP,
+				UDP: uint16(fromAddr.Port),
+				TCP: req.From.TCP,
+			},
+			ReplyTok:   mac,
+			Expiration: uint64(now.Add(DiscV4Expiration).Unix()),
 		}
-		select {
-		case d.inboundSem <- struct{}{}:
-			if !d.tg.Go(func(bctx context.Context) {
-				defer func() { <-d.inboundSem }()
-				_ = d.Ping(bctx, senderNode)
-			}) {
-				<-d.inboundSem
-			}
-		default:
-			// Inbound bond capacity full; drop reciprocal probe cleanly.
-		}
+		_, _ = d.sendPacket(fromAddr, PacketPong, encodePongRLP(pong))
 
 	case PacketPong:
 		req, err := decodePongRLP(payload)
@@ -1283,10 +1477,10 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 		if err != nil || d.isExpired(req.Expiration) {
 			return
 		}
-		// Mandatory spec/08 §1.2 + IP-bound bond rule: findnode REQUIRES a 24h ping->pong
-		// bond completed from the exact same UDP sender IP!
+		// Mandatory spec/08 §1.2 bond rule: findnode REQUIRES a live 24h ping->pong
+		// bond with the exact UDP endpoint (IP and source port) it comes from.
 		fromIP := canonicalNodeIP(fromAddr.IP)
-		if !d.db.HasBondWithIP(fromID, fromIP, DiscV4BondExpiration) {
+		if !d.db.HasBondWithEndpoint(fromID, fromIP, uint16(fromAddr.Port), DiscV4BondExpiration) {
 			return
 		}
 		if !d.allowFindNodeReply(fromID, d.clock.Now()) {
@@ -1315,6 +1509,10 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 		if err != nil || d.isExpired(req.Expiration) {
 			return
 		}
-		d.dispatchReply(fromID, PacketNeighbors, req)
+		d.dispatchReply(fromID, PacketNeighbors, neighborsReply{
+			pkt:      req,
+			fromIP:   canonicalNodeIP(fromAddr.IP),
+			fromPort: fromAddr.Port,
+		})
 	}
 }
