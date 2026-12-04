@@ -451,12 +451,20 @@ func (c ProtocolParamsConfig) Validate() error {
 	if c.RewardTickDurationInEpochs == 0 {
 		return ErrInvalidProtocolParams
 	}
-	// The post-DP momentum size caps are signed ints. The verifier casts
-	// MaxMomentumContentBytes straight to uint64 (verifier/momentum.go), so 0
-	// rejects every non-empty post-DP momentum and a negative value wraps to an
-	// effectively unlimited cap, while the producer's selector falls back to the
-	// compile-time defaults for any value <= 0. Require strictly positive caps
-	// so producer and verifier always enforce the same limit (LUP-149).
+	// The post-DP momentum size caps are signed ints, and each is consumed
+	// differently (LUP-149):
+	//   - MaxMomentumContentBytes is the only cap the verifier reads. It casts
+	//     it straight to uint64 (verifier/momentum.go), so 0 rejects every
+	//     non-empty post-DP momentum and a negative value wraps to an
+	//     effectively unlimited cap, while the producer's selector falls back
+	//     to the compile-time default for any value <= 0 (pillar/selector.go).
+	//     Producer and verifier would then enforce different limits.
+	//   - MaxDetailedMomentumWireSize is never read by the verifier; it only
+	//     sets the producer's RLP wire budget in the selector
+	//     (pillar/selector.go), which silently falls back to the compile-time
+	//     default when the value is <= 0, ignoring the configured cap.
+	// Require both to be strictly positive so the configured caps are the ones
+	// actually enforced.
 	if c.MaxMomentumContentBytes <= 0 {
 		return fmt.Errorf("%w: MaxMomentumContentBytes must be > 0, got %d",
 			ErrInvalidProtocolParams, c.MaxMomentumContentBytes)

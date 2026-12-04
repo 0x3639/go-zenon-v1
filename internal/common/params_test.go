@@ -379,11 +379,17 @@ func TestProtocolParamsImmutabilityAndValidation(t *testing.T) {
 }
 
 // TestProtocolParamsRejectsNonPositiveMomentumSizeCaps covers LUP-149: the
-// signed post-DP momentum size caps must be strictly positive. A 0 cap makes
-// the verifier reject every non-empty post-DP momentum, a negative cap wraps to
-// an effectively unlimited uint64 in the verifier, and in both cases the
-// producer's selector silently falls back to compile-time defaults, so the
-// producer and verifier would disagree.
+// signed post-DP momentum size caps must be strictly positive.
+//
+// MaxMomentumContentBytes is the only cap the verifier reads, casting it to
+// uint64: a 0 cap makes the verifier reject every non-empty post-DP momentum
+// and a negative cap wraps to an effectively unlimited limit, while the
+// producer's selector falls back to the compile-time default, so producer and
+// verifier would disagree.
+//
+// MaxDetailedMomentumWireSize only sets the producer's RLP wire budget in the
+// selector, which silently falls back to the compile-time default when the
+// value is <= 0, ignoring the configured cap.
 func TestProtocolParamsRejectsNonPositiveMomentumSizeCaps(t *testing.T) {
 	t.Parallel()
 
