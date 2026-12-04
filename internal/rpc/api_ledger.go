@@ -536,31 +536,43 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		if b.Supervisor == nil || b.AccountPool == nil || b.MomentumPool == nil {
 			return nil, &RPCError{Code: ErrCodeDefault, Message: "transaction submission unavailable"}
 		}
-		ms, rel, err := requireMomentumStore(b)
-		if err != nil {
-			return nil, err
-		}
-		defer rel()
+		// LUP-196: validate + insert inside the AccountPool reorg admission
+		// fence so the block is never validated against transient reorg state
+		// nor reported published and then discarded by a failed reorg restore.
+		var storeErr error
+		admitErr := b.AccountPool.AdmitAccountBlockTransaction(ctx, func(admit chain.AdmitFunc) error {
+			storeErr = nil
+			ms, rel, err := requireMomentumStore(b)
+			if err != nil {
+				storeErr = err
+				return err
+			}
+			defer rel()
 
-		vctx := verifier.NewPoolContext(b.MomentumPool, b.AccountPool, b.params())
-		tx, err := b.Supervisor.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
-			StrictPoW:            true,
-			ContractReceiveRules: true,
-			External:             true,
-			MomentumStore:        ms,
-			StoreLoader:          b.MomentumPool.GetMomentumStoreAt,
+			vctx := verifier.NewPoolContext(b.MomentumPool, b.AccountPool, b.params())
+			tx, err := b.Supervisor.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
+				StrictPoW:            true,
+				ContractReceiveRules: true,
+				External:             true,
+				MomentumStore:        ms,
+				StoreLoader:          b.MomentumPool.GetMomentumStoreAt,
+			})
+			if err != nil {
+				return err
+			}
+			isDP := false
+			pF, pW := pow.MinResourcePrice, pow.MinResourcePrice
+			if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
+				isDP = b.MomentumPool.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
+				pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
+			}
+			return admit(tx, isDP, pF, pW)
 		})
-		if err != nil {
-			return nil, formatPublishTxError(b, blk, err)
-		}
-		isDP := false
-		pF, pW := pow.MinResourcePrice, pow.MinResourcePrice
-		if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
-			isDP = b.MomentumPool.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
-			pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
-		}
-		if err := b.AccountPool.AddAccountBlockTransaction(tx, isDP, pF, pW); err != nil {
-			return nil, formatPublishTxError(b, blk, err)
+		if admitErr != nil {
+			if storeErr != nil && admitErr == storeErr {
+				return nil, storeErr
+			}
+			return nil, formatPublishTxError(b, blk, admitErr)
 		}
 		return nil, nil
 	})

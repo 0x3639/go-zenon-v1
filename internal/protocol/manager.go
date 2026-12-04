@@ -1016,41 +1016,48 @@ func (pm *ProtocolManager) shouldAcceptGossipTx(blk *nom.AccountBlock) bool {
 }
 
 // AdmitAccountBlock verifies and inserts a single AccountBlock into AccountPool
-// via Supervisor.ApplyBlock.
-func (pm *ProtocolManager) AdmitAccountBlock(_ context.Context, blk *nom.AccountBlock) error {
+// via Supervisor.ApplyBlock (P2P TxMsg and RPC SubmitTx / mempool path).
+//
+// Validation and insertion run inside AccountPool.AdmitAccountBlockTransaction
+// so the block is never validated against transient momentum-reorg state and
+// never reported admitted and then silently discarded by a failed reorg's
+// AccountPool restore (LUP-196). Holds no lock while waiting on the fence.
+func (pm *ProtocolManager) AdmitAccountBlock(ctx context.Context, blk *nom.AccountBlock) error {
 	if blk == nil {
 		return ErrNilBlock
 	}
 	if pm.ap == nil || pm.sup == nil {
 		return fmt.Errorf("protocol: AccountPool and Supervisor required for tx admission")
 	}
-	ms, release := pm.mp.GetFrontierMomentumStore()
-	if ms == nil {
-		return chain.ErrMomentumPoolClosed
-	}
-	defer release()
+	return pm.ap.AdmitAccountBlockTransaction(ctx, func(admit chain.AdmitFunc) error {
+		ms, release := pm.mp.GetFrontierMomentumStore()
+		if ms == nil {
+			return chain.ErrMomentumPoolClosed
+		}
+		defer release()
 
-	var (
-		isDP   bool
-		pF, pW uint64 = pow.MinResourcePrice, pow.MinResourcePrice
-	)
-	if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
-		isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
-		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
-	}
+		var (
+			isDP   bool
+			pF, pW uint64 = pow.MinResourcePrice, pow.MinResourcePrice
+		)
+		if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
+			isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
+			pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
+		}
 
-	vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
-	tx, err := pm.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
-		StrictPoW:            true,
-		ContractReceiveRules: true,
-		External:             true,
-		MomentumStore:        ms,
-		StoreLoader:          pm.mp.GetMomentumStoreAt,
+		vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
+		tx, err := pm.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
+			StrictPoW:            true,
+			ContractReceiveRules: true,
+			External:             true,
+			MomentumStore:        ms,
+			StoreLoader:          pm.mp.GetMomentumStoreAt,
+		})
+		if err != nil {
+			return err
+		}
+		return admit(tx, isDP, pF, pW)
 	})
-	if err != nil {
-		return err
-	}
-	return pm.ap.AddAccountBlockTransaction(tx, isDP, pF, pW)
 }
 
 // BroadcastMomentum propagates dm across connected peers that do not yet know

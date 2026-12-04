@@ -3,12 +3,14 @@ package chain
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -35,7 +37,16 @@ const (
 	// OversizedReportedLRUCap bounds the LRU tracking addresses whose
 	// uncommitted pool reached MaxUncommittedBlocksPerAccount.
 	OversizedReportedLRUCap = 1024
+
+	// MaxAdmissionReorgAttempts bounds how many times AdmitAccountBlockTransaction
+	// re-runs a build step whose verdict was invalidated by an overlapping
+	// momentum reorg window before giving up with ErrAccountPoolReorgInProgress.
+	MaxAdmissionReorgAttempts = 4
 )
+
+// MaxAdmissionReorgWait bounds a single AwaitAdmissionTicket wait for an open
+// momentum reorg window (in addition to the caller's context).
+const MaxAdmissionReorgWait = 30 * time.Second
 
 // AccountPool sentinel errors.
 var (
@@ -46,7 +57,26 @@ var (
 	ErrAccountBlockGap               = errors.New("chain: uncommitted block does not link to account chain")
 	ErrAccountHeightAlreadyConfirmed = errors.New("chain: block height is already confirmed")
 	ErrBlockAlreadyInPool            = errors.New("chain: identical account block already in pool")
+
+	// ErrAccountPoolReorgInProgress is the retryable admission verdict returned
+	// when an account-block admission overlaps a momentum reorg window
+	// (BeginReorgWindow..EndReorgWindow). The block was NOT inserted; the
+	// caller may resubmit it once the reorg settles (LUP-196).
+	ErrAccountPoolReorgInProgress = errors.New("chain: account-block admission overlapped an in-flight momentum reorg; retry")
 )
+
+// AdmissionTicket pins the momentum-reorg epoch an admission's validation
+// reads were taken at. Obtain one via AwaitAdmissionTicket BEFORE acquiring any
+// frontier view the candidate block is validated against, and insert with
+// AddAccountBlockTransactionWithTicket: the insert is refused with
+// ErrAccountPoolReorgInProgress if any reorg window opened in between.
+type AdmissionTicket struct {
+	epoch uint64
+}
+
+// AdmitFunc inserts a validated transaction under the ticket of the enclosing
+// AdmitAccountBlockTransaction attempt.
+type AdmitFunc func(tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error
 
 // AccountBlockTransaction pairs an AccountBlock (and optional DescendantBlocks)
 // with the AccountStore mutations produced during VM execution.
@@ -169,6 +199,11 @@ func noopRelease() {}
 //   - Lock rank: L4 (mu). Never holds mu while invoking listener callbacks.
 //   - Uncommitted fork replacement breaks priority ties in favor of strictly
 //     SMALLER 32-byte Hash (spec/10 §3 #9).
+//   - Reorg admission fence (LUP-196): while a ReorgManager reorg window is
+//     open (BeginReorgWindow..EndReorgWindow, strictly nested inside L1), no
+//     external admission can insert, and no admission whose validation reads
+//     overlapped the window can insert afterwards. Admitters wait for the
+//     window holding NO locks or views; the reorg never waits on admitters.
 type AccountPool struct {
 	stable                    StableStateProvider
 	maxUncommitted            int
@@ -179,7 +214,16 @@ type AccountPool struct {
 	momHelpers    atomic.Pointer[accountPoolMomentumHelpers]
 	forceAddDirty atomic.Bool
 
+	// reorgEpoch is a seqlock-style admission fence: odd while a momentum
+	// reorg window is open, even at rest. Mutated ONLY under mu (write lock)
+	// by BeginReorgWindow/EndReorgWindow; loaded lock-free by admitters.
+	reorgEpoch atomic.Uint64
+	// reorgWaiters counts admitters currently parked in AwaitAdmissionTicket.
+	reorgWaiters atomic.Int64
+
 	mu                sync.RWMutex
+	reorgWindows      int           // open reorg windows (nesting depth); guarded by mu
+	reorgDone         chan struct{} // closed when the open reorg window ends; guarded by mu
 	managers          map[types.Address]*accountManager
 	evictOrder        *list.List // front = oldest non-embedded manager, back = newest
 	totalBlocks       int
@@ -803,7 +847,26 @@ func compareUncommittedPriority(incoming, existing *nom.AccountBlock, isDP bool,
 // enforcing MaxUncommittedBlocksPerAccount=500 (user fast-forward blocks only),
 // embedded non-zero ChangesHash immutability, uncommitted fork replacement with
 // strictly-smaller-hash tie-breaking, and SetFrontier patch persistence.
+//
+// Unticketed: refused with ErrAccountPoolReorgInProgress only while a reorg
+// window is open. External admissions that validate tx against frontier state
+// MUST use AdmitAccountBlockTransaction (or AwaitAdmissionTicket +
+// AddAccountBlockTransactionWithTicket) so validation reads that overlap a
+// reorg window are never admitted (LUP-196).
 func (ap *AccountPool) AddAccountBlockTransaction(tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error {
+	return ap.addAccountBlockTransaction(nil, tx, isDP, pF, pW)
+}
+
+// AddAccountBlockTransactionWithTicket is AddAccountBlockTransaction fenced by
+// ticket: the insert is refused with ErrAccountPoolReorgInProgress when a
+// momentum reorg window is open OR has opened since ticket was issued, so a
+// block validated against transient reorg state is never admitted and an
+// admitted block is always captured by the next reorg snapshot (LUP-196).
+func (ap *AccountPool) AddAccountBlockTransactionWithTicket(ticket AdmissionTicket, tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error {
+	return ap.addAccountBlockTransaction(&ticket, tx, isDP, pF, pW)
+}
+
+func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error {
 	if tx == nil || tx.Block == nil {
 		return ErrNilAccountTransaction
 	}
@@ -825,6 +888,10 @@ func (ap *AccountPool) AddAccountBlockTransaction(tx *AccountBlockTransaction, i
 	var inserted []*nom.AccountBlock
 
 	ap.mu.Lock()
+	if err := ap.admissionFenceLocked(ticket); err != nil {
+		ap.mu.Unlock()
+		return err
+	}
 	view := ap.acquireRawStableView()
 	committedHH, err := readCommittedFrontier(addr, view)
 	if err != nil {
@@ -1016,6 +1083,8 @@ func (ap *AccountPool) AddAccountBlockTransaction(tx *AccountBlockTransaction, i
 //     wire bytes (!EqualBytes) or a different patch, pops higher uncommitted
 //     blocks, replaces the slot with tx, and replays all higher uncommitted
 //     blocks that still link cleanly.
+//   - Refused with ErrAccountPoolReorgInProgress while a momentum reorg window
+//     is open, since RestoreUncommitted would silently discard it (LUP-196).
 func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransaction) error {
 	if tx == nil || tx.Block == nil {
 		return ErrNilAccountTransaction
@@ -1037,6 +1106,10 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 	var inserted []*nom.AccountBlock
 
 	ap.mu.Lock()
+	if err := ap.admissionFenceLocked(nil); err != nil {
+		ap.mu.Unlock()
+		return err
+	}
 	view := ap.acquireRawStableView()
 	committedHH, err := readCommittedFrontier(addr, view)
 	view.Release()
@@ -1180,21 +1253,7 @@ func (ap *AccountPool) SnapshotUncommitted(addrs ...types.Address) *AccountPoolS
 	defer ap.mu.RUnlock()
 
 	if len(addrs) == 0 {
-		snap := &AccountPoolSnapshot{
-			full:     true,
-			accounts: make(map[types.Address][]uncommittedEntry, len(ap.managers)),
-		}
-		for addr, mgr := range ap.managers {
-			if len(mgr.entries) == 0 {
-				continue
-			}
-			cp := make([]uncommittedEntry, len(mgr.entries))
-			for i, e := range mgr.entries {
-				cp[i] = e.clone()
-			}
-			snap.accounts[addr] = cp
-		}
-		return snap
+		return ap.snapshotUncommittedLocked()
 	}
 
 	snap := &AccountPoolSnapshot{
@@ -1216,6 +1275,25 @@ func (ap *AccountPool) SnapshotUncommitted(addrs ...types.Address) *AccountPoolS
 	return snap
 }
 
+// snapshotUncommittedLocked deep-copies the entire pool. Caller MUST hold ap.mu.
+func (ap *AccountPool) snapshotUncommittedLocked() *AccountPoolSnapshot {
+	snap := &AccountPoolSnapshot{
+		full:     true,
+		accounts: make(map[types.Address][]uncommittedEntry, len(ap.managers)),
+	}
+	for addr, mgr := range ap.managers {
+		if len(mgr.entries) == 0 {
+			continue
+		}
+		cp := make([]uncommittedEntry, len(mgr.entries))
+		for i, e := range mgr.entries {
+			cp[i] = e.clone()
+		}
+		snap.accounts[addr] = cp
+	}
+	return snap
+}
+
 // RestoreUncommitted restores uncommitted pool state bit-for-bit from snap.
 func (ap *AccountPool) RestoreUncommitted(snap *AccountPoolSnapshot) {
 	if snap == nil {
@@ -1224,7 +1302,194 @@ func (ap *AccountPool) RestoreUncommitted(snap *AccountPoolSnapshot) {
 
 	ap.mu.Lock()
 	defer ap.mu.Unlock()
+	ap.restoreUncommittedLocked(snap)
+}
 
+// -----------------------------------------------------------------------------
+// Momentum reorg admission fence (LUP-196)
+// -----------------------------------------------------------------------------
+//
+// ReorgManager snapshots the pool before rolling the canonical chain back and
+// restores that snapshot wholesale if the candidate side-chain fails. Without a
+// fence, an external admission (RPC publishRawTransaction, P2P TxMsg,
+// AutoReceiver, ContractUpdater) could (a) be validated against the transient
+// rolled-back / partially imported side-chain state, and (b) be inserted after
+// the snapshot, report success, and then be silently wiped by the restore.
+//
+// The fence is a seqlock epoch written only under mu by the reorg (which
+// already holds L1) and checked under mu by every external insert:
+//
+//   - BeginReorgWindow bumps the epoch to odd AND snapshots the pool in the
+//     same mu critical section, so every insert that succeeded before the
+//     window is inside the snapshot.
+//   - Inserts are refused while the epoch is odd, and ticketed inserts are
+//     refused if the epoch moved since the ticket was issued (i.e. a window
+//     opened during the admission's validation reads).
+//   - EndReorgWindow optionally restores the snapshot and bumps the epoch back
+//     to even in the same mu critical section, then wakes parked admitters.
+//
+// Deadlock freedom: admitters park in AwaitAdmissionTicket holding no locks,
+// views or tickets, and only before their validation reads; the reorg window
+// is strictly nested inside L1 and never waits on admitters. A caller that
+// holds L1 itself can never observe an open window (it is held by the reorg).
+
+// admissionFenceLocked reports whether an external insert under ticket (nil =
+// unticketed) must be refused. Caller MUST hold ap.mu (read or write).
+func (ap *AccountPool) admissionFenceLocked(ticket *AdmissionTicket) error {
+	epoch := ap.reorgEpoch.Load()
+	if epoch&1 == 1 {
+		return ErrAccountPoolReorgInProgress
+	}
+	if ticket != nil && ticket.epoch != epoch {
+		return ErrAccountPoolReorgInProgress
+	}
+	return nil
+}
+
+// BeginReorgWindow opens the reorg admission fence and atomically returns a
+// full SnapshotUncommitted of the pool taken in the same critical section.
+//
+// Caller MUST hold L1 MomentumPool.AcquireInsert() and MUST call
+// EndReorgWindow exactly once (on every path, including panics) BEFORE
+// releasing L1. Windows nest; the fence closes when the outermost one ends.
+func (ap *AccountPool) BeginReorgWindow() *AccountPoolSnapshot {
+	ap.mu.Lock()
+	defer ap.mu.Unlock()
+	if ap.reorgWindows == 0 {
+		ap.reorgDone = make(chan struct{})
+		ap.reorgEpoch.Add(1) // even -> odd: fence open
+	}
+	ap.reorgWindows++
+	return ap.snapshotUncommittedLocked()
+}
+
+// EndReorgWindow restores restore bit-for-bit (when non-nil) and closes the
+// reorg admission fence in the same critical section, then wakes admitters
+// parked in AwaitAdmissionTicket. Calling it without an open window is a no-op
+// apart from the optional restore.
+func (ap *AccountPool) EndReorgWindow(restore *AccountPoolSnapshot) {
+	ap.mu.Lock()
+	defer ap.mu.Unlock()
+	if restore != nil {
+		ap.restoreUncommittedLocked(restore)
+	}
+	if ap.reorgWindows == 0 {
+		return
+	}
+	ap.reorgWindows--
+	if ap.reorgWindows == 0 {
+		ap.reorgEpoch.Add(1) // odd -> even: fence closed
+		close(ap.reorgDone)
+		ap.reorgDone = nil
+	}
+}
+
+// ReorgWindowOpen reports whether a momentum reorg admission fence is open.
+func (ap *AccountPool) ReorgWindowOpen() bool {
+	return ap.reorgEpoch.Load()&1 == 1
+}
+
+// AdmissionsWaitingOnReorg returns the number of admitters currently parked in
+// AwaitAdmissionTicket waiting for a momentum reorg window to end.
+func (ap *AccountPool) AdmissionsWaitingOnReorg() int {
+	return int(ap.reorgWaiters.Load())
+}
+
+// AwaitAdmissionTicket returns a ticket for the current reorg epoch, first
+// waiting (bounded by ctx and MaxAdmissionReorgWait) for any open momentum
+// reorg window to end. Callers MUST NOT hold any lock or frontier view while
+// calling it, and MUST acquire every view the candidate is validated against
+// only AFTER it returns.
+//
+// On wait expiry it returns an error matching ErrAccountPoolReorgInProgress
+// (and ctx's error when ctx ended the wait).
+func (ap *AccountPool) AwaitAdmissionTicket(ctx context.Context) (AdmissionTicket, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		if epoch := ap.reorgEpoch.Load(); epoch&1 == 0 {
+			return AdmissionTicket{epoch: epoch}, nil
+		}
+		ap.mu.RLock()
+		epoch := ap.reorgEpoch.Load()
+		done := ap.reorgDone
+		ap.mu.RUnlock()
+		if epoch&1 == 0 || done == nil {
+			continue
+		}
+		if timer == nil {
+			timer = time.NewTimer(MaxAdmissionReorgWait)
+		}
+		ap.reorgWaiters.Add(1)
+		select {
+		case <-done:
+			ap.reorgWaiters.Add(-1)
+		case <-ctx.Done():
+			ap.reorgWaiters.Add(-1)
+			return AdmissionTicket{}, errors.Join(ErrAccountPoolReorgInProgress, context.Cause(ctx))
+		case <-timer.C:
+			ap.reorgWaiters.Add(-1)
+			return AdmissionTicket{}, ErrAccountPoolReorgInProgress
+		}
+	}
+}
+
+// AdmitAccountBlockTransaction runs build under a fresh AdmissionTicket and
+// lets it insert its validated transaction via admit (at most once per call),
+// re-running build after the window ends whenever a momentum reorg window
+// overlapped the attempt (LUP-196):
+//
+//   - build MUST acquire every frontier view / account store it validates
+//     against INSIDE the call (after the ticket was issued) and should call
+//     admit while those views are still pinned.
+//   - A verdict reached with the ticket still current (success, rejection or
+//     "nothing to admit") is final and returned as-is.
+//   - A verdict reached after a window opened is discarded and build re-runs
+//     against the settled chain, up to MaxAdmissionReorgAttempts attempts,
+//     after which ErrAccountPoolReorgInProgress is returned.
+//
+// Hence admit never succeeds for a block validated against transient reorg
+// state, and every successful admit is captured by any later reorg snapshot.
+func (ap *AccountPool) AdmitAccountBlockTransaction(ctx context.Context, build func(admit AdmitFunc) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ticket, err := ap.AwaitAdmissionTicket(ctx)
+		if err != nil {
+			return err
+		}
+		inserted := false
+		buildErr := build(func(tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error {
+			if inserted {
+				return ErrBlockAlreadyInPool
+			}
+			addErr := ap.addAccountBlockTransaction(&ticket, tx, isDP, pF, pW)
+			if addErr == nil {
+				inserted = true
+			}
+			return addErr
+		})
+		if inserted || ap.reorgEpoch.Load() == ticket.epoch {
+			return buildErr
+		}
+		if attempt >= MaxAdmissionReorgAttempts {
+			return ErrAccountPoolReorgInProgress
+		}
+	}
+}
+
+func (ap *AccountPool) restoreUncommittedLocked(snap *AccountPoolSnapshot) {
 	addrs := make([]types.Address, 0, len(snap.accounts))
 	for addr := range snap.accounts {
 		addrs = append(addrs, addr)
