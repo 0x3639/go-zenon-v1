@@ -28,6 +28,13 @@ var (
 	ErrBatchInconclusive      = errors.New("protocol: candidate side-chain does not strictly surpass canonical frontier height")
 	ErrBatchNonContiguous     = errors.New("protocol: candidate momentum batch is not contiguous")
 	ErrBatchRejectedCandidate = errors.New("protocol: candidate momentum batch contains previously rejected momentum")
+
+	// ErrPipelineSealVerificationDisabled is returned by NewReorgManager when
+	// the ReorgManager authenticates momentum seals but ReorgConfig.Pipeline
+	// was constructed with pipeline.Config.InsecureSkipSealVerificationForTesting.
+	// Batch imports routed through such a Pipeline would otherwise bypass the
+	// ReorgManager's SealVerifier entirely.
+	ErrPipelineSealVerificationDisabled = errors.New("protocol: ReorgConfig.Pipeline does not verify momentum seals but the ReorgManager requires seal verification")
 )
 
 // SideChainRejected is returned whenever a candidate batch or side-chain fails
@@ -66,12 +73,31 @@ func IsSideChainRejected(err error) (*SideChainRejected, bool) {
 
 // ReorgConfig configures a ReorgManager.
 type ReorgConfig struct {
-	MomentumPool         *chain.MomentumPool
-	NomStore             *storage.VersionedStore // optional: enables zero-reexecution canonical snapshot restore
-	AccountPool          *chain.AccountPool      // optional: defaults to MomentumPool.AccountPool()
-	MomentumVM           *supervisor.MomentumVM
-	SealVerifier         engine.SealVerifier // optional
-	Pipeline             *pipeline.Pipeline  // optional: used for Stage-2/3/4 batch import
+	MomentumPool *chain.MomentumPool
+	NomStore     *storage.VersionedStore // optional: enables zero-reexecution canonical snapshot restore
+	AccountPool  *chain.AccountPool      // optional: defaults to MomentumPool.AccountPool()
+	MomentumVM   *supervisor.MomentumVM
+
+	// SealVerifier is REQUIRED: it authenticates every imported momentum's
+	// producer / consensus seal (on the serial import path and on the
+	// side-chain head before any rollback) and supplies MaxReorgDepth.
+	// NewReorgManager rejects a nil or typed-nil SealVerifier with
+	// engine.ErrSealVerifierRequired unless
+	// InsecureSkipSealVerificationForTesting is set.
+	SealVerifier engine.SealVerifier
+	// InsecureSkipSealVerificationForTesting permits a nil SealVerifier, in
+	// which case momentums are imported and reorgs accepted WITHOUT
+	// authenticating their producer (and, for frontier extensions, without
+	// checking momentum hash or signature either).
+	// Test-only; production code MUST NOT set it. Combining it with a non-nil
+	// SealVerifier is rejected with engine.ErrSealVerifierConflict.
+	InsecureSkipSealVerificationForTesting bool
+	// Pipeline is optional and used for Stage-2/3/4 batch import. When the
+	// ReorgManager verifies seals, Pipeline must too (see
+	// pipeline.Pipeline.SealVerificationEnabled), otherwise NewReorgManager
+	// returns ErrPipelineSealVerificationDisabled.
+	Pipeline *pipeline.Pipeline
+
 	Quarantine           *PeerQuarantine
 	Rejected             *RejectedCandidates
 	EmbeddedReceiveCache *EmbeddedReceiveCache
@@ -111,9 +137,22 @@ type ReorgManager struct {
 }
 
 // NewReorgManager constructs a ReorgManager with spec/08 §2.2 defaults.
+//
+// It fails closed with engine.ErrSealVerifierRequired when cfg.SealVerifier is
+// nil or typed-nil and cfg.InsecureSkipSealVerificationForTesting is false,
+// with engine.ErrSealVerifierConflict when both are set, and with
+// ErrPipelineSealVerificationDisabled when seals are verified but
+// cfg.Pipeline does not verify them.
 func NewReorgManager(cfg ReorgConfig) (*ReorgManager, error) {
 	if cfg.MomentumPool == nil || cfg.MomentumVM == nil {
 		return nil, fmt.Errorf("protocol: MomentumPool and MomentumVM are required for ReorgManager")
+	}
+	seal, err := engine.ResolveSealVerifier(cfg.SealVerifier, cfg.InsecureSkipSealVerificationForTesting)
+	if err != nil {
+		return nil, fmt.Errorf("protocol: ReorgManager: %w", err)
+	}
+	if seal != nil && cfg.Pipeline != nil && !cfg.Pipeline.SealVerificationEnabled() {
+		return nil, ErrPipelineSealVerificationDisabled
 	}
 	ap := cfg.AccountPool
 	if ap == nil {
@@ -147,7 +186,7 @@ func NewReorgManager(cfg ReorgConfig) (*ReorgManager, error) {
 		nomStore:   cfg.NomStore,
 		ap:         ap,
 		mvm:        cfg.MomentumVM,
-		seal:       cfg.SealVerifier,
+		seal:       seal,
 		pipe:       cfg.Pipeline,
 		quarantine: q,
 		rejected:   rej,

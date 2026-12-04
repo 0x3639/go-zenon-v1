@@ -419,6 +419,8 @@ func newSRChainNode(fundedTxIDs []uint64, canonNewestFirst []uint64, finalized u
 		Clock:            clk,
 		PreverifyWorkers: max(2, runtime.GOMAXPROCS(0)),
 		PrefetchWorkers:  pipeline.MinPrefetchWorkers,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		_ = mp.Close()
@@ -436,6 +438,8 @@ func newSRChainNode(fundedTxIDs []uint64, canonNewestFirst []uint64, finalized u
 		Quarantine:   q,
 		Params:       params,
 		Clock:        clk,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		_ = mp.Close()
@@ -1505,6 +1509,8 @@ func (st *syncReorgNodeState) evalQuarantineSet(args []string) (string, error) {
 			Quarantine:   st.quarantine,
 			Params:       st.chain.params,
 			Clock:        st.chain.clock,
+
+			InsecureSkipSealVerificationForTesting: true,
 		})
 		if err != nil {
 			return "", err

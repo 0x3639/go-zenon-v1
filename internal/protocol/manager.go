@@ -186,13 +186,27 @@ var _ SyncPeer = (*ProtocolPeer)(nil)
 
 // ManagerConfig configures a ProtocolManager.
 type ManagerConfig struct {
-	MomentumPool       *chain.MomentumPool
-	NomStore           *storage.VersionedStore // optional: enables coalesced Stage-4 BatchCommitter
-	HotCache           *storage.HotStateCache  // optional: retained for config compatibility (updated strictly by VersionedStore under opMu/L1)
-	AccountPool        *chain.AccountPool      // optional: defaults to MomentumPool.AccountPool()
-	Supervisor         *supervisor.Supervisor  // optional: defaults to MomentumVM.Supervisor()
-	MomentumVM         *supervisor.MomentumVM
-	SealVerifier       engine.SealVerifier // optional
+	MomentumPool *chain.MomentumPool
+	NomStore     *storage.VersionedStore // optional: enables coalesced Stage-4 BatchCommitter
+	HotCache     *storage.HotStateCache  // optional: retained for config compatibility (updated strictly by VersionedStore under opMu/L1)
+	AccountPool  *chain.AccountPool      // optional: defaults to MomentumPool.AccountPool()
+	Supervisor   *supervisor.Supervisor  // optional: defaults to MomentumVM.Supervisor()
+	MomentumVM   *supervisor.MomentumVM
+
+	// SealVerifier is REQUIRED and is shared by the Stage 1..4 Pipeline and
+	// the ReorgManager to authenticate every imported momentum's producer /
+	// consensus seal. NewProtocolManager rejects a nil or typed-nil
+	// SealVerifier with engine.ErrSealVerifierRequired unless
+	// InsecureSkipSealVerificationForTesting is set.
+	SealVerifier engine.SealVerifier
+	// InsecureSkipSealVerificationForTesting permits a nil SealVerifier and is
+	// forwarded to both the Pipeline and the ReorgManager, which then import
+	// momentums WITHOUT authenticating them (producer election, and for
+	// frontier extensions also momentum hash and signature, go unchecked).
+	// Test-only; production code MUST NOT set it. Combining it with a non-nil
+	// SealVerifier is rejected with engine.ErrSealVerifierConflict.
+	InsecureSkipSealVerificationForTesting bool
+
 	Params             *common.ProtocolParams
 	GenesisHash        types.Hash // optional: loaded from MomentumPool height 1 if zero
 	MinPeers           int
@@ -242,9 +256,17 @@ type ProtocolManager struct {
 }
 
 // NewProtocolManager constructs a fully wired ProtocolManager.
+//
+// It fails closed with engine.ErrSealVerifierRequired when cfg.SealVerifier is
+// nil or typed-nil and cfg.InsecureSkipSealVerificationForTesting is false,
+// and with engine.ErrSealVerifierConflict when both are set.
 func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 	if cfg.MomentumPool == nil || cfg.MomentumVM == nil {
 		return nil, ErrManagerNotConfigured
+	}
+	seal, err := engine.ResolveSealVerifier(cfg.SealVerifier, cfg.InsecureSkipSealVerificationForTesting)
+	if err != nil {
+		return nil, fmt.Errorf("protocol: ProtocolManager: %w", err)
 	}
 	sup := cfg.Supervisor
 	if sup == nil {
@@ -286,10 +308,12 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		NomStore:            cfg.NomStore,
 		HotCache:            cfg.HotCache,
 		MomentumVM:          cfg.MomentumVM,
-		SealVerifier:        cfg.SealVerifier,
+		SealVerifier:        seal,
 		Params:              params,
 		Clock:               clk,
 		OnMomentumCommitted: cfg.OnMomentumImported,
+
+		InsecureSkipSealVerificationForTesting: cfg.InsecureSkipSealVerificationForTesting,
 	})
 	if err != nil {
 		return nil, err
@@ -301,7 +325,7 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		NomStore:     cfg.NomStore,
 		AccountPool:  ap,
 		MomentumVM:   cfg.MomentumVM,
-		SealVerifier: cfg.SealVerifier,
+		SealVerifier: seal,
 		Pipeline:     pipe,
 		PeerAddr: func(id p2p.NodeID) string {
 			if pm == nil {
@@ -312,6 +336,8 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		Params: params,
 		Clock:  clk,
 		Logger: cfg.Logger,
+
+		InsecureSkipSealVerificationForTesting: cfg.InsecureSkipSealVerificationForTesting,
 	})
 	if err != nil {
 		return nil, err

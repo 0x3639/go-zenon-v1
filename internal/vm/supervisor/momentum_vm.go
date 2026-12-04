@@ -22,8 +22,15 @@ type ApplyMomentumOptions struct {
 	// NowUnix is the local wall-clock Unix timestamp (seconds) passed to
 	// verifier.VerifyMomentum when !SkipHeaderVerify and NowUnix > 0.
 	NowUnix uint64
-	// SealVerifier optionally validates the momentum producer / consensus seal
-	// via verifier.VerifyMomentumTransaction after ChangesHash matches.
+	// SealVerifier validates the momentum hash, Ed25519 signature and producer
+	// / consensus seal via verifier.VerifyMomentumTransaction after ChangesHash
+	// matches. When nil, ApplyMomentum performs NONE of those checks: that is
+	// correct only for callers that build or re-execute momentums they already
+	// trust (Pillar candidate synthesis with BuildChangesHash, ReorgManager
+	// canonical restore). Every import of peer-supplied momentums goes through
+	// pipeline.New / protocol.NewReorgManager, which refuse a nil SealVerifier
+	// unless explicitly opted out for tests
+	// (InsecureSkipSealVerificationForTesting).
 	SealVerifier engine.SealVerifier
 	// StoreLoader resolves historical canonical MomentumStores when ChainCache is nil.
 	StoreLoader verifier.MomentumStoreLoader
