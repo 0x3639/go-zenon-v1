@@ -15,6 +15,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
+	"github.com/0x3639/go-zenon-v1/internal/codec/jsonx"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
@@ -431,6 +432,18 @@ func sanitizeJSONErr(err error) string {
 	return err.Error()
 }
 
+// decodeParams splits a positional JSON-RPC params array into its elements and
+// enforces the handler's argument-count bounds (maxCount < 0 means unbounded).
+//
+// For every input it returns what json.Unmarshal(raw, &[]json.RawMessage)
+// followed by the minCount and maxCount checks returned, with the same error
+// codes, messages and precedence. Only the cost of an oversized array differs.
+// Decoding the whole array first allocated one RawMessage per element, so a
+// 15 MiB `[0,0,…]` WebSocket frame cost about 976 MiB just to be rejected
+// (LUP-202, #65). Now the walk stops at the first element past
+// max(minCount, maxCount) and copies nothing when it does, so the only full
+// pass over an oversized array is json.Valid's syntax check, which
+// json.Unmarshal also ran and which allocates nothing.
 func decodeParams(raw json.RawMessage, minCount, maxCount int) ([]json.RawMessage, error) {
 	if isJSONNull(raw) {
 		if minCount > 0 {
@@ -438,9 +451,28 @@ func decodeParams(raw json.RawMessage, minCount, maxCount int) ([]json.RawMessag
 		}
 		return nil, nil
 	}
-	var params []json.RawMessage
-	if err := json.Unmarshal(raw, &params); err != nil {
+	// json.Valid runs the scanner json.Unmarshal runs before it decodes
+	// anything: RFC 8259 syntax, exactly one top-level value and nesting depth
+	// <= 10,000. Null is handled above, so a valid value decodes into
+	// []json.RawMessage exactly when it is an array. These two checks reject
+	// what json.Unmarshal rejected: malformed JSON, trailing tokens after the
+	// array, and objects, strings, numbers and booleans.
+	if !json.Valid(raw) || bytes.TrimLeft(raw, " \t\r\n")[0] != '[' {
 		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid params: expected JSON array"}
+	}
+	// Past max(minCount, maxCount) elements, "too few" can no longer apply and
+	// "too many" must, so nothing after that point can change the result.
+	limit := -1
+	if maxCount >= 0 {
+		limit = max(minCount, maxCount)
+	}
+	params, over, err := splitJSONArray(raw, limit)
+	if err != nil {
+		// Unreachable: raw is a valid JSON array.
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid params: expected JSON array"}
+	}
+	if over {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("too many arguments, want at most %d", maxCount)}
 	}
 	if len(params) < minCount {
 		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("too few arguments, want at least %d", minCount)}
@@ -449,6 +481,58 @@ func decodeParams(raw json.RawMessage, minCount, maxCount int) ([]json.RawMessag
 		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("too many arguments, want at most %d", maxCount)}
 	}
 	return params, nil
+}
+
+// splitJSONArray returns copies of the top-level elements of raw, which must
+// already be known to be a valid JSON array. With limit >= 0 it returns
+// over=true as soon as an element after the first limit appears, without
+// reading that element or anything after it and without copying anything.
+//
+// It walks raw in place with jsonx.Cursor rather than json.Decoder because the
+// decoder copies its input into an internal buffer that grows by doubling, so
+// a single large argument would cost several times its own size. Elements are
+// copied out only once the whole array is accepted, as json.Unmarshal copied
+// them, so params never alias the request buffer.
+func splitJSONArray(raw []byte, limit int) (elems []json.RawMessage, over bool, err error) {
+	c, err := jsonx.NewCursor(raw, jsonx.MaxDescendantDepth)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := c.BeginArray(); err != nil {
+		return nil, false, err
+	}
+	if limit >= 0 {
+		elems = make([]json.RawMessage, 0, limit)
+	} else {
+		elems = []json.RawMessage{}
+	}
+	for {
+		more, err := c.MoreArray()
+		if err != nil {
+			return nil, false, err
+		}
+		if !more {
+			break
+		}
+		if limit >= 0 && len(elems) == limit {
+			return nil, true, nil
+		}
+		elem, err := c.ReadRawValue()
+		if err != nil {
+			return nil, false, err
+		}
+		// ReadRawValue's span runs to the next token, so it can carry the
+		// whitespace before a ',' or ']'. No JSON value ends in whitespace, so
+		// trimming it leaves exactly the bytes json.Unmarshal returned.
+		elems = append(elems, bytes.TrimRight(elem, " \t\r\n"))
+	}
+	if err := c.Finish(); err != nil {
+		return nil, false, err
+	}
+	for i, elem := range elems {
+		elems[i] = append(json.RawMessage(nil), elem...)
+	}
+	return elems, false, nil
 }
 
 func decodeArg[T any](params []json.RawMessage, idx int) (T, error) {
