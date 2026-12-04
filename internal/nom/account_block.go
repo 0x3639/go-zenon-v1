@@ -934,10 +934,19 @@ func DecodeAccountBlockRLP(b []byte) (*AccountBlock, error) {
 // holding the unsplit remainder of that list. A child is split off only when
 // it is about to be decoded and is appended to its parent only after all 22 of
 // its own fields have decoded. So:
-//   - the stack holds at most one frame per tree level (bounded by
-//     MaxDescendantDepth) and nothing is sized by a sibling count;
-//   - memory grows only with blocks that actually decoded; a list of N
-//     malformed children (e.g. N bytes of 0xc0) fails on the first one;
+//   - pending traversal state is bounded by tree depth, not by sibling
+//     count: the stack holds at most one descFrame per unfinished level (at
+//     most MaxDescendantDepth frames), and each frame's rest aliases b;
+//   - a sibling that has not been reached yet costs no allocation: no slice
+//     entry, frame or block exists for a child before it is decoded, so a
+//     list of N malformed children (e.g. N bytes of 0xc0) fails on the first
+//     one after the same allocation as a list of one;
+//   - allocation is made only for blocks that decode: the AccountBlock, its
+//     slot in the parent's DescendantBlocks, and copies of its Data,
+//     PublicKey and Signature. The copied bytes come from disjoint regions
+//     of b, so together they never exceed len(b), and each decoded block's
+//     own fields take more than 200 bytes of b, so the block count is
+//     bounded by the input size too;
 //   - the accept set and every decoded value equal the earlier eager
 //     decoder's. Only which error is reported can differ when an input has
 //     several defects: a framing error in a later sibling is now found after
@@ -1035,6 +1044,9 @@ func decodeAccountBlockRLPStream(b []byte) (*AccountBlock, []byte, error) {
 		if raw, rem, err = rlp.SplitString(rem); err != nil {
 			return nil, nil, err
 		}
+		// Data, PublicKey and Signature are copied so the block does not pin
+		// b. Each copy is exactly as long as the field's bytes in b, so the
+		// copies are bounded by the input size, not by any declared count.
 		blk.Data = cloneRLPBytes(raw)
 		if blk.FusedPlasma, rem, err = rlp.DecodeUint64(rem); err != nil {
 			return nil, nil, err

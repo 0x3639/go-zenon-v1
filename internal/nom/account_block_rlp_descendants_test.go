@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math/rand"
-	"runtime"
 	"testing"
 
 	"github.com/0x3639/go-zenon-v1/internal/codec/rlp"
@@ -132,10 +132,10 @@ func mustEncodeRLP(t testing.TB, ab *AccountBlock) []byte {
 // assertSameTree checks got against want node by node in wire (depth-first)
 // order: field bytes, child count and order, and that a block without
 // descendants decodes to a nil DescendantBlocks slice, as before #32.
-func assertSameTree(t *testing.T, got, want *AccountBlock) {
+func assertSameTree(t *testing.T, name string, got, want *AccountBlock) {
 	t.Helper()
 	if !got.EqualBytes(want) {
-		t.Fatalf("decoded tree differs from source tree")
+		t.Fatalf("%s: decoded tree differs from source tree", name)
 	}
 	type pair struct{ g, w *AccountBlock }
 	stack := []pair{{got, want}}
@@ -143,18 +143,52 @@ func assertSameTree(t *testing.T, got, want *AccountBlock) {
 		p := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		if p.g.Hash != p.w.Hash || p.g.Height != p.w.Height {
-			t.Fatalf("node %d: got hash/height %x/%d, want %x/%d", n, p.g.Hash, p.g.Height, p.w.Hash, p.w.Height)
+			t.Fatalf("%s: node %d: got hash/height %x/%d, want %x/%d", name, n, p.g.Hash, p.g.Height, p.w.Hash, p.w.Height)
 		}
 		if len(p.g.DescendantBlocks) != len(p.w.DescendantBlocks) {
-			t.Fatalf("node %d: %d descendants, want %d", n, len(p.g.DescendantBlocks), len(p.w.DescendantBlocks))
+			t.Fatalf("%s: node %d: %d descendants, want %d", name, n, len(p.g.DescendantBlocks), len(p.w.DescendantBlocks))
 		}
 		if len(p.w.DescendantBlocks) == 0 && p.g.DescendantBlocks != nil {
-			t.Fatalf("node %d: leaf decoded with non-nil DescendantBlocks", n)
+			t.Fatalf("%s: node %d: leaf decoded with non-nil DescendantBlocks", name, n)
 		}
 		for i := len(p.w.DescendantBlocks) - 1; i >= 0; i-- {
 			stack = append(stack, pair{p.g.DescendantBlocks[i], p.w.DescendantBlocks[i]})
 		}
 	}
+}
+
+// checkDescRoundTrip encodes want, decodes the bytes, and checks the decoded
+// tree and its re-encoding against the source.
+func checkDescRoundTrip(t *testing.T, name string, want *AccountBlock) {
+	t.Helper()
+	enc := mustEncodeRLP(t, want)
+	got, err := DecodeAccountBlockRLP(enc)
+	if err != nil {
+		t.Fatalf("%s: DecodeAccountBlockRLP: %v", name, err)
+	}
+	assertSameTree(t, name, got, want)
+	if re := mustEncodeRLP(t, got); !bytes.Equal(re, enc) {
+		t.Fatalf("%s: re-encoding differs", name)
+	}
+}
+
+// allocBytesPerOp returns the heap bytes f allocates per call. testing.Benchmark
+// averages over many calls, so allocation by other goroutines (the GC, test
+// goroutines still winding down) is spread thin instead of landing on one
+// sample. Callers check f's result once, outside, because a failed benchmark
+// reports zero bytes.
+func allocBytesPerOp(t *testing.T, f func()) int64 {
+	t.Helper()
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			f()
+		}
+	})
+	if res.N <= 0 {
+		t.Fatal("allocation benchmark did not run")
+	}
+	return res.AllocedBytesPerOp()
 }
 
 func TestDecodeAccountBlockRLPNestedDescendantsMatchGoZenon(t *testing.T) {
@@ -174,7 +208,7 @@ func TestDecodeAccountBlockRLPNestedDescendantsMatchGoZenon(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeAccountBlockRLP(go-zenon bytes): %v", err)
 	}
-	assertSameTree(t, got, want)
+	assertSameTree(t, "go-zenon tree", got, want)
 	if re := mustEncodeRLP(t, got); !bytes.Equal(re, golden) {
 		t.Fatalf("re-encoded go-zenon bytes differ")
 	}
@@ -186,64 +220,88 @@ func TestDecodeAccountBlockRLPNestedDescendantsMatchGoZenon(t *testing.T) {
 	if err != nil || !bytes.Equal(rest, trailer) {
 		t.Fatalf("stream decode = rest %x, err %v; want rest %x", rest, err, trailer)
 	}
-	assertSameTree(t, streamed, want)
+	assertSameTree(t, "streamed go-zenon tree", streamed, want)
 	if _, err := DecodeAccountBlockRLP(append(append([]byte(nil), golden...), 0x00)); !errors.Is(err, rlp.ErrTrailingBytes) {
 		t.Fatalf("trailing byte err = %v, want ErrTrailingBytes", err)
 	}
 }
 
+// maxRandomTreeNodes caps each random tree. Trees are built, round-tripped and
+// dropped one at a time, so the test's live heap stays at one small tree.
+const maxRandomTreeNodes = 128
+
 func TestDecodeAccountBlockRLPNestedDescendantsRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	r := rand.New(rand.NewSource(32166))
-	tag := byte(0)
-	var gen func(depth int) *AccountBlock
-	gen = func(depth int) *AccountBlock {
-		tag++
-		ab := descTestBlock(tag, uint64(tag))
-		r.Read(ab.Hash[:]) // unique per node, so order mistakes are caught
-		ab.Data = make([]byte, []int{0, 1, 55, 56, 300}[r.Intn(5)])
-		r.Read(ab.Data)
-		if depth > 0 {
-			n := r.Intn(4)
-			if r.Intn(20) == 0 {
-				n = 50 + r.Intn(150) // wide sibling list
-			}
-			for i := 0; i < n; i++ {
-				ab.DescendantBlocks = append(ab.DescendantBlocks, gen(depth-1))
-			}
-		}
-		return ab
-	}
+	checkDescRoundTrip(t, "descTestTree", descTestTree())
 
-	trees := []*AccountBlock{descTestTree()}
 	wide := descTestBlock(0xee, 1)
 	for i := 0; i < 5000; i++ {
 		c := descTestBlock(byte(i), uint64(i))
 		c.Hash[0], c.Hash[1] = byte(i>>8), byte(i)
 		wide.DescendantBlocks = append(wide.DescendantBlocks, c)
 	}
-	trees = append(trees, wide)
-	for i := 0; i < 300; i++ {
-		trees = append(trees, gen(r.Intn(6)))
-	}
+	checkDescRoundTrip(t, "5000 siblings", wide)
 
-	for i, want := range trees {
-		enc := mustEncodeRLP(t, want)
-		got, err := DecodeAccountBlockRLP(enc)
-		if err != nil {
-			t.Fatalf("tree %d: DecodeAccountBlockRLP: %v", i, err)
+	r := rand.New(rand.NewSource(32166))
+	var (
+		tag      byte
+		budget   int // nodes the current tree may still add
+		maxDepth int // deepest level generated across all trees (root = 0)
+		maxWidth int // longest sibling list generated across all trees
+	)
+	var gen func(level, maxLevel int) *AccountBlock
+	gen = func(level, maxLevel int) *AccountBlock {
+		budget--
+		tag++
+		maxDepth = max(maxDepth, level)
+		ab := descTestBlock(tag, uint64(tag))
+		r.Read(ab.Hash[:]) // unique per node, so order mistakes are caught
+		ab.Data = make([]byte, []int{0, 1, 55, 56, 300}[r.Intn(5)])
+		r.Read(ab.Data)
+		if level < maxLevel {
+			n := r.Intn(4)
+			if r.Intn(20) == 0 {
+				n = 20 + r.Intn(100) // wide sibling list, cut short if the budget runs out
+			}
+			for i := 0; i < n && budget > 0; i++ {
+				ab.DescendantBlocks = append(ab.DescendantBlocks, gen(level+1, maxLevel))
+			}
+			maxWidth = max(maxWidth, len(ab.DescendantBlocks))
 		}
-		assertSameTree(t, got, want)
-		if re := mustEncodeRLP(t, got); !bytes.Equal(re, enc) {
-			t.Fatalf("tree %d: re-encoding differs", i)
+		return ab
+	}
+	for i := 0; i < 300; i++ {
+		budget = maxRandomTreeNodes
+		want := gen(0, r.Intn(6))
+		if budget < 0 {
+			t.Fatalf("random tree %d: %d nodes, cap %d", i, maxRandomTreeNodes-budget, maxRandomTreeNodes)
 		}
+		checkDescRoundTrip(t, fmt.Sprintf("random tree %d", i), want)
+	}
+	// The node cap must not have flattened the generator.
+	t.Logf("random trees: max depth %d, max sibling list %d", maxDepth, maxWidth)
+	if maxDepth < 4 || maxWidth < 20 {
+		t.Fatalf("random trees reached depth %d and width %d, want at least 4 and 20", maxDepth, maxWidth)
 	}
 
 	// Several descendant-carrying blocks back to back inside a DetailedMomentum.
-	dm := &DetailedMomentum{
-		Momentum:      &Momentum{Version: 1, ChainIdentifier: 3, Height: 7},
-		AccountBlocks: []*AccountBlock{trees[0], trees[2], trees[3], trees[4]},
+	chain := descTestBlock(0x26, 6)
+	for h := uint64(5); h >= 1; h-- {
+		chain = descTestBlock(0x20+byte(h), h, chain)
+	}
+	named := []struct {
+		name string
+		blk  *AccountBlock
+	}{
+		{"descTestTree", descTestTree()},
+		{"leaf", descTestBlock(0x10, 16)},
+		{"chain of 6", chain},
+		{"fan of 3", descTestBlock(0x30, 30, descTestBlock(0x31, 31), descTestBlock(0x32, 32), descTestBlock(0x33, 33))},
+	}
+	dm := &DetailedMomentum{Momentum: &Momentum{Version: 1, ChainIdentifier: 3, Height: 7}}
+	for _, nb := range named {
+		dm.AccountBlocks = append(dm.AccountBlocks, nb.blk)
 	}
 	dmEnc, err := dm.EncodeRLP()
 	if err != nil {
@@ -253,11 +311,14 @@ func TestDecodeAccountBlockRLPNestedDescendantsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeDetailedMomentumRLP: %v", err)
 	}
-	if len(gotDM.AccountBlocks) != len(dm.AccountBlocks) {
-		t.Fatalf("DetailedMomentum: %d blocks, want %d", len(gotDM.AccountBlocks), len(dm.AccountBlocks))
+	if len(gotDM.AccountBlocks) != len(named) {
+		t.Fatalf("DetailedMomentum: %d blocks, want %d", len(gotDM.AccountBlocks), len(named))
 	}
-	for i := range dm.AccountBlocks {
-		assertSameTree(t, gotDM.AccountBlocks[i], dm.AccountBlocks[i])
+	for i, nb := range named {
+		assertSameTree(t, "DetailedMomentum "+nb.name, gotDM.AccountBlocks[i], nb.blk)
+	}
+	if re, err := gotDM.EncodeRLP(); err != nil || !bytes.Equal(re, dmEnc) {
+		t.Fatalf("DetailedMomentum re-encoding differs (err %v)", err)
 	}
 }
 
@@ -305,7 +366,8 @@ func TestDecodeAccountBlockRLPRejectsMalformedDescendants(t *testing.T) {
 	}
 }
 
-// Not parallel: it measures heap allocation.
+// Not parallel, so no parallel test in this package runs during its
+// allocation measurements.
 func TestDecodeAccountBlockRLPDescendantBombBoundedAllocation(t *testing.T) {
 	root := descTestBlock(0x01, 1)
 	valid := mustEncodeRLP(t, descTestBlock(0x05, 5))
@@ -322,19 +384,18 @@ func TestDecodeAccountBlockRLPDescendantBombBoundedAllocation(t *testing.T) {
 	for _, tc := range cases {
 		in := rlpWithDescendantPayload(t, root, tc.payload)
 
-		runtime.GC()
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
+		// Deterministic outcome first: the benchmark below only measures.
 		blk, err := DecodeAccountBlockRLP(in)
-		runtime.ReadMemStats(&after)
-
 		if !errors.Is(err, rlp.ErrTruncated) || blk != nil {
 			t.Fatalf("%s: got (%v, %v), want (nil, ErrTruncated)", tc.name, blk, err)
 		}
-		// Measured: about 1-3 KiB, independent of the child count.
+		// Measured: about 1-3 KiB, independent of the child count. The
+		// pre-#32 decoder allocated about 3.6 GiB here.
 		const limit = 64 << 10
-		if alloc := after.TotalAlloc - before.TotalAlloc; alloc > limit {
-			t.Fatalf("%s: decoding %d-byte input allocated %d bytes, want <= %d", tc.name, len(in), alloc, limit)
+		alloc := allocBytesPerOp(t, func() { _, _ = DecodeAccountBlockRLP(in) })
+		t.Logf("%s: %d-byte input, %d bytes/op", tc.name, len(in), alloc)
+		if alloc > limit {
+			t.Fatalf("%s: decoding %d-byte input allocated %d bytes/op, want <= %d", tc.name, len(in), alloc, limit)
 		}
 	}
 

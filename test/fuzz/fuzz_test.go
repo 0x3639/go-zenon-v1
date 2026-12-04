@@ -125,18 +125,24 @@ func rlpWithDescendantPayload(tb testing.TB, ab *nom.AccountBlock, payload []byt
 // -----------------------------------------------------------------------------
 
 func FuzzRLPDecode(f *testing.F) {
+	// A seed that fails to encode would silently shrink the corpus, so it
+	// fails the target instead.
+	mustEncode := func(name string, encode func() ([]byte, error)) []byte {
+		f.Helper()
+		raw, err := encode()
+		if err != nil {
+			f.Fatalf("encode %s seed: %v", name, err)
+		}
+		return raw
+	}
+
 	b := seedAccountBlock()
-	if raw, err := b.EncodeRLP(); err == nil {
-		f.Add(raw)
-	}
+	blockRaw := mustEncode("account block", b.EncodeRLP)
+	f.Add(blockRaw)
 	m := seedMomentum()
-	if raw, err := m.EncodeRLP(); err == nil {
-		f.Add(raw)
-	}
+	f.Add(mustEncode("momentum", m.EncodeRLP))
 	dm := &nom.DetailedMomentum{Momentum: m, AccountBlocks: []*nom.AccountBlock{b}}
-	if raw, err := dm.EncodeRLP(); err == nil {
-		f.Add(raw)
-	}
+	f.Add(mustEncode("detailed momentum", dm.EncodeRLP))
 	f.Add([]byte{})
 	f.Add([]byte{0xc0})
 	f.Add([]byte{0x80})
@@ -148,13 +154,9 @@ func FuzzRLPDecode(f *testing.F) {
 	nested := seedAccountBlock()
 	nested.DescendantBlocks = []*nom.AccountBlock{seedAccountBlock(), seedAccountBlock()}
 	nested.DescendantBlocks[0].DescendantBlocks = []*nom.AccountBlock{seedAccountBlock()}
-	if raw, err := nested.EncodeRLP(); err == nil {
-		f.Add(raw)
-	}
-	if child, err := b.EncodeRLP(); err == nil {
-		f.Add(rlpWithDescendantPayload(f, b, bytes.Repeat([]byte{0xc0}, 64)))
-		f.Add(rlpWithDescendantPayload(f, b, append(child, 0xc0, 0xc0, 0xc0)))
-	}
+	f.Add(mustEncode("nested account block", nested.EncodeRLP))
+	f.Add(rlpWithDescendantPayload(f, b, bytes.Repeat([]byte{0xc0}, 64)))
+	f.Add(rlpWithDescendantPayload(f, b, append(append([]byte(nil), blockRaw...), 0xc0, 0xc0, 0xc0)))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _, _, _ = rlp.Split(data)
@@ -162,8 +164,20 @@ func FuzzRLPDecode(f *testing.F) {
 		_, _, _ = rlp.SplitString(data)
 		_, _, _ = rlp.DecodeUint64(data)
 
-		if ab, err := nom.DecodeAccountBlockRLP(data); err == nil && ab != nil {
-			_, _ = ab.EncodeRLP()
+		// The standalone decoder accepts only canonical RLP with no trailing
+		// bytes, so every block it accepts, descendants included, must
+		// re-encode to exactly the input.
+		if ab, err := nom.DecodeAccountBlockRLP(data); err == nil {
+			if ab == nil {
+				t.Fatal("DecodeAccountBlockRLP returned a nil block without an error")
+			}
+			enc, err := ab.EncodeRLP()
+			if err != nil {
+				t.Fatalf("EncodeRLP of an accepted block: %v\ninput %x", err, data)
+			}
+			if !bytes.Equal(enc, data) {
+				t.Fatalf("accepted block does not re-encode to its input:\ninput %x\n got  %x", data, enc)
+			}
 		}
 		if mom, err := nom.DecodeMomentumRLP(data); err == nil && mom != nil {
 			_, _ = mom.EncodeRLP()
