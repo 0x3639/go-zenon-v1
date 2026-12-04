@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -391,7 +392,7 @@ func (rm *ReorgManager) applyBatchInternal(
 
 	nowUnix := uint64(rm.clock.Now().Unix())
 
-	applyLocked := func() (ReorgOutcome, func(), *chain.AcknowledgementRequirement, error) {
+	applyLocked := func() (ReorgOutcome, func(), *pendingPrune, error) {
 		rm.mp.AcquireInsert()
 		defer rm.mp.ReleaseInsert()
 
@@ -541,36 +542,33 @@ func (rm *ReorgManager) applyBatchInternal(
 		}
 
 		// Side-chain succeeded and strictly surpassed old frontier height!
-		// Capture AcknowledgementRequirement under L1 so AccountPool pruning
-		// (which fires AccountPool listeners) runs strictly after L1 release.
-		var pruneReq *chain.AcknowledgementRequirement
-		if rm.ap != nil {
-			ms, rel := rm.mp.GetFrontierMomentumStore()
-			if ms != nil {
-				if req, reqErr := chain.NewAcknowledgementRequirement(ms); reqErr == nil && req.Active() {
-					pruneReq = req
-				}
-				rel()
-			}
-		}
-
 		notifyFn := func() {
 			delEv.Notify()
 			if insNotify != nil {
 				insNotify()
 			}
 		}
-
-		return ReorgOutcome{
+		outcome := ReorgOutcome{
 			Imported:   imported,
 			Reorged:    rollbackDepth > 0,
 			RolledBack: rollbackDepth,
 			NewHeight:  rm.mp.Height(),
 			NewHash:    rm.mp.Hash(),
-		}, notifyFn, pruneReq, nil
+		}
+
+		// Capture the AcknowledgementRequirement under L1 so AccountPool pruning
+		// (which fires AccountPool listeners) runs strictly after L1 release.
+		// The pinned post-reorg frontier view travels with it and is released by
+		// the caller only once pruning has finished (LUP-200). Acquire it last so
+		// nothing between acquisition and return can strand the reference.
+		return outcome, notifyFn, rm.acquirePendingPruneLocked(), nil
 	}
 
-	outcome, notifyFn, pruneReq, err := applyLocked()
+	outcome, notifyFn, prune, err := applyLocked()
+	// prune's requirement reads its pinned frontier view on every Check. Keep
+	// the view retained until PruneStaleUncommitted returns, and release it on
+	// every exit path, including a panicking listener callback (LUP-200).
+	defer prune.release()
 
 	// Unlock-Before-Callback Law (spec/02 §6): invoke ALL MomentumPool,
 	// AccountPool, and OnMomentumCommitted callbacks strictly AFTER L1
@@ -578,10 +576,69 @@ func (rm *ReorgManager) applyBatchInternal(
 	if notifyFn != nil {
 		notifyFn()
 	}
-	if rm.ap != nil && pruneReq != nil && pruneReq.Active() {
-		rm.ap.PruneStaleUncommitted(pruneReq)
-	}
+	prune.run(rm.ap)
 	return outcome, err
+}
+
+// pendingPrune is the post-reorg AccountPool prune that ApplyBatch runs after
+// L1 AcquireInsert() is released. req reads the post-reorg frontier
+// FrontierView on every Check, so the view's release func travels with it.
+//
+// The view MUST stay retained until PruneStaleUncommitted has returned. Once L1
+// is released any import may commit and retire that view; if nothing retains it
+// the snapshot closes, every Check fails with storage.ErrClosed, and
+// FilterUncommittedChain evicts valid pending blocks together with all their
+// descendants (LUP-200).
+type pendingPrune struct {
+	req         *chain.AcknowledgementRequirement
+	releaseView func()
+}
+
+// acquirePendingPruneLocked pins the current frontier view and builds the
+// AcknowledgementRequirement for the deferred prune. The caller must hold L1 so
+// the pinned view is exactly the post-reorg frontier. Ownership of the pinned
+// view transfers to the returned pendingPrune, which the caller must release.
+// Returns nil, with the view already released, when there is nothing to prune
+// (no AccountPool, pool closed, recency enforcement inactive, or the
+// requirement could not be built).
+func (rm *ReorgManager) acquirePendingPruneLocked() *pendingPrune {
+	if rm.ap == nil {
+		return nil
+	}
+	ms, release := rm.mp.GetFrontierMomentumStore()
+	if ms == nil {
+		release()
+		return nil
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			release()
+		}
+	}()
+	req, err := chain.NewAcknowledgementRequirement(ms)
+	if err != nil || !req.Active() {
+		return nil
+	}
+	handedOff = true
+	return &pendingPrune{req: req, releaseView: sync.OnceFunc(release)}
+}
+
+// run prunes stale uncommitted blocks from ap against p's pinned requirement.
+// It does not release the view; callers defer release.
+func (p *pendingPrune) run(ap *chain.AccountPool) {
+	if p == nil || ap == nil || !p.req.Active() {
+		return
+	}
+	ap.PruneStaleUncommitted(p.req)
+}
+
+// release drops the pinned frontier view. Safe on a nil receiver and
+// idempotent.
+func (p *pendingPrune) release() {
+	if p != nil && p.releaseView != nil {
+		p.releaseView()
+	}
 }
 
 func (rm *ReorgManager) classifyImportError(
