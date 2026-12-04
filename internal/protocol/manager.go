@@ -896,15 +896,14 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		}
 		delivered := pm.downloader.DeliverBlocks(pp.ID(), items)
 		if delivered == 0 && len(items) > 0 {
-			// Skip expensive per-block Fetcher fallback on stale multi-block sync replies while actively syncing.
-			if len(items) == 1 || pm.downloader.SyncInfo().State == SyncStateSyncDone {
-				for _, dm := range items {
-					if dm != nil && dm.Momentum != nil {
-						pp.queue.MarkKnownBlock(dm.Momentum.Hash)
-						pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
-						_, _ = pm.fetcher.Enqueue(pp.ID(), dm)
-					}
-				}
+			// LUP-184: only items answering a fetch the Fetcher made from pp
+			// (NewBlockHashesMsg) fall back to it. A sync reply the Downloader
+			// did not take, or a block nobody asked pp for, never reaches
+			// import attributed to pp, nor moves pp's advertised head.
+			for _, dm := range pm.fetcher.TakeRequested(pp.ID(), items) {
+				pp.queue.MarkKnownBlock(dm.Momentum.Hash)
+				pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
+				_, _ = pm.fetcher.Enqueue(pp.ID(), dm)
 			}
 		}
 		return nil

@@ -4,14 +4,19 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
+	"io"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
+	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
 // LUP-184 end-to-end: a real Downloader importing through a real
@@ -30,12 +35,29 @@ type attrRun struct {
 	byHash map[types.Hash]*nom.DetailedMomentum
 	tip    *nom.Momentum
 
-	mu      sync.Mutex
-	dropped []p2p.NodeID
-	imports []protocol.BatchAttribution
+	mu          sync.Mutex
+	dropped     []p2p.NodeID
+	imports     []protocol.BatchAttribution
+	importErrs  []error
+	preverified int // imports that went through Stage-2 pre-verification
+}
+
+// attrRunConfig selects how an attrRun imports.
+type attrRunConfig struct {
+	// preverified wires the production path: a Pipeline with the seal
+	// verifier, Stage-2 PreverifyBatch and ApplyAttributedBatchPreverified.
+	preverified bool
+	// beforeImport, when set, runs before each import with the batch about
+	// to be applied; a non-nil error is returned in place of the import's.
+	beforeImport func(call int, attr protocol.BatchAttribution, batch []*nom.DetailedMomentum) error
 }
 
 func newAttrRun(t *testing.T, length int) *attrRun {
+	t.Helper()
+	return newAttrRunWith(t, length, attrRunConfig{})
+}
+
+func newAttrRunWith(t *testing.T, length int, cfg attrRunConfig) *attrRun {
 	t.Helper()
 	env := newProtoTestEnv(t, nil)
 	t.Cleanup(env.close)
@@ -55,11 +77,30 @@ func newAttrRun(t *testing.T, length int) *attrRun {
 	}
 	env.clock.Set(time.Unix(int64(r.tip.TimestampUnix+5), 0).UTC())
 
+	seal := &staticAndProducerSealVerifier{expectedPub: env.producer.pub}
+	var pipe *pipeline.Pipeline
+	if cfg.preverified {
+		var err error
+		pipe, err = pipeline.New(pipeline.Config{
+			MomentumPool: env.mp,
+			NomStore:     env.nomStore,
+			HotCache:     env.hotCache,
+			MomentumVM:   env.mvm,
+			SealVerifier: seal,
+			Params:       env.params,
+			Clock:        env.clock,
+		})
+		if err != nil {
+			t.Fatalf("pipeline.New: %v", err)
+		}
+	}
 	rm, err := protocol.NewReorgManager(protocol.ReorgConfig{
 		MomentumPool: env.mp,
 		NomStore:     env.nomStore,
+		AccountPool:  env.ap,
 		MomentumVM:   env.mvm,
-		SealVerifier: &staticAndProducerSealVerifier{expectedPub: env.producer.pub},
+		SealVerifier: seal,
+		Pipeline:     pipe,
 		Params:       env.params,
 		Clock:        env.clock,
 	})
@@ -67,7 +108,28 @@ func newAttrRun(t *testing.T, length int) *attrRun {
 		t.Fatalf("NewReorgManager: %v", err)
 	}
 	r.rm = rm
-	r.dl = protocol.NewDownloader(protocol.DownloaderConfig{
+
+	// record notes an import and runs cfg.beforeImport.
+	record := func(attr protocol.BatchAttribution, batch []*nom.DetailedMomentum) error {
+		r.mu.Lock()
+		call := len(r.imports)
+		r.imports = append(r.imports, protocol.BatchAttribution{
+			Session:    attr.Session,
+			Deliverers: append([]p2p.NodeID(nil), attr.Deliverers...),
+		})
+		r.mu.Unlock()
+		if cfg.beforeImport != nil {
+			return cfg.beforeImport(call, attr, batch)
+		}
+		return nil
+	}
+	settle := func(outcome protocol.ReorgOutcome, err error) (protocol.ReorgOutcome, error) {
+		r.mu.Lock()
+		r.importErrs = append(r.importErrs, err)
+		r.mu.Unlock()
+		return outcome, err
+	}
+	dcfg := protocol.DownloaderConfig{
 		CurrentHead: func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
 		HasMomentum: func(h types.Hash) bool {
 			ms, rel := env.mp.GetFrontierMomentumStore()
@@ -79,13 +141,10 @@ func newAttrRun(t *testing.T, length int) *attrRun {
 			return err == nil && m != nil
 		},
 		ImportBatch: func(ctx context.Context, attr protocol.BatchAttribution, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
-			r.mu.Lock()
-			r.imports = append(r.imports, protocol.BatchAttribution{
-				Session:    attr.Session,
-				Deliverers: append([]p2p.NodeID(nil), attr.Deliverers...),
-			})
-			r.mu.Unlock()
-			return rm.ApplyAttributedBatch(ctx, attr, batch)
+			if err := record(attr, batch); err != nil {
+				return settle(protocol.ReorgOutcome{}, err)
+			}
+			return settle(rm.ApplyAttributedBatch(ctx, attr, batch))
 		},
 		Quarantine: rm.Quarantine(),
 		OnDropPeer: func(id p2p.NodeID, _ p2p.DiscReason) {
@@ -94,7 +153,24 @@ func newAttrRun(t *testing.T, length int) *attrRun {
 			r.mu.Unlock()
 		},
 		Clock: env.clock,
-	})
+	}
+	if cfg.preverified {
+		dcfg.PreverifyBatch = pipe.Preverify
+		dcfg.ImportPreverified = func(ctx context.Context, attr protocol.BatchAttribution, pre []*pipeline.PreverifiedDetailed) (protocol.ReorgOutcome, error) {
+			batch := make([]*nom.DetailedMomentum, len(pre))
+			for i, it := range pre {
+				batch[i] = it.Detailed
+			}
+			r.mu.Lock()
+			r.preverified++
+			r.mu.Unlock()
+			if err := record(attr, batch); err != nil {
+				return settle(protocol.ReorgOutcome{}, err)
+			}
+			return settle(rm.ApplyAttributedBatchPreverified(ctx, attr, pre))
+		}
+	}
+	r.dl = protocol.NewDownloader(dcfg)
 	return r
 }
 
@@ -423,4 +499,341 @@ func TestReorgManager_LUP184_AttributedBatchRejectsTheCulprit(t *testing.T) {
 			t.Fatalf("a hash-committed verdict must remember the listed hash as rejected")
 		}
 	})
+}
+
+// expectNobodyDropped asserts no peer was dropped, quarantined or backed off.
+func (r *attrRun) expectNobodyDropped(peers ...*trackingSyncPeer) {
+	r.t.Helper()
+	for _, p := range peers {
+		r.expectHonest(p)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.dropped) != 0 {
+		r.t.Fatalf("nobody is answerable, yet %v were dropped", r.dropped)
+	}
+}
+
+func (r *attrRun) importErrors() []error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]error(nil), r.importErrs...)
+}
+
+// A chunk the node imported meanwhile from gossip (the Fetcher racing the
+// Downloader) is already canonical when the Downloader imports it. That is
+// completed progress, not a failure of the origin whose list was sound: the
+// session goes on to the tip and nobody is dropped. Before LUP-184 review
+// finding 1 the session ended ErrSyncOriginRejected and dropped the origin.
+func TestDownloader_LUP184_AlreadyCanonicalChunkIsProgressNotOriginFault(t *testing.T) {
+	for _, preverified := range []bool{false, true} {
+		t.Run(fmt.Sprintf("preverified=%v", preverified), func(t *testing.T) {
+			var r *attrRun
+			gossip := makeNodeID(1599)
+			r = newAttrRunWith(t, 300, attrRunConfig{
+				preverified: preverified,
+				beforeImport: func(call int, _ protocol.BatchAttribution, batch []*nom.DetailedMomentum) error {
+					if call == 0 {
+						// The Fetcher imports the same momentums first.
+						if _, err := r.rm.ApplyBatch(context.Background(), gossip, batch); err != nil {
+							t.Errorf("gossip import of the first chunk: %v", err)
+						}
+					}
+					return nil
+				},
+			})
+			origin := r.peer(1501, func(id p2p.NodeID) func([]types.Hash) error { return r.serve(id, genuine) })
+
+			if err := r.dl.SynchroniseWith(context.Background(), origin); err != nil {
+				t.Fatalf("SynchroniseWith(origin) = %v, want nil", err)
+			}
+			errs := r.importErrors()
+			if len(errs) == 0 || !errors.Is(errs[0], protocol.ErrBatchAlreadyCanonical) {
+				t.Fatalf("first import = %v, want ErrBatchAlreadyCanonical; the race was not exercised", errs)
+			}
+			r.expectNobodyDropped(origin)
+			r.expectGenuineTip()
+		})
+	}
+}
+
+// A batch the chain already holds in full is reported as such and is nobody's
+// fault: nothing is quarantined and no hash is remembered as rejected.
+func TestReorgManager_LUP184_AlreadyCanonicalBatchBlamesNobody(t *testing.T) {
+	r := newAttrRun(t, 3)
+	session, helper := makeNodeID(1511), makeNodeID(1512)
+	if _, err := r.rm.ApplyBatch(context.Background(), session, r.chain); err != nil {
+		t.Fatalf("first ApplyBatch = %v, want nil", err)
+	}
+	attr := protocol.BatchAttribution{Session: session, Deliverers: []p2p.NodeID{session, helper, session}}
+	outcome, err := r.rm.ApplyAttributedBatch(context.Background(), attr, r.chain)
+	if !errors.Is(err, protocol.ErrBatchAlreadyCanonical) || !errors.Is(err, protocol.ErrBatchInconclusive) {
+		t.Fatalf("re-applying a canonical batch = %v, want ErrBatchAlreadyCanonical (an ErrBatchInconclusive)", err)
+	}
+	if _, rejected := protocol.IsSideChainRejected(err); rejected {
+		t.Fatalf("an already-canonical batch was rejected against a peer: %v", err)
+	}
+	if outcome.Imported != 0 || outcome.NewHeight != r.tip.Height || outcome.NewHash != r.tip.Hash {
+		t.Fatalf("outcome = %+v, want nothing imported at the tip %d", outcome, r.tip.Height)
+	}
+	if r.rm.Quarantine().IsQuarantined(session) || r.rm.Quarantine().IsQuarantined(helper) {
+		t.Fatalf("an already-canonical batch quarantined a peer")
+	}
+	r.expectGenuineTip()
+}
+
+// A local import failure (store or I/O error, ErrVerifierInternal) says
+// nothing about any peer: even when the origin delivered the whole chunk it
+// is not dropped, quarantined or backed off, and the next session with it
+// reaches the tip.
+func TestDownloader_LUP184_LocalImportFailureDropsNobody(t *testing.T) {
+	failures := []struct {
+		name string
+		err  error
+	}{
+		{"store-io", fmt.Errorf("pebble: commit: %w", io.ErrUnexpectedEOF)},
+		{"verifier-internal", fmt.Errorf("apply momentum: %w", vmerr.ErrVerifierInternal)},
+	}
+	for _, fc := range failures {
+		t.Run(fc.name, func(t *testing.T) {
+			var originID p2p.NodeID
+			var failedAttr protocol.BatchAttribution
+			r := newAttrRunWith(t, 300, attrRunConfig{
+				beforeImport: func(call int, attr protocol.BatchAttribution, _ []*nom.DetailedMomentum) error {
+					if call == 0 {
+						failedAttr = attr
+						return fc.err
+					}
+					return nil
+				},
+			})
+			origin := r.peer(1521, func(id p2p.NodeID) func([]types.Hash) error { return r.serve(id, genuine) })
+			helper := r.peer(1522, func(id p2p.NodeID) func([]types.Hash) error { return r.serve(id, genuine) })
+			originID = origin.id
+
+			err := r.dl.SynchroniseWith(context.Background(), origin)
+			if !errors.Is(err, fc.err) || errors.Is(err, protocol.ErrSyncOriginRejected) || errors.Is(err, protocol.ErrSyncPeerRejected) {
+				t.Fatalf("SynchroniseWith(origin) = %v, want the local failure without a peer rejection", err)
+			}
+			if len(failedAttr.Deliverers) == 0 {
+				t.Fatalf("the failing chunk recorded no deliverers")
+			}
+			for i := range failedAttr.Deliverers {
+				if failedAttr.DelivererAt(i) != originID {
+					t.Fatalf("failing chunk item %d delivered by %s, want the origin alone", i, failedAttr.DelivererAt(i).ShortHex())
+				}
+			}
+			r.expectNobodyDropped(origin, helper)
+
+			if err := r.dl.SynchroniseWith(context.Background(), origin); err != nil {
+				t.Fatalf("second SynchroniseWith(origin) = %v, want nil", err)
+			}
+			r.expectNobodyDropped(origin, helper)
+			r.expectGenuineTip()
+		})
+	}
+}
+
+// The production import path: Stage-2 pre-verification through a Pipeline
+// with the seal verifier, then ApplyAttributedBatchPreverified. A helper
+// serving the genuine header under a signature the hash does not commit to
+// lands in a batch mixed with the origin's deliveries; the rejection belongs
+// to the helper alone, and the next session with the origin reaches the tip.
+func TestDownloader_LUP184_PreverifiedHelperSignatureForgeryIsBlamedOnTheHelper(t *testing.T) {
+	r := newAttrRunWith(t, 300, attrRunConfig{preverified: true})
+	origin := r.peer(1531, func(id p2p.NodeID) func([]types.Hash) error { return r.serve(id, genuine) })
+	helper := r.peer(1532, func(id p2p.NodeID) func([]types.Hash) error { return r.serve(id, otherSignature) })
+
+	err := r.dl.SynchroniseWith(context.Background(), origin)
+	if !errors.Is(err, protocol.ErrSyncPeerRejected) || errors.Is(err, protocol.ErrSyncOriginRejected) {
+		t.Fatalf("SynchroniseWith(origin) = %v, want ErrSyncPeerRejected without ErrSyncOriginRejected", err)
+	}
+	rej, ok := protocol.IsSideChainRejected(err)
+	if !ok || rej.OriginPeer != helper.id {
+		t.Fatalf("import rejection = %v, want a SideChainRejected attributed to the helper", err)
+	}
+
+	r.mu.Lock()
+	imports := append([]protocol.BatchAttribution(nil), r.imports...)
+	errs := append([]error(nil), r.importErrs...)
+	preverified := r.preverified
+	r.mu.Unlock()
+	if preverified == 0 || preverified != len(imports) {
+		t.Fatalf("%d of %d imports went through Stage-2 pre-verification, want all", preverified, len(imports))
+	}
+	failed := -1
+	for i, e := range errs {
+		if e != nil {
+			failed = i
+			break
+		}
+	}
+	if failed < 0 {
+		t.Fatalf("no import failed: %v", errs)
+	}
+	from := map[p2p.NodeID]int{}
+	for i := range imports[failed].Deliverers {
+		from[imports[failed].DelivererAt(i)]++
+	}
+	if from[origin.id] == 0 || from[helper.id] == 0 || len(from) != 2 {
+		t.Fatalf("rejected batch deliverers = %v, want a batch mixing the origin's and the helper's deliveries", from)
+	}
+	if dm, ok := r.byHash[rej.MomentumHash]; !ok || dm.Momentum.Height != rej.Height {
+		t.Fatalf("rejection names %s@%d, not a listed momentum", rej.MomentumHash, rej.Height)
+	}
+	r.expectRejected(helper)
+	r.expectHonest(origin)
+	if r.rm.Rejected().Contains(rej.MomentumHash) {
+		t.Fatalf("a forged signature got the genuine hash remembered as rejected")
+	}
+
+	if err := r.dl.SynchroniseWith(context.Background(), origin); err != nil {
+		t.Fatalf("second SynchroniseWith(origin) = %v, want nil", err)
+	}
+	r.expectHonest(origin)
+	r.expectGenuineTip()
+}
+
+// The Fetcher takes from a BlocksMsg only what it asked that peer for, once.
+func TestFetcher_LUP184_TakeRequested(t *testing.T) {
+	asker, other := makeNodeID(1541), makeNodeID(1542)
+	a := authenticHeader(2, makeHash(1))
+	b := authenticHeader(3, a.Momentum.Hash)
+	stray := authenticHeader(4, b.Momentum.Hash)
+	f := protocol.NewFetcher(protocol.FetcherConfig{
+		RequestBlocks: func(p2p.NodeID, []types.Hash) error { return nil },
+	})
+	if n := f.Notify(asker, []types.Hash{a.Momentum.Hash, b.Momentum.Hash}); n != 2 {
+		t.Fatalf("Notify = %d, want 2", n)
+	}
+	if got := f.TakeRequested(other, []*nom.DetailedMomentum{a, b}); len(got) != 0 {
+		t.Fatalf("items fetched from another peer: TakeRequested = %d items, want 0", len(got))
+	}
+	got := f.TakeRequested(asker, []*nom.DetailedMomentum{stray, a, nil, a})
+	if len(got) != 1 || got[0] != a {
+		t.Fatalf("TakeRequested(stray, a, nil, a) = %v, want [a]", got)
+	}
+	if got := f.TakeRequested(asker, []*nom.DetailedMomentum{a}); len(got) != 0 {
+		t.Fatalf("an answered fetch was taken again: %d items", len(got))
+	}
+	if got := f.TakeRequested(asker, []*nom.DetailedMomentum{b}); len(got) != 1 || got[0] != b {
+		t.Fatalf("TakeRequested(b) = %v, want [b]", got)
+	}
+}
+
+// Through the ProtocolManager: a BlocksMsg nobody asked the peer for is not
+// imported (not even a single direct child of the head) and does not move the
+// peer's advertised head, while the reply to a fetch the Fetcher made after a
+// NewBlockHashesMsg announcement is imported.
+func TestProtocolManager_LUP184_BlocksMsgFallbackOnlyForFetcherRequests(t *testing.T) {
+	env := newProtoTestEnv(t, nil)
+	defer env.close()
+	m2 := buildForkChain(t, env.producer, env.params.ChainIdentifier(), env.genesis, 1, 10)[0]
+	env.clock.Set(time.Unix(int64(m2.Momentum.TimestampUnix+5), 0).UTC())
+
+	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
+		MomentumPool: env.mp,
+		NomStore:     env.nomStore,
+		HotCache:     env.hotCache,
+		AccountPool:  env.ap,
+		Supervisor:   env.sup,
+		MomentumVM:   env.mvm,
+		Params:       env.params,
+		Clock:        env.clock,
+	})
+	if err != nil {
+		t.Fatalf("NewProtocolManager: %v", err)
+	}
+	if err := pm.Start(context.Background()); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Stop()
+
+	_, rwServer, peerRemote, rwClient, closePipe := newMemPipe(makeNodeID(1551), makeNodeID(1552))
+	watchdog := time.AfterFunc(20*time.Second, closePipe)
+	tg := common.NewTaskGroup(context.Background())
+	defer func() {
+		watchdog.Stop()
+		closePipe() // ends HandlePeer before its task group is joined
+		tg.Stop()
+	}()
+	tg.Go(func(_ context.Context) { _ = pm.HandlePeer(peerRemote, rwServer) })
+
+	send := func(code uint64, payload []byte) {
+		t.Helper()
+		if err := rwClient.WriteMsg(p2p.Msg{Code: code, Size: uint32(len(payload)), Payload: payload}); err != nil {
+			t.Fatalf("write 0x%x: %v", code, err)
+		}
+	}
+	readUntil := func(code uint64) p2p.Msg {
+		t.Helper()
+		for {
+			msg, err := rwClient.ReadMsg()
+			if err != nil {
+				t.Fatalf("waiting for 0x%x: %v", code, err)
+			}
+			if msg.Code == code {
+				return msg
+			}
+		}
+	}
+	hashList := func(hs ...types.Hash) []byte {
+		t.Helper()
+		b, err := protocol.EncodeHashListMsg(hs)
+		if err != nil {
+			t.Fatalf("EncodeHashListMsg: %v", err)
+		}
+		return b
+	}
+	blocks, err := protocol.EncodeBlocksMsg([]*nom.DetailedMomentum{m2})
+	if err != nil {
+		t.Fatalf("EncodeBlocksMsg: %v", err)
+	}
+
+	send(protocol.StatusMsg, protocol.EncodeStatusMsg(protocol.StatusData{
+		ProtocolVersion: 61,
+		NetworkID:       uint32(env.params.ChainIdentifier()),
+		TD:              1,
+		CurrentBlock:    env.genesis.Hash,
+		GenesisBlock:    env.genesis.Hash,
+	}))
+	readUntil(protocol.StatusMsg)
+
+	// Unsolicited: a valid direct child of the head nobody asked for.
+	send(protocol.BlocksMsg, blocks)
+	// Barrier: the handler processes this peer's messages in order.
+	send(protocol.GetBlocksMsg, hashList(env.genesis.Hash))
+	readUntil(protocol.BlocksMsg)
+	time.Sleep(300 * time.Millisecond) // give a wrongly enqueued block time to import
+	if h := env.mp.Height(); h != 1 {
+		t.Fatalf("unsolicited BlocksMsg was imported: height = %d, want 1", h)
+	}
+	if n := pm.Fetcher().QueuedLen(); n != 0 {
+		t.Fatalf("unsolicited BlocksMsg reached the Fetcher: %d queued", n)
+	}
+	if info := pm.Downloader().SyncInfo(); info.TargetHeight != 1 {
+		t.Fatalf("unsolicited BlocksMsg moved the peer's advertised head: target height = %d, want 1", info.TargetHeight)
+	}
+
+	// Announced, fetched by the Fetcher, answered: imported.
+	send(protocol.NewBlockHashesMsg, hashList(m2.Momentum.Hash))
+	req := readUntil(protocol.GetBlocksMsg)
+	asked, err := protocol.DecodeHashListMsg(req.Payload, protocol.MaxBlockFetch)
+	if err != nil || len(asked) != 1 || asked[0] != m2.Momentum.Hash {
+		t.Fatalf("Fetcher GetBlocksMsg = (%v, %v), want [%s]", asked, err, m2.Momentum.Hash)
+	}
+	send(protocol.BlocksMsg, blocks)
+	deadline := time.Now().Add(10 * time.Second)
+	for env.mp.Height() != 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if env.mp.Height() != 2 || env.mp.Hash() != m2.Momentum.Hash {
+		t.Fatalf("fetched momentum not imported: frontier %s@%d, want %s@2", env.mp.Hash(), env.mp.Height(), m2.Momentum.Hash)
+	}
+	peerRemote.mu.Lock()
+	closed, reason := peerRemote.closed, peerRemote.disc
+	peerRemote.mu.Unlock()
+	if closed {
+		t.Fatalf("honest peer was disconnected (%v)", reason)
+	}
 }

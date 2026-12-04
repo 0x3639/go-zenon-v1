@@ -28,6 +28,11 @@ var (
 	ErrBatchInconclusive      = errors.New("protocol: candidate side-chain does not strictly surpass canonical frontier height")
 	ErrBatchNonContiguous     = errors.New("protocol: candidate momentum batch is not contiguous")
 	ErrBatchRejectedCandidate = errors.New("protocol: candidate momentum batch contains previously rejected momentum")
+	// ErrBatchAlreadyCanonical reports a batch every momentum of which is
+	// already canonical (imported meanwhile, e.g. from gossip): there is
+	// nothing to import and nothing to hold against any peer. It wraps
+	// ErrBatchInconclusive for callers that only tell import from no import.
+	ErrBatchAlreadyCanonical = fmt.Errorf("%w: every momentum is already canonical", ErrBatchInconclusive)
 )
 
 // SideChainRejected is returned whenever a candidate batch or side-chain fails
@@ -528,8 +533,9 @@ func (rm *ReorgManager) applyBatchInternal(
 		releaseLive()
 
 		if divIdx == len(batch) {
-			// Entire batch is already canonical; does not strictly extend frontier.
-			return ReorgOutcome{}, nil, nil, ErrBatchInconclusive
+			// Entire batch is already canonical: nothing to import, and no
+			// fault of whoever listed or delivered it.
+			return ReorgOutcome{NewHeight: ourHeight, NewHash: ourHash}, nil, nil, ErrBatchAlreadyCanonical
 		}
 
 		sideChain := batch[divIdx:]

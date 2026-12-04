@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -343,6 +344,11 @@ func TestDeliverBlocks_LUP184_ForgedHelperBlockBlamesOnlyItsDeliverer(t *testing
 	}{
 		{"header-does-not-hash-to-listed-hash", forgedUnder},
 		{"body-is-not-the-committed-content", bodyNotContent},
+		{"height-zero-under-listed-hash", func(dm *nom.DetailedMomentum) *nom.DetailedMomentum {
+			m := dm.Momentum.Copy()
+			m.Height = 0
+			return &nom.DetailedMomentum{Momentum: m, AccountBlocks: dm.AccountBlocks}
+		}},
 	}
 	for _, fc := range forgeries {
 		t.Run(fc.name, func(t *testing.T) {
@@ -436,6 +442,15 @@ func TestDeliverBlocks_LUP184_HedgedDuplicateFromBothRequestedPeers(t *testing.T
 			if n := f.d.DeliverBlocks(first.id, reply); n != 2 {
 				t.Fatalf("first requested reply: DeliverBlocks = %d, want 2", n)
 			}
+			// The hedged hashes are the newer request's: the slow peer
+			// answering first must not clear them, while the hedge
+			// answering first completes them.
+			var stillPending *blockReq
+			if first == slow {
+				stillPending = hedge
+			}
+			f.expectPending(1, stillPending, "after the first requested reply")
+			f.expectPending(2, stillPending, "after the first requested reply")
 			if n := f.d.DeliverBlocks(second.id, reply); n != 0 {
 				t.Fatalf("duplicate requested reply: DeliverBlocks = %d, want 0", n)
 			}
@@ -501,26 +516,481 @@ func TestBatchAttribution_LUP184_Culprit(t *testing.T) {
 
 func TestImportFailureCulprit_LUP184(t *testing.T) {
 	origin, helper := attrNodeID(1), attrNodeID(2)
-	mixed := BatchAttribution{Session: origin, Deliverers: []p2p.NodeID{origin, helper}}
-	originOnly := BatchAttribution{Session: origin, Deliverers: []p2p.NodeID{origin, origin}}
-	local := errors.New("local store failure")
-
 	cases := []struct {
 		name string
-		attr BatchAttribution
 		err  error
 		want p2p.NodeID
 	}{
-		{"rejection belongs to helper", mixed, &SideChainRejected{OriginPeer: helper, Cause: vmerr.ErrMSignatureInvalid}, helper},
-		{"rejection belongs to origin", mixed, &SideChainRejected{OriginPeer: origin, Cause: vmerr.ErrMDataMustBeZero}, origin},
-		{"misplaced hash list", mixed, ErrBatchMisplaced, origin},
-		{"inconclusive hash list", mixed, ErrBatchInconclusive, origin},
-		{"unattributed failure, origin delivered all", originOnly, local, origin},
-		{"unattributed failure, helper delivered some", mixed, local, p2p.NodeID{}},
+		{"rejection belongs to helper", &SideChainRejected{OriginPeer: helper, Cause: vmerr.ErrMSignatureInvalid}, helper},
+		{"rejection belongs to origin", &SideChainRejected{OriginPeer: origin, Cause: vmerr.ErrMDataMustBeZero}, origin},
+		{"misplaced hash list", ErrBatchMisplaced, origin},
+		{"inconclusive hash list", fmt.Errorf("%w: tail 5 <= frontier 7", ErrBatchInconclusive), origin},
+		// Nobody is answerable for these, whoever delivered the chunk.
+		{"chunk already canonical", ErrBatchAlreadyCanonical, p2p.NodeID{}},
+		{"local store failure", errors.New("local store failure"), p2p.NodeID{}},
+		{"local I/O failure", fmt.Errorf("pebble: %w", io.ErrUnexpectedEOF), p2p.NodeID{}},
+		{"verifier internal error", fmt.Errorf("apply: %w", vmerr.ErrVerifierInternal), p2p.NodeID{}},
+		{"rejection naming nobody", &SideChainRejected{Cause: vmerr.ErrMSignatureInvalid}, p2p.NodeID{}},
 	}
 	for _, tc := range cases {
-		if got := importFailureCulprit(origin, tc.attr, tc.err); got != tc.want {
+		if got := importFailureCulprit(origin, tc.err); got != tc.want {
 			t.Errorf("%s: culprit = %s, want %s", tc.name, got.ShortHex(), tc.want.ShortHex())
 		}
 	}
+}
+
+// countVerifications replaces the delivery check with one that counts the
+// items it is asked to verify.
+func (f *attrFixture) countVerifications() *int {
+	n := new(int)
+	f.d.verifyDelivered = func(dm *nom.DetailedMomentum) error {
+		*n++
+		return verifyDeliveredMomentum(dm)
+	}
+	return n
+}
+
+func (f *attrFixture) peerRecord(p *attrStubPeer) peerRecord {
+	f.d.mu.Lock()
+	defer f.d.mu.Unlock()
+	return *f.d.peers[p.id]
+}
+
+// An empty BlocksMsg names no hash. From a peer with one request in flight it
+// answers that request; from a peer with several it could answer any of them
+// (replies need not arrive in request order), so no request is popped and a
+// valid reply to a later request is still taken.
+func TestDeliverBlocks_LUP184_AmbiguousEmptyReplyPopsNothing(t *testing.T) {
+	origin, helper := newAttrStubPeer(1), newAttrStubPeer(2)
+	f := newAttrFixture(t, 4, origin, helper)
+	req0 := f.dispatch(helper, 0, 1)
+	req1 := f.dispatch(helper, 2, 3)
+
+	// The empty reply is req1's, out of order: req0 must survive it.
+	if n := f.d.DeliverBlocks(helper.id, nil); n != 0 {
+		t.Fatalf("empty reply: DeliverBlocks = %d, want 0", n)
+	}
+	f.expectInFlight(helper, 2, "ambiguous empty reply")
+	f.expectPending(0, req0, "ambiguous empty reply")
+	f.expectPending(1, req0, "ambiguous empty reply")
+	f.expectPending(2, req1, "ambiguous empty reply")
+	f.expectPending(3, req1, "ambiguous empty reply")
+	f.d.mu.Lock()
+	retry := len(f.d.retryOnOrigin)
+	f.d.mu.Unlock()
+	if retry != 0 {
+		t.Fatalf("ambiguous empty reply re-routed %d hashes to the origin, want 0", retry)
+	}
+	if got := f.peerRecord(helper).maxInflight; got != 1 {
+		t.Fatalf("helper maxInflight after an empty reply = %d, want 1", got)
+	}
+
+	// req0's valid reply is still taken in full.
+	if n := f.d.DeliverBlocks(helper.id, []*nom.DetailedMomentum{f.chain[0], f.chain[1]}); n != 2 {
+		t.Fatalf("req0 reply after the ambiguous empty reply: DeliverBlocks = %d, want 2", n)
+	}
+	f.expectCached(0, helper, "req0 reply")
+	f.expectCached(1, helper, "req0 reply")
+	f.expectInFlight(helper, 1, "req0 reply")
+	f.expectPending(2, req1, "req0 reply")
+
+	// With one request left, an empty reply is unambiguous and pops it.
+	if n := f.d.DeliverBlocks(helper.id, nil); n != 0 {
+		t.Fatalf("unambiguous empty reply: DeliverBlocks = %d, want 0", n)
+	}
+	f.expectInFlight(helper, 0, "unambiguous empty reply")
+	f.expectPending(2, nil, "unambiguous empty reply")
+	f.expectPending(3, nil, "unambiguous empty reply")
+	f.expectUntouched(helper, "empty replies")
+	f.expectUntouched(origin, "empty replies")
+}
+
+// The reverse order: the empty reply is req0's and req1's valid reply follows.
+func TestDeliverBlocks_LUP184_EmptyThenLaterRequestReply(t *testing.T) {
+	origin, helper := newAttrStubPeer(1), newAttrStubPeer(2)
+	f := newAttrFixture(t, 4, origin, helper)
+	req0 := f.dispatch(helper, 0, 1)
+	f.dispatch(helper, 2, 3)
+
+	f.d.DeliverBlocks(helper.id, nil)
+	if n := f.d.DeliverBlocks(helper.id, []*nom.DetailedMomentum{f.chain[2], f.chain[3]}); n != 2 {
+		t.Fatalf("req1 reply: DeliverBlocks = %d, want 2", n)
+	}
+	f.expectCached(2, helper, "req1 reply")
+	f.expectCached(3, helper, "req1 reply")
+	// req0 is left to BlockHardTTL (or a reply of its own), not guessed away.
+	f.expectInFlight(helper, 1, "req1 reply")
+	f.expectPending(0, req0, "req1 reply")
+	f.expectUntouched(helper, "empty then valid reply")
+}
+
+// A reply is matched to a request by the hashes its items claim before any
+// item is hashed or verified: a reply from a peer with nothing in flight, or
+// naming nothing it was asked for, costs no verification at all, and each
+// requested hash is verified once however many copies the reply carries.
+func TestDeliverBlocks_LUP184_UnsolicitedRepliesCostNoVerification(t *testing.T) {
+	origin, helper, stranger := newAttrStubPeer(1), newAttrStubPeer(2), newAttrStubPeer(3)
+	f := newAttrFixture(t, 6, origin, helper, stranger)
+	verified := f.countVerifications()
+	f.dispatch(origin, 0, 1)
+	f.dispatch(helper, 2, 3)
+
+	spam := make([]*nom.DetailedMomentum, 0, 4*len(f.chain))
+	for i := 0; i < 4; i++ {
+		spam = append(spam, f.chain...)
+		for _, dm := range f.chain {
+			spam = append(spam, forgedUnder(dm))
+		}
+	}
+	unsolicited := []struct {
+		name   string
+		from   *attrStubPeer
+		blocks []*nom.DetailedMomentum
+	}{
+		{"peer with nothing in flight", stranger, spam},
+		{"peer with nothing in flight, empty reply", stranger, nil},
+		{"hashes requested from another peer", helper, []*nom.DetailedMomentum{f.chain[0], forgedUnder(f.chain[1])}},
+		{"hashes requested from nobody", helper, []*nom.DetailedMomentum{f.chain[4], forgedUnder(f.chain[5])}},
+		{"nil items", helper, []*nom.DetailedMomentum{nil, {}}},
+	}
+	for _, tc := range unsolicited {
+		if n := f.d.DeliverBlocks(tc.from.id, tc.blocks); n != 0 {
+			t.Fatalf("%s: DeliverBlocks = %d, want 0", tc.name, n)
+		}
+		if *verified != 0 {
+			t.Fatalf("%s: verified %d items, want 0", tc.name, *verified)
+		}
+		f.expectInFlight(helper, 1, tc.name)
+		f.expectInFlight(origin, 1, tc.name)
+		for _, p := range []*attrStubPeer{origin, helper, stranger} {
+			f.expectUntouched(p, tc.name)
+		}
+	}
+
+	// A requested reply padded with copies and unrequested items verifies
+	// each requested hash once.
+	padded := append([]*nom.DetailedMomentum(nil), spam...)
+	padded = append(padded, f.chain[2], f.chain[3])
+	if n := f.d.DeliverBlocks(helper.id, padded); n != 2 {
+		t.Fatalf("padded requested reply: DeliverBlocks = %d, want 2", n)
+	}
+	if *verified != 2 {
+		t.Fatalf("padded requested reply: verified %d items, want 2", *verified)
+	}
+	f.expectCached(2, helper, "padded requested reply")
+	f.expectCached(3, helper, "padded requested reply")
+
+	f.d.mu.Lock()
+	f.d.syncing = false
+	f.d.mu.Unlock()
+	if n := f.d.DeliverBlocks(origin.id, []*nom.DetailedMomentum{f.chain[0], f.chain[1]}); n != 0 || *verified != 2 {
+		t.Fatalf("reply outside a session: DeliverBlocks = %d after %d verifications, want 0 after 2", n, *verified)
+	}
+}
+
+// The request a reply is matched to must still be live, in the same session,
+// once its items are verified: a request made while they were being verified
+// does not authorize the earlier delivery.
+func TestDeliverBlocks_LUP184_RequestMustOutliveVerification(t *testing.T) {
+	t.Run("request reclaimed and re-issued during verification", func(t *testing.T) {
+		origin, helper := newAttrStubPeer(1), newAttrStubPeer(2)
+		f := newAttrFixture(t, 4, origin, helper)
+		f.dispatch(helper, 2, 3)
+		var reissued *blockReq
+		f.d.verifyDelivered = func(dm *nom.DetailedMomentum) error {
+			if reissued == nil {
+				// BlockHardTTL reclaims the request and the same hashes
+				// are dispatched to helper again.
+				f.d.mu.Lock()
+				f.d.reclaimPeerRequestsLocked(helper.id)
+				f.d.mu.Unlock()
+				reissued = f.dispatch(helper, 2, 3)
+			}
+			return verifyDeliveredMomentum(dm)
+		}
+		if n := f.d.DeliverBlocks(helper.id, []*nom.DetailedMomentum{f.chain[2], f.chain[3]}); n != 0 {
+			t.Fatalf("reply to a reclaimed request: DeliverBlocks = %d, want 0", n)
+		}
+		f.expectNotCached(2, "reply to a reclaimed request")
+		f.expectNotCached(3, "reply to a reclaimed request")
+		f.expectPending(2, reissued, "re-issued request")
+		f.expectPending(3, reissued, "re-issued request")
+		f.expectInFlight(helper, 1, "re-issued request")
+		if !f.lastDelivered(helper).IsZero() {
+			t.Fatalf("a reply to a reclaimed request fed helper's metrics")
+		}
+		// The re-issued request is answered by its own reply.
+		if n := f.d.DeliverBlocks(helper.id, []*nom.DetailedMomentum{f.chain[2], f.chain[3]}); n != 2 {
+			t.Fatalf("reply to the re-issued request: DeliverBlocks = %d, want 2", n)
+		}
+		f.expectInFlight(helper, 0, "re-issued request answered")
+	})
+
+	t.Run("session reset during verification", func(t *testing.T) {
+		origin, helper := newAttrStubPeer(1), newAttrStubPeer(2)
+		f := newAttrFixture(t, 4, origin, helper)
+		req := f.dispatch(helper, 2, 3)
+		reset := false
+		f.d.verifyDelivered = func(dm *nom.DetailedMomentum) error {
+			if !reset {
+				reset = true
+				// The session's queues are reset (rewind or a new session)
+				// and, as an adversarial worst case, the very same request
+				// object is back in flight for the same hashes.
+				f.d.mu.Lock()
+				f.d.clearSessionQueuesLocked()
+				for _, dm := range f.chain {
+					f.d.hashQueueSet[dm.Momentum.Hash] = struct{}{}
+					f.d.insertOrderedHashLocked(dm.Momentum.Hash, dm.Momentum.Height)
+				}
+				f.d.peerBlockReqs[helper.id] = []*blockReq{req}
+				for _, h := range req.hashes {
+					f.d.pendingBlocks[h] = req
+				}
+				f.d.mu.Unlock()
+			}
+			return verifyDeliveredMomentum(dm)
+		}
+		if n := f.d.DeliverBlocks(helper.id, []*nom.DetailedMomentum{f.chain[2], f.chain[3]}); n != 0 {
+			t.Fatalf("reply verified across a session reset: DeliverBlocks = %d, want 0", n)
+		}
+		f.expectNotCached(2, "reply verified across a session reset")
+		f.expectPending(2, req, "reply verified across a session reset")
+		f.expectInFlight(helper, 1, "reply verified across a session reset")
+	})
+}
+
+// A rejected deliverer is made ineligible in the same critical section that
+// reclaims its requests and purges its cached blocks: by the time anything
+// else can take mu it has no requests, no cached blocks, no byte budget and
+// cannot be picked, and the blocks another peer delivered are untouched.
+func TestDeliverBlocks_LUP184_ForgedHelperIneligibleAtOnceAndCacheBytesExact(t *testing.T) {
+	origin, helper := newAttrStubPeer(1), newAttrStubPeer(2)
+	f := newAttrFixture(t, 6, origin, helper)
+	f.dispatch(origin, 0, 1)
+	if n := f.d.DeliverBlocks(origin.id, []*nom.DetailedMomentum{f.chain[0], f.chain[1]}); n != 2 {
+		t.Fatalf("origin reply: DeliverBlocks = %d, want 2", n)
+	}
+	f.dispatch(helper, 4, 5)
+	if n := f.d.DeliverBlocks(helper.id, []*nom.DetailedMomentum{f.chain[4], f.chain[5]}); n != 2 {
+		t.Fatalf("helper's genuine reply: DeliverBlocks = %d, want 2", n)
+	}
+	originBytes := estimateDetailedMomentumBytes(f.chain[0]) + estimateDetailedMomentumBytes(f.chain[1])
+	helperBytes := estimateDetailedMomentumBytes(f.chain[4]) + estimateDetailedMomentumBytes(f.chain[5])
+	f.d.mu.Lock()
+	before := f.d.blockCacheBytes
+	f.d.mu.Unlock()
+	if before != originBytes+helperBytes {
+		t.Fatalf("blockCacheBytes = %d, want %d", before, originBytes+helperBytes)
+	}
+	helperReq := f.dispatch(helper, 2, 3)
+
+	// rejectPeer resolves the deliverer's address first thing after mu is
+	// released: observe the state any other goroutine would see then.
+	type snapshot struct {
+		ineligible bool
+		picked     SyncPeer
+		inFlight   int
+		pending    int
+		helperHeld int
+		bytes      int64
+	}
+	var seen *snapshot
+	f.d.cfg.PeerAddr = func(id p2p.NodeID) string {
+		if id != helper.id || seen != nil {
+			return ""
+		}
+		f.d.mu.Lock()
+		defer f.d.mu.Unlock()
+		s := &snapshot{
+			ineligible: f.d.clock.Now().Before(f.d.peers[helper.id].unproductiveUntil),
+			inFlight:   len(f.d.peerBlockReqs[helper.id]),
+			bytes:      f.d.blockCacheBytes,
+		}
+		s.picked, _ = f.d.nextHealthyPeerLocked(origin.id, 0)
+		for _, req := range f.d.pendingBlocks {
+			if req == helperReq {
+				s.pending++
+			}
+		}
+		for _, cb := range f.d.blockCache {
+			if cb.origin == helper.id {
+				s.helperHeld++
+			}
+		}
+		seen = s
+		return "198.51.100.7:35995"
+	}
+
+	if n := f.d.DeliverBlocks(helper.id, []*nom.DetailedMomentum{bodyNotContent(f.chain[2]), f.chain[3]}); n != 0 {
+		t.Fatalf("forged helper reply: DeliverBlocks = %d, want 0", n)
+	}
+	if seen == nil {
+		t.Fatalf("rejectPeer never resolved the forger's address")
+	}
+	switch {
+	case !seen.ineligible:
+		t.Fatalf("forger was still eligible once mu was released")
+	case seen.picked != nil:
+		t.Fatalf("dispatch could still pick %v once mu was released", seen.picked.ID().ShortHex())
+	case seen.inFlight != 0 || seen.pending != 0:
+		t.Fatalf("forger still had %d requests / %d pending hashes once mu was released", seen.inFlight, seen.pending)
+	case seen.helperHeld != 0:
+		t.Fatalf("forger still had %d cached blocks once mu was released", seen.helperHeld)
+	case seen.bytes != originBytes:
+		t.Fatalf("blockCacheBytes once mu was released = %d, want exactly the origin's %d", seen.bytes, originBytes)
+	}
+	f.d.mu.Lock()
+	after := f.d.blockCacheBytes
+	var sum int64
+	for _, cb := range f.d.blockCache {
+		sum += cb.bytes
+	}
+	f.d.mu.Unlock()
+	if after != originBytes || sum != originBytes {
+		t.Fatalf("blockCacheBytes = %d (entries sum to %d), want %d", after, sum, originBytes)
+	}
+	f.expectCached(0, origin, "origin's blocks survive the helper's purge")
+	f.expectCached(1, origin, "origin's blocks survive the helper's purge")
+	f.expectRejected(helper, "forged helper reply")
+	f.expectUntouched(origin, "forged helper reply")
+}
+
+// Delivery credit and adaptive limits count distinct requested hashes
+// answered: copies of one hash in a reply earn nothing more.
+func TestDeliverBlocks_LUP184_DuplicateCopiesEarnNoCredit(t *testing.T) {
+	origin, padder, honest := newAttrStubPeer(1), newAttrStubPeer(2), newAttrStubPeer(3)
+	f := newAttrFixture(t, 5, origin, padder, honest)
+	verified := f.countVerifications()
+	f.dispatch(padder, 0, 1)
+	f.dispatch(honest, 2, 3)
+	start := f.peerRecord(padder)
+
+	copies := []*nom.DetailedMomentum{f.chain[0], f.chain[0], f.chain[0], f.chain[0]}
+	if n := f.d.DeliverBlocks(padder.id, copies); n != 1 {
+		t.Fatalf("four copies of one requested hash: DeliverBlocks = %d, want 1", n)
+	}
+	if *verified != 1 {
+		t.Fatalf("four copies of one requested hash verified %d times, want 1", *verified)
+	}
+	got := f.peerRecord(padder)
+	if got.maxInflight != start.maxInflight || got.batchCap != start.batchCap {
+		t.Fatalf("padded half answer grew limits: maxInflight %d -> %d, batchCap %d -> %d",
+			start.maxInflight, got.maxInflight, start.batchCap, got.batchCap)
+	}
+	// One distinct hash over the 1ms floor RTT.
+	if want := start.rateEwma*0.7 + 1/0.001*0.3; got.rateEwma != want {
+		t.Fatalf("padded reply rateEwma = %v, want %v (one distinct hash)", got.rateEwma, want)
+	}
+	f.expectPending(1, nil, "unanswered hash released")
+
+	// A complete answer of distinct hashes does grow the pipelining limit.
+	before := f.peerRecord(honest)
+	if n := f.d.DeliverBlocks(honest.id, []*nom.DetailedMomentum{f.chain[2], f.chain[3]}); n != 2 {
+		t.Fatalf("complete reply: DeliverBlocks = %d, want 2", n)
+	}
+	if after := f.peerRecord(honest); after.maxInflight != before.maxInflight+1 {
+		t.Fatalf("complete reply: maxInflight %d -> %d, want +1", before.maxInflight, after.maxInflight)
+	}
+}
+
+// wireGenesis returns a genesis momentum (height 1) that is what its hash
+// names, and the copy of it a BlocksMsg carries: stripped of its content and
+// account blocks (P6-13), so it no longer hashes to its hash.
+func wireGenesis(t *testing.T) (genuine, wire *nom.DetailedMomentum) {
+	t.Helper()
+	blk := &nom.AccountBlock{Address: types.Address{0x0e}, Height: 1, Hash: types.Hash{0x0e}}
+	m := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: 3,
+		Height:          1,
+		TimestampUnix:   900,
+		Content:         nom.MomentumContent{blk.Header()},
+	}
+	m.Hash = m.ComputeHash()
+	genuine = &nom.DetailedMomentum{Momentum: m, AccountBlocks: []*nom.AccountBlock{blk}}
+	payload, err := EncodeBlocksMsg([]*nom.DetailedMomentum{genuine})
+	if err != nil {
+		t.Fatalf("EncodeBlocksMsg(genesis): %v", err)
+	}
+	items, err := DecodeBlocksMsg(payload)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("DecodeBlocksMsg(genesis) = (%d items, %v)", len(items), err)
+	}
+	wire = items[0]
+	if wire.Momentum.Hash != m.Hash || len(wire.Momentum.Content) != 0 || len(wire.AccountBlocks) != 0 {
+		t.Fatalf("wire genesis is not the stripped copy: hash %s content %d blocks %d",
+			wire.Momentum.Hash, len(wire.Momentum.Content), len(wire.AccountBlocks))
+	}
+	if err := verifyDeliveredMomentum(wire); err == nil {
+		t.Fatalf("wire genesis passes the delivery check; the regression below would prove nothing")
+	}
+	return genuine, wire
+}
+
+// Genesis is trusted local state: a hash list never queues it for download,
+// and the content-stripped copy a BlocksMsg carries is ignored rather than
+// taken for a forgery, so whoever sends it is never quarantined for it.
+func TestDownloader_LUP184_WireGenesisIsNeverRequestedNorBlamed(t *testing.T) {
+	gen, wire := wireGenesis(t)
+
+	t.Run("hash list naming genesis at height 1", func(t *testing.T) {
+		origin := newAttrStubPeer(1)
+		f := newAttrFixture(t, 0, origin)
+		next := attrChain(2)
+		f.d.mu.Lock()
+		f.d.headerQueue = append(f.d.headerQueue, &headerSlot{fromHeight: 1, count: 3, peerID: origin.id, sentAt: f.clk.Now()})
+		f.d.mu.Unlock()
+		// Newest first: heights 3, 2, 1.
+		if n := f.d.DeliverHashes(origin.id, []types.Hash{next[1].Momentum.Hash, next[0].Momentum.Hash, gen.Momentum.Hash}); n != 2 {
+			t.Fatalf("DeliverHashes = %d, want 2 (genesis skipped)", n)
+		}
+		f.d.mu.Lock()
+		_, queued := f.d.hashQueueSet[gen.Momentum.Hash]
+		order := append([]queuedHash(nil), f.d.blockOrder...)
+		f.d.mu.Unlock()
+		if queued || len(order) != 2 || order[0].height != 2 || order[1].height != 3 {
+			t.Fatalf("queued genesis=%v blockOrder=%v, want heights [2 3] only", queued, order)
+		}
+		f.expectUntouched(origin, "hash list naming genesis")
+	})
+
+	t.Run("BlocksMsg carrying the wire genesis", func(t *testing.T) {
+		origin, helper := newAttrStubPeer(1), newAttrStubPeer(2)
+		f := newAttrFixture(t, 2, origin, helper)
+		verified := f.countVerifications()
+		// The worst case: a request somehow names the genesis hash.
+		f.d.mu.Lock()
+		req := &blockReq{peerID: helper.id, hashes: []types.Hash{gen.Momentum.Hash, f.hash(0)}, sentAt: f.clk.Now()}
+		f.d.peerBlockReqs[helper.id] = []*blockReq{req}
+		for _, h := range req.hashes {
+			f.d.pendingBlocks[h] = req
+		}
+		f.d.mu.Unlock()
+
+		if n := f.d.DeliverBlocks(helper.id, []*nom.DetailedMomentum{wire}); n != 0 {
+			t.Fatalf("wire genesis alone: DeliverBlocks = %d, want 0", n)
+		}
+		if *verified != 0 {
+			t.Fatalf("wire genesis was verified %d times, want 0", *verified)
+		}
+		f.expectUntouched(helper, "wire genesis alone")
+		f.expectInFlight(helper, 1, "wire genesis alone")
+
+		if n := f.d.DeliverBlocks(helper.id, []*nom.DetailedMomentum{wire, f.chain[0]}); n != 1 {
+			t.Fatalf("wire genesis with a requested block: DeliverBlocks = %d, want 1", n)
+		}
+		if *verified != 1 {
+			t.Fatalf("wire genesis with a requested block: verified %d items, want 1", *verified)
+		}
+		f.expectCached(0, helper, "wire genesis with a requested block")
+		f.d.mu.Lock()
+		_, cachedGen := f.d.blockCache[gen.Momentum.Hash]
+		f.d.mu.Unlock()
+		if cachedGen {
+			t.Fatalf("wire genesis was cached")
+		}
+		f.expectUntouched(helper, "wire genesis with a requested block")
+		f.expectUntouched(origin, "wire genesis with a requested block")
+	})
 }

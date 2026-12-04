@@ -242,6 +242,38 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 	return len(toFetch)
 }
 
+// TakeRequested returns the items of a BlocksMsg from peerID that answer a
+// fetch the Fetcher made from peerID (Notify), one per requested hash, and
+// marks those fetches answered. Anything else in the reply was not asked for
+// by the Fetcher: a stale sync reply or a block peerID pushed unsolicited,
+// which must not reach import attributed to peerID (spec/08 §2.1, LUP-184).
+func (f *Fetcher) TakeRequested(peerID p2p.NodeID, items []*nom.DetailedMomentum) []*nom.DetailedMomentum {
+	var out []*nom.DetailedMomentum
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.announcesByPr[peerID] == 0 {
+		return nil
+	}
+	for _, dm := range items {
+		if dm == nil || dm.Momentum == nil {
+			continue
+		}
+		h := dm.Momentum.Hash
+		ent, ok := f.announces[h]
+		if !ok || ent.origin != peerID {
+			continue
+		}
+		delete(f.announces, h)
+		if f.announcesByPr[peerID] <= 1 {
+			delete(f.announcesByPr, peerID)
+		} else {
+			f.announcesByPr[peerID]--
+		}
+		out = append(out, dm)
+	}
+	return out
+}
+
 // QueuedLen returns the number of momentums currently queued for import.
 func (f *Fetcher) QueuedLen() int {
 	f.mu.Lock()
