@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
@@ -411,18 +413,71 @@ func isJSONNull(raw json.RawMessage) bool {
 	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
 }
 
+// maxEchoBytes caps how many bytes of an untrusted, client-supplied string
+// (an unknown method name, an unknown subscription stream name, or a JSON
+// literal quoted by encoding/json) are echoed back in an RPC error message
+// (LUP-199). The longest real Zenon RPC method name is 72 bytes
+// ("embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId")
+// and the longest subscription stream name is 32 bytes, so every legitimate
+// name is still echoed byte-for-byte.
+const maxEchoBytes = 128
+
+// echoTruncationSuffix marks an echoed string that truncateForEcho shortened.
+// It is plain ASCII so encoding/json never escapes or expands it.
+const echoTruncationSuffix = "..."
+
+// truncateForEcho bounds an untrusted string before it is echoed in an error
+// message (LUP-199).
+//
+// When len(s) <= maxBytes, s is returned unchanged, byte for byte. Otherwise
+// the result is the longest prefix of s that fits in maxBytes bytes and ends
+// on a rune boundary, followed by echoTruncationSuffix. The prefix never splits
+// a multi-byte rune. Each invalid UTF-8 byte inside it is replaced by U+FFFD
+// (counted at its 3-byte encoded width), which is what encoding/json does to
+// such bytes anyway. A truncated result is therefore always valid UTF-8, at
+// most max(maxBytes, 0)+len(echoTruncationSuffix) bytes long, and costs
+// O(maxBytes) work however long s is. A negative maxBytes is treated as 0, so
+// any non-empty s becomes just the suffix and "" stays "".
+func truncateForEcho(s string, maxBytes int) string {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(maxBytes + len(echoTruncationSuffix))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		piece := s[i : i+size]
+		if r == utf8.RuneError && size == 1 {
+			piece = string(utf8.RuneError)
+		}
+		if b.Len()+len(piece) > maxBytes {
+			break
+		}
+		b.WriteString(piece)
+		i += size
+	}
+	b.WriteString(echoTruncationSuffix)
+	return b.String()
+}
+
 // sanitizeJSONErr formats encoding/json unmarshal errors without leaking
-// internal Go struct or package type names (P7-22).
+// internal Go struct or package type names (P7-22). UnmarshalTypeError.Value
+// may hold an arbitrarily long client-supplied number literal
+// ("number <literal>"), so it is bounded by truncateForEcho (LUP-199).
 func sanitizeJSONErr(err error) string {
 	if err == nil {
 		return ""
 	}
 	var ut *json.UnmarshalTypeError
 	if errors.As(err, &ut) {
+		value := truncateForEcho(ut.Value, maxEchoBytes)
 		if ut.Field != "" {
-			return fmt.Sprintf("cannot unmarshal %s into field %s", ut.Value, ut.Field)
+			return fmt.Sprintf("cannot unmarshal %s into field %s", value, ut.Field)
 		}
-		return fmt.Sprintf("cannot unmarshal %s into expected type", ut.Value)
+		return fmt.Sprintf("cannot unmarshal %s into expected type", value)
 	}
 	var se *json.SyntaxError
 	if errors.As(err, &se) {

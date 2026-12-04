@@ -317,10 +317,12 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage) (RP
 		if isNotification {
 			return RPCResponse{}, false
 		}
+		// LUP-199: bound the echoed client-supplied method name; every real
+		// method name fits maxEchoBytes and is echoed unchanged.
 		return RPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Error:   &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("the method %s does not exist/is not available", method)},
+			Error:   &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("the method %s does not exist/is not available", truncateForEcho(method, maxEchoBytes))},
 		}, true
 	}
 

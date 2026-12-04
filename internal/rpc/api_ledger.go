@@ -1333,7 +1333,8 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 				return nil, err
 			}
 		default:
-			return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("the subscription %s does not exist/is not available", stream)}
+			// LUP-199: bound the echoed client-supplied stream name.
+			return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("the subscription %s does not exist/is not available", truncateForEcho(stream, maxEchoBytes))}
 		}
 		return subs.Subscribe(wc.id, stream, addr, wc.enqueueSub)
 	})
