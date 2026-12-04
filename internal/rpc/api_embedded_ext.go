@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -484,28 +483,11 @@ func registerEmbeddedAcceleratorAPI(d *Dispatcher, b *Backend) {
 		if len(name) > MaxPillarNameLen {
 			return nil, &RPCError{Code: ErrCodeDefault, Message: "pillar name exceeds 40 bytes"}
 		}
-		rawHashes, err := decodeArg[[]json.RawMessage](params, 1)
+		// Bounded walk: never materialises more than MaxPillarVoteHashes
+		// entries (LUP-203, #66).
+		hashes, err := decodeHashListArg(params, 1, MaxPillarVoteHashes)
 		if err != nil {
 			return nil, err
-		}
-		if len(rawHashes) > MaxPillarVoteHashes {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: fmt.Sprintf("hashes count %d exceeds max %d", len(rawHashes), MaxPillarVoteHashes)}
-		}
-		hashes := make([]types.Hash, len(rawHashes))
-		for i, rh := range rawHashes {
-			if isJSONNull(rh) {
-				hashes[i] = types.ZeroHash
-				continue
-			}
-			var hs string
-			if err := json.Unmarshal(rh, &hs); err != nil {
-				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 1: %s", sanitizeJSONErr(err))}
-			}
-			h, err := types.HexToHash(hs)
-			if err != nil {
-				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 1: invalid hash at index %d: %v", i, err)}
-			}
-			hashes[i] = h
 		}
 		ms, rel, err := requireMomentumStore(b)
 		if err != nil {

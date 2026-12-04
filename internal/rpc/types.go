@@ -15,6 +15,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
+	"github.com/0x3639/go-zenon-v1/internal/codec/jsonx"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
@@ -490,6 +491,135 @@ func decodeHashArg(params []json.RawMessage, idx int) (types.Hash, error) {
 		return types.ZeroHash, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument %d: invalid hash: %v", idx, err)}
 	}
 	return h, nil
+}
+
+// errHashListOverflow stops decodeHashListArg's array walk at element maxCount+1.
+var errHashListOverflow = errors.New("hash list exceeds its element cap")
+
+// decodeHashListArg decodes params[idx] as a JSON array of at most maxCount hex
+// hash strings (a negative maxCount means no cap), where a JSON null entry
+// decodes to types.ZeroHash. An absent or null argument yields a nil slice;
+// [] yields an empty non-nil slice.
+//
+// The array is walked in place with jsonx.IterArray, keeping element spans as
+// sub-slices of params[idx] (no copies). The walk stops hard once it reaches
+// element maxCount+1, and no element past the cap is retained or decoded, so
+// memory is O(maxCount) at any argument size. The decodeArg[[]json.RawMessage] call
+// this replaces allocated one RawMessage per element first, which came to
+// 976 MiB for a 15 MiB `[0,0,...]` WebSocket frame (LUP-203, #66). The
+// over-limit error still reports the exact total, taken from a separate
+// zero-allocation comma count.
+//
+// Error codes, messages and precedence match that earlier path exactly:
+//  1. malformed JSON or trailing tokens: -32602 "invalid argument <idx>: invalid JSON syntax";
+//  2. a non-array value: -32602 "invalid argument <idx>: cannot unmarshal <kind> into expected type";
+//  3. more than maxCount entries: -32000 "hashes count <n> exceeds max <maxCount>";
+//  4. the first bad entry, in array order: a non-string entry gives
+//     -32602 "invalid argument <idx>: <json error>", and a string that is not a
+//     hash gives -32602 "invalid argument <idx>: invalid hash at index <i>: <err>".
+func decodeHashListArg(params []json.RawMessage, idx, maxCount int) ([]types.Hash, error) {
+	if idx < 0 || idx >= len(params) || isJSONNull(params[idx]) {
+		return nil, nil
+	}
+	raw := params[idx]
+	argErr := func(msg string) error {
+		return &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument %d: %s", idx, msg)}
+	}
+
+	// encoding/json validates the whole value before decoding any of it, so a
+	// syntax error anywhere, including trailing tokens, outranks every other
+	// error. json.Valid runs that same validator and allocates nothing per
+	// element.
+	if !json.Valid(raw) {
+		return nil, argErr("invalid JSON syntax")
+	}
+	if bytes.TrimSpace(raw)[0] != '[' {
+		// A non-array has no elements to materialise, so encoding/json can
+		// report its exact type-mismatch error at no extra cost.
+		var notArray []json.RawMessage
+		if err := json.Unmarshal(raw, &notArray); err != nil {
+			return nil, argErr(sanitizeJSONErr(err))
+		}
+		return nil, nil // unreachable: no non-null, non-array JSON value decodes into a slice
+	}
+
+	var elems [][]byte
+	err := jsonx.IterArray(raw, jsonx.MaxDescendantDepth, func(i int, elem []byte) error {
+		if i == maxCount {
+			return errHashListOverflow
+		}
+		elems = append(elems, elem)
+		return nil
+	})
+	if errors.Is(err, errHashListOverflow) {
+		return nil, &RPCError{Code: ErrCodeDefault, Message: fmt.Sprintf("hashes count %d exceeds max %d", countValidJSONArrayElems(raw), maxCount)}
+	}
+	if err != nil {
+		// Unreachable: json.Valid has already enforced encoding/json's syntax
+		// and depth rules, so this only fires if the two validators disagree.
+		return nil, argErr("invalid JSON syntax")
+	}
+
+	hashes := make([]types.Hash, len(elems))
+	for i, elem := range elems {
+		if isJSONNull(elem) {
+			continue // hashes[i] is already types.ZeroHash
+		}
+		var s string
+		if err := json.Unmarshal(elem, &s); err != nil {
+			return nil, argErr(sanitizeJSONErr(err))
+		}
+		h, err := types.HexToHash(s)
+		if err != nil {
+			return nil, argErr(fmt.Sprintf("invalid hash at index %d: %v", i, err))
+		}
+		hashes[i] = h
+	}
+	return hashes, nil
+}
+
+// countValidJSONArrayElems returns the number of top-level elements in raw,
+// which must be a JSON array that json.Valid accepts. Because raw is known to
+// be valid, an integer depth and a string flag are enough to find where each
+// depth-1 element starts, so the count allocates nothing whatever the element
+// shapes.
+func countValidJSONArrayElems(raw []byte) int {
+	depth, count := 0, 0
+	inString, escaped, elemNext := false, false, false
+	for _, c := range raw {
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			continue
+		}
+		// The first non-space byte after the outer '[' or a depth-1 ',' starts
+		// an element, unless it is the ']' of an empty array.
+		if elemNext && c != ']' {
+			count++
+		}
+		elemNext = false
+		switch c {
+		case '"':
+			inString = true
+		case '[', '{':
+			depth++
+			elemNext = depth == 1
+		case ']', '}':
+			depth--
+		case ',':
+			elemNext = depth == 1
+		}
+	}
+	return count
 }
 
 func decodeZTSArg(params []json.RawMessage, idx int) (types.ZenonTokenStandard, error) {
