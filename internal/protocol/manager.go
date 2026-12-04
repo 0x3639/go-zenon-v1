@@ -337,10 +337,11 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 	pm.downloader = NewDownloader(DownloaderConfig{
 		CurrentHead:       pm.currentHead,
 		HasMomentum:       pm.hasMomentum,
-		ImportBatch:       reorg.ApplyBatch,
+		ImportBatch:       reorg.ApplyAttributedBatch,
 		PreverifyBatch:    pipe.Preverify,
-		ImportPreverified: reorg.ApplyBatchPreverified,
+		ImportPreverified: reorg.ApplyAttributedBatchPreverified,
 		Quarantine:        reorg.Quarantine(),
+		PeerAddr:          pm.peerRemoteAddr,
 		MinPeers:          cfg.MinPeers,
 		OnDropPeer:        pm.dropPeer,
 		OnFatalError:      cfg.OnFatalError,

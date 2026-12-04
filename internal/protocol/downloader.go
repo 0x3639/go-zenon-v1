@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
 )
 
 // Downloader timing, windowing, and cache constants (spec/08 §2.2, OWNERSHIP.tsv).
@@ -56,7 +58,11 @@ var (
 	ErrSyncNoPeers        = errors.New("protocol: no eligible sync peers")
 	ErrSyncStalled        = errors.New("protocol: sync session stalled")
 	ErrSyncOriginRejected = errors.New("protocol: sync session origin peer rejected")
+	ErrSyncPeerRejected   = errors.New("protocol: sync helper peer rejected")
 	ErrSyncCancelled      = errors.New("protocol: sync cancelled")
+	// ErrForgedDelivery marks a solicited BlocksMsg item that is not the
+	// momentum its requested hash names (LUP-184).
+	ErrForgedDelivery = errors.New("protocol: delivered momentum is not what its hash names")
 )
 
 // SyncPeer is the minimal peer abstraction consumed by Downloader.
@@ -75,18 +81,24 @@ type DownloaderConfig struct {
 	CurrentHead func() (types.Hash, uint64)
 	// HasMomentum reports whether hash is already canonical locally.
 	HasMomentum func(h types.Hash) bool
-	// ImportBatch imports a contiguous batch attributed to originPeer (ReorgManager.ApplyBatch).
-	ImportBatch func(ctx context.Context, origin p2p.NodeID, batch []*nom.DetailedMomentum) (ReorgOutcome, error)
+	// ImportBatch imports a contiguous batch ordered by attr.Session's hash list
+	// whose momentums attr.Deliverers delivered (ReorgManager.ApplyAttributedBatch).
+	ImportBatch func(ctx context.Context, attr BatchAttribution, batch []*nom.DetailedMomentum) (ReorgOutcome, error)
 	// PreverifyBatch optionally runs Stage-2 stateless pre-verification outside L1
 	// concurrently with Stage-1 fetching and Stage-4 commits (P6-08).
 	PreverifyBatch func(ctx context.Context, batch []*nom.DetailedMomentum) ([]*pipeline.PreverifiedDetailed, error)
-	// ImportPreverified optionally imports a Stage-2 pre-verified batch (ReorgManager.ApplyBatchPreverified).
-	ImportPreverified func(ctx context.Context, origin p2p.NodeID, pre []*pipeline.PreverifiedDetailed) (ReorgOutcome, error)
-	// Quarantine optionally filters quarantined peers from sync selection.
+	// ImportPreverified optionally imports a Stage-2 pre-verified batch (ReorgManager.ApplyAttributedBatchPreverified).
+	ImportPreverified func(ctx context.Context, attr BatchAttribution, pre []*pipeline.PreverifiedDetailed) (ReorgOutcome, error)
+	// Quarantine optionally filters quarantined peers from sync selection and
+	// quarantines peers caught delivering forged momentums.
 	Quarantine *PeerQuarantine
+	// PeerAddr optionally resolves a peer's remote address for subnet-bounded quarantine.
+	PeerAddr func(p2p.NodeID) string
 	// MinPeers is the minimum peer count before transitioning out of NotEnoughPeers.
 	MinPeers int
-	// OnDropPeer is called when a session origin peer is dropped on batch rejection.
+	// OnDropPeer is called when a peer is dropped: the session origin on a
+	// rejection its hash list decides, or the peer that delivered a forged or
+	// rejected momentum.
 	OnDropPeer func(peerID p2p.NodeID, reason p2p.DiscReason)
 	// OnFatalError is invoked when canonical state becomes uncertain or an unknown active spork halts sync.
 	OnFatalError func(error)
@@ -130,7 +142,7 @@ type blockReq struct {
 type cachedBlock struct {
 	dm     *nom.DetailedMomentum
 	height uint64
-	origin p2p.NodeID
+	origin p2p.NodeID // the peer that delivered dm, in reply to a request for its hash
 	bytes  int64
 }
 
@@ -264,17 +276,7 @@ func (d *Downloader) UnregisterPeer(peerID p2p.NodeID) {
 		d.turn = 0
 	}
 	if d.syncing {
-		if reqs := d.peerBlockReqs[peerID]; len(reqs) > 0 {
-			for _, req := range reqs {
-				for _, h := range req.hashes {
-					if d.pendingBlocks[h] == req {
-						delete(d.pendingBlocks, h)
-					}
-					delete(d.softRetryExclude, h)
-				}
-			}
-			delete(d.peerBlockReqs, peerID)
-		}
+		d.reclaimPeerRequestsLocked(peerID)
 		if peerID == d.sessionOrigin {
 			d.originDisconnected = true
 		}
@@ -589,12 +591,88 @@ func (d *Downloader) evictHighestCachedLocked(incomingHeight uint64) bool {
 	return true
 }
 
+// reclaimPeerRequestsLocked forgets every in-flight GetBlocksMsg of peerID so
+// its hashes re-dispatch immediately and any later reply from it is unsolicited.
+func (d *Downloader) reclaimPeerRequestsLocked(peerID p2p.NodeID) {
+	reqs := d.peerBlockReqs[peerID]
+	for _, req := range reqs {
+		for _, h := range req.hashes {
+			if d.pendingBlocks[h] == req {
+				delete(d.pendingBlocks, h)
+			}
+			delete(d.softRetryExclude, h)
+		}
+	}
+	delete(d.peerBlockReqs, peerID)
+}
+
+// purgeCachedFromLocked drops every not-yet-imported block peerID delivered;
+// the hashes stay in blockOrder and are fetched again from other peers.
+func (d *Downloader) purgeCachedFromLocked(peerID p2p.NodeID) {
+	for h, cb := range d.blockCache {
+		if cb.origin == peerID {
+			d.blockCacheBytes -= cb.bytes
+			delete(d.blockCache, h)
+		}
+	}
+	if d.blockCacheBytes < 0 {
+		d.blockCacheBytes = 0
+	}
+}
+
+// verifyDeliveredMomentum reports whether dm is the momentum its Hash names:
+// the header hashes to Hash and the body is Content, 1:1 and in order. Bytes
+// failing either check can never import (the verifier rejects them with
+// ErrMHashInvalid or an uncommitted-body error), so a peer that serves them in
+// reply to a request for Hash has forged them (LUP-184).
+func verifyDeliveredMomentum(dm *nom.DetailedMomentum) error {
+	m := dm.Momentum
+	if got := m.ComputeHash(); got != m.Hash {
+		return fmt.Errorf("%w: height %d carries hash %s but hashes to %s", ErrForgedDelivery, m.Height, m.Hash, got)
+	}
+	if err := verifier.VerifyDetailedContentMatch(dm); err != nil {
+		return fmt.Errorf("%w: height %d hash %s: %v", ErrForgedDelivery, m.Height, m.Hash, err)
+	}
+	return nil
+}
+
 // DeliverBlocks accepts a BlocksMsg (0x16) reply from peerID into the bounded
 // blockCache (BlockCacheLimit = 4,096 / 64 MiB soft cap). Never orphans hashes
 // on cache saturation (P6-01), immediately re-queues missing tails on partial
 // SoftResponseLimit replies without 9s stall or 1m peer ban (P6-04), and updates
 // per-peer EWMA throughput/RTT metrics (P6-02).
+//
+// A reply answers one GetBlocksMsg: it is matched to peerID's oldest in-flight
+// request naming any delivered hash, and only items that request named are
+// taken (LUP-184). Anything else is unsolicited and ignored: it is never
+// cached, never clears another peer's pending request and never feeds
+// peerID's metrics, so no peer can plant bytes under a hash it was not asked
+// for or be credited with a block it did not deliver. A requested item that
+// is not the momentum its hash names (verifyDeliveredMomentum) is a forged
+// delivery: the reply is discarded, peerID's requests are reclaimed and its
+// cached blocks purged, and peerID alone is quarantined and dropped.
 func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMomentum) int {
+	d.mu.Lock()
+	syncing := d.syncing
+	d.mu.Unlock()
+	if !syncing {
+		return 0
+	}
+
+	// Integrity depends only on the bytes: check outside mu.
+	var forged []error
+	for i, dm := range blocks {
+		if dm == nil || dm.Momentum == nil {
+			continue
+		}
+		if err := verifyDeliveredMomentum(dm); err != nil {
+			if forged == nil {
+				forged = make([]error, len(blocks))
+			}
+			forged[i] = err
+		}
+	}
+
 	d.mu.Lock()
 	if !d.syncing {
 		d.mu.Unlock()
@@ -636,17 +714,96 @@ func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMome
 		return 0
 	}
 
-	// Build fast lookup of hashes returned in this BlocksMsg to match FIFO request & detect partial tail.
-	deliveredSet := make(map[types.Hash]struct{}, len(blocks))
+	// P6-04 / LUP-184: match this reply to peerID's oldest in-flight request
+	// naming any delivered hash. Hashes queued for the session but requested
+	// from somebody else (or from nobody) do not count.
+	reqs := d.peerBlockReqs[peerID]
+	delivered := make(map[types.Hash]struct{}, len(blocks))
+	for _, dm := range blocks {
+		if dm != nil && dm.Momentum != nil {
+			delivered[dm.Momentum.Hash] = struct{}{}
+		}
+	}
+	matchIdx := -1
+	for i, req := range reqs {
+		for _, h := range req.hashes {
+			if _, hit := delivered[h]; hit {
+				matchIdx = i
+				break
+			}
+		}
+		if matchIdx >= 0 {
+			break
+		}
+	}
+	if matchIdx < 0 {
+		// Unsolicited: nothing in this reply was requested from peerID.
+		d.mu.Unlock()
+		return 0
+	}
+	req := reqs[matchIdx]
+	reqs = slices.Delete(reqs, matchIdx, matchIdx+1)
+	if len(reqs) == 0 {
+		delete(d.peerBlockReqs, peerID)
+	} else {
+		d.peerBlockReqs[peerID] = reqs
+	}
+	requested := make(map[types.Hash]struct{}, len(req.hashes))
+	for _, h := range req.hashes {
+		requested[h] = struct{}{}
+	}
+
+	var forgedErr error
+	for i, dm := range blocks {
+		if forged != nil && forged[i] != nil {
+			if _, ok := requested[dm.Momentum.Hash]; ok {
+				forgedErr = forged[i]
+				break
+			}
+		}
+	}
+	if forgedErr != nil {
+		// LUP-184: peerID answered a request for a hash with bytes that are
+		// not that momentum. Hold it against peerID alone: discard the reply,
+		// return every hash it was asked for to the queue, drop the blocks it
+		// delivered before, and never touch another peer's requests.
+		for _, h := range req.hashes {
+			if d.pendingBlocks[h] == req {
+				delete(d.pendingBlocks, h)
+			}
+			delete(d.softRetryExclude, h)
+		}
+		d.reclaimPeerRequestsLocked(peerID)
+		d.purgeCachedFromLocked(peerID)
+		if peerID == d.sessionOrigin {
+			d.originRejected = true
+		}
+		d.mu.Unlock()
+		if d.cfg.Logger != nil {
+			d.cfg.Logger.Warn("sync peer delivered a forged momentum",
+				"peer", peerID.ShortHex(),
+				"err", forgedErr.Error(),
+			)
+		}
+		d.rejectPeer(peerID, forgedErr)
+		d.signalDeliver()
+		return 0
+	}
+
+	solicited := 0
 	for _, dm := range blocks {
 		if dm == nil || dm.Momentum == nil {
 			continue
 		}
 		h := dm.Momentum.Hash
+		if _, ok := requested[h]; !ok {
+			// LUP-184: not requested from peerID in this request.
+			continue
+		}
+		solicited++
 		if _, wanted := d.hashQueueSet[h]; !wanted {
 			continue
 		}
-		deliveredSet[h] = struct{}{}
 
 		if _, exists := d.blockCache[h]; exists {
 			delete(d.pendingBlocks, h)
@@ -664,7 +821,9 @@ func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMome
 			// never starve! If all cached blocks are closer to the frontier, leave
 			// h uncached and clear pendingBlocks so blockOrder naturally re-fetches h.
 			if !d.evictHighestCachedLocked(dm.Momentum.Height) {
-				delete(d.pendingBlocks, h)
+				if d.pendingBlocks[h] == req {
+					delete(d.pendingBlocks, h)
+				}
 				delete(d.softRetryExclude, h)
 				continue
 			}
@@ -683,68 +842,44 @@ func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMome
 		added++
 	}
 
-	// P6-04: Match this BlocksMsg against peerID's oldest overlapping FIFO
-	// in-flight GetBlocksMsg request, immediately clearing pendingBlocks for any
+	// P6-04: The matched request is complete: clear pendingBlocks for any
 	// unreturned tail hashes (e.g., SoftResponseLimit 2 MiB truncation) so they
 	// re-dispatch immediately without a 9s stall or 1-minute peer penalty!
-	if reqs := d.peerBlockReqs[peerID]; len(reqs) > 0 {
-		matchIdx := -1
-		for i, req := range reqs {
-			for _, h := range req.hashes {
-				if _, hit := deliveredSet[h]; hit {
-					matchIdx = i
-					break
-				}
-			}
-			if matchIdx >= 0 {
-				break
-			}
+	for _, h := range req.hashes {
+		if _, cached := d.blockCache[h]; cached {
+			continue
 		}
-		if matchIdx >= 0 {
-			req := reqs[matchIdx]
-			reqs = slices.Delete(reqs, matchIdx, matchIdx+1)
-			if len(reqs) == 0 {
-				delete(d.peerBlockReqs, peerID)
-			} else {
-				d.peerBlockReqs[peerID] = reqs
+		if d.pendingBlocks[h] == req {
+			delete(d.pendingBlocks, h)
+		}
+		delete(d.softRetryExclude, h)
+	}
+	// Update peer EWMA RTT, throughput, and adaptive pipelining cap (P6-02),
+	// counting only the items peerID was asked for.
+	if rec, ok := d.peers[peerID]; ok {
+		rtt := now.Sub(req.sentAt)
+		if rtt < time.Millisecond {
+			rtt = time.Millisecond
+		}
+		rec.rttEwma = (rec.rttEwma*3 + rtt) / 4
+		secs := rtt.Seconds()
+		if secs < 0.001 {
+			secs = 0.001
+		}
+		instRate := float64(solicited) / secs
+		rec.rateEwma = rec.rateEwma*0.7 + instRate*0.3
+		rec.consecutiveTimeouts = 0
+		rec.lastDeliveredAt = now
+		if solicited >= len(req.hashes) && rec.rttEwma <= 300*time.Millisecond {
+			if rec.maxInflight < MaxPeerMaxInflight {
+				rec.maxInflight++
 			}
-			// Reclaim any undelivered tail hashes from this completed response immediately!
-			for _, h := range req.hashes {
-				if _, cached := d.blockCache[h]; cached {
-					continue
-				}
-				if d.pendingBlocks[h] == req {
-					delete(d.pendingBlocks, h)
-				}
-				delete(d.softRetryExclude, h)
+			if rec.batchCap < MaxBlocksResponse {
+				rec.batchCap = min(MaxBlocksResponse, rec.batchCap+16)
 			}
-			// Update peer EWMA RTT, throughput, and adaptive pipelining cap (P6-02).
-			if rec, ok := d.peers[peerID]; ok {
-				rtt := now.Sub(req.sentAt)
-				if rtt < time.Millisecond {
-					rtt = time.Millisecond
-				}
-				rec.rttEwma = (rec.rttEwma*3 + rtt) / 4
-				secs := rtt.Seconds()
-				if secs < 0.001 {
-					secs = 0.001
-				}
-				instRate := float64(len(blocks)) / secs
-				rec.rateEwma = rec.rateEwma*0.7 + instRate*0.3
-				rec.consecutiveTimeouts = 0
-				rec.lastDeliveredAt = now
-				if len(blocks) >= len(req.hashes) && rec.rttEwma <= 300*time.Millisecond {
-					if rec.maxInflight < MaxPeerMaxInflight {
-						rec.maxInflight++
-					}
-					if rec.batchCap < MaxBlocksResponse {
-						rec.batchCap = min(MaxBlocksResponse, rec.batchCap+16)
-					}
-				} else if len(blocks) < len(req.hashes)/2 && len(blocks) >= 1 {
-					// Peer hit SoftResponseLimit early; gently tune batchCap toward observed sweet spot.
-					rec.batchCap = max(1, (rec.batchCap+len(blocks))/2)
-				}
-			}
+		} else if solicited < len(req.hashes)/2 && solicited >= 1 {
+			// Peer hit SoftResponseLimit early; gently tune batchCap toward observed sweet spot.
+			rec.batchCap = max(1, (rec.batchCap+solicited)/2)
 		}
 	}
 
@@ -923,20 +1058,58 @@ func (d *Downloader) dropSessionOrigin(origin SyncPeer, reason p2p.DiscReason) {
 	}
 }
 
+// dropPeer backs off and disconnects peerID, the peer a sync failure belongs to.
+func (d *Downloader) dropPeer(peerID p2p.NodeID, reason p2p.DiscReason) {
+	if peerID.IsZero() {
+		return
+	}
+	d.mu.Lock()
+	var p SyncPeer
+	if rec, ok := d.peers[peerID]; ok {
+		p = rec.peer
+		rec.unproductiveUntil = d.clock.Now().Add(UnproductivePeerBackoff)
+	} else if peerID == d.sessionOrigin {
+		p = d.sessionOriginPeer
+	}
+	d.mu.Unlock()
+	if p != nil {
+		p.Disconnect(reason)
+	}
+	if d.cfg.OnDropPeer != nil {
+		d.cfg.OnDropPeer(peerID, reason)
+	}
+}
+
+// rejectPeer quarantines and drops peerID for a forged delivery (LUP-184), as
+// ReorgManager would had the bytes reached import.
+func (d *Downloader) rejectPeer(peerID p2p.NodeID, cause error) {
+	if d.cfg.Quarantine != nil {
+		var addr string
+		if d.cfg.PeerAddr != nil {
+			addr = d.cfg.PeerAddr(peerID)
+		}
+		d.cfg.Quarantine.QuarantinePeer(peerID, addr, cause.Error())
+	}
+	d.dropPeer(peerID, p2p.DiscUselessPeer)
+}
+
 type asyncReadyChunk struct {
 	batch  []*nom.DetailedMomentum
 	hashes []types.Hash
+	attr   BatchAttribution
 }
 
 type asyncPreChunk struct {
 	batch  []*nom.DetailedMomentum
 	pre    []*pipeline.PreverifiedDetailed
 	hashes []types.Hash
+	attr   BatchAttribution
 }
 
 type asyncImportResult struct {
 	outcome ReorgOutcome
 	hashes  []types.Hash
+	attr    BatchAttribution
 	err     error
 }
 
@@ -947,7 +1120,7 @@ type sessionImporter struct {
 	closed  bool
 }
 
-func (d *Downloader) startSessionImporter(parentCtx context.Context, originID p2p.NodeID) *sessionImporter {
+func (d *Downloader) startSessionImporter(parentCtx context.Context) *sessionImporter {
 	imp := &sessionImporter{
 		tg:      common.NewTaskGroup(parentCtx),
 		readyCh: make(chan asyncReadyChunk, ImportPipelineDepth),
@@ -970,14 +1143,14 @@ func (d *Downloader) startSessionImporter(parentCtx context.Context, originID p2
 					pre, err := d.cfg.PreverifyBatch(sctx, item.batch)
 					if err != nil {
 						select {
-						case imp.resCh <- asyncImportResult{hashes: item.hashes, err: err}:
+						case imp.resCh <- asyncImportResult{hashes: item.hashes, attr: item.attr, err: err}:
 						case <-sctx.Done():
 						}
 						d.signalDeliver()
 						return
 					}
 					select {
-					case preCh <- asyncPreChunk{batch: item.batch, pre: pre, hashes: item.hashes}:
+					case preCh <- asyncPreChunk{batch: item.batch, pre: pre, hashes: item.hashes, attr: item.attr}:
 					case <-sctx.Done():
 						return
 					}
@@ -990,9 +1163,9 @@ func (d *Downloader) startSessionImporter(parentCtx context.Context, originID p2
 				if sctx.Err() != nil {
 					return
 				}
-				outcome, err := d.cfg.ImportPreverified(sctx, originID, item.pre)
+				outcome, err := d.cfg.ImportPreverified(sctx, item.attr, item.pre)
 				select {
-				case imp.resCh <- asyncImportResult{outcome: outcome, hashes: item.hashes, err: err}:
+				case imp.resCh <- asyncImportResult{outcome: outcome, hashes: item.hashes, attr: item.attr, err: err}:
 				case <-sctx.Done():
 					return
 				}
@@ -1013,9 +1186,9 @@ func (d *Downloader) startSessionImporter(parentCtx context.Context, originID p2
 					if !ok {
 						return
 					}
-					outcome, err := d.cfg.ImportBatch(sctx, originID, item.batch)
+					outcome, err := d.cfg.ImportBatch(sctx, item.attr, item.batch)
 					select {
-					case imp.resCh <- asyncImportResult{outcome: outcome, hashes: item.hashes, err: err}:
+					case imp.resCh <- asyncImportResult{outcome: outcome, hashes: item.hashes, attr: item.attr, err: err}:
 					case <-sctx.Done():
 						return
 					}
@@ -1086,7 +1259,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 	var imp *sessionImporter
 	hasImporter := d.cfg.ImportBatch != nil || (d.cfg.PreverifyBatch != nil && d.cfg.ImportPreverified != nil)
 	if hasImporter {
-		imp = d.startSessionImporter(ctx, origin.ID())
+		imp = d.startSessionImporter(ctx)
 	}
 
 	defer func() {
@@ -1156,12 +1329,22 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 						d.nextHeaderH = rewind
 						d.sessionProgress = d.clock.Now()
 						d.mu.Unlock()
-						imp = d.startSessionImporter(ctx, origin.ID())
+						imp = d.startSessionImporter(ctx)
 						return true, nil
 					}
-					// Batch rejection drops session origin peer ONLY (spec/09 §3.7).
-					d.dropSessionOrigin(origin, p2p.DiscUselessPeer)
-					return false, errors.Join(ErrSyncOriginRejected, res.err)
+					// Batch rejection drops ONLY the peer it belongs to (spec/09 §3.7,
+					// LUP-184): the session origin for a verdict its hash list
+					// decides, otherwise the deliverer of the failing momentum.
+					switch culprit := importFailureCulprit(origin.ID(), res.attr, res.err); {
+					case culprit == origin.ID():
+						d.dropSessionOrigin(origin, p2p.DiscUselessPeer)
+						return false, errors.Join(ErrSyncOriginRejected, res.err)
+					case !culprit.IsZero():
+						d.dropPeer(culprit, p2p.DiscUselessPeer)
+						return false, errors.Join(ErrSyncPeerRejected, res.err)
+					default:
+						return false, res.err
+					}
 				}
 			default:
 				return false, nil
@@ -1476,6 +1659,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 		var (
 			ready       []*nom.DetailedMomentum
 			readyHashes []types.Hash
+			readyFrom   []p2p.NodeID
 		)
 		canSubmit := imp != nil && len(imp.readyCh) < cap(imp.readyCh) && (d.originVerified || inFlightChunks == 0)
 		if canSubmit && len(d.blockOrder) > 0 {
@@ -1488,6 +1672,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 				}
 				ready = append(ready, cb.dm)
 				readyHashes = append(readyHashes, h)
+				readyFrom = append(readyFrom, cb.origin)
 				readyCount++
 			}
 			if readyCount > 0 {
@@ -1579,7 +1764,11 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 		// Hand off ready chunk asynchronously to Stage 2 -> Stage 3/4 (P6-08)!
 		if len(ready) > 0 && imp != nil {
 			select {
-			case imp.readyCh <- asyncReadyChunk{batch: ready, hashes: readyHashes}:
+			case imp.readyCh <- asyncReadyChunk{
+				batch:  ready,
+				hashes: readyHashes,
+				attr:   BatchAttribution{Session: origin.ID(), Deliverers: readyFrom},
+			}:
 				inFlightChunks++
 				// Immediately loop back so Stage-1 keeps fetching while Stage-2/3/4 run!
 				continue
@@ -1595,6 +1784,28 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 		case <-ticker.C:
 		}
 	}
+}
+
+// importFailureCulprit returns the peer a failed sync import belongs to, or
+// the zero NodeID when it belongs to nobody (LUP-184):
+//   - a *SideChainRejected names it (BatchAttribution.culprit);
+//   - ErrBatchMisplaced / ErrBatchInconclusive are decided by the session's
+//     hash list over momentums verified at delivery: the session origin;
+//   - any other error concerns no particular momentum, and is held against
+//     the session origin only when the origin delivered the whole chunk.
+func importFailureCulprit(sessionOrigin p2p.NodeID, attr BatchAttribution, err error) p2p.NodeID {
+	if rej, ok := IsSideChainRejected(err); ok && !rej.OriginPeer.IsZero() {
+		return rej.OriginPeer
+	}
+	if errors.Is(err, ErrBatchMisplaced) || errors.Is(err, ErrBatchInconclusive) {
+		return sessionOrigin
+	}
+	for i := range attr.Deliverers {
+		if attr.DelivererAt(i) != sessionOrigin {
+			return p2p.NodeID{}
+		}
+	}
+	return sessionOrigin
 }
 
 func (d *Downloader) syncLoop(ctx context.Context) {
