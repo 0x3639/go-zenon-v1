@@ -118,6 +118,50 @@ func IsNilSealVerifier(v SealVerifier) bool {
 	}
 }
 
+// SameSealVerifier reports whether a and b are provably the same seal
+// verification policy, so two components holding them (a Pipeline and the
+// ReorgManager that routes batch imports through it) cannot disagree about
+// which momentums are authentic. It never panics, whatever the verifiers'
+// dynamic types are.
+//
+//   - Both nil or typed-nil (no seal verification): true.
+//   - Exactly one nil or typed-nil: false.
+//   - Different dynamic types: false.
+//   - Same dynamic type whose values are comparable (pointers such as
+//     *ConsensusSwitcher, channels, structs/arrays of comparable values):
+//     Go equality, i.e. pointer identity or field-wise equality.
+//   - Maps: the same map (identical map pointer).
+//   - Slices: the same backing array, length and capacity.
+//   - Anything else (funcs, structs/arrays holding a func, map or slice):
+//     false. reflect exposes only a func's code pointer, which two closures
+//     with different captured state share, so their identity cannot be
+//     proven; callers must fail closed and share a comparable (e.g. pointer)
+//     verifier instead.
+func SameSealVerifier(a, b SealVerifier) bool {
+	aNil, bNil := IsNilSealVerifier(a), IsNilSealVerifier(b)
+	if aNil || bNil {
+		return aNil && bNil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	// Value.Comparable inspects interface-typed fields dynamically, so `==`
+	// cannot hit the "comparing uncomparable type" runtime panic below.
+	if va.Comparable() && vb.Comparable() {
+		return a == b
+	}
+	switch va.Kind() {
+	case reflect.Map:
+		return va.UnsafePointer() == vb.UnsafePointer()
+	case reflect.Slice:
+		return va.UnsafePointer() == vb.UnsafePointer() &&
+			va.Len() == vb.Len() && va.Cap() == vb.Cap()
+	default:
+		return false
+	}
+}
+
 // Seal-authentication configuration errors returned (wrapped) by
 // ResolveSealVerifier and therefore by pipeline.New,
 // protocol.NewReorgManager and protocol.NewProtocolManager.

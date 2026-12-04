@@ -777,6 +777,15 @@ func (p *Pipeline) SealVerificationEnabled() bool {
 	return p.sealVerifier != nil
 }
 
+// SealVerifier returns the verifier Stage 4 passes to
+// MomentumVM.ApplyMomentum, or an untyped nil for pipelines constructed with
+// Config.InsecureSkipSealVerificationForTesting. protocol.NewReorgManager uses
+// it to require that the ReorgManager and the Pipeline it imports through
+// enforce the same seal verification policy.
+func (p *Pipeline) SealVerifier() engine.SealVerifier {
+	return p.sealVerifier
+}
+
 // Start launches the streaming Stage 1 -> Stage 2 -> Stage 3/4 actor goroutines
 // under a structured common.TaskGroup so Stop() drains all stages cleanly with
 // zero leaked goroutines.

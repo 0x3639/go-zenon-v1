@@ -29,12 +29,23 @@ var (
 	ErrBatchNonContiguous     = errors.New("protocol: candidate momentum batch is not contiguous")
 	ErrBatchRejectedCandidate = errors.New("protocol: candidate momentum batch contains previously rejected momentum")
 
+	// ErrPipelineSealVerifierMismatch is returned (wrapped) by NewReorgManager
+	// when ReorgConfig.Pipeline does not enforce exactly the ReorgManager's
+	// momentum seal verification policy (see engine.SameSealVerifier).
+	// Frontier extensions are committed through the Pipeline while side-chain
+	// pre-rollback checks and MaxReorgDepth come from the ReorgManager's
+	// verifier, so any disagreement lets one path accept what the other would
+	// reject: a different non-nil verifier, a verifying Pipeline under an
+	// opted-out ReorgManager, or the reverse (ErrPipelineSealVerificationDisabled).
+	ErrPipelineSealVerifierMismatch = errors.New("protocol: ReorgConfig.Pipeline must enforce the same momentum seal verification policy as ReorgConfig.SealVerifier")
+
 	// ErrPipelineSealVerificationDisabled is returned by NewReorgManager when
 	// the ReorgManager authenticates momentum seals but ReorgConfig.Pipeline
 	// was constructed with pipeline.Config.InsecureSkipSealVerificationForTesting.
 	// Batch imports routed through such a Pipeline would otherwise bypass the
-	// ReorgManager's SealVerifier entirely.
-	ErrPipelineSealVerificationDisabled = errors.New("protocol: ReorgConfig.Pipeline does not verify momentum seals but the ReorgManager requires seal verification")
+	// ReorgManager's SealVerifier entirely. It wraps
+	// ErrPipelineSealVerifierMismatch.
+	ErrPipelineSealVerificationDisabled = fmt.Errorf("%w: the Pipeline was built with InsecureSkipSealVerificationForTesting but the ReorgManager verifies seals", ErrPipelineSealVerifierMismatch)
 )
 
 // SideChainRejected is returned whenever a candidate batch or side-chain fails
@@ -92,10 +103,12 @@ type ReorgConfig struct {
 	// Test-only; production code MUST NOT set it. Combining it with a non-nil
 	// SealVerifier is rejected with engine.ErrSealVerifierConflict.
 	InsecureSkipSealVerificationForTesting bool
-	// Pipeline is optional and used for Stage-2/3/4 batch import. When the
-	// ReorgManager verifies seals, Pipeline must too (see
-	// pipeline.Pipeline.SealVerificationEnabled), otherwise NewReorgManager
-	// returns ErrPipelineSealVerificationDisabled.
+	// Pipeline is optional and used for Stage-2/3/4 batch import. It must
+	// enforce the same seal verification policy as the ReorgManager: built
+	// with the very same SealVerifier (pipeline.Pipeline.SealVerifier), or,
+	// only when InsecureSkipSealVerificationForTesting is set here, with the
+	// opt-out too. NewReorgManager otherwise returns an error wrapping
+	// ErrPipelineSealVerifierMismatch.
 	Pipeline *pipeline.Pipeline
 
 	Quarantine           *PeerQuarantine
@@ -140,9 +153,10 @@ type ReorgManager struct {
 //
 // It fails closed with engine.ErrSealVerifierRequired when cfg.SealVerifier is
 // nil or typed-nil and cfg.InsecureSkipSealVerificationForTesting is false,
-// with engine.ErrSealVerifierConflict when both are set, and with
-// ErrPipelineSealVerificationDisabled when seals are verified but
-// cfg.Pipeline does not verify them.
+// with engine.ErrSealVerifierConflict when both are set, and with an error
+// wrapping ErrPipelineSealVerifierMismatch when cfg.Pipeline does not enforce
+// the same seal verification policy (ErrPipelineSealVerificationDisabled when
+// seals are verified here but not by cfg.Pipeline).
 func NewReorgManager(cfg ReorgConfig) (*ReorgManager, error) {
 	if cfg.MomentumPool == nil || cfg.MomentumVM == nil {
 		return nil, fmt.Errorf("protocol: MomentumPool and MomentumVM are required for ReorgManager")
@@ -151,8 +165,10 @@ func NewReorgManager(cfg ReorgConfig) (*ReorgManager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("protocol: ReorgManager: %w", err)
 	}
-	if seal != nil && cfg.Pipeline != nil && !cfg.Pipeline.SealVerificationEnabled() {
-		return nil, ErrPipelineSealVerificationDisabled
+	if cfg.Pipeline != nil {
+		if err := checkPipelineSealPolicy(seal, cfg.Pipeline.SealVerifier()); err != nil {
+			return nil, err
+		}
 	}
 	ap := cfg.AccountPool
 	if ap == nil {
@@ -196,6 +212,23 @@ func NewReorgManager(cfg ReorgConfig) (*ReorgManager, error) {
 		clock:      clk,
 		logger:     cfg.Logger,
 	}, nil
+}
+
+// checkPipelineSealPolicy requires the ReorgManager's resolved verifier (seal)
+// and its Pipeline's (pipeSeal) to be one and the same policy. Both values
+// come out of engine.ResolveSealVerifier, so each is either an untyped nil
+// (opt-out) or a usable verifier.
+func checkPipelineSealPolicy(seal, pipeSeal engine.SealVerifier) error {
+	switch {
+	case engine.SameSealVerifier(seal, pipeSeal):
+		return nil
+	case pipeSeal == nil:
+		return ErrPipelineSealVerificationDisabled
+	case seal == nil:
+		return fmt.Errorf("%w: the ReorgManager was built with InsecureSkipSealVerificationForTesting but the Pipeline verifies seals with %T", ErrPipelineSealVerifierMismatch, pipeSeal)
+	default:
+		return fmt.Errorf("%w: ReorgConfig.SealVerifier (%T) is not the Pipeline's SealVerifier (%T)", ErrPipelineSealVerifierMismatch, seal, pipeSeal)
+	}
 }
 
 // Quarantine returns the ReorgManager's PeerQuarantine table.

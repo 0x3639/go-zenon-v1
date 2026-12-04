@@ -88,6 +88,16 @@ func TestNewRequiresSealVerifier(t *testing.T) {
 			if got := p.SealVerificationEnabled(); got != tc.wantEnabled {
 				t.Fatalf("SealVerificationEnabled = %v, want %v", got, tc.wantEnabled)
 			}
+			// SealVerifier exposes exactly the configured verifier, and an
+			// UNTYPED nil (never a typed-nil) for opt-out pipelines.
+			got := p.SealVerifier()
+			if tc.wantEnabled {
+				if got != tc.seal {
+					t.Fatalf("SealVerifier = %#v, want %#v", got, tc.seal)
+				}
+			} else if got != nil {
+				t.Fatalf("SealVerifier = %#v, want untyped nil", got)
+			}
 		})
 	}
 
@@ -98,33 +108,47 @@ func TestNewRequiresSealVerifier(t *testing.T) {
 }
 
 // TestPipelineStage4EnforcesSealVerifier proves the SealVerifier a Pipeline is
-// constructed with is consulted on both the serial and the pipelined Stage-4
-// paths, and that the test-only opt-out really does disable the check (which
-// is why production must never set it).
+// constructed with is consulted by every Stage-4 writer: the serial path, the
+// pipelined coalesced BatchCommitter (NomStore set) and the pipelined direct
+// single-writer (NomStore == nil). It also proves the test-only opt-out really
+// does disable the check (which is why production must never set it).
 func TestPipelineStage4EnforcesSealVerifier(t *testing.T) {
 	alice := makeKey(70)
 	bob := makeKey(71)
 	funded := []testKey{alice, bob}
 	base := buildSyntheticChain(t, 3, funded)
 
-	run := func(t *testing.T, name string, importFn func(*pipeline.Pipeline, []*nom.DetailedMomentum, uint64) (pipeline.ImportResult, error)) {
+	// coalesced: nil = do not check; otherwise whether the accepted control
+	// import must have gone through the coalesced BatchCommitter.
+	run := func(t *testing.T, name string, withNomStore bool, coalesced *bool, importFn func(*pipeline.Pipeline, []*nom.DetailedMomentum, uint64) (pipeline.ImportResult, error)) {
 		t.Run(name, func(t *testing.T) {
+			newPipe := func(t *testing.T, node *testNode, seal engine.SealVerifier, insecure bool) *pipeline.Pipeline {
+				t.Helper()
+				cfg := pipeline.Config{
+					MomentumPool: node.mp,
+					HotCache:     node.hotCache,
+					MomentumVM:   node.mvm,
+					SealVerifier: seal,
+					Params:       node.params,
+					Clock:        node.clock,
+
+					InsecureSkipSealVerificationForTesting: insecure,
+				}
+				if withNomStore {
+					cfg.NomStore = node.nomStore
+				}
+				p, err := pipeline.New(cfg)
+				if err != nil {
+					t.Fatalf("pipeline.New: %v", err)
+				}
+				return p
+			}
+
 			// Rejecting verifier: nothing may be imported.
 			node := newTestNode(t, funded)
 			defer node.close()
 			var calls atomic.Int32
-			p, err := pipeline.New(pipeline.Config{
-				MomentumPool: node.mp,
-				NomStore:     node.nomStore,
-				HotCache:     node.hotCache,
-				MomentumVM:   node.mvm,
-				SealVerifier: rejectAllSealVerifier{calls: &calls},
-				Params:       node.params,
-				Clock:        node.clock,
-			})
-			if err != nil {
-				t.Fatalf("pipeline.New: %v", err)
-			}
+			p := newPipe(t, node, rejectAllSealVerifier{calls: &calls}, false)
 			res, err := importFn(p, copyDetailedBatch(base), uint64(node.clock.Now().Unix()))
 			if !errors.Is(err, vmerr.ErrMProducerInvalid) {
 				t.Fatalf("import err = %v, want ErrMProducerInvalid", err)
@@ -143,19 +167,7 @@ func TestPipelineStage4EnforcesSealVerifier(t *testing.T) {
 			// explicitly disabled for testing.
 			ctrl := newTestNode(t, funded)
 			defer ctrl.close()
-			cp, err := pipeline.New(pipeline.Config{
-				MomentumPool: ctrl.mp,
-				NomStore:     ctrl.nomStore,
-				HotCache:     ctrl.hotCache,
-				MomentumVM:   ctrl.mvm,
-				Params:       ctrl.params,
-				Clock:        ctrl.clock,
-
-				InsecureSkipSealVerificationForTesting: true,
-			})
-			if err != nil {
-				t.Fatalf("pipeline.New (opt-out): %v", err)
-			}
+			cp := newPipe(t, ctrl, nil, true)
 			cres, err := importFn(cp, copyDetailedBatch(base), uint64(ctrl.clock.Now().Unix()))
 			if err != nil {
 				t.Fatalf("opt-out import: %v", err)
@@ -163,15 +175,31 @@ func TestPipelineStage4EnforcesSealVerifier(t *testing.T) {
 			if cres.Imported != len(base) {
 				t.Fatalf("opt-out Imported = %d, want %d", cres.Imported, len(base))
 			}
+			if h, want := ctrl.mp.Height(), uint64(1+len(base)); h != want {
+				t.Fatalf("opt-out frontier height = %d, want %d", h, want)
+			}
+			// Prove which Stage-4 writer ran, so a rejection above cannot
+			// come from a different path than the one this subtest targets.
+			if coalesced != nil {
+				if got := cres.CoalescedCommits > 0; got != *coalesced {
+					t.Fatalf("CoalescedCommits = %d, want coalesced writer = %v", cres.CoalescedCommits, *coalesced)
+				}
+			}
 		})
 	}
 
-	run(t, "serial", func(p *pipeline.Pipeline, b []*nom.DetailedMomentum, now uint64) (pipeline.ImportResult, error) {
+	serial := func(p *pipeline.Pipeline, b []*nom.DetailedMomentum, now uint64) (pipeline.ImportResult, error) {
 		return p.ImportSerial(context.Background(), b, pipeline.ImportOptions{NowUnix: now})
-	})
-	run(t, "pipelined", func(p *pipeline.Pipeline, b []*nom.DetailedMomentum, now uint64) (pipeline.ImportResult, error) {
+	}
+	pipelined := func(p *pipeline.Pipeline, b []*nom.DetailedMomentum, now uint64) (pipeline.ImportResult, error) {
 		return p.ImportBatch(context.Background(), b, pipeline.ImportOptions{NowUnix: now})
-	})
+	}
+	yes, no := true, false
+	run(t, "serial", true, nil, serial)
+	// Stage 4 = executeCoalescedChunk (coalesced BatchCommitter).
+	run(t, "pipelined", true, &yes, pipelined)
+	// Stage 4 = executeSingleWriterDirect (NomStore == nil).
+	run(t, "pipelined without NomStore", false, &no, pipelined)
 }
 
 func copyDetailedBatch(src []*nom.DetailedMomentum) []*nom.DetailedMomentum {
