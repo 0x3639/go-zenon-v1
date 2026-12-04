@@ -749,6 +749,7 @@ func (s *Libp2pServer) dialAddrInfoAuto(ai peer.AddrInfo) bool {
 		s.mu.Unlock()
 		return false
 	}
+	claim := &dialClaim{id: ai.ID}
 	s.dialingPeers[ai.ID] = struct{}{}
 	tg := s.tg
 	s.mu.Unlock()
@@ -758,19 +759,44 @@ func (s *Libp2pServer) dialAddrInfoAuto(ai peer.AddrInfo) bool {
 		Addrs: append([]ma.Multiaddr(nil), ai.Addrs...),
 	}
 	if !tg.Go(func(dctx context.Context) {
-		defer func() {
-			s.mu.Lock()
-			delete(s.dialingPeers, infoCopy.ID)
-			s.mu.Unlock()
-		}()
-		_ = s.dialAddrInfo(dctx, infoCopy)
+		s.runClaimedDial(dctx, infoCopy, claim)
 	}) {
-		s.mu.Lock()
-		delete(s.dialingPeers, infoCopy.ID)
-		s.mu.Unlock()
+		s.releaseDialClaim(claim)
 		return false
 	}
 	return true
+}
+
+// dialClaim is the dialingPeers[id] marker that one dialAddrInfoAuto worker
+// owns. Only that worker releases it: when the dialled peer is admitted (the
+// dial is over even though the session is not) or when the worker exits,
+// whichever comes first. Inbound admissions and AddPeer dials never touch it.
+// released is guarded by s.mu, so the worker's exit cannot delete a marker
+// that a newer dial claimed after this one was released at admission.
+type dialClaim struct {
+	id       peer.ID
+	released bool
+}
+
+func (s *Libp2pServer) releaseDialClaimLocked(c *dialClaim) {
+	if c == nil || c.released {
+		return
+	}
+	c.released = true
+	delete(s.dialingPeers, c.id)
+}
+
+func (s *Libp2pServer) releaseDialClaim(c *dialClaim) {
+	s.mu.Lock()
+	s.releaseDialClaimLocked(c)
+	s.mu.Unlock()
+}
+
+// runClaimedDial dials ai on behalf of the dialAddrInfoAuto worker that owns
+// claim, and releases the claim when the dial (and any admitted session) ends.
+func (s *Libp2pServer) runClaimedDial(ctx context.Context, ai peer.AddrInfo, claim *dialClaim) {
+	defer s.releaseDialClaim(claim)
+	_ = s.dialAddrInfoClaimed(ctx, ai, claim)
 }
 
 func (s *Libp2pServer) maintainPeersLoop(ctx context.Context) {
@@ -872,6 +898,13 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 }
 
 func (s *Libp2pServer) dialAddrInfo(ctx context.Context, ai peer.AddrInfo) error {
+	return s.dialAddrInfoClaimed(ctx, ai, nil)
+}
+
+// dialAddrInfoClaimed connects to ai and runs the session. claim is the
+// dialingPeers marker the caller owns (nil when it owns none); it is released
+// as soon as the peer is admitted.
+func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo, claim *dialClaim) error {
 	s.mu.RLock()
 	h := s.host
 	stopped := s.stopped
@@ -914,7 +947,7 @@ func (s *Libp2pServer) dialAddrInfo(ctx context.Context, ai peer.AddrInfo) error
 		s.recordPeerDialFailure(ai.ID)
 		return err
 	}
-	if !s.setupStream(stream, ai.ID, expectedNodeID, remoteMA, origin, exempt, false) {
+	if !s.setupStream(stream, ai.ID, expectedNodeID, remoteMA, origin, exempt, false, claim) {
 		s.recordPeerDialFailure(ai.ID)
 	}
 	return nil
@@ -931,6 +964,13 @@ func writeStreamDisc(stream network.Stream, reason p2p.DiscReason, timeout time.
 func rejectStreamWithReason(stream network.Stream, reason p2p.DiscReason) {
 	writeStreamDisc(stream, reason, discWriteTimeout)
 	_ = stream.Close()
+}
+
+// streamOverOutboundConn reports whether stream runs on a connection this host
+// dialled. A stream we open is not enough: it may ride an inbound connection.
+func streamOverOutboundConn(stream network.Stream) bool {
+	conn := stream.Conn()
+	return conn != nil && conn.Stat().Direction == network.DirOutbound
 }
 
 func (s *Libp2pServer) closeConnIfDisconnected(stream network.Stream, id p2p.NodeID) {
@@ -1016,7 +1056,7 @@ func (s *Libp2pServer) setupStreamWithInboundRelease(
 	exempt bool,
 ) {
 	defer func() { <-s.inboundSem }()
-	_ = s.setupStream(stream, remotePeerID, expectedNodeID, remoteMA, origin, exempt, true)
+	_ = s.setupStream(stream, remotePeerID, expectedNodeID, remoteMA, origin, exempt, true, nil)
 }
 
 func (s *Libp2pServer) localProtoHandshake() p2p.ProtoHandshake {
@@ -1064,7 +1104,15 @@ func (s *Libp2pServer) setupStream(
 	origin string,
 	exempt bool,
 	inbound bool,
+	claim *dialClaim,
 ) bool {
+	// inbound says who opened this stream; dialConfirmed says whether we dialled
+	// the connection under it. Host.Connect returns early when any connection to
+	// the peer exists, so a stream we open can ride the peer's inbound TCP
+	// connection. Only a connection we dialled proves the peer is dialable and
+	// exposes its listen address rather than an ephemeral source port (LUP-176).
+	dialConfirmed := !inbound && streamOverOutboundConn(stream)
+
 	inFlightCleared := false
 	clearInFlightLocked := func() {
 		if !inbound || inFlightCleared {
@@ -1206,13 +1254,15 @@ func (s *Libp2pServer) setupStream(
 		s.originCounts[origin]++
 	}
 	// Only a completed outbound dial proves we can reach the peer, so only it
-	// clears the dial backoff. An inbound admission says nothing about
+	// clears the dial backoff. An inbound connection says nothing about
 	// dialability; clearing here would let an unreachable peer that keeps
 	// dialing in reset its own backoff (LUP-176).
-	if !inbound {
+	if dialConfirmed {
 		delete(s.dialCooldowns, remotePeerID)
 	}
-	delete(s.dialingPeers, remotePeerID)
+	// The dial that owns the dialingPeers marker is over. Any other admission
+	// (inbound, or an unclaimed AddPeer dial) leaves the owner's marker alone.
+	s.releaseDialClaimLocked(claim)
 	s.peers[remoteHS.ID] = lp
 	s.peerWG.Add(1)
 	peerDB := s.peerDB
@@ -1220,11 +1270,12 @@ func (s *Libp2pServer) setupStream(
 
 	// Protect peer connection under "zenon-peer" and record in PeerDB without poisoning
 	// PeerDB with inbound ephemeral TCP client ports (OWNERSHIP.tsv line 13).
-	// Inbound peers only refresh an existing record: TouchInbound keeps Addrs and
-	// FailCount and never inserts an unknown peer (LUP-176).
+	// A peer on a connection we did not dial only refreshes an existing record:
+	// TouchInbound keeps Addrs and FailCount and never inserts an unknown peer
+	// (LUP-176).
 	h.ConnManager().Protect(remotePeerID, PeerProtectionTag)
 	if peerDB != nil {
-		if inbound {
+		if !dialConfirmed {
 			_, _ = peerDB.TouchInbound(remotePeerID, origin)
 		} else if remoteAddrStr != "" {
 			_, _, _ = peerDB.Upsert(remotePeerID, []string{remoteAddrStr}, origin)
