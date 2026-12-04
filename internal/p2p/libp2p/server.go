@@ -193,15 +193,31 @@ func readStreamFullDoubling(r io.Reader, n int) ([]byte, error) {
 
 // ReadStreamFrame reads one /znn/eth/1 frame enforcing maxCap before allocation.
 func ReadStreamFrame(r io.Reader, maxCap uint32) (p2p.Msg, error) {
-	var hdr [8]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+	code, plen, err := readStreamFrameHeader(r, maxCap)
+	if err != nil {
 		return p2p.Msg{}, err
 	}
-	code := binary.BigEndian.Uint32(hdr[0:4])
-	plen := binary.BigEndian.Uint32(hdr[4:8])
-	if plen > maxCap || plen > p2p.MaxMsgSize {
-		return p2p.Msg{}, fmt.Errorf("%w: %d > %d", ErrStreamPayloadCap, plen, maxCap)
+	return readStreamFramePayload(r, code, plen)
+}
+
+// readStreamFrameHeader reads the 8-byte /znn/eth/1 frame header and rejects a
+// payload length over maxCap or p2p.MaxMsgSize before anything is allocated.
+func readStreamFrameHeader(r io.Reader, maxCap uint32) (code, plen uint32, err error) {
+	var hdr [8]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, 0, err
 	}
+	code = binary.BigEndian.Uint32(hdr[0:4])
+	plen = binary.BigEndian.Uint32(hdr[4:8])
+	if plen > maxCap || plen > p2p.MaxMsgSize {
+		return 0, 0, fmt.Errorf("%w: %d > %d", ErrStreamPayloadCap, plen, maxCap)
+	}
+	return code, plen, nil
+}
+
+// readStreamFramePayload reads exactly plen payload bytes following a header
+// already validated by readStreamFrameHeader.
+func readStreamFramePayload(r io.Reader, code, plen uint32) (p2p.Msg, error) {
 	payload, err := readStreamFullDoubling(r, int(plen))
 	if err != nil {
 		return p2p.Msg{}, err
@@ -1265,7 +1281,8 @@ type libp2pPeer struct {
 	writeMu    sync.Mutex
 	tg         *common.TaskGroup
 	writeCh    chan p2p.Msg
-	readCh     chan p2p.Msg
+	readCh     chan queuedReadMsg
+	readBudget *readByteBudget
 	discOnce   sync.Once
 	discReason atomic.Uint32
 }
@@ -1297,7 +1314,8 @@ func newLibp2pPeer(
 		protocols:  protocols,
 		tg:         common.NewTaskGroup(parent),
 		writeCh:    make(chan p2p.Msg, libp2pWriteQueueSize),
-		readCh:     make(chan p2p.Msg, libp2pReadQueueSize),
+		readCh:     make(chan queuedReadMsg, libp2pReadQueueSize),
+		readBudget: newReadByteBudget(libp2pReadQueueByteCap),
 	}
 	lp.discReason.Store(uint32(p2p.DiscRequested))
 	return lp
@@ -1361,10 +1379,25 @@ func (p *libp2pPeer) WriteMsg(msg p2p.Msg) error {
 
 func (p *libp2pPeer) ReadMsg() (p2p.Msg, error) {
 	select {
-	case msg := <-p.readCh:
-		return msg, nil
+	case q := <-p.readCh:
+		p.readBudget.release(q.reserved)
+		return q.msg, nil
 	case <-p.tg.Context().Done():
 		return p2p.Msg{}, p2p.ErrServerStopped
+	}
+}
+
+// drainReadQueue drops every message still queued in readCh and returns its
+// byte reservation. run calls it after the task group has stopped, when
+// readLoop can no longer enqueue.
+func (p *libp2pPeer) drainReadQueue() {
+	for {
+		select {
+		case q := <-p.readCh:
+			p.readBudget.release(q.reserved)
+		default:
+			return
+		}
 	}
 }
 
@@ -1394,15 +1427,40 @@ func (p *libp2pPeer) run() {
 	<-p.tg.Context().Done()
 	_ = p.stream.Reset()
 	p.tg.Stop()
+	p.drainReadQueue()
 }
 
 func (p *libp2pPeer) readLoop(ctx context.Context) {
 	for {
 		_ = p.stream.SetReadDeadline(time.Now().Add(StreamReadTimeout))
-		msg, err := ReadStreamFrame(p.stream, p2p.MaxMsgSize)
+		code, plen, err := readStreamFrameHeader(p.stream, p2p.MaxMsgSize)
 		if err != nil {
 			p.Disconnect(p2p.DiscNetworkError)
 			return
+		}
+		// Reserve the payload bytes before allocating or reading them (LUP-178).
+		// If they would push this peer's held bytes past the cap, park without
+		// reading the stream, so yamux/TCP flow control throttles the sender.
+		// An empty budget always admits, so a max-size frame is never stuck.
+		reserved := int64(plen)
+		waited, err := p.readBudget.acquire(ctx, reserved)
+		if err != nil {
+			return // peer is shutting down; nothing was reserved
+		}
+		if waited {
+			// The stall was ours, not the remote's: don't let it count
+			// against the remote's read deadline.
+			_ = p.stream.SetReadDeadline(time.Now().Add(StreamReadTimeout))
+		}
+		msg, err := readStreamFramePayload(p.stream, code, plen)
+		if err != nil {
+			p.readBudget.release(reserved)
+			p.Disconnect(p2p.DiscNetworkError)
+			return
+		}
+		if msg.Code < p2p.BaseProtocolLength {
+			// Base-protocol frames are handled here and never queued.
+			p.readBudget.release(reserved)
 		}
 		switch msg.Code {
 		case p2p.DiscMsgCode:
@@ -1427,8 +1485,10 @@ func (p *libp2pPeer) readLoop(ctx context.Context) {
 				return
 			}
 			select {
-			case p.readCh <- msg:
+			case p.readCh <- queuedReadMsg{msg: msg, reserved: reserved}:
+				// ReadMsg or the teardown drain releases reserved.
 			case <-ctx.Done():
+				p.readBudget.release(reserved)
 				return
 			}
 		}
