@@ -3,6 +3,9 @@ package common
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"math"
+	"strings"
 	"testing"
 )
 
@@ -371,6 +374,92 @@ func TestProtocolParamsImmutabilityAndValidation(t *testing.T) {
 	for idx, fn := range invalidMutators {
 		if _, err := p1.With(fn); !errors.Is(err, ErrInvalidProtocolParams) {
 			t.Fatalf("invalidMutators[%d] err = %v, want ErrInvalidProtocolParams", idx, err)
+		}
+	}
+}
+
+// TestProtocolParamsRejectsNonPositiveMomentumSizeCaps covers LUP-149: the
+// signed post-DP momentum size caps must be strictly positive. A 0 cap makes
+// the verifier reject every non-empty post-DP momentum, a negative cap wraps to
+// an effectively unlimited uint64 in the verifier, and in both cases the
+// producer's selector silently falls back to compile-time defaults, so the
+// producer and verifier would disagree.
+func TestProtocolParamsRejectsNonPositiveMomentumSizeCaps(t *testing.T) {
+	t.Parallel()
+
+	fields := []struct {
+		name string
+		get  func(ProtocolParamsConfig) int
+		set  func(*ProtocolParamsConfig, int)
+	}{
+		{
+			name: "MaxMomentumContentBytes",
+			get:  func(c ProtocolParamsConfig) int { return c.MaxMomentumContentBytes },
+			set:  func(c *ProtocolParamsConfig, v int) { c.MaxMomentumContentBytes = v },
+		},
+		{
+			name: "MaxDetailedMomentumWireSize",
+			get:  func(c ProtocolParamsConfig) int { return c.MaxDetailedMomentumWireSize },
+			set:  func(c *ProtocolParamsConfig, v int) { c.MaxDetailedMomentumWireSize = v },
+		},
+	}
+
+	base := AlphanetParams()
+	baseCfg := base.Config()
+	if err := baseCfg.Validate(); err != nil {
+		t.Fatalf("Alphanet defaults must validate: %v", err)
+	}
+
+	for _, f := range fields {
+		if got := f.get(baseCfg); got <= 0 {
+			t.Fatalf("Alphanet default %s = %d, want > 0", f.name, got)
+		}
+
+		for _, v := range []int{0, -1, math.MinInt} {
+			t.Run(fmt.Sprintf("%s=%d/rejected", f.name, v), func(t *testing.T) {
+				t.Parallel()
+
+				cfg := base.Config()
+				f.set(&cfg, v)
+				err := cfg.Validate()
+				if !errors.Is(err, ErrInvalidProtocolParams) {
+					t.Fatalf("Validate() err = %v, want ErrInvalidProtocolParams", err)
+				}
+				// The wrapped message must name the offending field so the
+				// rejection is attributable to this check and not another one.
+				if !strings.Contains(err.Error(), f.name) {
+					t.Fatalf("Validate() err = %q, want it to name %s", err, f.name)
+				}
+
+				if p, err := NewProtocolParams(cfg); p != nil || !errors.Is(err, ErrInvalidProtocolParams) {
+					t.Fatalf("NewProtocolParams() = (%v, %v), want (nil, ErrInvalidProtocolParams)", p, err)
+				}
+				if p, err := base.With(func(c *ProtocolParamsConfig) { f.set(c, v) }); p != nil || !errors.Is(err, ErrInvalidProtocolParams) {
+					t.Fatalf("With() = (%v, %v), want (nil, ErrInvalidProtocolParams)", p, err)
+				}
+				if got := f.get(base.Config()); got != f.get(baseCfg) {
+					t.Fatalf("rejected With() mutated base %s: got %d, want %d", f.name, got, f.get(baseCfg))
+				}
+			})
+		}
+
+		for _, v := range []int{1, f.get(baseCfg), math.MaxInt} {
+			t.Run(fmt.Sprintf("%s=%d/accepted", f.name, v), func(t *testing.T) {
+				t.Parallel()
+
+				cfg := base.Config()
+				f.set(&cfg, v)
+				if err := cfg.Validate(); err != nil {
+					t.Fatalf("Validate() err = %v, want nil", err)
+				}
+				p, err := base.With(func(c *ProtocolParamsConfig) { f.set(c, v) })
+				if err != nil {
+					t.Fatalf("With() err = %v, want nil", err)
+				}
+				if got := f.get(p.Config()); got != v {
+					t.Fatalf("With() %s = %d, want %d", f.name, got, v)
+				}
+			})
 		}
 	}
 }

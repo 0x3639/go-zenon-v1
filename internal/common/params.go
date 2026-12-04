@@ -1,6 +1,9 @@
 package common
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrInvalidProtocolParams is returned when ProtocolParamsConfig fails validation.
 var ErrInvalidProtocolParams = errors.New("invalid protocol parameters")
@@ -447,6 +450,20 @@ func (c ProtocolParamsConfig) Validate() error {
 	}
 	if c.RewardTickDurationInEpochs == 0 {
 		return ErrInvalidProtocolParams
+	}
+	// The post-DP momentum size caps are signed ints. The verifier casts
+	// MaxMomentumContentBytes straight to uint64 (verifier/momentum.go), so 0
+	// rejects every non-empty post-DP momentum and a negative value wraps to an
+	// effectively unlimited cap, while the producer's selector falls back to the
+	// compile-time defaults for any value <= 0. Require strictly positive caps
+	// so producer and verifier always enforce the same limit (LUP-149).
+	if c.MaxMomentumContentBytes <= 0 {
+		return fmt.Errorf("%w: MaxMomentumContentBytes must be > 0, got %d",
+			ErrInvalidProtocolParams, c.MaxMomentumContentBytes)
+	}
+	if c.MaxDetailedMomentumWireSize <= 0 {
+		return fmt.Errorf("%w: MaxDetailedMomentumWireSize must be > 0, got %d",
+			ErrInvalidProtocolParams, c.MaxDetailedMomentumWireSize)
 	}
 	if c.PoWDifficultyPerPlasma == 0 || c.AccountBlockBasePlasma == 0 || c.PlasmaPerFusionUnit == 0 {
 		return ErrInvalidProtocolParams
