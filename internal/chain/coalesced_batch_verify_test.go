@@ -598,3 +598,123 @@ func TestCoalescedVerifySnapshotTrackerDetectsLeak(t *testing.T) {
 	leaked.Abort()
 	waitSnapClosed(t, baseSnap, "aborted stale committer base")
 }
+
+// TestCommitCoalescedBatchRejectsCommitterFromAnotherStore: bc comes from a
+// second VersionedStore whose frontier is the pool's exact (height, hash).
+// bc.Base() equals the pool's frontier and the items match bc, but bc.Commit()
+// would write to the other store while the pool's indexes advance. The
+// committer must be rejected before anything is touched, and neither store may
+// change.
+func TestCommitCoalescedBatchRejectsCommitterFromAnotherStore(t *testing.T) {
+	f := newCoalescedVerifyFixture(t)
+
+	otherEng := storage.NewMemEngine()
+	t.Cleanup(func() { _ = otherEng.Close() })
+	other, err := storage.NewVersionedStore(otherEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore(other): %v", err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	for _, m := range []*nom.Momentum{f.m1, f.m2} {
+		fp, err := ensureMomentumFrontierPatch(m, f.patches[m.Hash])
+		if err != nil {
+			t.Fatalf("ensureMomentumFrontierPatch(%d): %v", m.Height, err)
+		}
+		if err := other.Add(m.Height, m.Hash, fp); err != nil {
+			t.Fatalf("other.Add(%d): %v", m.Height, err)
+		}
+	}
+
+	bc, err := other.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("other.NewBatchCommitter: %v", err)
+	}
+	t.Cleanup(bc.Abort)
+	for _, m := range []*nom.Momentum{f.m3, f.m4} {
+		fp, err := ensureMomentumFrontierPatch(m, f.patches[m.Hash])
+		if err != nil {
+			t.Fatalf("ensureMomentumFrontierPatch(%d): %v", m.Height, err)
+		}
+		if err := bc.Stage(m.Height, m.Hash, fp); err != nil {
+			t.Fatalf("bc.Stage(%d): %v", m.Height, err)
+		}
+	}
+	before := f.capture(t)
+	if got := bc.Base(); got != before.nomFrontier || got != f.m2.Identifier() {
+		t.Fatalf("setup: bc.Base() = %+v, pool frontier %+v; want both %+v", got, before.nomFrontier, f.m2.Identifier())
+	}
+
+	ev, err := f.mp.CommitCoalescedBatch(bc, f.items(t, f.m3, f.m4))
+	if !errors.Is(err, storage.ErrHeightMismatch) {
+		t.Fatalf("CommitCoalescedBatch(committer from another store) err = %v, want ErrHeightMismatch", err)
+	}
+	if ev != nil {
+		t.Fatalf("CommitCoalescedBatch returned events with error %v", err)
+	}
+	assertReleased(t, bc)
+	f.assertUntouched(t, before)
+	if got := other.Frontier(); got != f.m2.Identifier() {
+		t.Fatalf("other store frontier = %+v, want %+v (rejected batch must not commit there)", got, f.m2.Identifier())
+	}
+
+	// A committer from the pool's own store still commits normally.
+	f.commitCanonical(t)
+}
+
+// TestCommitCoalescedBatchRejectsCommitterAfterPopAndReAdd: bc was anchored on
+// m2, then m2 was rolled back and the identical m2 re-added. The frontier's
+// (height, hash) is what bc.Base() reports, but the store's commit epoch moved,
+// so bc.Commit() would refuse it, and only after SporkIndex work. The staged m3
+// also activates an unknown spork, so reaching the spork guard would surface
+// ErrUnknownActiveSpork; the anchor check must reject the batch first.
+func TestCommitCoalescedBatchRejectsCommitterAfterPopAndReAdd(t *testing.T) {
+	f := newCoalescedVerifyFixture(t)
+	bc, baseSnap := f.stageWithBase(t)
+
+	if err := f.mp.RollbackTo(1); err != nil {
+		t.Fatalf("RollbackTo(1): %v", err)
+	}
+	f.addSingle(t, f.m2)
+	if got := f.nomStore.Frontier(); got != bc.Base() || got != f.m2.Identifier() {
+		t.Fatalf("setup: frontier %+v, bc.Base() %+v; want both %+v", got, bc.Base(), f.m2.Identifier())
+	}
+
+	rawUnk, err := SporkRecord{ID: testHash(0xEF), Name: "future-spork", Activated: true, EnforcementHeight: 3}.EncodeABI()
+	if err != nil {
+		t.Fatalf("EncodeABI: %v", err)
+	}
+	kUnk := NomSporkKey(testHash(0xEF))
+	p := storage.NewPatch()
+	p.Put(kUnk[:], rawUnk)
+	m3 := makeMomentum(3, 1024, f.m2.Hash, p.PatchHash())
+	f.patches[m3.Hash] = p
+	fp, err := ensureMomentumFrontierPatch(m3, p)
+	if err != nil {
+		t.Fatalf("ensureMomentumFrontierPatch: %v", err)
+	}
+	if err := bc.Stage(3, m3.Hash, fp); err != nil {
+		t.Fatalf("bc.Stage(3): %v", err)
+	}
+	before := f.capture(t)
+
+	ev, err := f.mp.CommitCoalescedBatch(bc, f.items(t, m3))
+	if !errors.Is(err, storage.ErrHeightMismatch) || errors.Is(err, ErrUnknownActiveSpork) {
+		t.Fatalf("CommitCoalescedBatch(committer predating Pop + re-add) err = %v, want ErrHeightMismatch before any spork work", err)
+	}
+	if ev != nil {
+		t.Fatalf("CommitCoalescedBatch returned events with error %v", err)
+	}
+	assertReleased(t, bc)
+	f.assertUntouched(t, before)
+	if _, ok := f.mp.SporkIndex().GetSpork(testHash(0xEF)); ok {
+		t.Fatalf("SporkIndex picked up the rejected batch's spork")
+	}
+	if _, ok := f.mp.TimestampIndex().TimestampAt(3); ok {
+		t.Fatalf("TimestampIndex gained height 3 from a rejected batch")
+	}
+	// The rollback already retired bc's base view, so releasing bc frees it.
+	waitSnapClosed(t, baseSnap, "pre-rollback batch base")
+
+	// A committer anchored after the re-add commits normally.
+	f.commitCanonical(t)
+}

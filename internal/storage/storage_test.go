@@ -1355,6 +1355,135 @@ func TestBatchCommitterBaseAndStagedIdentifiers(t *testing.T) {
 	}
 }
 
+// TestBatchCommitterAnchoredOn pins AnchoredOn to the precondition Commit
+// enforces (LUP-141): the same store, the same commit epoch, and the same
+// (hash, height). It rejects a committer from another store that sits at an
+// identical frontier, and a committer whose store was rolled back and re-added
+// the identical momentum since it was anchored. In both cases Base() still
+// equals the frontier's (hash, height).
+func TestBatchCommitterAnchoredOn(t *testing.T) {
+	t.Parallel()
+
+	newStoreAt1 := func(t *testing.T) *VersionedStore {
+		t.Helper()
+		eng := NewMemEngine()
+		t.Cleanup(func() { _ = eng.Close() })
+		s, err := NewVersionedStore(eng, DefaultVersionedOptions())
+		if err != nil {
+			t.Fatalf("NewVersionedStore: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		p := NewPatch()
+		p.Put([]byte("k"), []byte("v1"))
+		if err := s.Add(1, testHash(1), p); err != nil {
+			t.Fatalf("Add(1): %v", err)
+		}
+		return s
+	}
+	anchor := types.HashHeight{Hash: testHash(1), Height: 1}
+	acquire := func(t *testing.T, s *VersionedStore) *FrontierView {
+		t.Helper()
+		v := s.AcquireView()
+		if v == nil {
+			t.Fatalf("AcquireView returned nil")
+		}
+		t.Cleanup(v.Release)
+		return v
+	}
+
+	t.Run("nil and closed", func(t *testing.T) {
+		s := newStoreAt1(t)
+		v := acquire(t, s)
+		var nilBC *BatchCommitter
+		if nilBC.AnchoredOn(v) {
+			t.Fatalf("nil BatchCommitter AnchoredOn = true")
+		}
+		bc, err := s.NewBatchCommitter()
+		if err != nil {
+			t.Fatalf("NewBatchCommitter: %v", err)
+		}
+		if bc.AnchoredOn(nil) {
+			t.Fatalf("AnchoredOn(nil view) = true")
+		}
+		if !bc.AnchoredOn(v) {
+			t.Fatalf("fresh committer AnchoredOn(current view) = false")
+		}
+		bc.Abort()
+		if bc.AnchoredOn(v) {
+			t.Fatalf("aborted committer AnchoredOn = true")
+		}
+	})
+
+	t.Run("same store, nothing published since", func(t *testing.T) {
+		s := newStoreAt1(t)
+		bc, err := s.NewBatchCommitter()
+		if err != nil {
+			t.Fatalf("NewBatchCommitter: %v", err)
+		}
+		if err := bc.Stage(2, testHash(2), NewPatch()); err != nil {
+			t.Fatalf("Stage(2): %v", err)
+		}
+		if !bc.AnchoredOn(acquire(t, s)) {
+			t.Fatalf("AnchoredOn(current view) = false with no intervening publish")
+		}
+		if err := bc.Commit(); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+	})
+
+	t.Run("other store at identical frontier", func(t *testing.T) {
+		mine := newStoreAt1(t)
+		other := newStoreAt1(t)
+		bc, err := other.NewBatchCommitter()
+		if err != nil {
+			t.Fatalf("NewBatchCommitter: %v", err)
+		}
+		defer bc.Abort()
+		if got := bc.Base(); got != mine.Frontier() || got != anchor {
+			t.Fatalf("setup: Base = %+v, want mine frontier %+v", got, mine.Frontier())
+		}
+		if bc.AnchoredOn(acquire(t, mine)) {
+			t.Fatalf("committer from another store AnchoredOn = true at identical (hash, height)")
+		}
+		if !bc.AnchoredOn(acquire(t, other)) {
+			t.Fatalf("committer AnchoredOn(its own store view) = false")
+		}
+	})
+
+	t.Run("pop and re-add identical momentum", func(t *testing.T) {
+		s := newStoreAt1(t)
+		bc, err := s.NewBatchCommitter()
+		if err != nil {
+			t.Fatalf("NewBatchCommitter: %v", err)
+		}
+		defer bc.Abort()
+		if err := bc.Stage(2, testHash(2), NewPatch()); err != nil {
+			t.Fatalf("Stage(2): %v", err)
+		}
+		if err := s.Pop(); err != nil {
+			t.Fatalf("Pop: %v", err)
+		}
+		p := NewPatch()
+		p.Put([]byte("k"), []byte("v1"))
+		if err := s.Add(1, testHash(1), p); err != nil {
+			t.Fatalf("re-Add(1): %v", err)
+		}
+		if got := bc.Base(); got != s.Frontier() {
+			t.Fatalf("setup: Base = %+v, frontier = %+v, want equal", got, s.Frontier())
+		}
+		if bc.AnchoredOn(acquire(t, s)) {
+			t.Fatalf("AnchoredOn = true after Pop + re-Add of the identical momentum")
+		}
+		// AnchoredOn agrees with Commit's own anchor check.
+		if err := bc.Commit(); !errors.Is(err, ErrHeightMismatch) {
+			t.Fatalf("Commit after Pop + re-Add err = %v, want ErrHeightMismatch", err)
+		}
+		if f := s.Frontier(); f != anchor {
+			t.Fatalf("frontier after rejected Commit = %+v, want %+v", f, anchor)
+		}
+	})
+}
+
 func TestBatchCommitterPopAddABAAndDirtyHotCacheGuard(t *testing.T) {
 	t.Parallel()
 
