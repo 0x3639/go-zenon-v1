@@ -26,6 +26,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/switcher"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/rpc"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/storage/pebble"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -1463,6 +1464,49 @@ func TestConfigPreservesExplicitEmptyHTTPVirtualHosts(t *testing.T) {
 	srvCfg := cloned.RPC.ToServerConfig()
 	if srvCfg.HTTPVirtualHosts == nil || len(srvCfg.HTTPVirtualHosts) != 0 {
 		t.Fatalf("ToServerConfig HTTPVirtualHosts = %#v, want non-nil empty []string{}", srvCfg.HTTPVirtualHosts)
+	}
+}
+
+// TestConfigMaxConcurrentWSRequestsPlumbing verifies the LUP-205 config
+// plumbing: RPC.MaxConcurrentWSRequests defaults to 256, a positive
+// config.json value (any key casing) reaches rpc.Config, and a missing or
+// non-positive value falls back to the default.
+func TestConfigMaxConcurrentWSRequestsPlumbing(t *testing.T) {
+	if rpc.DefaultMaxConcurrentWSRequests != 256 {
+		t.Fatalf("rpc.DefaultMaxConcurrentWSRequests = %d, want 256", rpc.DefaultMaxConcurrentWSRequests)
+	}
+	def := DefaultConfig()
+	if def.RPC.MaxConcurrentWSRequests != rpc.DefaultMaxConcurrentWSRequests {
+		t.Fatalf("DefaultConfig().RPC.MaxConcurrentWSRequests = %d, want %d",
+			def.RPC.MaxConcurrentWSRequests, rpc.DefaultMaxConcurrentWSRequests)
+	}
+	if got := def.RPC.ToServerConfig().MaxConcurrentWSRequests; got != rpc.DefaultMaxConcurrentWSRequests {
+		t.Fatalf("DefaultConfig().RPC.ToServerConfig().MaxConcurrentWSRequests = %d, want %d",
+			got, rpc.DefaultMaxConcurrentWSRequests)
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{`{"RPC":{"MaxConcurrentWSRequests":128}}`, 128},
+		{`{"rpc":{"maxconcurrentwsrequests":512}}`, 512},
+		{`{"RPC":{"MaxConcurrentWSRequests":0}}`, rpc.DefaultMaxConcurrentWSRequests},
+		{`{"RPC":{"MaxConcurrentWSRequests":-5}}`, rpc.DefaultMaxConcurrentWSRequests},
+		{`{"RPC":{"EnableWS":true}}`, rpc.DefaultMaxConcurrentWSRequests},
+	} {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, DefaultConfigFilename)
+		if err := os.WriteFile(cfgPath, []byte(tc.raw), 0o600); err != nil {
+			t.Fatalf("write config %s: %v", tc.raw, err)
+		}
+		cfg, err := LoadConfig(cfgPath, dir)
+		if err != nil {
+			t.Fatalf("LoadConfig(%s): %v", tc.raw, err)
+		}
+		if got := cfg.Clone().RPC.ToServerConfig().MaxConcurrentWSRequests; got != tc.want {
+			t.Fatalf("config %s -> rpc.Config.MaxConcurrentWSRequests = %d, want %d", tc.raw, got, tc.want)
+		}
 	}
 }
 

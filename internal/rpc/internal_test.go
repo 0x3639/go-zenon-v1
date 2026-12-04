@@ -296,3 +296,138 @@ func TestWSPipelinedOverloadPreservesExactIDs(t *testing.T) {
 		t.Fatalf("received %d distinct responses, want %d", len(seen), MaxWSCallsPerConn)
 	}
 }
+
+// TestWSCallSlotAdmissionNeverLeaksSlots covers acquireCallSlot and
+// dispatchCall directly (LUP-205): an admitted call holds exactly one
+// per-connection and one global slot, a refused call holds neither, both
+// stages share one backpressure window, and the global slot is returned even
+// when the handler panics.
+func TestWSCallSlotAdmissionNeverLeaksSlots(t *testing.T) {
+	origTimeout := wsCallBackpressureTimeout
+	defer func() { wsCallBackpressureTimeout = origTimeout }()
+	wsCallBackpressureTimeout = 30 * time.Millisecond
+
+	newConn := func(perConn, global int) *wsConn {
+		return &wsConn{
+			callSem:  make(chan struct{}, perConn),
+			closedCh: make(chan struct{}),
+			server:   &WSServer{callGate: make(chan struct{}, global)},
+		}
+	}
+	held := func(c *wsConn) (int, int) { return len(c.callSem), len(c.server.callGate) }
+	ctx := context.Background()
+
+	// Admitted, then refused by the full global gate: only the first call's slots stay held.
+	c := newConn(2, 1)
+	if admitted, alive := c.acquireCallSlot(ctx); !admitted || !alive {
+		t.Fatalf("first acquire = (%v, %v), want (true, true)", admitted, alive)
+	}
+	if conn, global := held(c); conn != 1 || global != 1 {
+		t.Fatalf("after admit held = (%d, %d), want (1, 1)", conn, global)
+	}
+	if admitted, alive := c.acquireCallSlot(ctx); admitted || !alive {
+		t.Fatalf("acquire with full global gate = (%v, %v), want (false, true)", admitted, alive)
+	}
+	if conn, global := held(c); conn != 1 || global != 1 {
+		t.Fatalf("global-gate timeout leaked slots: held = (%d, %d), want (1, 1)", conn, global)
+	}
+	c.releaseGlobalCallSlot()
+	c.releaseConnCallSlot()
+	if conn, global := held(c); conn != 0 || global != 0 {
+		t.Fatalf("after release held = (%d, %d), want (0, 0)", conn, global)
+	}
+
+	// Refused by the full per-connection quota: the global gate is never touched.
+	c = newConn(1, 4)
+	c.callSem <- struct{}{}
+	if admitted, alive := c.acquireCallSlot(ctx); admitted || !alive {
+		t.Fatalf("acquire with full per-conn quota = (%v, %v), want (false, true)", admitted, alive)
+	}
+	if conn, global := held(c); conn != 1 || global != 0 {
+		t.Fatalf("per-conn timeout held = (%d, %d), want (1, 0)", conn, global)
+	}
+
+	// Connection closed, or its context cancelled, while waiting for the
+	// global slot: not alive, and the per-connection slot is returned.
+	wsCallBackpressureTimeout = time.Minute
+	c = newConn(2, 1)
+	c.server.callGate <- struct{}{}
+	close(c.closedCh)
+	if admitted, alive := c.acquireCallSlot(ctx); admitted || alive {
+		t.Fatalf("acquire on closed conn = (%v, %v), want (false, false)", admitted, alive)
+	}
+	if conn, _ := held(c); conn != 0 {
+		t.Fatalf("closed-conn refusal leaked %d per-conn slots", conn)
+	}
+	c = newConn(2, 1)
+	c.server.callGate <- struct{}{}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if admitted, alive := c.acquireCallSlot(cancelled); admitted || alive {
+		t.Fatalf("acquire with cancelled ctx = (%v, %v), want (false, false)", admitted, alive)
+	}
+	if conn, _ := held(c); conn != 0 {
+		t.Fatalf("cancelled-ctx refusal leaked %d per-conn slots", conn)
+	}
+
+	// Both stages share one window: waiting 300 ms for the per-conn slot
+	// leaves only ~100 ms of a 400 ms budget for the global slot.
+	wsCallBackpressureTimeout = 400 * time.Millisecond
+	c = newConn(1, 1)
+	c.callSem <- struct{}{}
+	c.server.callGate <- struct{}{}
+	freed := make(chan struct{})
+	go func() {
+		defer close(freed)
+		time.Sleep(300 * time.Millisecond)
+		<-c.callSem
+	}()
+	start := time.Now()
+	admitted, alive := c.acquireCallSlot(ctx)
+	elapsed := time.Since(start)
+	<-freed
+	if admitted || !alive {
+		t.Fatalf("acquire with shared budget = (%v, %v), want (false, true)", admitted, alive)
+	}
+	if elapsed >= 650*time.Millisecond {
+		t.Fatalf("acquire took %v; per-conn and global waits must share one 400ms budget", elapsed)
+	}
+	if conn, global := held(c); conn != 0 || global != 1 {
+		t.Fatalf("shared-budget timeout held = (%d, %d), want (0, 1)", conn, global)
+	}
+
+	// A panicking handler still returns both slots via the deferred releases.
+	wsCallBackpressureTimeout = 30 * time.Millisecond
+	disp := NewDispatcher(MaxBatchCalls, MaxBatchResponseBytes)
+	disp.RegisterMethod("test.panic", func(context.Context, json.RawMessage) (any, error) {
+		panic("handler panic")
+	})
+	c = newConn(1, 1)
+	c.dispatcher = disp
+	if admitted, alive := c.acquireCallSlot(ctx); !admitted || !alive {
+		t.Fatalf("acquire before panic = (%v, %v), want (true, true)", admitted, alive)
+	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatalf("expected handler panic to propagate")
+			}
+		}()
+		defer c.releaseConnCallSlot()
+		c.dispatchCall(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"test.panic"}`))
+	}()
+	if conn, global := held(c); conn != 0 || global != 0 {
+		t.Fatalf("panicking handler leaked slots: held = (%d, %d), want (0, 0)", conn, global)
+	}
+
+	// A conn without a server (unit-test construction) only uses its own quota.
+	bare := &wsConn{callSem: make(chan struct{}, 1), closedCh: make(chan struct{})}
+	if admitted, alive := bare.acquireCallSlot(ctx); !admitted || !alive {
+		t.Fatalf("serverless acquire = (%v, %v), want (true, true)", admitted, alive)
+	}
+	bare.releaseGlobalCallSlot()
+	bare.releaseConnCallSlot()
+	if len(bare.callSem) != 0 {
+		t.Fatalf("serverless release left %d per-conn slots held", len(bare.callSem))
+	}
+}

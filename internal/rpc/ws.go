@@ -54,8 +54,9 @@ const (
 )
 
 // wsCallBackpressureTimeout bounds how long a pipelined WebSocket RPC call
-// waits for one of the 64 per-connection worker slots before returning -32005
-// with the caller's exact request id (P7-12). Overridable in internal tests.
+// waits, in total, for one of the 64 per-connection worker slots and one of the
+// MaxConcurrentWSRequests server-wide slots before returning -32005 with the
+// caller's exact request id (P7-12, LUP-205). Overridable in tests.
 var wsCallBackpressureTimeout = 500 * time.Millisecond
 
 // Subscription stream identifiers for ledger.subscribe (spec/08 §3.2).
@@ -515,24 +516,100 @@ func (c *wsConn) enqueueSub(payload []byte) {
 	}
 }
 
-func (c *wsConn) acquireCallSlot(ctx context.Context) (admitted bool, alive bool) {
+// wsBackpressureBudget is the single wsCallBackpressureTimeout window shared by
+// both admission stages of one WS call. The timer is created lazily, so the
+// uncontended fast path allocates nothing.
+type wsBackpressureBudget struct {
+	timer *time.Timer
+}
+
+func (b *wsBackpressureBudget) expired() <-chan time.Time {
+	if b.timer == nil {
+		b.timer = time.NewTimer(wsCallBackpressureTimeout)
+	}
+	return b.timer.C
+}
+
+func (b *wsBackpressureBudget) stop() {
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+}
+
+// waitSlot takes one token from sem, waiting at most until the shared budget
+// expires. alive is false when the connection or its context is gone.
+func (c *wsConn) waitSlot(ctx context.Context, sem chan struct{}, budget *wsBackpressureBudget) (admitted bool, alive bool) {
 	select {
-	case c.callSem <- struct{}{}:
+	case sem <- struct{}{}:
 		return true, true
 	default:
 	}
-	timer := time.NewTimer(wsCallBackpressureTimeout)
-	defer timer.Stop()
 	select {
-	case c.callSem <- struct{}{}:
+	case sem <- struct{}{}:
 		return true, true
 	case <-c.closedCh:
 		return false, false
 	case <-ctx.Done():
 		return false, false
-	case <-timer.C:
+	case <-budget.expired():
 		return false, true
 	}
+}
+
+// globalCallGate returns the server-wide WS call semaphore, or nil when the
+// connection has no server (unit tests).
+func (c *wsConn) globalCallGate() chan struct{} {
+	if c.server == nil {
+		return nil
+	}
+	return c.server.callGate
+}
+
+// acquireCallSlot admits one WS call. It takes a per-connection slot
+// (MaxWSCallsPerConn, P7-12) and then a server-wide slot
+// (Config.MaxConcurrentWSRequests, LUP-205), both within one shared
+// wsCallBackpressureTimeout window. When admitted, the caller holds both slots
+// and must return the global one with releaseGlobalCallSlot as soon as
+// dispatch finishes, and the per-connection one with releaseConnCallSlot after
+// the response is enqueued. When not admitted, it holds neither.
+func (c *wsConn) acquireCallSlot(ctx context.Context) (admitted bool, alive bool) {
+	var budget wsBackpressureBudget
+	defer budget.stop()
+
+	if admitted, alive = c.waitSlot(ctx, c.callSem, &budget); !admitted {
+		return false, alive
+	}
+	gate := c.globalCallGate()
+	if gate == nil {
+		return true, true
+	}
+	if admitted, alive = c.waitSlot(ctx, gate, &budget); !admitted {
+		c.releaseConnCallSlot()
+		return false, alive
+	}
+	return true, true
+}
+
+// releaseGlobalCallSlot returns the server-wide slot taken by acquireCallSlot.
+func (c *wsConn) releaseGlobalCallSlot() {
+	if gate := c.globalCallGate(); gate != nil {
+		<-gate
+	}
+}
+
+// releaseConnCallSlot returns the per-connection slot taken by acquireCallSlot.
+func (c *wsConn) releaseConnCallSlot() {
+	<-c.callSem
+}
+
+// dispatchCall runs one admitted call and returns its server-wide slot as soon
+// as the handler finishes, including when it panics. The slot is released
+// before the response is enqueued: sendResponse can block for as long as the
+// client takes to read, so holding the global slot there would let a few
+// slow-reading connections starve every other WS client (LUP-205).
+func (c *wsConn) dispatchCall(ctx context.Context, payload []byte) ([]byte, bool) {
+	defer c.releaseGlobalCallSlot()
+	return c.dispatcher.HandlePayload(withWSConn(ctx, c), payload)
 }
 
 func marshalWSOverloadError(payload []byte) ([]byte, bool) {
@@ -662,6 +739,7 @@ type WSServer struct {
 	dispatcher *Dispatcher
 	subs       *SubscriptionManager
 	lc         *rpcLifecycle
+	callGate   chan struct{} // in-flight WS calls across all conns (MaxConcurrentWSRequests, LUP-205)
 	nextConnID atomic.Uint64
 
 	mu       sync.Mutex
@@ -681,6 +759,7 @@ func NewWSServer(cfg Config, dispatcher *Dispatcher, subs *SubscriptionManager) 
 		dispatcher: dispatcher,
 		subs:       subs,
 		lc:         newRPCLifecycle(),
+		callGate:   make(chan struct{}, cfg.MaxConcurrentWSRequests),
 		conns:      make(map[uint64]*wsConn, 32),
 		perIP:      make(map[string]int, 32),
 	}
@@ -1297,7 +1376,9 @@ func (s *WSServer) serveConn(srvCtx context.Context, wc *wsConn) {
 			return
 		}
 
-		// Enforce 64 concurrent calls/connection with bounded backpressure (P7-12).
+		// Enforce 64 concurrent calls/connection (P7-12) and
+		// MaxConcurrentWSRequests across all connections (LUP-205) with
+		// bounded backpressure; overload -> -32005 with the caller's id.
 		admitted, alive := wc.acquireCallSlot(callCtx)
 		if !alive {
 			return
@@ -1310,13 +1391,17 @@ func (s *WSServer) serveConn(srvCtx context.Context, wc *wsConn) {
 		}
 		reqPayload := payload
 		if !connTG.Go(func(ctx context.Context) {
-			defer func() { <-wc.callSem }()
-			respBytes, hasResp := wc.dispatcher.HandlePayload(withWSConn(ctx, wc), reqPayload)
+			// The per-connection slot stays held until the response is
+			// enqueued, so a slow reader exhausts only its own quota. The
+			// global slot is released inside dispatchCall, before that wait.
+			defer wc.releaseConnCallSlot()
+			respBytes, hasResp := wc.dispatchCall(ctx, reqPayload)
 			if hasResp {
 				wc.sendResponse(ctx, respBytes)
 			}
 		}) {
-			<-wc.callSem
+			wc.releaseGlobalCallSlot()
+			wc.releaseConnCallSlot()
 			return
 		}
 		if callCtx.Err() != nil {

@@ -2442,3 +2442,371 @@ func TestHTTPCrossOriginCSRFGuardAndBatchContextCancellation(t *testing.T) {
 		t.Fatalf("expected 2 valid JSON-RPC responses, got (%s, %v)", respBytes, err)
 	}
 }
+
+// -----------------------------------------------------------------------------
+// LUP-205 (#67): server-wide MaxConcurrentWSRequests gate across WS connections
+// -----------------------------------------------------------------------------
+
+func startWSGlobalGateServer(t *testing.T, disp *rpc.Dispatcher, maxConcurrent int) *rpc.WSServer {
+	t.Helper()
+	cfg := rpc.DefaultConfig()
+	cfg.EnableHTTP = false
+	cfg.WSPort = 0
+	cfg.MaxWSConnectionsPerIP = 0
+	cfg.MaxConcurrentWSRequests = maxConcurrent
+	srv := rpc.NewWSServer(cfg, disp, rpc.NewSubscriptionManager(rpc.DefaultMaxSubsPerConn, rpc.DefaultMaxSubsGlobal))
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("WSServer.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Stop() })
+	if got := rpc.WSGlobalCallCap(srv); got != maxConcurrent {
+		t.Fatalf("WSGlobalCallCap = %d, want %d", got, maxConcurrent)
+	}
+	return srv
+}
+
+func dialWSGlobalGate(t *testing.T, srv *rpc.WSServer) *testWSClient {
+	t.Helper()
+	c, status, err := dialTestWS(srv.Addr(), "")
+	if err != nil || status != http.StatusSwitchingProtocols {
+		t.Fatalf("dial WS: status=%d err=%v", status, err)
+	}
+	t.Cleanup(c.close)
+	return c
+}
+
+func sendWSText(t *testing.T, c *testWSClient, payload string) {
+	t.Helper()
+	if err := c.writeMaskedFrame(0x1, true, []byte(payload)); err != nil {
+		t.Fatalf("write WS frame %s: %v", payload, err)
+	}
+}
+
+// readWSText returns the next text frame, skipping control frames.
+func readWSText(t *testing.T, c *testWSClient) []byte {
+	t.Helper()
+	for {
+		op, data, err := c.readServerFrame(5 * time.Second)
+		if err != nil {
+			t.Fatalf("read WS frame: %v", err)
+		}
+		if op == 0x1 {
+			return data
+		}
+	}
+}
+
+func expectWSOverload(t *testing.T, raw []byte, wantID string) {
+	t.Helper()
+	var resp rpc.RPCResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("unmarshal %s: %v", raw, err)
+	}
+	if resp.Error == nil || resp.Error.Code != rpc.ErrCodeLimitExceeded || string(resp.ID) != wantID {
+		t.Fatalf("response = %s, want -32005 overload with id %s", raw, wantID)
+	}
+}
+
+func expectWSResult(t *testing.T, raw []byte, wantID, wantResult string) {
+	t.Helper()
+	var resp rpc.RPCResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("unmarshal %s: %v", raw, err)
+	}
+	if resp.Error != nil || string(resp.ID) != wantID || resp.Result != wantResult {
+		t.Fatalf("response = %s, want id %s result %q", raw, wantID, wantResult)
+	}
+}
+
+func waitWSGlobalCallsInFlight(t *testing.T, srv *rpc.WSServer, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := rpc.WSGlobalCallsInFlight(srv)
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("WSGlobalCallsInFlight = %d, want %d", got, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func waitStarted(t *testing.T, started <-chan struct{}, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for blocked WS call %d/%d", i+1, n)
+		}
+	}
+}
+
+// newWSGlobalGateDispatcher registers test.block (holds its call until a token
+// arrives on release or the call context ends) and test.ping.
+func newWSGlobalGateDispatcher(started chan<- struct{}, release <-chan struct{}) *rpc.Dispatcher {
+	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+	disp.RegisterMethod("test.block", func(ctx context.Context, _ json.RawMessage) (any, error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+			return "done", nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	disp.RegisterMethod("test.ping", func(context.Context, json.RawMessage) (any, error) {
+		return "pong", nil
+	})
+	return disp
+}
+
+// TestWSGlobalConcurrencyCapAcrossConnections verifies LUP-205: in-flight WS
+// calls are capped across all connections by MaxConcurrentWSRequests, and a
+// call refused by that cap gets -32005 with its own id (singles and batches)
+// even when its own connection has free per-connection slots.
+func TestWSGlobalConcurrencyCapAcrossConnections(t *testing.T) {
+	defer rpc.SetWSCallBackpressureTimeout(100 * time.Millisecond)()
+
+	if rpc.DefaultMaxConcurrentWSRequests != 256 || rpc.DefaultConfig().MaxConcurrentWSRequests != rpc.DefaultMaxConcurrentWSRequests {
+		t.Fatalf("default MaxConcurrentWSRequests = (%d, %d), want 256",
+			rpc.DefaultMaxConcurrentWSRequests, rpc.DefaultConfig().MaxConcurrentWSRequests)
+	}
+	for _, v := range []int{0, -1} {
+		cfg := rpc.DefaultConfig()
+		cfg.MaxConcurrentWSRequests = v
+		if got := rpc.WSGlobalCallCap(rpc.NewWSServer(cfg, rpc.NewDispatcher(0, 0), nil)); got != rpc.DefaultMaxConcurrentWSRequests {
+			t.Fatalf("MaxConcurrentWSRequests=%d -> cap %d, want default %d", v, got, rpc.DefaultMaxConcurrentWSRequests)
+		}
+	}
+
+	const globalCap = 3
+	started := make(chan struct{}, 16)
+	release := make(chan struct{}, 16)
+	srv := startWSGlobalGateServer(t, newWSGlobalGateDispatcher(started, release), globalCap)
+
+	holders := make([]*testWSClient, globalCap)
+	for i := range holders {
+		holders[i] = dialWSGlobalGate(t, srv)
+		sendWSText(t, holders[i], fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test.block"}`, i+1))
+	}
+	waitStarted(t, started, globalCap)
+	if got := rpc.WSGlobalCallsInFlight(srv); got != globalCap {
+		t.Fatalf("WSGlobalCallsInFlight = %d, want %d", got, globalCap)
+	}
+
+	// A holder has 63 free per-connection slots, but the global cap still refuses it.
+	sendWSText(t, holders[0], `{"jsonrpc":"2.0","id":10,"method":"test.ping"}`)
+	expectWSOverload(t, readWSText(t, holders[0]), "10")
+
+	// A fresh connection: string id, notification (no reply), and a batch.
+	other := dialWSGlobalGate(t, srv)
+	sendWSText(t, other, `{"jsonrpc":"2.0","id":"c4-str","method":"test.ping"}`)
+	expectWSOverload(t, readWSText(t, other), `"c4-str"`)
+	sendWSText(t, other, `{"jsonrpc":"2.0","method":"test.ping"}`)
+	sendWSText(t, other, `[{"jsonrpc":"2.0","id":41,"method":"test.ping"},{"jsonrpc":"2.0","method":"test.ping"},{"jsonrpc":"2.0","id":"b-42","method":"test.ping"}]`)
+	rawBatch := readWSText(t, other) // the notification produced no frame
+	var batch []rpc.RPCResponse
+	if err := json.Unmarshal(rawBatch, &batch); err != nil || len(batch) != 2 {
+		t.Fatalf("batch overload = %s (err=%v), want 2 errors skipping the notification", rawBatch, err)
+	}
+	for i, wantID := range []string{"41", `"b-42"`} {
+		if batch[i].Error == nil || batch[i].Error.Code != rpc.ErrCodeLimitExceeded || string(batch[i].ID) != wantID {
+			t.Fatalf("batch overload[%d] = %s, want -32005 id %s", i, rawBatch, wantID)
+		}
+	}
+	if got := rpc.WSGlobalCallsInFlight(srv); got != globalCap {
+		t.Fatalf("rejected calls changed WSGlobalCallsInFlight to %d, want %d", got, globalCap)
+	}
+
+	// Freeing one global slot admits the next call on any connection.
+	release <- struct{}{}
+	waitWSGlobalCallsInFlight(t, srv, globalCap-1)
+	sendWSText(t, other, `{"jsonrpc":"2.0","id":43,"method":"test.ping"}`)
+	expectWSResult(t, readWSText(t, other), "43", "pong")
+
+	for i := 1; i < globalCap; i++ {
+		release <- struct{}{}
+	}
+	for i, c := range holders {
+		expectWSResult(t, readWSText(t, c), fmt.Sprint(i+1), "done")
+	}
+	waitWSGlobalCallsInFlight(t, srv, 0)
+}
+
+// TestWSGlobalConcurrencyCapReleasesSlotsOnTimeoutDisconnectAndShutdown
+// verifies that no per-connection or global slot leaks when a call times out
+// on the global gate, when a client holding a global slot disconnects, or when
+// the server stops with a call in flight.
+func TestWSGlobalConcurrencyCapReleasesSlotsOnTimeoutDisconnectAndShutdown(t *testing.T) {
+	defer rpc.SetWSCallBackpressureTimeout(20 * time.Millisecond)()
+
+	started := make(chan struct{}, 16)
+	release := make(chan struct{}, 16)
+	srv := startWSGlobalGateServer(t, newWSGlobalGateDispatcher(started, release), 1)
+
+	holder := dialWSGlobalGate(t, srv)
+	sendWSText(t, holder, `{"jsonrpc":"2.0","id":1,"method":"test.block"}`)
+	waitStarted(t, started, 1)
+
+	// Timeout path: more global-gate rejections than one connection has
+	// per-connection slots. A leaked per-connection slot per rejection would
+	// leave the victim connection unable to run any call afterwards.
+	victim := dialWSGlobalGate(t, srv)
+	rejections := rpc.MaxWSCallsPerConn + 8
+	for i := 0; i < rejections; i++ {
+		sendWSText(t, victim, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test.ping"}`, 1000+i))
+	}
+	for i := 0; i < rejections; i++ {
+		expectWSOverload(t, readWSText(t, victim), fmt.Sprint(1000+i))
+	}
+	if got := rpc.WSGlobalCallsInFlight(srv); got != 1 {
+		t.Fatalf("WSGlobalCallsInFlight after rejections = %d, want 1", got)
+	}
+	release <- struct{}{}
+	expectWSResult(t, readWSText(t, holder), "1", "done")
+	waitWSGlobalCallsInFlight(t, srv, 0)
+	sendWSText(t, victim, `{"jsonrpc":"2.0","id":2000,"method":"test.ping"}`)
+	expectWSResult(t, readWSText(t, victim), "2000", "pong")
+
+	// Disconnect path: the client holding the only global slot goes away.
+	dropper := dialWSGlobalGate(t, srv)
+	sendWSText(t, dropper, `{"jsonrpc":"2.0","id":3,"method":"test.block"}`)
+	waitStarted(t, started, 1)
+	if got := rpc.WSGlobalCallsInFlight(srv); got != 1 {
+		t.Fatalf("WSGlobalCallsInFlight with dropper call = %d, want 1", got)
+	}
+	dropper.close()
+	waitWSGlobalCallsInFlight(t, srv, 0)
+	sendWSText(t, victim, `{"jsonrpc":"2.0","id":2001,"method":"test.ping"}`)
+	expectWSResult(t, readWSText(t, victim), "2001", "pong")
+
+	// Shutdown path: Stop cancels the in-flight call and returns its slot.
+	sendWSText(t, holder, `{"jsonrpc":"2.0","id":4,"method":"test.block"}`)
+	waitStarted(t, started, 1)
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("WSServer.Stop: %v", err)
+	}
+	if got := rpc.WSGlobalCallsInFlight(srv); got != 0 {
+		t.Fatalf("WSGlobalCallsInFlight after Stop = %d, want 0", got)
+	}
+}
+
+// TestWSSlowReadersDoNotStarveGlobalCallSlots verifies the LUP-205 slow-reader
+// fix. Several clients pipeline large-response calls and never read, so their
+// response queues fill and every one of their per-connection workers parks in
+// sendResponse. Those parked workers must hold no global slot: another client
+// still gets served, instead of -32005, after the 500 ms backpressure window.
+func TestWSSlowReadersDoNotStarveGlobalCallSlots(t *testing.T) {
+	const (
+		globalCap     = 8
+		slowConns     = 4
+		callsPerConn  = 2048
+		responseBytes = 16 * 1024
+	)
+	bigResult := strings.Repeat("z", responseBytes)
+	var handled [slowConns]atomic.Int64
+	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+	for i := 0; i < slowConns; i++ {
+		n := &handled[i]
+		disp.RegisterMethod(fmt.Sprintf("test.big%d", i), func(context.Context, json.RawMessage) (any, error) {
+			n.Add(1)
+			return bigResult, nil
+		})
+	}
+	disp.RegisterMethod("test.ping", func(context.Context, json.RawMessage) (any, error) {
+		return "pong", nil
+	})
+	srv := startWSGlobalGateServer(t, disp, globalCap)
+
+	var writers sync.WaitGroup
+	slow := make([]*testWSClient, slowConns)
+	for i := range slow {
+		slow[i] = dialWSGlobalGate(t, srv)
+		if tc, ok := slow[i].conn.(*net.TCPConn); ok {
+			_ = tc.SetReadBuffer(4096) // keep kernel buffering (and test memory) small
+		}
+		writers.Add(1)
+		go func(c *testWSClient, method string) {
+			defer writers.Done()
+			_ = c.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			for id := 1; id <= callsPerConn; id++ {
+				req := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":%q}`, id, method)
+				if err := c.writeMaskedFrame(0x1, true, []byte(req)); err != nil {
+					return // the server stopped reading, or the test closed the conn
+				}
+			}
+		}(slow[i], fmt.Sprintf("test.big%d", i))
+	}
+	defer func() {
+		for _, c := range slow {
+			c.close()
+		}
+		writers.Wait()
+	}()
+
+	// Wait until every slow connection stops making progress for well over
+	// the backpressure window, without having handled all of its calls.
+	var last [slowConns]int64
+	stableSince := time.Now()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		changed := false
+		for i := range last {
+			if n := handled[i].Load(); n != last[i] {
+				last[i], changed = n, true
+			}
+		}
+		if changed {
+			stableSince = time.Now()
+		} else if time.Since(stableSince) > 1500*time.Millisecond {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slow connections never stalled: handled=%v", last)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Logf("slow connections stalled after handling %v calls", last)
+	for i, n := range last {
+		if n >= callsPerConn {
+			t.Fatalf("slow conn %d handled all %d calls; its response queue never filled", i, n)
+		}
+	}
+
+	// The slow readers' parked workers must not hold any global slot.
+	if got := rpc.WSGlobalCallsInFlight(srv); got != 0 {
+		t.Fatalf("WSGlobalCallsInFlight with slow readers parked in sendResponse = %d, want 0", got)
+	}
+
+	// Another client still gets through, for more calls than the global cap.
+	fast := dialWSGlobalGate(t, srv)
+	for i := 0; i < 2*globalCap; i++ {
+		sendWSText(t, fast, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test.ping"}`, 9000+i))
+	}
+	seen := make(map[string]bool, 2*globalCap)
+	for i := 0; i < 2*globalCap; i++ {
+		raw := readWSText(t, fast)
+		var resp rpc.RPCResponse
+		if err := json.Unmarshal(raw, &resp); err != nil || resp.Error != nil || resp.Result != "pong" {
+			t.Fatalf("fast client call %d starved by slow readers: %s (err=%v)", i, raw, err)
+		}
+		seen[string(resp.ID)] = true
+	}
+	if len(seen) != 2*globalCap {
+		t.Fatalf("fast client got %d distinct responses, want %d", len(seen), 2*globalCap)
+	}
+
+	// Confirm the scenario: stalling short of callsPerConn means each slow
+	// connection's read loop is blocked with all 64 per-connection workers
+	// parked in sendResponse behind a full response queue, so it handled at
+	// least queue depth + 64 calls.
+	minParked := int64(rpc.WSOutboundQueueCap + rpc.MaxWSCallsPerConn)
+	for i, n := range last {
+		if n < minParked {
+			t.Fatalf("slow conn %d stalled after %d calls, want >= %d (full queue + 64 parked workers)", i, n, minParked)
+		}
+	}
+}

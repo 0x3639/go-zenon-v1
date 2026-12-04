@@ -97,6 +97,7 @@ type RPCConfig struct {
 	MaxSubscriptions          int      `json:"MaxSubscriptions"`
 	MaxWSConnectionsPerIP     int      `json:"MaxWSConnectionsPerIP"`
 	MaxConcurrentHTTPRequests int      `json:"MaxConcurrentHTTPRequests"`
+	MaxConcurrentWSRequests   int      `json:"MaxConcurrentWSRequests"`
 	MaxHTTPConnections        int      `json:"MaxHTTPConnections"`
 	MaxWSConnections          int      `json:"MaxWSConnections"`
 }
@@ -135,6 +136,9 @@ func (r RPCConfig) ToServerConfig() rpc.Config {
 	cfg.MaxWSConnectionsPerIP = r.MaxWSConnectionsPerIP
 	if r.MaxConcurrentHTTPRequests > 0 {
 		cfg.MaxConcurrentHTTPRequest = r.MaxConcurrentHTTPRequests
+	}
+	if r.MaxConcurrentWSRequests > 0 {
+		cfg.MaxConcurrentWSRequests = r.MaxConcurrentWSRequests
 	}
 	if r.MaxHTTPConnections > 0 {
 		cfg.MaxHTTPConnections = r.MaxHTTPConnections
@@ -254,6 +258,7 @@ func DefaultConfig() *Config {
 			MaxSubscriptions:          rpc.DefaultMaxSubsGlobal,
 			MaxWSConnectionsPerIP:     0,
 			MaxConcurrentHTTPRequests: rpc.DefaultMaxConcurrentHTTPRequests,
+			MaxConcurrentWSRequests:   rpc.DefaultMaxConcurrentWSRequests,
 			MaxHTTPConnections:        rpc.DefaultMaxHTTPConnections,
 			MaxWSConnections:          rpc.DefaultMaxWSConnections,
 		},

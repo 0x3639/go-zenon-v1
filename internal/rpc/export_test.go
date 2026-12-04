@@ -1,6 +1,10 @@
 package rpc
 
-import "github.com/0x3639/go-zenon-v1/internal/types"
+import (
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/types"
+)
 
 // SetDetailedMomentumScanHook installs a test-only callback invoked once per
 // uncached momentum scan in ledger.getDetailedMomentumsByHeight and returns a
@@ -17,3 +21,20 @@ func SetDetailedMomentumScanHook(fn func(height uint64, hash types.Hash)) func()
 		detailedMomentumScanHook.Store(prev)
 	}
 }
+
+// WSOutboundQueueCap exposes the per-connection RPC response queue depth.
+const WSOutboundQueueCap = wsOutboundQueueCap
+
+// SetWSCallBackpressureTimeout overrides how long a WS call waits for
+// admission and returns a restore function. Callers must not use t.Parallel.
+func SetWSCallBackpressureTimeout(d time.Duration) func() {
+	prev := wsCallBackpressureTimeout
+	wsCallBackpressureTimeout = d
+	return func() { wsCallBackpressureTimeout = prev }
+}
+
+// WSGlobalCallsInFlight reports how many server-wide WS call slots are held.
+func WSGlobalCallsInFlight(s *WSServer) int { return len(s.callGate) }
+
+// WSGlobalCallCap reports the effective MaxConcurrentWSRequests of s.
+func WSGlobalCallCap(s *WSServer) int { return cap(s.callGate) }

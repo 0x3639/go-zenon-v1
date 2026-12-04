@@ -71,7 +71,7 @@ This document specifies Layers 2, 7, 8, and 9 (`internal/p2p`, `internal/protoco
 
 ### 3.1 Server Limits & JSON Serialization Quirks
 - **HTTP (`127.0.0.1:35997`)**: Read/Write `30s`, Idle `120s`, Max body `5 MiB` (`413`), `256` max concurrent requests (`503` + `-32005`), `1,024` TCP conns, `Vhosts = ["localhost"]` (IPs & empty `Host` pass), `gzip`, empty `GET /` $\to$ `200 OK`.
-- **WebSocket (`127.0.0.1:35998`)**: Max frame `15 MiB`, `60s` ping, `64` calls/conn, `64` subs/conn, `4,096` subs global, `1,024` TCP conns, `MaxWSConnectionsPerIP` (`429`).
+- **WebSocket (`127.0.0.1:35998`)**: Max frame `15 MiB`, `60s` ping, `64` calls/conn, `256` max concurrent calls across all WS conns (`MaxConcurrentWSRequests`; `-32005` with the caller's id after a shared `500ms` backpressure wait; the slot is held only while the handler runs, not while its response is queued), `64` subs/conn, `4,096` subs global, `1,024` TCP conns, `MaxWSConnectionsPerIP` (`429`).
 - **Batch Caps**: `1..1,000` calls (`-32600` on `0` or `>1000`); **`25,000,000` B** response cap (`-32003` on remaining items).
 - **Mandatory JSON Casing & Nullability Rules**:
   - Every `Uint256`/`*big.Int` is a **base-10 string**; every `int*/uint*` is a **JSON number**; `nonce` is **16-hex**; `data`/`publicKey`/`signature`/`hashLock`/`pointLock` are **Base64** (`publicKey`/`signature` are `null` when empty on blocks).
@@ -139,7 +139,7 @@ This document specifies Layers 2, 7, 8, and 9 (`internal/p2p`, `internal/protoco
 ### 4.1 `config.json` Schema & Overlay Rules
 - Loaded from `--config` or `<DataPath>/config.json` (`~/Library/znn` macOS, `~/.znn` Linux, `%LOCALAPPDATA%\znn` Windows; locked via `.lock` `flock`). Case-insensitive key overlay (`Producer.Password` redacts as `"[redacted]"` when formatted/logged):
   - Top-level: `DataPath`, `WalletPath` (`~` expanded), `GenesisFile` (`~` expanded), `Name` (`"znn-node"`), `LogLevel` (`"info"`), `Producer` (`{Address, Index, KeyFilePath, Password}` or `null`).
-  - `RPC`: `EnableHTTP` (`true`), `EnableWS` (`true`), `HTTPHost` (`"127.0.0.1"`), `HTTPPort` (`35997`), `WSHost` (`"127.0.0.1"`), `WSPort` (`35998`), `Endpoints`, `HTTPVirtualHosts` (`["localhost"]`), `HTTPCors`, `WSOrigins`, `MaxSubscriptionsPerConn` (`64`), `MaxSubscriptions` (`4096`), `MaxWSConnectionsPerIP` (`0`), `MaxConcurrentHTTPRequests` (`256`), `MaxHTTPConnections` (`1024`), `MaxWSConnections` (`1024`).
+  - `RPC`: `EnableHTTP` (`true`), `EnableWS` (`true`), `HTTPHost` (`"127.0.0.1"`), `HTTPPort` (`35997`), `WSHost` (`"127.0.0.1"`), `WSPort` (`35998`), `Endpoints`, `HTTPVirtualHosts` (`["localhost"]`), `HTTPCors`, `WSOrigins`, `MaxSubscriptionsPerConn` (`64`), `MaxSubscriptions` (`4096`), `MaxWSConnectionsPerIP` (`0`), `MaxConcurrentHTTPRequests` (`256`), `MaxConcurrentWSRequests` (`256`), `MaxHTTPConnections` (`1024`), `MaxWSConnections` (`1024`).
   - `Net`: `ListenHost` (`"0.0.0.0"`), `ListenPort` (`35995`), `P2PBackend` (`""`/`"auto"`/`"libp2p"`/`"legacy"`), `MinPeers` (`8`), `MinConnectedPeers` (`16`), `MaxPeers` (`60`), `MaxPendingPeers` (`10`), `Seeders` (`DefaultSeeders`), `BootstrapPeers` (`[]`), `NATPortMap` (`false`), `PeerstoreDir` (`*string`, `""` disables persistence).
 
 ### 4.2 CLI Binaries & `libznn` Shared Library
