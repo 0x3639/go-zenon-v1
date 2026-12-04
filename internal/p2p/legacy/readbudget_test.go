@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,12 +17,43 @@ import (
 
 const budgetTestCode = p2p.BaseProtocolLength // first subprotocol message code
 
-func expectAcquireBlocked(t *testing.T, got <-chan error, d time.Duration) {
+// parkProbe is a context that reports each time readByteBudget.acquire is about
+// to wait. acquire evaluates ctx.Done() for its select only after it has
+// registered its wake channel under the budget's lock, so a release made after a
+// report always wakes that waiter. Tests order a release after a waiter without
+// sleeping, and a lost wakeup fails a bounded wait instead of hanging.
+type parkProbe struct {
+	context.Context
+	parked chan struct{}
+}
+
+func newParkProbe(ctx context.Context) *parkProbe {
+	// Each wakeup that does not admit the waiter parks it again, so allow a few
+	// reports to queue up before acquire would block on reporting.
+	return &parkProbe{Context: ctx, parked: make(chan struct{}, 16)}
+}
+
+func (c *parkProbe) Done() <-chan struct{} {
+	c.parked <- struct{}{}
+	return c.Context.Done()
+}
+
+// expectParked waits until the acquire reporting to probe has (re)registered as
+// a waiter on b. It fails if that acquire returns instead.
+func expectParked(t *testing.T, b *readByteBudget, probe *parkProbe, got <-chan error) {
 	t.Helper()
 	select {
+	case <-probe.parked:
 	case err := <-got:
-		t.Fatalf("acquire returned %v, want it to block", err)
-	case <-time.After(d):
+		t.Fatalf("acquire returned %v, want it to wait", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("acquire did not wait on the budget within 5s")
+	}
+	b.mu.Lock()
+	registered := b.wake != nil
+	b.mu.Unlock()
+	if !registered {
+		t.Fatal("acquire is waiting without a registered wake channel")
 	}
 }
 
@@ -64,11 +96,13 @@ func TestReadByteBudgetAcquireReleaseSemantics(t *testing.T) {
 	}
 	expectInUse(t, b, 100)
 
-	// Over the limit blocks until enough bytes are released.
-	got := asyncAcquire(ctx, 30)
-	expectAcquireBlocked(t, got, 50*time.Millisecond)
+	// Over the limit blocks until enough bytes are released. A partial release
+	// wakes the waiter, which re-checks and parks again without being admitted.
+	probe := newParkProbe(ctx)
+	got := asyncAcquire(probe, 30)
+	expectParked(t, b, probe, got)
 	b.release(10)
-	expectAcquireBlocked(t, got, 50*time.Millisecond)
+	expectParked(t, b, probe, got)
 	b.release(20)
 	expectAcquireResult(t, got, nil)
 	expectInUse(t, b, 100)
@@ -80,8 +114,9 @@ func TestReadByteBudgetAcquireReleaseSemantics(t *testing.T) {
 	if err := b.acquire(ctx, 150); err != nil {
 		t.Fatal(err)
 	}
-	got = asyncAcquire(ctx, 1)
-	expectAcquireBlocked(t, got, 50*time.Millisecond)
+	probe = newParkProbe(ctx)
+	got = asyncAcquire(probe, 1)
+	expectParked(t, b, probe, got)
 	b.release(150)
 	expectAcquireResult(t, got, nil)
 	expectInUse(t, b, 1)
@@ -96,8 +131,9 @@ func TestReadByteBudgetAcquireReleaseSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	cctx, ccancel := context.WithCancel(ctx)
-	got = asyncAcquire(cctx, 1)
-	expectAcquireBlocked(t, got, 50*time.Millisecond)
+	probe = newParkProbe(cctx)
+	got = asyncAcquire(probe, 1)
+	expectParked(t, b, probe, got)
 	ccancel()
 	expectAcquireResult(t, got, context.Canceled)
 	expectInUse(t, b, 100)
@@ -113,10 +149,11 @@ func TestReadByteBudgetAcquireReleaseSemantics(t *testing.T) {
 	if err := b.acquire(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
-	w1 := asyncAcquire(ctx, 40)
-	w2 := asyncAcquire(ctx, 40)
-	expectAcquireBlocked(t, w1, 50*time.Millisecond)
-	expectAcquireBlocked(t, w2, 50*time.Millisecond)
+	p1, p2 := newParkProbe(ctx), newParkProbe(ctx)
+	w1 := asyncAcquire(p1, 40)
+	w2 := asyncAcquire(p2, 40)
+	expectParked(t, b, p1, w1)
+	expectParked(t, b, p2, w2)
 	b.release(100)
 	expectAcquireResult(t, w1, nil)
 	expectAcquireResult(t, w2, nil)
@@ -133,14 +170,44 @@ func TestReadByteBudgetAcquireReleaseSemantics(t *testing.T) {
 	}
 }
 
+// deadlineRecConn records the read deadlines armed on the peer's socket.
+// RLPxConn.ReadMsg arms a fresh RLPxReadTimeout before every frame read.
+type deadlineRecConn struct {
+	net.Conn
+
+	mu       sync.Mutex
+	armed    int
+	deadline time.Time
+}
+
+func (c *deadlineRecConn) SetReadDeadline(d time.Time) error {
+	c.mu.Lock()
+	c.armed++
+	c.deadline = d
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(d)
+}
+
+// readDeadline returns how many read deadlines have been armed and the latest.
+func (c *deadlineRecConn) readDeadline() (armed int, latest time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.armed, c.deadline
+}
+
 // budgetTestPeer is a running legacyPeer whose remote end is a raw RLPxConn
 // over net.Pipe. net.Pipe is unbuffered, so a remote write completes only once
 // readLoop has read the whole frame: a blocked write is socket backpressure.
 type budgetTestPeer struct {
 	peer   *legacyPeer
 	remote *RLPxConn
-	cancel context.CancelFunc
-	done   chan struct{}
+	// conn is the peer's end of the pipe; it records the read deadlines readLoop arms.
+	conn *deadlineRecConn
+	// received gets each message the peer writes to the remote (Pong, Disc), as
+	// long as it has room; the remote never blocks the peer's writeLoop.
+	received chan p2p.Msg
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 func startBudgetTestPeer(t *testing.T, protocols []p2p.Protocol) *budgetTestPeer {
@@ -150,6 +217,7 @@ func startBudgetTestPeer(t *testing.T, protocols []p2p.Protocol) *budgetTestPeer
 	serverKey := mustKey(t)
 
 	cConn, sConn := net.Pipe()
+	recConn := &deadlineRecConn{Conn: cConn}
 	var (
 		srvRC  *RLPxConn
 		srvErr error
@@ -159,7 +227,7 @@ func startBudgetTestPeer(t *testing.T, protocols []p2p.Protocol) *budgetTestPeer
 		defer close(hsDone)
 		srvRC, srvErr = DoEncHandshakeServer(sConn, serverKey)
 	}()
-	cliRC, cliErr := DoEncHandshakeClient(cConn, clientKey, serverKey.NodeID())
+	cliRC, cliErr := DoEncHandshakeClient(recConn, clientKey, serverKey.NodeID())
 	<-hsDone
 	if cliErr != nil || srvErr != nil || srvRC == nil {
 		cancel()
@@ -170,13 +238,20 @@ func startBudgetTestPeer(t *testing.T, protocols []p2p.Protocol) *budgetTestPeer
 	cliRC.SetHandshakeComplete()
 	srvRC.SetHandshakeComplete()
 
-	// Absorb whatever the peer writes (ping, pong, disc) so its writeLoop never stalls.
+	// Absorb whatever the peer writes (ping, pong, disc) so its writeLoop never
+	// stalls, reporting each message on received while it has room.
 	drained := make(chan struct{})
+	received := make(chan p2p.Msg, 16)
 	go func() {
 		defer close(drained)
 		for {
-			if _, err := srvRC.ReadMsg(); err != nil {
+			msg, err := srvRC.ReadMsg()
+			if err != nil {
 				return
+			}
+			select {
+			case received <- msg:
+			default:
 			}
 		}
 	}()
@@ -193,7 +268,14 @@ func startBudgetTestPeer(t *testing.T, protocols []p2p.Protocol) *budgetTestPeer
 		peer.run()
 	}()
 
-	tp := &budgetTestPeer{peer: peer, remote: srvRC, cancel: cancel, done: done}
+	tp := &budgetTestPeer{
+		peer:     peer,
+		remote:   srvRC,
+		conn:     recConn,
+		received: received,
+		cancel:   cancel,
+		done:     done,
+	}
 	t.Cleanup(func() {
 		peer.Disconnect(p2p.DiscQuitting)
 		cancel()
@@ -322,13 +404,60 @@ func checkBudgetMsg(t *testing.T, msg p2p.Msg, want p2p.Msg) {
 	}
 }
 
+// readBudgetMsg dequeues the next message through ReadMsg and checks it. The wait
+// is bounded, so a message that never arrives (for example because a refund
+// never woke readLoop) fails the test instead of hanging it. A ReadMsg left
+// behind by a failure returns once the test's cleanup closes the peer.
 func readBudgetMsg(t *testing.T, p *legacyPeer, want p2p.Msg) {
 	t.Helper()
-	msg, err := p.ReadMsg()
-	if err != nil {
-		t.Fatalf("ReadMsg: %v", err)
+	type result struct {
+		msg p2p.Msg
+		err error
 	}
-	checkBudgetMsg(t, msg, want)
+	got := make(chan result, 1)
+	go func() {
+		msg, err := p.ReadMsg()
+		got <- result{msg, err}
+	}()
+	select {
+	case r := <-got:
+		if r.err != nil {
+			t.Fatalf("ReadMsg: %v", r.err)
+		}
+		checkBudgetMsg(t, r.msg, want)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadMsg did not return a message within 5s")
+	}
+}
+
+func expectRemoteMsg(t *testing.T, received <-chan p2p.Msg, code uint64) {
+	t.Helper()
+	select {
+	case msg := <-received:
+		if msg.Code != code {
+			t.Fatalf("remote received message code %#x, want %#x", msg.Code, code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("remote did not receive message code %#x within 5s", code)
+	}
+}
+
+func expectNoRemoteMsg(t *testing.T, received <-chan p2p.Msg) {
+	t.Helper()
+	select {
+	case msg := <-received:
+		t.Fatalf("remote received message code %#x, want none", msg.Code)
+	default:
+	}
+}
+
+// budgetStopCases are the two ways a running peer is torn down.
+var budgetStopCases = []struct {
+	name string
+	stop func(tp *budgetTestPeer)
+}{
+	{"Disconnect", func(tp *budgetTestPeer) { tp.peer.Disconnect(p2p.DiscQuitting) }},
+	{"ParentContextCancel", func(tp *budgetTestPeer) { tp.cancel() }},
 }
 
 // queuedBeforeStall returns how many size-byte messages readLoop queues before
@@ -485,16 +614,162 @@ func TestLegacyPeerReadBudgetAdmitsMaxSizeMessages(t *testing.T) {
 	}
 }
 
+// TestLegacyPeerReadBudgetKeepaliveRecoversAtStallBoundary pins the exact stall
+// boundary and checks that a stall does not cost the peer its keepalive: with
+// MaxMsgSize+1 bytes (10 MiB + 1) queued readLoop stops reading, so a Ping sits
+// unread on the socket; once a dequeue brings the queue back to MaxMsgSize,
+// readLoop re-arms the socket read deadline, reads the Ping and answers it.
+func TestLegacyPeerReadBudgetKeepaliveRecoversAtStallBoundary(t *testing.T) {
+	t.Parallel()
+	tp := startBudgetTestPeer(t, nil)
+	p := tp.peer
+
+	maxSize := uint64(p2p.MaxMsgSize)
+	stalledBytes := maxSize + 1
+	if stalledBytes+legacyReadReservation <= peerReadQueueBytes || maxSize+legacyReadReservation > peerReadQueueBytes {
+		t.Fatalf("test assumes readLoop stalls at %d queued bytes and reads at %d", stalledBytes, maxSize)
+	}
+	// A 1-byte message, then a max-size one: once both are queued the peer holds
+	// MaxMsgSize+1 bytes, one byte too many to reserve another worst-case frame.
+	msgs := budgetMsgs([]int{1, int(maxSize)})
+	ping := p2p.Msg{Code: p2p.PingMsgCode, Payload: p2p.EmptyListRLP}
+	sent, result := sendFrames(tp.remote, []p2p.Msg{msgs[0], msgs[1], ping})
+
+	expectSent(t, sent, 0)
+	expectSent(t, sent, 1)
+	waitForCond(t, "readLoop stalled with MaxMsgSize+1 bytes queued", func() bool {
+		return len(p.readCh) == 2 && p.readBudget.inUse() == stalledBytes
+	})
+	armedBefore, deadlineBefore := tp.conn.readDeadline()
+
+	// Model a stall that outlasts RLPxReadTimeout: the deadline armed for the
+	// last frame read has already passed by the time readLoop reads again.
+	if err := tp.conn.Conn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// While stalled readLoop does not touch the socket: the Ping stays unread,
+	// no Pong goes out and no read deadline is armed.
+	expectWriteBlocked(t, sent, 300*time.Millisecond)
+	expectNoRemoteMsg(t, tp.received)
+	if armed, _ := tp.conn.readDeadline(); armed != armedBefore {
+		t.Fatalf("readLoop armed %d read deadlines while stalled, want 0", armed-armedBefore)
+	}
+	expectInUse(t, p.readBudget, stalledBytes)
+
+	// Dequeueing the 1-byte message leaves exactly MaxMsgSize queued, where a
+	// worst-case reservation fits again, so readLoop reads the Ping and answers.
+	resumed := time.Now()
+	readBudgetMsg(t, p, msgs[0])
+	expectSent(t, sent, 2)
+	expectSendResult(t, result, false)
+	expectRemoteMsg(t, tp.received, p2p.PongMsgCode)
+
+	// The read that picked up the Ping replaced the expired deadline with a full
+	// RLPxReadTimeout counted from when readLoop resumed.
+	armed, deadline := tp.conn.readDeadline()
+	if armed <= armedBefore {
+		t.Fatal("readLoop read the Ping without arming a read deadline")
+	}
+	if !deadline.After(deadlineBefore) || deadline.Before(resumed.Add(RLPxReadTimeout)) {
+		t.Fatalf("read deadline after resuming = %v, want >= %v and after the pre-stall %v",
+			deadline, resumed.Add(RLPxReadTimeout), deadlineBefore)
+	}
+
+	// The Ping's reservation was refunded at once: readLoop now waits on the
+	// socket beside the queued max-size message, exactly at the cap.
+	waitForCond(t, "readLoop reading beside the queued max-size message", func() bool {
+		return len(p.readCh) == 1 && p.readBudget.inUse() == maxSize+legacyReadReservation
+	})
+	readBudgetMsg(t, p, msgs[1])
+	waitForCond(t, "idle readLoop reservation", func() bool {
+		return len(p.readCh) == 0 && p.readBudget.inUse() == legacyReadReservation
+	})
+	if peak := p.readBudget.peakUse(); peak != peerReadQueueBytes {
+		t.Fatalf("peak buffered bytes = %d, want exactly the cap %d", peak, peerReadQueueBytes)
+	}
+	select {
+	case <-tp.done:
+		t.Fatal("peer disconnected after a stall")
+	default:
+	}
+}
+
+// TestLegacyPeerReadBudgetCloseWhileEnqueueBlocked closes a peer whose readLoop
+// holds a decoded frame it cannot enqueue: small messages fill all
+// peerReadQueueSize slots of readCh, so the count cap binds before the byte cap.
+// readLoop's deferred refund must return the held frame's bytes and run's
+// teardown drain the queued ones, leaving queue and budget at zero.
+func TestLegacyPeerReadBudgetCloseWhileEnqueueBlocked(t *testing.T) {
+	t.Parallel()
+	const (
+		size     = 100 // each queued message
+		heldSize = 777 // the frame readLoop holds while blocked on enqueue
+	)
+	queuedBytes := uint64(peerReadQueueSize * size)
+	if queuedBytes+legacyReadReservation > peerReadQueueBytes {
+		t.Fatal("test needs the count cap to bind before the byte cap")
+	}
+	for _, tc := range budgetStopCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tp := startBudgetTestPeer(t, nil)
+			p := tp.peer
+
+			// peerReadQueueSize messages fill readCh, the next one is held by
+			// readLoop, and the last one stays unread on the socket.
+			sizes := make([]int, peerReadQueueSize+2)
+			for i := range sizes {
+				sizes[i] = size
+			}
+			sizes[peerReadQueueSize] = heldSize
+			sent, result := sendFrames(tp.remote, budgetMsgs(sizes))
+			for i := 0; i <= peerReadQueueSize; i++ {
+				expectSent(t, sent, i)
+			}
+			waitForCond(t, "readLoop holding a decoded frame blocked on a full readCh", func() bool {
+				return len(p.readCh) == peerReadQueueSize && p.readBudget.inUse() == queuedBytes+heldSize
+			})
+			// Blocked on enqueue, readLoop no longer reads the socket.
+			expectWriteBlocked(t, sent, 100*time.Millisecond)
+			if n := len(p.readCh); n != peerReadQueueSize {
+				t.Fatalf("readCh holds %d messages while blocked, want %d", n, peerReadQueueSize)
+			}
+			expectInUse(t, p.readBudget, queuedBytes+heldSize)
+			if peak := p.readBudget.peakUse(); peak != queuedBytes+legacyReadReservation {
+				t.Fatalf("peak buffered bytes = %d, want %d", peak, queuedBytes+legacyReadReservation)
+			}
+
+			start := time.Now()
+			tc.stop(tp)
+			select {
+			case <-tp.done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("legacyPeer.run did not exit within 2s")
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("closing a peer blocked on enqueue took %v, want < 1s", elapsed)
+			}
+			// Name the missing refund when the budget did not return to zero.
+			switch used := p.readBudget.inUse(); used {
+			case 0:
+			case heldSize:
+				t.Fatalf("budget holds %d bytes after close: readLoop did not refund the frame it held", used)
+			case queuedBytes:
+				t.Fatalf("budget holds %d bytes after close: teardown did not drain readCh", used)
+			default:
+				t.Fatalf("budget holds %d bytes after close, want 0", used)
+			}
+			tp.waitRunDone(t)
+			// The remote's write that readLoop never read fails once the pipe closes.
+			expectSendResult(t, result, true)
+		})
+	}
+}
+
 func TestLegacyPeerReadBudgetCloseUnblocksStalledReadLoop(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		name string
-		stop func(tp *budgetTestPeer)
-	}{
-		{"Disconnect", func(tp *budgetTestPeer) { tp.peer.Disconnect(p2p.DiscQuitting) }},
-		{"ParentContextCancel", func(tp *budgetTestPeer) { tp.cancel() }},
-	}
-	for _, tc := range cases {
+	for _, tc := range budgetStopCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tp := startBudgetTestPeer(t, nil)
@@ -582,8 +857,17 @@ func TestLegacyPeerReadBudgetSlowProtocolConsumer(t *testing.T) {
 		Version: 1,
 		Length:  4,
 		Run: func(peer p2p.Peer, rw p2p.MsgReadWriter) error {
-			budget := peer.(*legacyPeer).readBudget
-			<-release // stall until the queue has filled to the byte cap
+			lp := peer.(*legacyPeer)
+			budget := lp.readBudget
+			// Stall until the queue has filled to the byte cap. Also give up when
+			// the peer closes, so a test that fails before close(release) never
+			// leaves this goroutine blocking TaskGroup.Stop in cleanup.
+			select {
+			case <-release:
+			case <-lp.tg.Context().Done():
+				consumed <- p2p.ErrServerStopped
+				return p2p.ErrServerStopped
+			}
 			for i, want := range msgs {
 				msg, err := rw.ReadMsg()
 				if err != nil {
