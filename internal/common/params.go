@@ -451,10 +451,19 @@ func (c ProtocolParamsConfig) Validate() error {
 	if c.RewardTickDurationInEpochs == 0 {
 		return ErrInvalidProtocolParams
 	}
-	// Signed sizing caps must be strictly positive. Zero rejects all content, and
-	// a negative value either wraps to an effectively unbounded cap when
-	// converted with uint64(...) (e.g. the pre-DP momentum content limit in
-	// verifyMomentumContent) or rejects everything when compared to a length.
+	// Signed sizing caps must be strictly positive. Per field:
+	//   - MaxMomentumContentPreDP is converted with uint64(...) by the pre-DP
+	//     verifier (verifyMomentumContent): a negative value wraps to an
+	//     effectively unbounded cap, and zero rejects every non-empty momentum
+	//     (empty momentums still pass). The block selector ignores values <= 0
+	//     and falls back to PreDPMaxAccountBlocks (100), so a non-positive value
+	//     would also split selector and verifier.
+	//   - MaxDescendantDepth is compared directly against len(descendants) in
+	//     the VM, so a non-positive value rejects every embedded call that emits
+	//     a descendant.
+	//   - MaxUncommittedBlocksPerAccount and MaxDataLength are validated for
+	//     config consistency; their runtime paths currently use package
+	//     constants (chain.MaxUncommittedBlocksPerAccount, pow.MaxDataLength).
 	for _, f := range [...]struct {
 		name  string
 		value int
