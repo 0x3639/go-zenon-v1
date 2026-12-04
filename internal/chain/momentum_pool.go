@@ -909,6 +909,15 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 // opMu, reconciles AccountPool outside opMu (respecting OWNERSHIP.tsv lock rank),
 // and returns DeferredChainEvents so callers invoke Notify() outside both opMu
 // and L1 AcquireInsert() (Unlock-Before-Callback Law, spec/02 §6).
+//
+// If a DelegationIndex, TimestampIndex, or ChainCache update fails after
+// bc.Commit() has published the batch, the whole batch is rolled back to the
+// pre-batch frontier (NomStore, SporkIndex, DelegationIndex, TimestampIndex,
+// and ChainCache), mirroring the single-momentum path in
+// AddMomentumTransactionDeferred. The index error is then returned unchanged.
+// The error carries ErrCanonicalStateUncertain only if that rollback itself
+// fails. No listener events or AccountPool reconciliation are produced for a
+// rejected batch.
 func (mp *MomentumPool) CommitCoalescedBatch(
 	bc *storage.BatchCommitter,
 	items []CoalescedMomentumItem,
@@ -1032,16 +1041,18 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		}
 		if err := mp.delegIdx.ApplyPatchWithReader(m.Height, item.FullPatch, delegReader); err != nil {
 			preView.Release()
+			rbErr := mp.rollbackCoalescedBatchLocked(curFrontier.Height)
 			mp.opMu.Unlock()
-			return nil, errors.Join(ErrCanonicalStateUncertain, err)
+			return nil, joinRollbackErr(err, rbErr)
 		}
 		if batchZnn != nil && i+1 < len(items) {
 			batchZnn.recordPatch(item.FullPatch)
 		}
 		if err := mp.timeIdx.AppendWithHash(m.Height, m.TimestampUnix, m.Hash); err != nil {
 			preView.Release()
+			rbErr := mp.rollbackCoalescedBatchLocked(curFrontier.Height)
 			mp.opMu.Unlock()
-			return nil, errors.Join(ErrCanonicalStateUncertain, err)
+			return nil, joinRollbackErr(err, rbErr)
 		}
 		if mp.chainCache != nil {
 			cacheSteps = append(cacheSteps, cache.CoalescedCacheStep{
@@ -1065,8 +1076,9 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 
 	if mp.chainCache != nil && len(cacheSteps) > 0 {
 		if err := mp.chainCache.AddCoalescedBatch(cacheSteps); err != nil {
+			rbErr := mp.rollbackCoalescedBatchLocked(curFrontier.Height)
 			mp.opMu.Unlock()
-			return nil, errors.Join(ErrCanonicalStateUncertain, err)
+			return nil, joinRollbackErr(err, rbErr)
 		}
 	}
 
@@ -1257,6 +1269,20 @@ func (mp *MomentumPool) rollbackNomAndIndexesLocked(prevHeight uint64) error {
 	view.Release()
 	mp.timeIdx.TruncateTo(prevHeight)
 	return errors.Join(sporkErr, delegErr)
+}
+
+// rollbackCoalescedBatchLocked reverts a coalesced batch that bc.Commit() has
+// already published but whose post-commit index updates failed. It pops
+// NomStore back to baseHeight (the pre-batch frontier) in one PopTo and resyncs
+// SporkIndex, DelegationIndex, TimestampIndex, and ChainCache to that view, so
+// partially applied index heights are discarded. CommitCoalescedBatch has not
+// advanced finality for the batch yet (advanceFinalityLocked runs only after
+// every index update succeeds). If another caller moved the watermark past
+// baseHeight anyway, PopTo fails and the caller reports
+// ErrCanonicalStateUncertain. Caller holds opMu and has released any
+// pre-commit FrontierView.
+func (mp *MomentumPool) rollbackCoalescedBatchLocked(baseHeight uint64) error {
+	return mp.popAndSyncLocked(baseHeight, false)
 }
 
 func (mp *MomentumPool) popAndSyncLocked(targetHeight uint64, singlePop bool) error {

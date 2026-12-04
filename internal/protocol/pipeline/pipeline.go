@@ -1416,6 +1416,11 @@ func (p *Pipeline) executeCoalescedChunk(
 			// so ZERO callbacks fire under opMu or L1 AcquireInsert().
 			ev, err := p.mp.CommitCoalescedBatch(bc, commitItems)
 			if err != nil {
+				// The batch was rejected (rolled back by the MomentumPool, or
+				// reported as ErrCanonicalStateUncertain) and bc cannot be
+				// reused. Drop the stage so a later handleChunkErr flush cannot
+				// resubmit bc and replace err with a spurious length mismatch.
+				closeStage()
 				return err
 			}
 			res.CoalescedCommits++
