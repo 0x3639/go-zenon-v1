@@ -1,15 +1,14 @@
 package rpc
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
 
 // LUP-202 (#65): decodeParams must reject an oversized params array without
@@ -44,6 +43,13 @@ func legacyDecodeParams(raw json.RawMessage, minCount, maxCount int) ([]json.Raw
 var decodeParamsBounds = [][2]int{
 	{0, 0}, {0, 1}, {1, 1}, {1, 2}, {2, 2}, {3, 3}, {5, 5},
 	{0, -1}, {2, -1}, {3, 1},
+}
+
+// decodeParamsExtremeBounds are count bounds at the limits of int. No handler
+// passes them, but they must neither panic nor change the result.
+var decodeParamsExtremeBounds = [][2]int{
+	{0, math.MaxInt}, {math.MaxInt, 0}, {math.MaxInt, math.MaxInt},
+	{math.MaxInt, -1}, {math.MinInt, 0}, {math.MinInt, math.MaxInt}, {-1, -1},
 }
 
 // zeroArray returns a JSON array of n zeros.
@@ -98,14 +104,16 @@ func init() {
 // error message.
 func checkDecodeParamsParity(t *testing.T, raw []byte) {
 	t.Helper()
-	for _, b := range decodeParamsBounds {
-		gotP, gotErr := decodeParams(raw, b[0], b[1])
-		wantP, wantErr := legacyDecodeParams(raw, b[0], b[1])
-		if !reflect.DeepEqual(gotErr, wantErr) {
-			t.Fatalf("decodeParams(%.80q, %d, %d) error = %v, legacy = %v", raw, b[0], b[1], gotErr, wantErr)
-		}
-		if !reflect.DeepEqual(gotP, wantP) {
-			t.Fatalf("decodeParams(%.80q, %d, %d) = %q, legacy = %q", raw, b[0], b[1], gotP, wantP)
+	for _, bounds := range [][][2]int{decodeParamsBounds, decodeParamsExtremeBounds} {
+		for _, b := range bounds {
+			gotP, gotErr := decodeParams(raw, b[0], b[1])
+			wantP, wantErr := legacyDecodeParams(raw, b[0], b[1])
+			if !reflect.DeepEqual(gotErr, wantErr) {
+				t.Fatalf("decodeParams(%.80q, %d, %d) error = %v, legacy = %v", raw, b[0], b[1], gotErr, wantErr)
+			}
+			if !reflect.DeepEqual(gotP, wantP) {
+				t.Fatalf("decodeParams(%.80q, %d, %d) = %q, legacy = %q", raw, b[0], b[1], gotP, wantP)
+			}
 		}
 	}
 }
@@ -213,75 +221,141 @@ func TestDecodeParamsNullEmptyNonArrayMalformedTrailing(t *testing.T) {
 	}
 }
 
+// Count bounds at the limits of int must not panic when sizing the result, and
+// `[]` must still come back as a non-nil empty slice, as json.Unmarshal
+// returned it.
+func TestDecodeParamsExtremeCountBounds(t *testing.T) {
+	tooFew := fmt.Sprintf("too few arguments, want at least %d", math.MaxInt)
+	cases := []struct {
+		raw      string
+		min, max int
+		wantN    int
+		wantErr  string
+	}{
+		{"[]", 0, math.MaxInt, 0, ""},
+		{"[]", math.MaxInt, 0, 0, tooFew},
+		{"[]", math.MaxInt, math.MaxInt, 0, tooFew},
+		{"[]", math.MinInt, 0, 0, ""},
+		{"[1,2,3]", 0, math.MaxInt, 3, ""},
+		{"[1,2,3]", math.MaxInt, 0, 0, tooFew},
+		{"[1,2,3]", math.MinInt, math.MaxInt, 3, ""},
+		{"[" + strings.Repeat("0,", 99) + "0]", 0, math.MaxInt, 100, ""},
+	}
+	for _, tc := range cases {
+		params, err := decodeParams(json.RawMessage(tc.raw), tc.min, tc.max)
+		if tc.wantErr != "" {
+			rpcErr, ok := err.(*RPCError)
+			if !ok || rpcErr.Code != ErrCodeInvalidParams || rpcErr.Message != tc.wantErr || params != nil {
+				t.Fatalf("decodeParams(%.20q, %d, %d) = %q, %v; want -32602 %q", tc.raw, tc.min, tc.max, params, err, tc.wantErr)
+			}
+			continue
+		}
+		if err != nil || params == nil || len(params) != tc.wantN {
+			t.Fatalf("decodeParams(%.20q, %d, %d) = %#v, %v; want %d non-nil params", tc.raw, tc.min, tc.max, params, err, tc.wantN)
+		}
+	}
+
+	for _, limit := range []int{math.MaxInt, -1, 0} {
+		elems, over, err := splitJSONArray([]byte("[]"), limit)
+		if err != nil || over || elems == nil || len(elems) != 0 {
+			t.Fatalf("splitJSONArray(`[]`, %d) = %#v, %v, %v; want non-nil empty", limit, elems, over, err)
+		}
+	}
+}
+
+// minAllocBytes returns the fewest bytes the process allocated during any of
+// runs calls of measured, after one unmeasured call of warm.
+//
+// warm must take the same code path as measured, on an input small enough to
+// be cheap. The runtime.GC below empties every sync.Pool, and the first use of
+// a pool after that allocates a fresh per-P array of 128 bytes per P: 32 KiB
+// per pool at GOMAXPROCS=256, and this path uses at least json's scanner pool
+// and fmt's printer pool. warm pays for those refills so measured is not
+// charged for them. A GC between measured calls can empty the pools again,
+// which is why the minimum is taken. A copy of the payload, or an allocation
+// per element, happens on every call, so it still shows in the minimum.
+func minAllocBytes(runs int, warm, measured func()) uint64 {
+	runtime.GC()
+	warm()
+	best := uint64(math.MaxUint64)
+	var before, after runtime.MemStats
+	for range runs {
+		runtime.ReadMemStats(&before)
+		measured()
+		runtime.ReadMemStats(&after)
+		best = min(best, after.TotalAlloc-before.TotalAlloc)
+	}
+	return best
+}
+
+// decodeParamsAllocCeiling bounds what decodeParams may allocate for a
+// rejected array of any size. It is far below every payload in these tests,
+// so one copy of the payload, or one allocation per element, exceeds it.
+const decodeParamsAllocCeiling = 64 << 10
+
 // Before LUP-202 a 15 MiB `[0,0,…]` (the WebSocket frame cap) allocated about
 // 976 MiB, one RawMessage per element, before returning "too many arguments".
 func TestDecodeParamsOversizedArrayBoundedAlloc(t *testing.T) {
 	raw := oversizedZeroArray(MaxWSFrameSize)
 	const want = "too many arguments, want at most 1"
 	check := func(err error) {
+		t.Helper()
 		if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeInvalidParams || rpcErr.Message != want {
-			t.Fatalf("decodeParams(15 MiB array, 0, 1) = %v, want -32602 %q", err, want)
+			t.Fatalf("decodeParams(oversized array, 0, 1) = %v, want -32602 %q", err, want)
 		}
 	}
-
-	// A single measured call first, so a regression fails fast instead of
-	// running the benchmark loop over ~1 GiB per iteration.
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	_, err := decodeParams(raw, 0, 1)
-	runtime.ReadMemStats(&after)
+	var err error
+	got := minAllocBytes(2,
+		func() { _, err := decodeParams(zeroArray(3), 0, 1); check(err) },
+		func() { _, err = decodeParams(raw, 0, 1) })
 	check(err)
-	const maxBytes = 64 << 10
-	if delta := after.TotalAlloc - before.TotalAlloc; delta > maxBytes {
-		t.Fatalf("decodeParams(%d-byte array, 0, 1) allocated %d bytes, want <= %d", len(raw), delta, maxBytes)
+	if got > decodeParamsAllocCeiling {
+		t.Fatalf("decodeParams(%d-byte array, 0, 1) allocated %d bytes, want <= %d (legacy: ~976 MiB)", len(raw), got, decodeParamsAllocCeiling)
 	}
-
-	res := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_, err := decodeParams(raw, 0, 1)
-			check(err)
-		}
-	})
-	if res.N == 0 {
-		t.Fatal("testing.Benchmark ran no iterations")
-	}
-	if got := res.AllocedBytesPerOp(); got > maxBytes {
-		t.Fatalf("decodeParams(%d-byte array, 0, 1): %d B/op, want <= %d (legacy: ~976 MiB/op)", len(raw), got, maxBytes)
-	}
-	t.Logf("15 MiB oversized params: %d B/op, %d allocs/op, %v/op", res.AllocedBytesPerOp(), res.AllocsPerOp(), res.T/time.Duration(res.N))
+	t.Logf("%d-byte oversized params: %d bytes allocated", len(raw), got)
 }
 
-// A large argument that is within bounds costs one copy of itself, and a large
-// argument followed by one too many costs no copy at all.
+// A large argument that is within bounds costs one copy of itself. A large
+// argument in an array rejected as too long, or as too short, costs no copy.
 func TestDecodeParamsLargeArgumentAlloc(t *testing.T) {
-	big := `"` + strings.Repeat("a", 8<<20) + `"`
-	measure := func(raw []byte, minCount, maxCount int) (uint64, error) {
-		runtime.GC()
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		_, err := decodeParams(raw, minCount, maxCount)
-		runtime.ReadMemStats(&after)
-		return after.TotalAlloc - before.TotalAlloc, err
+	big := `"` + strings.Repeat("a", 4<<20) + `"`
+	const tooMany1 = "too many arguments, want at most 1"
+	const tooFew2 = "too few arguments, want at least 2"
+	cases := []struct {
+		name               string
+		small, raw         string
+		minCount, maxCount int
+		wantErr            string
+		minAlloc, maxAlloc uint64
+	}{
+		{"in bounds", `["a"]`, "[" + big + "]", 1, 1, "", uint64(len(big)), uint64(len(big)) + decodeParamsAllocCeiling},
+		{"too many", `["a",0]`, "[" + big + ",0]", 1, 1, tooMany1, 0, decodeParamsAllocCeiling},
+		{"too few", `["a"]`, "[" + big + "]", 2, 2, tooFew2, 0, decodeParamsAllocCeiling},
+		{"too few, unbounded", `["a"]`, "[" + big + "]", 2, -1, tooFew2, 0, decodeParamsAllocCeiling},
 	}
-
-	inBounds := []byte("[" + big + "]")
-	delta, err := measure(inBounds, 1, 1)
-	if err != nil {
-		t.Fatalf("decodeParams([8 MiB string], 1, 1): %v", err)
-	}
-	if limit := uint64(len(big)) + 64<<10; delta > limit {
-		t.Fatalf("decodeParams([8 MiB string], 1, 1) allocated %d bytes, want <= %d (one copy)", delta, limit)
-	}
-
-	overBound := []byte("[" + big + ",0]")
-	delta, err = measure(overBound, 1, 1)
-	if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Message != "too many arguments, want at most 1" {
-		t.Fatalf("decodeParams([8 MiB string, 0], 1, 1) = %v, want too many arguments", err)
-	}
-	if delta > 64<<10 {
-		t.Fatalf("decodeParams([8 MiB string, 0], 1, 1) allocated %d bytes, want <= %d (no copy)", delta, 64<<10)
+	for _, tc := range cases {
+		check := func(params []json.RawMessage, err error) {
+			t.Helper()
+			if tc.wantErr == "" {
+				if err != nil || len(params) != 1 {
+					t.Fatalf("%s: decodeParams = %d params, %v; want 1 param", tc.name, len(params), err)
+				}
+				return
+			}
+			if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeInvalidParams || rpcErr.Message != tc.wantErr || params != nil {
+				t.Fatalf("%s: decodeParams = %d params, %v; want -32602 %q", tc.name, len(params), err, tc.wantErr)
+			}
+		}
+		raw := []byte(tc.raw)
+		var params []json.RawMessage
+		var err error
+		got := minAllocBytes(2,
+			func() { check(decodeParams([]byte(tc.small), tc.minCount, tc.maxCount)) },
+			func() { params, err = decodeParams(raw, tc.minCount, tc.maxCount) })
+		check(params, err)
+		if got < tc.minAlloc || got > tc.maxAlloc {
+			t.Fatalf("%s: decodeParams([%d-byte string ...], %d, %d) allocated %d bytes, want %d..%d", tc.name, len(big), tc.minCount, tc.maxCount, got, tc.minAlloc, tc.maxAlloc)
+		}
 	}
 }
 
@@ -296,25 +370,44 @@ func TestHandlePayloadOversizedParamsBoundedAlloc(t *testing.T) {
 		}
 		return "ok", nil
 	})
-	prefix := []byte(`{"jsonrpc":"2.0","id":1,"method":"test.oneArg","params":`)
-	params := oversizedZeroArray(MaxWSFrameSize - len(prefix) - 1)
-	payload := append(append(append([]byte(nil), prefix...), params...), '}')
-
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	resp, ok := d.HandlePayload(context.Background(), payload)
-	runtime.ReadMemStats(&after)
-
-	want := `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"too many arguments, want at most 1"}}`
-	if !ok || !bytes.Equal(resp, []byte(want)) {
-		t.Fatalf("HandlePayload(15 MiB params) = %s, want %s", resp, want)
+	request := func(params []byte) []byte {
+		return fmt.Appendf(nil, `{"jsonrpc":"2.0","id":1,"method":"test.oneArg","params":%s}`, params)
 	}
-	delta := after.TotalAlloc - before.TotalAlloc
+	payload := request(oversizedZeroArray(MaxWSFrameSize - len(request(nil))))
+	if len(payload) > MaxWSFrameSize {
+		t.Fatalf("request is %d bytes, want <= %d", len(payload), MaxWSFrameSize)
+	}
+
+	const want = `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"too many arguments, want at most 1"}}`
+	check := func(resp []byte, ok bool) {
+		t.Helper()
+		if !ok || string(resp) != want {
+			t.Fatalf("HandlePayload(oversized params) = %s, want %s", resp, want)
+		}
+	}
+	var resp []byte
+	var ok bool
+	delta := minAllocBytes(1,
+		func() { check(d.HandlePayload(context.Background(), request(zeroArray(3)))) },
+		func() { resp, ok = d.HandlePayload(context.Background(), payload) })
+	check(resp, ok)
 	if limit := uint64(len(payload)) + 1<<20; delta > limit {
 		t.Fatalf("HandlePayload(%d-byte request) allocated %d bytes, want <= %d (legacy: ~976 MiB)", len(payload), delta, limit)
 	}
-	t.Logf("15 MiB request with oversized params: %d bytes allocated", delta)
+	t.Logf("%d-byte request with oversized params: %d bytes allocated", len(payload), delta)
+}
+
+// BenchmarkDecodeParamsOversizedArray measures rejecting a WebSocket-frame-
+// sized `[0,0,…]` against a one-argument handler. Legacy: ~976 MiB/op.
+func BenchmarkDecodeParamsOversizedArray(b *testing.B) {
+	raw := oversizedZeroArray(MaxWSFrameSize)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	for b.Loop() {
+		if _, err := decodeParams(raw, 0, 1); err == nil {
+			b.Fatal("decodeParams accepted an oversized array")
+		}
+	}
 }
 
 func FuzzDecodeParamsMatchesLegacy(f *testing.F) {
