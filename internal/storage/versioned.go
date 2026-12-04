@@ -543,8 +543,9 @@ func (it *frontierIterator) Close() error {
 // FrontierView snapshots over a KVEngine.
 //
 // Concurrency model (OWNERSHIP.tsv):
-//   - Mutations (Add, Pop, PopTo, BatchCommitter.Commit, Prune*, Close)
-//     serialize on commitMu (lock rank L5).
+//   - Mutations (Add, Pop, PopTo, BatchCommitter.Commit, Prune*, ResetAll,
+//     Close) and FinalityWatermark advancement (SetFinalizedHeight) serialize
+//     on commitMu (lock rank L5).
 //   - Readers call AcquireView() completely lock-free using atomic.Pointer and
 //     per-P cache-line-padded acquire slots + striped refcounts (zero mutexes,
 //     zero shared cache-line bouncing).
@@ -574,7 +575,7 @@ type VersionedStore struct {
 	curPhase        atomic.Uint64 // 0 or 1; flipped only under commitMu (or Close)
 	closedFlag      atomic.Bool
 	mutationSeq     atomic.Uint64 // even when quiescent, odd while updating HotCache + FrontierView
-	finalizedHeight atomic.Uint64
+	finalizedHeight atomic.Uint64 // stored only under commitMu; lock-free loads
 	_               [24]byte
 
 	// Intrusive lock-free Treiber stack of retired views whose refcount reached 0
@@ -722,20 +723,36 @@ func (s *VersionedStore) Height() uint64 {
 
 // SetFinalizedHeight advances the monotonic FinalityWatermark (spec/02 §5.3
 // Seam 4). Pop and PopTo refuse to roll back below this height with
-// ErrBelowFinalizedHeight.
+// ErrBelowFinalizedHeight, and ResetAll refuses while it is non-zero.
+//
+// Advancement serializes on commitMu (LUP-210, #83). Pop, PopTo and ResetAll
+// check the watermark and commit their batch inside one commitMu critical
+// section, so an advance can never land between that check and that commit:
+// it is ordered either before the rollback (which is then refused) or after it
+// has fully committed. The watermark is a monotonic max and is deliberately
+// not clamped to Height() (spec model Law 19, vs_set_finalized); a watermark
+// above the frontier only makes later rollbacks stricter.
+//
+// commitMu is a leaf lock (rank L5) and nothing called under it re-enters the
+// store, so callers may hold their own locks (e.g. MomentumPool.opMu) here.
 func (s *VersionedStore) SetFinalizedHeight(height uint64) {
-	for {
-		cur := s.finalizedHeight.Load()
-		if height <= cur {
-			return
-		}
-		if s.finalizedHeight.CompareAndSwap(cur, height) {
-			return
-		}
+	// Lock-free no-op fast path: the watermark only ever grows, so a height at
+	// or below an observed value can never become an advance. Duplicate and
+	// stale finality notifications therefore never wait behind a commit.
+	if height <= s.finalizedHeight.Load() {
+		return
 	}
+	s.commitMu.Lock()
+	// All writers of finalizedHeight hold commitMu, so re-check and store.
+	if height > s.finalizedHeight.Load() {
+		s.finalizedHeight.Store(height)
+	}
+	s.commitMu.Unlock()
 }
 
-// FinalizedHeight returns the current FinalityWatermark height.
+// FinalizedHeight returns the current FinalityWatermark height via a lock-free
+// atomic load. The value is monotonic, but outside commitMu it is only a
+// snapshot: Pop, PopTo and ResetAll re-check it under commitMu before mutating.
 func (s *VersionedStore) FinalizedHeight() uint64 {
 	return s.finalizedHeight.Load()
 }
@@ -1294,6 +1311,9 @@ func (s *VersionedStore) readHeightHashMetaLocked(height uint64) (types.Hash, er
 	return types.BytesToHash(hCopy)
 }
 
+// popToLocked must be called with commitMu held. SetFinalizedHeight also takes
+// commitMu, so the watermark checked here cannot advance before the rollback
+// batch below commits (LUP-210).
 func (s *VersionedStore) popToLocked(targetHeight uint64) error {
 	if targetHeight < s.finalizedHeight.Load() {
 		return ErrBelowFinalizedHeight
