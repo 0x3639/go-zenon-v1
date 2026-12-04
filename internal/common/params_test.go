@@ -504,10 +504,15 @@ func TestValidateRejectsWrappedZnnShareTotals(t *testing.T) {
 		check("NewProtocolParams()", err)
 		_, err = base.With(setZnnShares(tc.shares))
 		check("With()", err)
-	}
 
-	// Rejected overrides must not leak into the source params.
-	if got := base.Config(); got.PillarDelegationZnnSharePct != 24 || got.LiquidityZnnSharePct != 13 {
-		t.Fatalf("rejected With() mutated base params: %+v", got)
+		// A rejected override must not leak into the source params: every
+		// field, including all four ZNN shares, must still match the
+		// snapshot taken before any With() call.
+		if got := base.Config(); got != baseCfg {
+			t.Fatalf("%s: rejected With() mutated base params: ZNN shares = [%d %d %d %d], want %v",
+				tc.name,
+				got.PillarDelegationZnnSharePct, got.PillarProducingZnnSharePct,
+				got.SentinelZnnSharePct, got.LiquidityZnnSharePct, alphanet)
+		}
 	}
 }
