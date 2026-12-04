@@ -63,6 +63,22 @@ type PeerDB struct {
 	maxRecords int
 	records    map[peer.ID]PeerRecord
 	closed     bool
+
+	// seedMu serializes Seeds calls and guards the origin rotation state
+	// below. Lock order: seedMu, then mu. Seeds therefore needs only a read
+	// lock on the record set, and concurrent callers still each advance the
+	// rotation exactly once.
+	seedMu sync.Mutex
+	// seedLastOrigin is the origin group of the last entry Seeds returned.
+	// The next call resumes at the first origin that sorts strictly after
+	// it. Because the cursor is a key rather than an index, origins added or
+	// removed between calls neither shift the rotation nor skip a group.
+	seedLastOrigin string
+	// seedHasLast reports whether seedLastOrigin is set. Until then the
+	// first call starts at seedOffset (random per process), so restarts do
+	// not always favor the same lexicographically smallest groups.
+	seedHasLast bool
+	seedOffset  uint64
 }
 
 // NewPeerDB opens or creates a PeerDB over cfg.Engine (or an in-memory engine if nil).
@@ -84,6 +100,7 @@ func NewPeerDB(cfg PeerDBConfig) (*PeerDB, error) {
 		clock:      clk,
 		maxRecords: maxRec,
 		records:    make(map[peer.ID]PeerRecord),
+		seedOffset: randomSeedOffset(),
 	}
 	if err := db.loadLocked(); err != nil {
 		return nil, err
@@ -417,11 +434,18 @@ func (db *PeerDB) Delete(id peer.ID) error {
 }
 
 // Seeds selects up to n peers round-robin across origin groups so dial seeds
-// maximize network diversity (spec/08 §1.3).
+// maximize network diversity (spec/08 §1.3). Origins are visited in sorted
+// order, but each call starts just after the origin of the last entry the
+// previous call returned. Repeated calls with n smaller than the number of
+// origins therefore cycle through every group (higher IPv4 prefixes, ipv6:,
+// relayed, unobserved) instead of always taking the lowest-sorting ones.
+// A single call never returns the same peer twice.
 func (db *PeerDB) Seeds(n int) []PeerEntry {
 	if n <= 0 {
 		return nil
 	}
+	db.seedMu.Lock()
+	defer db.seedMu.Unlock()
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	if len(db.records) == 0 {
@@ -456,29 +480,63 @@ func (db *PeerDB) Seeds(n int) []PeerEntry {
 		})
 		byOrigin[orig] = list
 	}
+	if len(origins) == 0 {
+		return nil
+	}
 	sort.Strings(origins)
 
+	start := db.seedStartLocked(origins)
 	out := make([]PeerEntry, 0, min(n, len(db.records)))
 	cursors := make([]int, len(origins))
+	last := -1
 	for len(out) < n {
 		progressed := false
-		for i, orig := range origins {
-			list := byOrigin[orig]
+		for k := 0; k < len(origins) && len(out) < n; k++ {
+			i := (start + k) % len(origins)
+			list := byOrigin[origins[i]]
 			if cursors[i] >= len(list) {
 				continue
 			}
 			out = append(out, list[cursors[i]])
 			cursors[i]++
+			last = i
 			progressed = true
-			if len(out) >= n {
-				break
-			}
 		}
 		if !progressed {
 			break
 		}
 	}
+	if last >= 0 {
+		db.seedLastOrigin = origins[last]
+		db.seedHasLast = true
+	}
 	return out
+}
+
+// seedStartLocked returns the index in the sorted origins slice where this
+// Seeds call begins: the first origin sorting strictly after seedLastOrigin,
+// wrapping to 0. seedLastOrigin may no longer exist; SearchStrings then
+// yields its successor. Before any call has returned an entry, it uses the
+// random seedOffset. db.seedMu must be held.
+func (db *PeerDB) seedStartLocked(origins []string) int {
+	if !db.seedHasLast {
+		return int(db.seedOffset % uint64(len(origins)))
+	}
+	i := sort.SearchStrings(origins, db.seedLastOrigin)
+	if i < len(origins) && origins[i] == db.seedLastOrigin {
+		i++
+	}
+	return i % len(origins)
+}
+
+// randomSeedOffset returns a random first-call rotation offset for
+// Seeds, or 0 if the system randomness source fails.
+func randomSeedOffset() uint64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0
+	}
+	return binary.BigEndian.Uint64(b[:])
 }
 
 // DialBackoff computes exponential dial backoff in [5s..5m] with ±30% jitter
