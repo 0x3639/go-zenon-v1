@@ -216,8 +216,10 @@ func (n *ValidatorNode) WriteConfig(genesisPath string, seeders, bootstrapPeers 
 //     WebSocket client, are accepted. Browser origins other than
 //     http://localhost and http://<hostname> are rejected.
 //
-// The lists must be written as JSON [] rather than null: zenon-rs cannot
-// decode null into its list fields.
+// Writing the lists as explicit JSON [] (never omitted, never null) is the
+// fuzzer's output contract for these keys. An explicit [] replaces go-zenon
+// master's ["*"] defaults, and the generated file states the effective value
+// instead of depending on how each implementation treats an absent key or null.
 func localOnlyRPCConfig(httpPort, wsPort uint16, enableWS bool) map[string]any {
 	return map[string]any{
 		"EnableHTTP":       true,

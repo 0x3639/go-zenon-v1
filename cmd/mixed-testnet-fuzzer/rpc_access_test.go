@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -25,10 +26,66 @@ import (
 const fakeNodeProcessEnv = "MIXED_TESTNET_FUZZER_FAKE_NODE"
 
 func TestMain(m *testing.M) {
-	if os.Getenv(fakeNodeProcessEnv) == "1" {
+	if isFakeNodeProcess(os.Getenv(fakeNodeProcessEnv), os.Args[1:]) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+// isFakeNodeProcess reports whether this test binary was started in place of a
+// node binary. Both the opt-in env value and the exact node launch shape
+// "--data <dir> --config <dir>/config.json" are required, so an inherited
+// MIXED_TESTNET_FUZZER_FAKE_NODE=1 on its own never makes `go test` exit 0
+// without running the suite.
+func isFakeNodeProcess(env string, args []string) bool {
+	return env == "1" &&
+		len(args) == 4 &&
+		args[0] == "--data" && args[1] != "" &&
+		args[2] == "--config" && args[3] == filepath.Join(args[1], "config.json")
+}
+
+func TestIsFakeNodeProcess(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "cold")
+	launch := []string{"--data", dataDir, "--config", filepath.Join(dataDir, "config.json")}
+	for _, tc := range []struct {
+		name string
+		env  string
+		args []string
+		want bool
+	}{
+		{"node launch", "1", launch, true},
+		{"node launch without env", "", launch, false},
+		{"node launch with other env value", "true", launch, false},
+		{"go test flags", "1", []string{"-test.v", "-test.run=^TestX$"}, false},
+		{"no args", "1", nil, false},
+		{"empty data dir", "1", []string{"--data", "", "--config", "config.json"}, false},
+		{"config outside data dir", "1", []string{"--data", dataDir, "--config", "/elsewhere/config.json"}, false},
+		{"extra arg", "1", append(slices.Clone(launch), "-test.v"), false},
+		{"swapped flags", "1", []string{"--config", filepath.Join(dataDir, "config.json"), "--data", dataDir}, false},
+	} {
+		if got := isFakeNodeProcess(tc.env, tc.args); got != tc.want {
+			t.Errorf("%s: isFakeNodeProcess(%q, %q) = %v, want %v", tc.name, tc.env, tc.args, got, tc.want)
+		}
+	}
+}
+
+// TestInheritedFakeNodeEnvStillRunsSuite re-runs this test binary the way
+// `go test` does, but with the fake-node env var inherited. TestMain must
+// still run the selected test rather than exit 0 silently.
+func TestInheritedFakeNodeEnvStillRunsSuite(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestIsFakeNodeProcess$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(), fakeNodeProcessEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("child test binary: %v\n%s", err, out)
+	}
+	if !bytes.Contains(out, []byte("--- PASS: TestIsFakeNodeProcess")) {
+		t.Fatalf("with %s=1 inherited, the child skipped the suite:\n%s", fakeNodeProcessEnv, out)
+	}
 }
 
 // wantLocalOnlyRPCAccess is the exact JSON every generated config must carry for
@@ -56,9 +113,10 @@ func newTestValidatorNode(t *testing.T, kind NodeImpl) *ValidatorNode {
 }
 
 // assertLocalOnlyRPCAccess checks a generated config.json: the three access
-// lists are present with exactly the restrictive values (an absent key would
-// inherit go-zenon master's ["*"] default, and null breaks zenon-rs), the
-// listeners stay on loopback, and no "*" appears anywhere in the file.
+// lists are present with exactly the restrictive values, the listeners stay on
+// loopback, and no "*" appears anywhere in the file. An absent key would
+// inherit go-zenon master's ["*"] default. A null value is rejected too,
+// because explicit [] is the fuzzer's output contract for these lists.
 func assertLocalOnlyRPCAccess(t *testing.T, cfgPath string, wantEnableWS bool) {
 	t.Helper()
 	raw, err := os.ReadFile(cfgPath)
@@ -264,12 +322,30 @@ func TestGeneratedRPCConfigAdmitsFuzzerClientButNotBrowsers(t *testing.T) {
 	t.Cleanup(client.http.CloseIdleConnections)
 
 	t.Run("fuzzer HTTP client", func(t *testing.T) {
+		// Record the headers of every request the client hands to its transport.
+		// http.Transport itself never adds an Origin header.
+		var sent []http.Header
+		base := client.http.Transport
+		client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			sent = append(sent, r.Header.Clone())
+			return base.RoundTrip(r)
+		})
+		defer func() { client.http.Transport = base }()
+
 		res, rpcErr, err := client.CallRaw("stats.ping", nil)
 		if err != nil || rpcErr != nil {
 			t.Fatalf("CallRaw: err=%v rpcErr=%v", err, rpcErr)
 		}
 		if string(res) != `"pong"` {
 			t.Fatalf("result = %s, want \"pong\"", res)
+		}
+		if len(sent) != 1 {
+			t.Fatalf("captured %d requests, want 1", len(sent))
+		}
+		for key, vals := range sent[0] {
+			if strings.EqualFold(key, "Origin") {
+				t.Fatalf("fuzzer HTTP client sends an Origin header: %s: %q", key, vals)
+			}
 		}
 	})
 
@@ -350,6 +426,10 @@ func TestGeneratedRPCConfigAdmitsFuzzerClientButNotBrowsers(t *testing.T) {
 		}
 	})
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func portOf(t *testing.T, addr string) uint16 {
 	t.Helper()
