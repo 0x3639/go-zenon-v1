@@ -34,6 +34,26 @@ func (r *identifierFaultReader) NewIter(lower, upper []byte) (storage.KVIterator
 	return r.inner.NewIter(lower, upper)
 }
 
+// errIdentifierPanic is the sentinel panic value raised by identifierPanicReader.
+var errIdentifierPanic = errors.New("historical snapshot reader panicked in Identifier()")
+
+// identifierPanicReader panics on the momentum frontier identifier lookup so
+// MomentumStore.Identifier() panics while every other read succeeds.
+type identifierPanicReader struct {
+	inner storage.KVReader
+}
+
+func (r *identifierPanicReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if len(key) == 1 && key[0] == chain.KeyFrontierIdentifier {
+		panic(errIdentifierPanic)
+	}
+	return r.inner.Get(key)
+}
+
+func (r *identifierPanicReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	return r.inner.NewIter(lower, upper)
+}
+
 // delayedReceiveFixture commits m1 (genesis, funded alice), m2 (confirms
 // alice's Plasma.Fuse send => the receive's acknowledged momentum) and m3
 // (empty), so the frontier MomentumStore is strictly ahead of the receive's MA.
@@ -84,11 +104,14 @@ func newDelayedReceiveFixture(t *testing.T) *delayedReceiveFixture {
 	}
 }
 
+// vmCtx builds the executing context. SporkHeight is the executing (frontier,
+// m3) height, deliberately distinct from the receive's MA (m2), so any premature
+// rebind of the context to the MA on a fail-closed path is observable.
 func (f *delayedReceiveFixture) vmCtx(ms *chain.MomentumStore, loader verifier.MomentumStoreLoader) *AccountVmContext {
 	return NewAccountVmContext(AccountVmContextConfig{
 		Address:       types.PlasmaContract,
 		MomentumStore: ms,
-		SporkHeight:   f.m2.Height,
+		SporkHeight:   f.m3.Height,
 		Params:        f.h.params,
 		StoreLoader:   loader,
 	})
@@ -108,7 +131,35 @@ func countingLoader(load verifier.MomentumStoreLoader, loads, releases *int) ver
 	}
 }
 
-func assertFailClosed(t *testing.T, label string, tx *chain.AccountBlockTransaction, err error, ctx *AccountVmContext, wantIs ...error) {
+// vmCtxAnchor captures every AccountVmContext field GenerateEmbeddedReceive may
+// rebind to the receive's MA.
+type vmCtxAnchor struct {
+	momentumStore    *chain.MomentumStore
+	sporkHeight      uint64
+	frontierMomentum *nom.Momentum
+	frontierResolved bool
+}
+
+func snapshotVmCtxAnchor(ctx *AccountVmContext) vmCtxAnchor {
+	return vmCtxAnchor{
+		momentumStore:    ctx.GetMomentumStore(),
+		sporkHeight:      ctx.SporkHeight(),
+		frontierMomentum: ctx.frontierMomentum,
+		frontierResolved: ctx.frontierResolved,
+	}
+}
+
+// assertVmCtxUnchanged checks that a failed (or panicking) historical snapshot
+// resolution left the VM context exactly as the caller built it: the executing
+// MomentumStore, spork height and lazily resolved frontier momentum.
+func assertVmCtxUnchanged(t *testing.T, label string, ctx *AccountVmContext, before vmCtxAnchor) {
+	t.Helper()
+	if after := snapshotVmCtxAnchor(ctx); after != before {
+		t.Fatalf("%s: VM context mutated on failure: before=%+v after=%+v", label, before, after)
+	}
+}
+
+func assertFailClosed(t *testing.T, label string, tx *chain.AccountBlockTransaction, err error, ctx *AccountVmContext, before vmCtxAnchor, wantIs ...error) {
 	t.Helper()
 	if err == nil || tx != nil {
 		t.Fatalf("%s: got tx=%v err=%v, want fail-closed error and no tx", label, tx, err)
@@ -124,6 +175,13 @@ func assertFailClosed(t *testing.T, label string, tx *chain.AccountBlockTransact
 	// Fail closed BEFORE mutating state: the contract's FIFO sequencer is untouched.
 	if n := len(ctx.Changes().Entries()); n != 0 {
 		t.Fatalf("%s: fail-closed path mutated %d state entries", label, n)
+	}
+	// ...and BEFORE rebinding the context: GetMomentumStore(), SporkHeight() and
+	// the (still unresolved) frontier momentum are exactly as constructed.
+	assertVmCtxUnchanged(t, label, ctx, before)
+	if fm := ctx.FrontierMomentum(); fm == nil || fm.Height != before.sporkHeight {
+		t.Fatalf("%s: FrontierMomentum() = %v, want the executing context's momentum at height %d, not the receive's MA",
+			label, fm, before.sporkHeight)
 	}
 }
 
@@ -145,15 +203,17 @@ func TestGenerateEmbeddedReceiveFailsClosedWithoutHistoricalSnapshot(t *testing.
 	t.Run("nil_loader", func(t *testing.T) {
 		ctx := f.vmCtx(frontier, nil)
 		defer ctx.Release()
+		before := snapshotVmCtxAnchor(ctx)
 		tx, _, err := vm.GenerateEmbeddedReceive(ctx, f.send.Hash, types.ZeroHashHeight)
-		assertFailClosed(t, "nil loader", tx, err, ctx, ErrHistoricalMomentumStoreUnavailable, chain.ErrMomentumNotFound)
+		assertFailClosed(t, "nil loader", tx, err, ctx, before, ErrHistoricalMomentumStoreUnavailable, chain.ErrMomentumNotFound)
 	})
 
 	t.Run("nil_loader_explicit_targetMA", func(t *testing.T) {
 		ctx := f.vmCtx(frontier, nil)
 		defer ctx.Release()
+		before := snapshotVmCtxAnchor(ctx)
 		tx, _, err := vm.GenerateEmbeddedReceive(ctx, f.send.Hash, f.m2.Identifier())
-		assertFailClosed(t, "nil loader (explicit MA)", tx, err, ctx, ErrHistoricalMomentumStoreUnavailable, chain.ErrMomentumNotFound)
+		assertFailClosed(t, "nil loader (explicit MA)", tx, err, ctx, before, ErrHistoricalMomentumStoreUnavailable, chain.ErrMomentumNotFound)
 	})
 
 	t.Run("loader_returns_nil_store", func(t *testing.T) {
@@ -163,8 +223,9 @@ func TestGenerateEmbeddedReceiveFailsClosedWithoutHistoricalSnapshot(t *testing.
 		}, &loads, &releases)
 		ctx := f.vmCtx(frontier, loader)
 		defer ctx.Release()
+		before := snapshotVmCtxAnchor(ctx)
 		tx, _, err := vm.GenerateEmbeddedReceive(ctx, f.send.Hash, types.ZeroHashHeight)
-		assertFailClosed(t, "nil store", tx, err, ctx, ErrHistoricalMomentumStoreUnavailable, chain.ErrMomentumNotFound)
+		assertFailClosed(t, "nil store", tx, err, ctx, before, ErrHistoricalMomentumStoreUnavailable, chain.ErrMomentumNotFound)
 		if loads != 1 || releases != 1 {
 			t.Fatalf("loads=%d releases=%d, want 1/1", loads, releases)
 		}
@@ -175,8 +236,9 @@ func TestGenerateEmbeddedReceiveFailsClosedWithoutHistoricalSnapshot(t *testing.
 			return nil, nil, nil
 		})
 		defer ctx.Release()
+		before := snapshotVmCtxAnchor(ctx)
 		tx, _, err := vm.GenerateEmbeddedReceive(ctx, f.send.Hash, types.ZeroHashHeight)
-		assertFailClosed(t, "nil store/nil release", tx, err, ctx, ErrHistoricalMomentumStoreUnavailable, chain.ErrMomentumNotFound)
+		assertFailClosed(t, "nil store/nil release", tx, err, ctx, before, ErrHistoricalMomentumStoreUnavailable, chain.ErrMomentumNotFound)
 	})
 
 	t.Run("loader_error", func(t *testing.T) {
@@ -187,8 +249,9 @@ func TestGenerateEmbeddedReceiveFailsClosedWithoutHistoricalSnapshot(t *testing.
 		}, &loads, &releases)
 		ctx := f.vmCtx(frontier, loader)
 		defer ctx.Release()
+		before := snapshotVmCtxAnchor(ctx)
 		tx, _, err := vm.GenerateEmbeddedReceive(ctx, f.send.Hash, types.ZeroHashHeight)
-		assertFailClosed(t, "loader error", tx, err, ctx, ErrHistoricalMomentumStoreUnavailable, loaderErr)
+		assertFailClosed(t, "loader error", tx, err, ctx, before, ErrHistoricalMomentumStoreUnavailable, loaderErr)
 		if loads != 1 || releases != 1 {
 			t.Fatalf("loads=%d releases=%d, want 1/1", loads, releases)
 		}
@@ -204,8 +267,9 @@ func TestGenerateEmbeddedReceiveFailsClosedWithoutHistoricalSnapshot(t *testing.
 		}, &loads, &releases)
 		ctx := f.vmCtx(frontier, loader)
 		defer ctx.Release()
+		before := snapshotVmCtxAnchor(ctx)
 		tx, _, err := vm.GenerateEmbeddedReceive(ctx, f.send.Hash, types.ZeroHashHeight)
-		assertFailClosed(t, "wrong momentum", tx, err, ctx, ErrHistoricalMomentumStoreUnavailable, chain.ErrMomentumNotFound)
+		assertFailClosed(t, "wrong momentum", tx, err, ctx, before, ErrHistoricalMomentumStoreUnavailable, chain.ErrMomentumNotFound)
 		if loads != 1 || releases != 1 {
 			t.Fatalf("loads=%d releases=%d, want 1/1", loads, releases)
 		}
@@ -220,8 +284,9 @@ func TestGenerateEmbeddedReceiveFailsClosedWithoutHistoricalSnapshot(t *testing.
 			return f.h.mp.GetMomentumStoreAt(hh)
 		})
 		defer ctx.Release()
+		before := snapshotVmCtxAnchor(ctx)
 		tx, _, err := vm.GenerateEmbeddedReceive(ctx, f.send.Hash, f.m2.Identifier())
-		assertFailClosed(t, "identifier error", tx, err, ctx, idErr)
+		assertFailClosed(t, "identifier error", tx, err, ctx, before, idErr)
 		if loaderCalled {
 			t.Fatalf("loader must not be consulted when the executing store's identifier is unknown")
 		}
@@ -269,6 +334,71 @@ func TestGenerateEmbeddedReceiveFailsClosedWithoutHistoricalSnapshot(t *testing.
 		tx, rb, err := vm.GenerateEmbeddedReceive(ctx, f.send.Hash, types.ZeroHashHeight)
 		if err != nil || rb != nil || tx == nil || binary.BigEndian.Uint64(tx.Block.Data) != 1 {
 			t.Fatalf("receive executed at its own MA without a loader: tx=%v rb=%v err=%v", tx, rb, err)
+		}
+	})
+}
+
+// TestLoadHistoricalMomentumStoreReleasesOnIdentifierPanic pins the ownership
+// contract of the acquired snapshot handle: when the historical store's reader
+// panics inside Identifier() (after the loader acquired the snapshot but before
+// ownership transfers to the caller) the loader's release still runs exactly
+// once, and the panic propagates unchanged with the VM context untouched.
+func TestLoadHistoricalMomentumStoreReleasesOnIdentifierPanic(t *testing.T) {
+	t.Parallel()
+	f := newDelayedReceiveFixture(t)
+	vm := f.sup.VM()
+
+	frontier, relFrontier := f.h.mp.GetFrontierMomentumStore()
+	defer relFrontier()
+
+	// panickingLoader acquires the real snapshot at hh, then hands back a view
+	// whose frontier-identifier read panics.
+	panickingLoader := func(hh types.HashHeight) (*chain.MomentumStore, func(), error) {
+		ms, rel, err := f.h.mp.GetMomentumStoreAt(hh)
+		if err != nil || ms == nil {
+			return ms, rel, err
+		}
+		return ms.WithReader(&identifierPanicReader{inner: &momentumStoreKVReader{ms: ms}}), rel, nil
+	}
+
+	recoverPanic := func(fn func()) (recovered any) {
+		defer func() { recovered = recover() }()
+		fn()
+		return nil
+	}
+
+	t.Run("loadHistoricalMomentumStore", func(t *testing.T) {
+		var loads, releases int
+		ctx := f.vmCtx(frontier, countingLoader(panickingLoader, &loads, &releases))
+		defer ctx.Release()
+		got := recoverPanic(func() {
+			_, _, _ = loadHistoricalMomentumStore(ctx, f.m2.Identifier())
+		})
+		if got != errIdentifierPanic {
+			t.Fatalf("recovered %v, want the Identifier() panic to propagate", got)
+		}
+		if loads != 1 || releases != 1 {
+			t.Fatalf("loads=%d releases=%d, want 1/1 (snapshot handle leaked or double-released on panic)", loads, releases)
+		}
+	})
+
+	t.Run("GenerateEmbeddedReceive", func(t *testing.T) {
+		var loads, releases int
+		ctx := f.vmCtx(frontier, countingLoader(panickingLoader, &loads, &releases))
+		defer ctx.Release()
+		before := snapshotVmCtxAnchor(ctx)
+		got := recoverPanic(func() {
+			_, _, _ = vm.GenerateEmbeddedReceive(ctx, f.send.Hash, types.ZeroHashHeight)
+		})
+		if got != errIdentifierPanic {
+			t.Fatalf("recovered %v, want the Identifier() panic to propagate", got)
+		}
+		if loads != 1 || releases != 1 {
+			t.Fatalf("loads=%d releases=%d, want 1/1 (snapshot handle leaked or double-released on panic)", loads, releases)
+		}
+		assertVmCtxUnchanged(t, "Identifier() panic", ctx, before)
+		if n := len(ctx.Changes().Entries()); n != 0 {
+			t.Fatalf("Identifier() panic mutated %d state entries", n)
 		}
 	})
 }

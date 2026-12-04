@@ -274,8 +274,9 @@ var ErrHistoricalMomentumStoreUnavailable = errors.New("supervisor: historical M
 // loader is configured, the loader errors, returns a nil store, or returns a
 // store positioned anywhere other than ma, and it NEVER substitutes the newer
 // frontier MomentumStore. On success the returned release is non-nil and must
-// be called exactly once; on failure any release from the loader has already
-// been called.
+// be called exactly once by the caller; on failure, and on a panic before
+// ownership transfers (e.g. a corrupt snapshot reader panicking inside
+// Identifier()), the loader's release has already been called exactly once.
 func loadHistoricalMomentumStore(ctx *AccountVmContext, ma types.HashHeight) (*chain.MomentumStore, func(), error) {
 	noop := func() {}
 	if ctx.storeLoader == nil {
@@ -286,25 +287,30 @@ func loadHistoricalMomentumStore(ctx *AccountVmContext, ma types.HashHeight) (*c
 	if release == nil {
 		release = noop
 	}
+	// This function owns the loader's handle until it is handed to the caller:
+	// every early return AND any panic below releases it exactly once.
+	transferred := false
+	defer func() {
+		if !transferred {
+			release()
+		}
+	}()
 	if err != nil {
-		release()
 		return nil, noop, vmerr.InternalError(fmt.Errorf("%w at %v: %w", ErrHistoricalMomentumStoreUnavailable, ma, err))
 	}
 	if histMS == nil {
-		release()
 		return nil, noop, vmerr.InternalError(fmt.Errorf("%w at %v: loader returned no store: %w",
 			ErrHistoricalMomentumStoreUnavailable, ma, chain.ErrMomentumNotFound))
 	}
 	got, err := histMS.Identifier()
 	if err != nil {
-		release()
 		return nil, noop, vmerr.InternalError(fmt.Errorf("%w at %v: %w", ErrHistoricalMomentumStoreUnavailable, ma, err))
 	}
 	if got != ma {
-		release()
 		return nil, noop, vmerr.InternalError(fmt.Errorf("%w at %v: loader returned store at %v: %w",
 			ErrHistoricalMomentumStoreUnavailable, ma, got, chain.ErrMomentumNotFound))
 	}
+	transferred = true
 	return histMS, release, nil
 }
 
@@ -651,17 +657,13 @@ func (vm *VM) GenerateEmbeddedReceive(
 		}
 	}
 
-	// Bind spork & frontier context strictly to canonical targetMA.
-	ctx.sporkHeight = targetMA.Height
-	ctx.frontierMomentum = maMom
-	ctx.frontierResolved = true
-
 	// Anchor cross-account MomentumStore reads (e.g. AcceleratorContract reading
 	// PillarContract, Pillar.Update reading delegations) strictly at targetMA
 	// whenever ms is ahead of it, exactly like go-zenon's newEmbeddedBlockContext
-	// (GetMomentumStore(block.MomentumAcknowledged)). Resolved BEFORE any state
-	// mutation and fail closed: a delayed receive is NEVER executed against the
-	// newer frontier ms (issue #74 / LUP-225).
+	// (GetMomentumStore(block.MomentumAcknowledged)). Resolved BEFORE any context
+	// or state mutation and fail closed: a delayed receive is NEVER executed
+	// against the newer frontier ms, and a failed lookup leaves ctx untouched
+	// (issue #74 / LUP-225).
 	msHH, err := ms.Identifier()
 	if err != nil {
 		return nil, nil, vmerr.InternalError(err)
@@ -676,6 +678,12 @@ func (vm *VM) GenerateEmbeddedReceive(
 		ctx.momentumStore = maStore
 		defer func() { ctx.momentumStore = origMS }()
 	}
+
+	// Bind spork & frontier context strictly to canonical targetMA, only once
+	// the anchored snapshot is in hand.
+	ctx.sporkHeight = targetMA.Height
+	ctx.frontierMomentum = maMom
+	ctx.frontierResolved = true
 
 	// Step 1: SequencerPopFront() BEFORE Save() so [0x07] survives Reset()!
 	mailbox := ms.GetAccountMailbox(ctx.address)
