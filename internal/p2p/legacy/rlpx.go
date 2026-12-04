@@ -181,11 +181,14 @@ type RLPxConn struct {
 	outMAC    crypto.KeccakSponge
 
 	maxFrameSize atomic.Uint32
-	// handshakeDeadline (UnixNano, 0 = none) caps every frame read/write
-	// deadline until SetHandshakeComplete, so the base protocol handshake
-	// shares the encryption handshake's total budget instead of getting a
-	// fresh 30s/20s per frame.
-	handshakeDeadline atomic.Int64
+	// handshakeDeadline (zero = none) caps every frame read/write deadline
+	// until SetHandshakeComplete, so the base protocol handshake shares the
+	// encryption handshake's total budget instead of getting a fresh 30s/20s
+	// per frame. It is set once at construction and never mutated, so it keeps
+	// the monotonic clock reading of the time.Now() it was derived from; the
+	// cap is lifted by handshakeDone instead.
+	handshakeDeadline time.Time
+	handshakeDone     atomic.Bool
 }
 
 // RemoteID returns the authenticated 64-byte secp256k1 NodeID of the peer.
@@ -198,7 +201,7 @@ func (c *RLPxConn) RemoteID() p2p.NodeID {
 // normal per-frame read/write timeouts apply. MUST be called only after
 // protoHandshake + checkPeer succeed.
 func (c *RLPxConn) SetHandshakeComplete() {
-	c.handshakeDeadline.Store(0)
+	c.handshakeDone.Store(true)
 	c.maxFrameSize.Store(MaxFrameSize)
 }
 
@@ -206,10 +209,8 @@ func (c *RLPxConn) SetHandshakeComplete() {
 // while the handshake is still in progress.
 func (c *RLPxConn) frameDeadline(timeout time.Duration) time.Time {
 	d := time.Now().Add(timeout)
-	if hd := c.handshakeDeadline.Load(); hd != 0 {
-		if limit := time.Unix(0, hd); limit.Before(d) {
-			return limit
-		}
+	if !c.handshakeDone.Load() && !c.handshakeDeadline.IsZero() && c.handshakeDeadline.Before(d) {
+		return c.handshakeDeadline
 	}
 	return d
 }
@@ -233,6 +234,7 @@ func newRLPxConnFromSecrets(
 	respNonce [32]byte,
 	encAuthMsg []byte,
 	encAuthResp []byte,
+	handshakeDeadline time.Time,
 ) (*RLPxConn, error) {
 	// Hybrid KDF: Legacy Keccak-256 for secrets (spec/08 §1.2).
 	nonceHash := crypto.Keccak256(respNonce[:], initNonce[:])
@@ -276,6 +278,10 @@ func newRLPxConnFromSecrets(
 		dec:       cipher.NewCTR(aesBlk, zeroIV[:]),
 		macEncBlk: macEncBlk,
 		macDecBlk: macDecBlk,
+		// The remaining pre-SetHandshakeComplete frame I/O (base protocol
+		// handshake, rejection discMsgs) shares the encryption handshake's
+		// deadline. A zero deadline leaves frame I/O uncapped.
+		handshakeDeadline: handshakeDeadline,
 	}
 	if initiator {
 		rc.outMAC = mac1
@@ -383,12 +389,7 @@ func doEncHandshakeClient(conn net.Conn, localKey *p2p.PrivateKey, remoteID p2p.
 	}
 	defer clear(ecdhe[:])
 
-	rc, err := newRLPxConnFromSecrets(conn, remoteID, true, ecdhe, initNonce, respNonce, encAuthMsg, encAuthResp[:])
-	if err != nil {
-		return nil, err
-	}
-	rc.armHandshakeDeadline(deadline)
-	return rc, nil
+	return newRLPxConnFromSecrets(conn, remoteID, true, ecdhe, initNonce, respNonce, encAuthMsg, encAuthResp[:], deadline)
 }
 
 // DoEncHandshakeServer performs the Pre-EIP-8 RLPx responder handshake over conn.
@@ -481,22 +482,7 @@ func doEncHandshakeServer(conn net.Conn, localKey *p2p.PrivateKey, deadline time
 	}
 	defer clear(ecdhe[:])
 
-	rc, err := newRLPxConnFromSecrets(conn, remoteID, false, ecdhe, initNonce, respNonce, encAuthMsg[:], encAuthResp)
-	if err != nil {
-		return nil, err
-	}
-	rc.armHandshakeDeadline(deadline)
-	return rc, nil
-}
-
-// armHandshakeDeadline makes the remaining pre-SetHandshakeComplete frame I/O
-// (base protocol handshake, rejection discMsgs) share the encryption
-// handshake's deadline. A zero deadline leaves frame I/O uncapped.
-func (c *RLPxConn) armHandshakeDeadline(deadline time.Time) {
-	if deadline.IsZero() {
-		return
-	}
-	c.handshakeDeadline.Store(deadline.UnixNano())
+	return newRLPxConnFromSecrets(conn, remoteID, false, ecdhe, initNonce, respNonce, encAuthMsg[:], encAuthResp, deadline)
 }
 
 func updateMAC(mac *crypto.KeccakSponge, macBlk cipher.Block, seed []byte) [16]byte {
