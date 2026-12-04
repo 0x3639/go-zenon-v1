@@ -33,36 +33,70 @@ const (
 var errLUP152Start = errors.New("lup152: injected v2 Start failure")
 
 // lup152Engine is a lifecycle-instrumented ConsensusEngine. Start optionally
-// blocks on gate and/or fails with startErr; Stop optionally blocks on
-// stopGate. Every consensus method other than Name/Start/Stop counts as a
-// dispatch and records whether the engine was started when it was invoked.
+// blocks on gate and/or fails with startErr (or with its ctx's error when
+// honorCtx is set, like LegacyDposV1); Stop optionally blocks on stopGate.
+// Every consensus method other than Name/Start/Stop counts as a dispatch,
+// records whether the engine was started when it was invoked, and optionally
+// blocks on dispatchGate.
+//
+// Start/Stop also model LegacyDposV1's listener wiring: Start claims the
+// listenerReg flag before it wires a listener (after gate), and Stop clears the
+// flag and unregisters every wired listener only if the flag was set. A Stop
+// that overlaps a Start therefore leaks a listener, exactly as it does for
+// LegacyDposV1 on a real MomentumPool.
 type lup152Engine struct {
 	version       uint64
 	startErr      error
+	honorCtx      bool          // Start fails with ctx.Err() if its ctx is already done
 	gate          chan struct{} // non-nil: Start blocks until closed
 	entered       chan struct{} // closed once Start is first entered
 	enterOnce     sync.Once
 	stopGate      chan struct{} // non-nil: Stop blocks until closed
 	stopEntered   chan struct{} // closed once Stop is first entered
 	stopEnterOnce sync.Once
+	dispatchGate  chan struct{} // non-nil: dispatch calls block until closed
+	dispatchEnter chan struct{} // closed once a gated dispatch call is first entered
+	dispatchOnce  sync.Once
 
-	started        atomic.Bool
-	inStart        atomic.Int32
-	startCalls     atomic.Int64
-	stopCalls      atomic.Int64
-	dispatchCalls  atomic.Int64
-	unstartedCalls atomic.Int64 // dispatches observed while not started
-	overlapStarts  atomic.Int64 // Start entered while another Start was in flight
-	doubleStarts   atomic.Int64 // Start succeeded while already started
-	stopUnstarted  atomic.Int64 // Stop called while not started
-	inStop         atomic.Int32
-	startInStop    atomic.Int64 // Start entered while a Stop was in flight
+	lmu         sync.Mutex
+	listenerReg bool         // guarded by lmu; LegacyDposV1.listenerRegistered
+	listeners   atomic.Int32 // listeners currently wired on the (modelled) pool
+
+	started             atomic.Bool
+	inStart             atomic.Int32
+	startCalls          atomic.Int64
+	startOKs            atomic.Int64 // successful Start calls
+	stopCalls           atomic.Int64
+	dispatchCalls       atomic.Int64
+	unstartedCalls      atomic.Int64 // dispatches observed while not started
+	overlapStarts       atomic.Int64 // Start entered while another Start was in flight
+	doubleStarts        atomic.Int64 // Start succeeded while already started
+	stopUnstarted       atomic.Int64 // Stop called while not started
+	inStop              atomic.Int32
+	startInStop         atomic.Int64 // Start entered while a Stop was in flight
+	stopInStart         atomic.Int64 // Stop entered while a Start was in flight
+	inDispatch          atomic.Int32
+	lifecycleInDispatch atomic.Int64 // Start/Stop entered while a dispatch call was in flight
+	dispatchInLifecycle atomic.Int64 // dispatch entered while a Start/Stop was in flight
 }
 
 var _ ConsensusEngine = (*lup152Engine)(nil)
 
 func newLUP152Engine(version uint64) *lup152Engine {
-	return &lup152Engine{version: version, entered: make(chan struct{}), stopEntered: make(chan struct{})}
+	return &lup152Engine{
+		version:       version,
+		entered:       make(chan struct{}),
+		stopEntered:   make(chan struct{}),
+		dispatchEnter: make(chan struct{}),
+	}
+}
+
+// newDispatchGatedLUP152Engine returns an engine whose dispatch calls block
+// until dispatchGate is closed.
+func newDispatchGatedLUP152Engine(version uint64) *lup152Engine {
+	e := newLUP152Engine(version)
+	e.dispatchGate = make(chan struct{})
+	return e
 }
 
 func newGatedLUP152Engine(version uint64, startErr error) *lup152Engine {
@@ -89,7 +123,7 @@ func newFailingLUP152Engine() *lup152Engine {
 
 func (e *lup152Engine) Name() string { return fmt.Sprintf("lup152-v%d", e.version) }
 
-func (e *lup152Engine) Start(context.Context) error {
+func (e *lup152Engine) Start(ctx context.Context) error {
 	e.startCalls.Add(1)
 	if e.inStart.Add(1) > 1 {
 		e.overlapStarts.Add(1)
@@ -98,6 +132,22 @@ func (e *lup152Engine) Start(context.Context) error {
 	if e.inStop.Load() > 0 {
 		e.startInStop.Add(1)
 	}
+	if e.inDispatch.Load() > 0 {
+		e.lifecycleInDispatch.Add(1)
+	}
+	if e.honorCtx && ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	// LegacyDposV1.Start: claim the listener registration, then wire it.
+	wire := false
+	if e.startErr == nil {
+		e.lmu.Lock()
+		wire = !e.listenerReg
+		e.listenerReg = true
+		e.lmu.Unlock()
+	}
 	e.enterOnce.Do(func() { close(e.entered) })
 	if e.gate != nil {
 		<-e.gate
@@ -105,9 +155,13 @@ func (e *lup152Engine) Start(context.Context) error {
 	if e.startErr != nil {
 		return e.startErr
 	}
+	if wire {
+		e.listeners.Add(1)
+	}
 	if !e.started.CompareAndSwap(false, true) {
 		e.doubleStarts.Add(1)
 	}
+	e.startOKs.Add(1)
 	return nil
 }
 
@@ -115,9 +169,24 @@ func (e *lup152Engine) Stop() error {
 	e.stopCalls.Add(1)
 	e.inStop.Add(1)
 	defer e.inStop.Add(-1)
+	if e.inStart.Load() > 0 {
+		e.stopInStart.Add(1)
+	}
+	if e.inDispatch.Load() > 0 {
+		e.lifecycleInDispatch.Add(1)
+	}
 	e.stopEnterOnce.Do(func() { close(e.stopEntered) })
 	if e.stopGate != nil {
 		<-e.stopGate
+	}
+	// LegacyDposV1.Stop: unregister only if the flag says a listener is wired
+	// (UnregisterListener removes every registration of the listener).
+	e.lmu.Lock()
+	wasReg := e.listenerReg
+	e.listenerReg = false
+	e.lmu.Unlock()
+	if wasReg {
+		e.listeners.Store(0)
 	}
 	if !e.started.CompareAndSwap(true, false) {
 		e.stopUnstarted.Add(1)
@@ -125,39 +194,50 @@ func (e *lup152Engine) Stop() error {
 	return nil
 }
 
-func (e *lup152Engine) observe() {
+// observe records a dispatch call, blocks on dispatchGate if set, and returns
+// the function that ends the call.
+func (e *lup152Engine) observe() func() {
+	e.inDispatch.Add(1)
 	e.dispatchCalls.Add(1)
+	if e.inStart.Load() > 0 || e.inStop.Load() > 0 {
+		e.dispatchInLifecycle.Add(1)
+	}
 	if !e.started.Load() {
 		e.unstartedCalls.Add(1)
 	}
+	if e.dispatchGate != nil {
+		e.dispatchOnce.Do(func() { close(e.dispatchEnter) })
+		<-e.dispatchGate
+	}
+	return func() { e.inDispatch.Add(-1) }
 }
 
-func (e *lup152Engine) Version() uint64 { e.observe(); return e.version }
+func (e *lup152Engine) Version() uint64 { defer e.observe()(); return e.version }
 func (e *lup152Engine) EpochTicker() election.Ticker {
-	e.observe()
+	defer e.observe()()
 	return election.NewTicker(1_700_000_000)
 }
 func (e *lup152Engine) VerifySeal(_ *chain.MomentumStore, _ *nom.Momentum) error {
-	e.observe()
+	defer e.observe()()
 	return nil
 }
 func (e *lup152Engine) MaxReorgDepth(frontier, finalized uint64) uint64 {
-	e.observe()
+	defer e.observe()()
 	if e.version == MomentumVersionV3 {
 		return 0
 	}
 	return EffectiveMaxReorgDepth(frontier, finalized)
 }
 func (e *lup152Engine) GetPillarWeights(*chain.MomentumStore) (map[string]common.Uint256, error) {
-	e.observe()
+	defer e.observe()()
 	return nil, nil
 }
 func (e *lup152Engine) EpochStats(*chain.MomentumStore, uint64) (*EpochStats, error) {
-	e.observe()
+	defer e.observe()()
 	return nil, nil
 }
 func (e *lup152Engine) GetPillarDelegationsByEpoch(*chain.MomentumStore, uint64) (map[string]*PillarDelegationDetail, error) {
-	e.observe()
+	defer e.observe()()
 	return nil, nil
 }
 
@@ -242,17 +322,46 @@ func assertLUP152RoutesTo(t *testing.T, sw *ConsensusSwitcher, v2 ConsensusEngin
 	}
 }
 
-func assertLUP152State(t *testing.T, sw *ConsensusSwitcher, wantV2 ConsensusEngine, wantV2Started, wantRunning bool) {
-	t.Helper()
-	sw.mu.RLock()
-	v2, v2Started, running := sw.v2, sw.v2Started, sw.running
-	sw.mu.RUnlock()
-	if v2 != wantV2 || v2Started != wantV2Started || running != wantRunning {
-		t.Fatalf("switcher state = (v2=%s, v2Started=%v, running=%v), want (v2=%s, v2Started=%v, running=%v)",
-			lup152Name(v2), v2Started, running, lup152Name(wantV2), wantV2Started, wantRunning)
+func (st v2State) String() string {
+	switch st {
+	case v2Idle:
+		return "idle"
+	case v2Starting:
+		return "starting"
+	case v2Started:
+		return "started"
+	case v2Stopping:
+		return "stopping"
+	case v2StartFailed:
+		return "start-failed"
+	default:
+		return fmt.Sprintf("v2State(%d)", uint8(st))
 	}
 }
 
+// assertLUP152State checks the registered v2 engine, its registration state
+// (ignored when wantV2 is nil) and whether the switcher is running.
+func assertLUP152State(t *testing.T, sw *ConsensusSwitcher, wantV2 ConsensusEngine, wantState v2State, wantRunning bool) {
+	t.Helper()
+	sw.mu.RLock()
+	var (
+		v2    ConsensusEngine
+		state v2State
+	)
+	if sw.v2 != nil {
+		v2, state = sw.v2.eng, sw.v2.state
+	}
+	running := sw.running
+	sw.mu.RUnlock()
+	if v2 != wantV2 || (wantV2 != nil && state != wantState) || running != wantRunning {
+		t.Fatalf("switcher state = (v2=%s, state=%s, running=%v), want (v2=%s, state=%s, running=%v)",
+			lup152Name(v2), state, running, lup152Name(wantV2), wantState, wantRunning)
+	}
+}
+
+// assertLUP152Lifecycle checks e's Start/Stop counts and started flag, and
+// that the switcher never overlapped e's Start and Stop, never let a dispatch
+// call overlap either, and never leaked a (modelled) listener.
 func assertLUP152Lifecycle(t *testing.T, label string, e *lup152Engine, starts, stops int64, started bool) {
 	t.Helper()
 	if got := e.startCalls.Load(); got != starts {
@@ -266,6 +375,19 @@ func assertLUP152Lifecycle(t *testing.T, label string, e *lup152Engine, starts, 
 	}
 	if n := e.overlapStarts.Load() + e.doubleStarts.Load() + e.startInStop.Load(); n != 0 {
 		t.Fatalf("%s: %d overlapping/double Start calls", label, n)
+	}
+	if n := e.stopInStart.Load(); n != 0 {
+		t.Fatalf("%s: Stop called %d times while its Start was in flight", label, n)
+	}
+	if n := e.lifecycleInDispatch.Load() + e.dispatchInLifecycle.Load(); n != 0 {
+		t.Fatalf("%s: %d dispatch calls overlapped its Start/Stop", label, n)
+	}
+	wantListeners := int32(0)
+	if started {
+		wantListeners = 1
+	}
+	if got := e.listeners.Load(); got != wantListeners {
+		t.Fatalf("%s: %d listeners wired, want %d (leaked listener)", label, got, wantListeners)
 	}
 }
 
@@ -293,6 +415,35 @@ func lup152Go(fn func() error) <-chan error {
 	ch := make(chan error, 1)
 	go func() { ch <- fn() }()
 	return ch
+}
+
+// lup152ContendedSignal installs sw's lifecycle-contention test hook. The
+// returned channel receives once each time a Start or RegisterV2EngineErr
+// finds lifecycle ownership held and is about to wait for it. Call before any
+// goroutine uses sw.
+func lup152ContendedSignal(sw *ConsensusSwitcher) <-chan struct{} {
+	ch := make(chan struct{}, 64)
+	sw.onLifeContended = func() { ch <- struct{}{} }
+	return ch
+}
+
+// lup152WaitFor polls cond until it holds, failing the test after lup152Wait.
+func lup152WaitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(lup152Wait)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(100 * time.Microsecond)
+	}
+}
+
+// lup152Unpublished reports whether post-cutover dispatch currently fails
+// closed (no v2 routable).
+func lup152Unpublished(sw *ConsensusSwitcher) bool {
+	_, err := sw.EngineAt(nil, lup152PostHeight)
+	return errors.Is(err, ErrConsensusV2NotConfigured)
 }
 
 // hammerLUP152FailClosed checks fail-closed dispatch from several goroutines
@@ -337,7 +488,7 @@ func TestLUP152_FailedLateV2StartFailsClosed(t *testing.T) {
 		t.Fatalf("RegisterV2EngineErr(bad) err = %v, want %v", err, errLUP152Start)
 	}
 	assertLUP152FailClosed(t, sw, v1)
-	assertLUP152State(t, sw, nil, false, true)
+	assertLUP152State(t, sw, nil, v2Idle, true)
 	assertLUP152Lifecycle(t, "bad", bad, 1, 0, false)
 	if n := bad.dispatchCalls.Load(); n != 0 {
 		t.Fatalf("failed v2 was dispatched %d times", n)
@@ -347,7 +498,7 @@ func TestLUP152_FailedLateV2StartFailsClosed(t *testing.T) {
 	bad2 := newFailingLUP152Engine()
 	sw.RegisterV2Engine(bad2)
 	assertLUP152FailClosed(t, sw, v1)
-	assertLUP152State(t, sw, nil, false, true)
+	assertLUP152State(t, sw, nil, v2Idle, true)
 	assertLUP152Lifecycle(t, "bad2", bad2, 1, 0, false)
 	if n := bad2.dispatchCalls.Load(); n != 0 {
 		t.Fatalf("failed v2 (RegisterV2Engine) was dispatched %d times", n)
@@ -366,7 +517,7 @@ func TestLUP152_FailedLateV2StartFailsClosed(t *testing.T) {
 	if err := sw.RegisterV2EngineErr(good); err != nil {
 		t.Fatalf("RegisterV2EngineErr(good): %v", err)
 	}
-	assertLUP152State(t, sw, good, true, true)
+	assertLUP152State(t, sw, good, v2Started, true)
 	assertLUP152RoutesTo(t, sw, good)
 	if got := sw.Version(); got != MomentumVersionV3 {
 		t.Fatalf("Version() with started v2 = %d, want %d", got, MomentumVersionV3)
@@ -409,7 +560,7 @@ func TestLUP152_FailedReplacementStopsOldAndFailsClosed(t *testing.T) {
 		t.Fatalf("RegisterV2EngineErr(bad) err = %v, want %v", err, errLUP152Start)
 	}
 	assertLUP152FailClosed(t, sw, v1)
-	assertLUP152State(t, sw, nil, false, true)
+	assertLUP152State(t, sw, nil, v2Idle, true)
 	assertLUP152Lifecycle(t, "old", old, 1, 1, false)
 	assertLUP152Lifecycle(t, "bad", bad, 1, 0, false)
 	if got := old.dispatchCalls.Load(); got != oldDispatch {
@@ -447,7 +598,7 @@ func TestLUP152_ConcurrentDispatchNeverReachesStartingV2(t *testing.T) {
 	lup152WaitClosed(t, v2.entered, "v2.Start to be entered")
 
 	hammerLUP152FailClosed(t, sw, v1)
-	assertLUP152State(t, sw, nil, false, true)
+	assertLUP152State(t, sw, nil, v2Idle, true)
 	if n := v2.dispatchCalls.Load(); n != 0 {
 		t.Fatalf("v2 dispatched %d times while its Start was still in flight", n)
 	}
@@ -505,7 +656,7 @@ func TestLUP152_ConcurrentDispatchNeverReachesStartingV2(t *testing.T) {
 	if v2.dispatchCalls.Load() == 0 {
 		t.Fatal("v2 was never dispatched after its Start completed")
 	}
-	assertLUP152State(t, sw, v2, true, true)
+	assertLUP152State(t, sw, v2, v2Started, true)
 	assertLUP152Lifecycle(t, "v2", v2, 1, 0, true)
 }
 
@@ -527,7 +678,7 @@ func TestLUP152_StopDuringBlockedLateV2Start(t *testing.T) {
 		t.Fatalf("sw.Stop: %v", err)
 	}
 	assertLUP152Lifecycle(t, "v1 after Stop", v1, 1, 1, false)
-	assertLUP152State(t, sw, nil, false, false)
+	assertLUP152State(t, sw, nil, v2Idle, false)
 	if n := v2.stopCalls.Load(); n != 0 {
 		t.Fatalf("Stop stopped v2 (%d calls) before its Start returned", n)
 	}
@@ -540,7 +691,7 @@ func TestLUP152_StopDuringBlockedLateV2Start(t *testing.T) {
 	if n := v2.stopUnstarted.Load(); n != 0 {
 		t.Fatalf("v2 stopped %d times while not started", n)
 	}
-	assertLUP152State(t, sw, nil, false, false)
+	assertLUP152State(t, sw, nil, v2Idle, false)
 	if eng, err := sw.EngineAt(nil, lup152PostHeight); eng != nil || !errors.Is(err, ErrConsensusV2NotConfigured) {
 		t.Fatalf("post-cutover EngineAt after aborted registration = (%s, %v), want fail closed", lup152Name(eng), err)
 	}
@@ -592,16 +743,18 @@ func TestLUP152_StopDuringBlockedFailingLateV2Start(t *testing.T) {
 	}
 	assertLUP152Lifecycle(t, "v2", v2, 1, 0, false)
 	assertLUP152Lifecycle(t, "v1", v1, 1, 1, false)
-	assertLUP152State(t, sw, nil, false, false)
+	assertLUP152State(t, sw, nil, v2Idle, false)
 	if n := v2.dispatchCalls.Load(); n != 0 {
 		t.Fatalf("failed v2 dispatched %d times", n)
 	}
 }
 
-// TestLUP152_SwitcherStartV2FailureUnregistersFailedV2 covers the analogous
-// Start() bug: a registered v2 whose Start fails inside switcher.Start must
-// not remain routable afterwards.
-func TestLUP152_SwitcherStartV2FailureUnregistersFailedV2(t *testing.T) {
+// TestLUP152_SwitcherStartV2FailureFailsClosedUntilRetry covers the analogous
+// Start() bug: a registered v2 whose Start fails inside switcher.Start stays
+// registered for a retry but is never routable while it has failed, on the
+// stopped switcher too. A retry retries it; a registration clears or replaces
+// it.
+func TestLUP152_SwitcherStartV2FailureFailsClosedUntilRetry(t *testing.T) {
 	v1 := newLUP152Engine(1)
 	sw := newLUP152Switcher(t, v1)
 	bad := newFailingLUP152Engine()
@@ -613,31 +766,120 @@ func TestLUP152_SwitcherStartV2FailureUnregistersFailedV2(t *testing.T) {
 	if err := sw.Start(context.Background()); !errors.Is(err, errLUP152Start) {
 		t.Fatalf("sw.Start err = %v, want %v", err, errLUP152Start)
 	}
-	if eng, err := sw.EngineAt(nil, lup152PostHeight); eng != nil || !errors.Is(err, ErrConsensusV2NotConfigured) {
-		t.Fatalf("post-cutover EngineAt after failed Start = (%s, %v), want fail closed", lup152Name(eng), err)
-	}
-	if err := sw.VerifySeal(nil, lup152PostMomentum()); !errors.Is(err, ErrConsensusV2NotConfigured) {
-		t.Fatalf("post-cutover VerifySeal after failed Start err = %v, want ErrConsensusV2NotConfigured", err)
-	}
+	assertLUP152FailClosed(t, sw, v1)
 	assertLUP152Lifecycle(t, "v1", v1, 1, 1, false)
 	assertLUP152Lifecycle(t, "bad", bad, 1, 0, false)
-	assertLUP152State(t, sw, nil, false, false)
-	if n := bad.dispatchCalls.Load(); n != 0 {
-		t.Fatalf("failed v2 dispatched %d times", n)
-	}
+	assertLUP152State(t, sw, bad, v2StartFailed, false)
 
-	// Retrying Start does not retry the dropped engine and keeps failing closed.
+	// Re-registering the failed engine is a no-op: it stays failed and
+	// unroutable until a Start retries it.
+	if err := sw.RegisterV2EngineErr(bad); err != nil {
+		t.Fatalf("re-RegisterV2EngineErr(bad) on stopped switcher: %v", err)
+	}
+	assertLUP152State(t, sw, bad, v2StartFailed, false)
+	assertLUP152FailClosed(t, sw, v1)
+
+	// A retry retries the registered engine (failing again here, since this
+	// engine always fails) instead of silently running v1 alone.
+	if err := sw.Start(context.Background()); !errors.Is(err, errLUP152Start) {
+		t.Fatalf("sw.Start retry err = %v, want %v", err, errLUP152Start)
+	}
+	assertLUP152Lifecycle(t, "bad after retry", bad, 2, 0, false)
+	assertLUP152Lifecycle(t, "v1 after retry", v1, 2, 2, false)
+	assertLUP152State(t, sw, bad, v2StartFailed, false)
+	assertLUP152FailClosed(t, sw, v1)
+
+	// Clearing the registration drops the failed engine: Start then runs v1
+	// alone and post-cutover dispatch fails closed.
+	if err := sw.RegisterV2EngineErr(nil); err != nil {
+		t.Fatalf("RegisterV2EngineErr(nil): %v", err)
+	}
+	assertLUP152State(t, sw, nil, v2Idle, false)
 	if err := sw.Start(context.Background()); err != nil {
-		t.Fatalf("sw.Start retry: %v", err)
+		t.Fatalf("sw.Start after clearing v2: %v", err)
 	}
 	assertLUP152FailClosed(t, sw, v1)
 	if err := sw.Stop(); err != nil {
 		t.Fatalf("sw.Stop: %v", err)
 	}
-	assertLUP152Lifecycle(t, "bad after retry", bad, 1, 0, false)
-	if n := bad.dispatchCalls.Load(); n != 0 {
-		t.Fatalf("failed v2 dispatched %d times after retry", n)
+
+	// Replacing a failed engine on the stopped switcher registers the new one,
+	// which the next Start starts and routes to.
+	if err := sw.RegisterV2EngineErr(bad); err != nil {
+		t.Fatalf("RegisterV2EngineErr(bad) again: %v", err)
 	}
+	if err := sw.Start(context.Background()); !errors.Is(err, errLUP152Start) {
+		t.Fatalf("sw.Start with bad again err = %v, want %v", err, errLUP152Start)
+	}
+	good := newLUP152Engine(MomentumVersionV3)
+	if err := sw.RegisterV2EngineErr(good); err != nil {
+		t.Fatalf("RegisterV2EngineErr(good) over failed v2: %v", err)
+	}
+	assertLUP152State(t, sw, good, v2Idle, false)
+	if err := sw.Start(context.Background()); err != nil {
+		t.Fatalf("sw.Start with good: %v", err)
+	}
+	assertLUP152State(t, sw, good, v2Started, true)
+	assertLUP152RoutesTo(t, sw, good)
+	if err := sw.Stop(); err != nil {
+		t.Fatalf("sw.Stop: %v", err)
+	}
+	assertLUP152Lifecycle(t, "bad at end", bad, 3, 0, false)
+	assertLUP152Lifecycle(t, "good", good, 1, 1, false)
+	if n := bad.dispatchCalls.Load(); n != 0 {
+		t.Fatalf("failed v2 dispatched %d times", n)
+	}
+	if n := good.unstartedCalls.Load(); n != 0 {
+		t.Fatalf("good v2 dispatched %d times while not started", n)
+	}
+}
+
+// TestLUP152_SwitcherStartTransientV2FailureRetriesV2: a transient cold-start
+// failure of a v2 registered while stopped (here a cancelled ctx) keeps v2
+// configured. While stopped after the failure, post-cutover dispatch fails
+// closed and never invokes it; a retry with a fresh ctx starts and routes to it
+// rather than silently running v1 alone.
+func TestLUP152_SwitcherStartTransientV2FailureRetriesV2(t *testing.T) {
+	v1 := newLUP152Engine(1)
+	sw := newLUP152Switcher(t, v1)
+	v2 := newLUP152Engine(MomentumVersionV3)
+	v2.honorCtx = true
+	if err := sw.RegisterV2EngineErr(v2); err != nil {
+		t.Fatalf("RegisterV2EngineErr on stopped switcher: %v", err)
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := sw.Start(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("sw.Start(cancelled) err = %v, want context.Canceled", err)
+	}
+	assertLUP152State(t, sw, v2, v2StartFailed, false)
+	assertLUP152FailClosed(t, sw, v1)
+	if n := v2.dispatchCalls.Load(); n != 0 {
+		t.Fatalf("v2 dispatched %d times after its Start failed", n)
+	}
+	assertLUP152Lifecycle(t, "v1 after failed Start", v1, 1, 1, false)
+	assertLUP152Lifecycle(t, "v2 after failed Start", v2, 1, 0, false)
+
+	if err := sw.Start(context.Background()); err != nil {
+		t.Fatalf("sw.Start retry: %v", err)
+	}
+	assertLUP152State(t, sw, v2, v2Started, true)
+	assertLUP152RoutesTo(t, sw, v2)
+	if got := sw.Version(); got != MomentumVersionV3 {
+		t.Fatalf("Version() after retry = %d, want v2's %d", got, MomentumVersionV3)
+	}
+	if v2.dispatchCalls.Load() == 0 {
+		t.Fatal("v2 was not dispatched after a successful retry")
+	}
+	if n := v2.unstartedCalls.Load(); n != 0 {
+		t.Fatalf("v2 dispatched %d times while not started", n)
+	}
+	if err := sw.Stop(); err != nil {
+		t.Fatalf("sw.Stop: %v", err)
+	}
+	assertLUP152Lifecycle(t, "v2", v2, 2, 1, false)
+	assertLUP152Lifecycle(t, "v1", v1, 2, 2, false)
 }
 
 // TestLUP152_SwitcherStartWithholdsV2UntilStarted: while switcher.Start is
@@ -654,7 +896,7 @@ func TestLUP152_SwitcherStartWithholdsV2UntilStarted(t *testing.T) {
 	startDone := lup152Go(func() error { return sw.Start(context.Background()) })
 	lup152WaitClosed(t, v2.entered, "v2.Start to be entered")
 	hammerLUP152FailClosed(t, sw, v1)
-	assertLUP152State(t, sw, nil, false, true)
+	assertLUP152State(t, sw, v2, v2Starting, true)
 	if n := v2.dispatchCalls.Load(); n != 0 {
 		t.Fatalf("registered v2 dispatched %d times while switcher.Start was starting it", n)
 	}
@@ -663,7 +905,7 @@ func TestLUP152_SwitcherStartWithholdsV2UntilStarted(t *testing.T) {
 	if err := lup152WaitErr(t, startDone, "switcher Start"); err != nil {
 		t.Fatalf("sw.Start: %v", err)
 	}
-	assertLUP152State(t, sw, v2, true, true)
+	assertLUP152State(t, sw, v2, v2Started, true)
 	assertLUP152RoutesTo(t, sw, v2)
 	if n := v2.unstartedCalls.Load(); n != 0 {
 		t.Fatalf("v2 dispatched %d times while not started", n)
@@ -691,7 +933,11 @@ func TestLUP152_StopDuringSwitcherStartV2(t *testing.T) {
 		t.Fatalf("sw.Stop: %v", err)
 	}
 	assertLUP152Lifecycle(t, "v1 after Stop", v1, 1, 1, false)
-	assertLUP152State(t, sw, nil, false, false)
+	assertLUP152State(t, sw, v2, v2Starting, false)
+	assertLUP152FailClosed(t, sw, v1)
+	if n := v2.stopCalls.Load(); n != 0 {
+		t.Fatalf("Stop stopped v2 (%d calls) while its Start was in flight", n)
+	}
 
 	close(v2.gate)
 	if err := lup152WaitErr(t, startDone, "switcher Start"); err != nil {
@@ -701,12 +947,12 @@ func TestLUP152_StopDuringSwitcherStartV2(t *testing.T) {
 	if n := v2.stopUnstarted.Load(); n != 0 {
 		t.Fatalf("v2 stopped %d times while not started", n)
 	}
-	assertLUP152State(t, sw, v2, false, false)
+	assertLUP152State(t, sw, v2, v2Idle, false)
 
 	if err := sw.Start(context.Background()); err != nil {
 		t.Fatalf("sw.Start (restart): %v", err)
 	}
-	assertLUP152State(t, sw, v2, true, true)
+	assertLUP152State(t, sw, v2, v2Started, true)
 	assertLUP152RoutesTo(t, sw, v2)
 	if err := sw.Stop(); err != nil {
 		t.Fatalf("sw.Stop (restart): %v", err)
@@ -719,7 +965,8 @@ func TestLUP152_StopDuringSwitcherStartV2(t *testing.T) {
 
 // TestLUP152_StopDuringSwitcherStartFailingV2: a Stop that overtakes
 // switcher.Start while v2.Start is blocked, followed by v2.Start failing,
-// returns the start error, leaves v2 unregistered, and stops v1 exactly once.
+// returns the start error, keeps v2 registered but failed (unroutable), and
+// stops v1 exactly once.
 func TestLUP152_StopDuringSwitcherStartFailingV2(t *testing.T) {
 	v1 := newLUP152Engine(1)
 	sw := newLUP152Switcher(t, v1)
@@ -745,7 +992,10 @@ func TestLUP152_StopDuringSwitcherStartFailingV2(t *testing.T) {
 	if n := v1.stopUnstarted.Load(); n != 0 {
 		t.Fatalf("v1 stopped %d extra times after the concurrent Stop", n)
 	}
-	assertLUP152State(t, sw, nil, false, false)
+	assertLUP152State(t, sw, v2, v2StartFailed, false)
+	if n := v2.dispatchCalls.Load(); n != 0 {
+		t.Fatalf("failed v2 dispatched %d times", n)
+	}
 }
 
 // TestLUP152_RestartWaitsForInFlightStopTeardown: a Start racing a Stop that
@@ -784,7 +1034,7 @@ func TestLUP152_RestartWaitsForInFlightStopTeardown(t *testing.T) {
 	}
 	assertLUP152Lifecycle(t, "v2", v2, 2, 1, true)
 	assertLUP152Lifecycle(t, "v1", v1, 2, 1, true)
-	assertLUP152State(t, sw, v2, true, true)
+	assertLUP152State(t, sw, v2, v2Started, true)
 	assertLUP152RoutesTo(t, sw, v2)
 	if err := sw.Stop(); err != nil {
 		t.Fatalf("sw.Stop: %v", err)
@@ -821,7 +1071,54 @@ func TestLUP152_RestartWaitForTeardownHonorsContext(t *testing.T) {
 	}
 	assertLUP152Lifecycle(t, "v2", v2, 1, 1, false)
 	assertLUP152Lifecycle(t, "v1", v1, 1, 1, false)
-	assertLUP152State(t, sw, v2, false, false)
+	assertLUP152State(t, sw, v2, v2Idle, false)
+}
+
+// TestLUP152_RegisterWaitsForInFlightStopTeardown: registrations made while
+// Stop is still stopping v2 wait for that teardown. Clearing and re-registering
+// the engine being stopped therefore cannot make it routable (as a stopped
+// registration) while its Stop is still running.
+func TestLUP152_RegisterWaitsForInFlightStopTeardown(t *testing.T) {
+	v1 := newLUP152Engine(1)
+	sw := newLUP152Switcher(t, v1)
+	if err := sw.Start(context.Background()); err != nil {
+		t.Fatalf("sw.Start: %v", err)
+	}
+	v2 := newLUP152Engine(MomentumVersionV3)
+	v2.stopGate = make(chan struct{})
+	if err := sw.RegisterV2EngineErr(v2); err != nil {
+		t.Fatalf("RegisterV2EngineErr: %v", err)
+	}
+	stopDone := lup152Go(sw.Stop)
+	lup152WaitClosed(t, v2.stopEntered, "v2.Stop to be entered")
+
+	regDone := lup152Go(func() error {
+		if err := sw.RegisterV2EngineErr(nil); err != nil {
+			return err
+		}
+		return sw.RegisterV2EngineErr(v2)
+	})
+	select {
+	case err := <-regDone:
+		t.Fatalf("registrations returned (%v) while Stop was still stopping v2", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	assertLUP152FailClosed(t, sw, v1)
+	if n := v2.dispatchCalls.Load(); n != 0 {
+		t.Fatalf("v2 dispatched %d times while Stop was stopping it", n)
+	}
+
+	close(v2.stopGate)
+	if err := lup152WaitErr(t, stopDone, "sw.Stop"); err != nil {
+		t.Fatalf("sw.Stop: %v", err)
+	}
+	if err := lup152WaitErr(t, regDone, "registrations"); err != nil {
+		t.Fatalf("registrations: %v", err)
+	}
+	assertLUP152Lifecycle(t, "v2", v2, 1, 1, false)
+	assertLUP152State(t, sw, v2, v2Idle, false)
+	// Now a stopped registration, v2 is routable like the stopped v1.
+	assertLUP152RoutesTo(t, sw, v2)
 }
 
 // TestLUP152_StopWhileReplacingSkipsNewV2Start: if Stop runs while a
@@ -855,28 +1152,71 @@ func TestLUP152_StopWhileReplacingSkipsNewV2Start(t *testing.T) {
 	assertLUP152Lifecycle(t, "nu", nu, 0, 0, false)
 	assertLUP152Lifecycle(t, "old", old, 1, 1, false)
 	assertLUP152Lifecycle(t, "v1", v1, 1, 1, false)
-	assertLUP152State(t, sw, nil, false, false)
+	assertLUP152State(t, sw, nil, v2Idle, false)
 }
 
-// TestLUP152_StopDuringSwitcherStartV1: a Stop that overtakes v1.Start must
-// not leave v1 running once v1.Start completes.
+// assertLUP152V1Ownership checks the switcher's v1 teardown-ownership flags.
+func assertLUP152V1Ownership(t *testing.T, sw *ConsensusSwitcher, wantStarting, wantStarted bool) {
+	t.Helper()
+	sw.mu.RLock()
+	starting, started := sw.v1Starting, sw.v1Started
+	sw.mu.RUnlock()
+	if starting != wantStarting || started != wantStarted {
+		t.Fatalf("v1 ownership = (v1Starting=%v, v1Started=%v), want (%v, %v)", starting, started, wantStarting, wantStarted)
+	}
+}
+
+// TestLUP152_StopDuringSwitcherStartV1: a Stop that overtakes v1.Start never
+// stops v1 while its Start is in flight. The overtaken Start is v1's single
+// teardown owner and stops it exactly once after v1.Start returns, so v1 is
+// not left running and no listener leaks. (v1 models LegacyDposV1, which
+// claims its listener flag before registering the listener: a Stop overlapping
+// that Start clears the flag early, and the listener registered afterwards is
+// never unregistered.)
 func TestLUP152_StopDuringSwitcherStartV1(t *testing.T) {
 	v1 := newGatedLUP152Engine(1, nil)
 	sw := newLUP152Switcher(t, v1)
 
 	startDone := lup152Go(func() error { return sw.Start(context.Background()) })
 	lup152WaitClosed(t, v1.entered, "v1.Start to be entered")
+	assertLUP152V1Ownership(t, sw, true, false)
 	if err := lup152WaitErr(t, lup152Go(sw.Stop), "Stop while v1.Start is blocked"); err != nil {
 		t.Fatalf("sw.Stop: %v", err)
 	}
+	if n := v1.stopCalls.Load(); n != 0 {
+		t.Fatalf("Stop called v1.Stop %d times while v1.Start was in flight", n)
+	}
+	assertLUP152State(t, sw, nil, v2Idle, false)
+
 	close(v1.gate)
 	if err := lup152WaitErr(t, startDone, "switcher Start"); err != nil {
 		t.Fatalf("sw.Start: %v", err)
 	}
-	if v1.started.Load() {
-		t.Fatal("v1 left running after Stop overtook switcher.Start")
+	// Exactly one Stop for the one Start, never overlapping it, and no
+	// listener left wired.
+	assertLUP152Lifecycle(t, "v1", v1, 1, 1, false)
+	if n := v1.stopUnstarted.Load(); n != 0 {
+		t.Fatalf("v1 stopped %d times while not started", n)
 	}
-	assertLUP152State(t, sw, nil, false, false)
+	assertLUP152State(t, sw, nil, v2Idle, false)
+	assertLUP152V1Ownership(t, sw, false, false)
+
+	// A Stop with nothing running stays a no-op, and a restart/Stop cycle
+	// stops v1 exactly once more.
+	if err := sw.Stop(); err != nil {
+		t.Fatalf("idle sw.Stop: %v", err)
+	}
+	assertLUP152Lifecycle(t, "v1 after idle Stop", v1, 1, 1, false)
+	if err := sw.Start(context.Background()); err != nil {
+		t.Fatalf("sw.Start (restart): %v", err)
+	}
+	assertLUP152V1Ownership(t, sw, false, true)
+	assertLUP152Lifecycle(t, "v1 restarted", v1, 2, 1, true)
+	if err := sw.Stop(); err != nil {
+		t.Fatalf("sw.Stop (restart): %v", err)
+	}
+	assertLUP152Lifecycle(t, "v1 after restart", v1, 2, 2, false)
+	assertLUP152V1Ownership(t, sw, false, false)
 }
 
 // TestLUP152_RegisterDuringSwitcherStartIsSerialized: a registration racing a
@@ -885,6 +1225,7 @@ func TestLUP152_StopDuringSwitcherStartV1(t *testing.T) {
 func TestLUP152_RegisterDuringSwitcherStartIsSerialized(t *testing.T) {
 	v1 := newLUP152Engine(1)
 	sw := newLUP152Switcher(t, v1)
+	contended := lup152ContendedSignal(sw)
 	a := newGatedLUP152Engine(MomentumVersionV3, nil)
 	if err := sw.RegisterV2EngineErr(a); err != nil {
 		t.Fatalf("RegisterV2EngineErr(a): %v", err)
@@ -894,10 +1235,11 @@ func TestLUP152_RegisterDuringSwitcherStartIsSerialized(t *testing.T) {
 
 	b := newLUP152Engine(MomentumVersionV3)
 	regDone := lup152Go(func() error { return sw.RegisterV2EngineErr(b) })
+	lup152WaitClosed(t, contended, "RegisterV2EngineErr(b) to queue behind switcher.Start")
 	select {
 	case err := <-regDone:
 		t.Fatalf("RegisterV2EngineErr(b) returned (%v) while switcher.Start was in flight", err)
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 	assertLUP152Lifecycle(t, "b while Start in flight", b, 0, 0, false)
 
@@ -910,7 +1252,7 @@ func TestLUP152_RegisterDuringSwitcherStartIsSerialized(t *testing.T) {
 	}
 	assertLUP152Lifecycle(t, "a", a, 1, 1, false)
 	assertLUP152Lifecycle(t, "b", b, 1, 0, true)
-	assertLUP152State(t, sw, b, true, true)
+	assertLUP152State(t, sw, b, v2Started, true)
 	assertLUP152RoutesTo(t, sw, b)
 	if err := sw.Stop(); err != nil {
 		t.Fatalf("sw.Stop: %v", err)
@@ -919,7 +1261,9 @@ func TestLUP152_RegisterDuringSwitcherStartIsSerialized(t *testing.T) {
 }
 
 // TestLUP152_ConcurrentSameEngineRegistrationStartsOnce: concurrent
-// registrations of the same engine never start it twice.
+// registrations of the same engine never start it twice. The second
+// registration is gated to contend for lifecycle ownership while the first is
+// still inside v2.Start.
 func TestLUP152_ConcurrentSameEngineRegistrationStartsOnce(t *testing.T) {
 	v1 := newLUP152Engine(1)
 	sw := newLUP152Switcher(t, v1)
@@ -927,12 +1271,19 @@ func TestLUP152_ConcurrentSameEngineRegistrationStartsOnce(t *testing.T) {
 		t.Fatalf("sw.Start: %v", err)
 	}
 	defer func() { _ = sw.Stop() }()
+	contended := lup152ContendedSignal(sw)
 
 	v2 := newGatedLUP152Engine(MomentumVersionV3, nil)
 	first := lup152Go(func() error { return sw.RegisterV2EngineErr(v2) })
 	lup152WaitClosed(t, v2.entered, "v2.Start to be entered")
 	second := lup152Go(func() error { return sw.RegisterV2EngineErr(v2) })
-	time.Sleep(20 * time.Millisecond)
+	lup152WaitClosed(t, contended, "second registration to contend with the first")
+	select {
+	case err := <-second:
+		t.Fatalf("second RegisterV2EngineErr returned (%v) while the first was starting v2", err)
+	default:
+	}
+	assertLUP152Lifecycle(t, "v2 while both registrations are in flight", v2, 1, 0, false)
 	close(v2.gate)
 	if err := lup152WaitErr(t, first, "first registration"); err != nil {
 		t.Fatalf("first RegisterV2EngineErr: %v", err)
@@ -941,14 +1292,282 @@ func TestLUP152_ConcurrentSameEngineRegistrationStartsOnce(t *testing.T) {
 		t.Fatalf("second RegisterV2EngineErr: %v", err)
 	}
 	assertLUP152Lifecycle(t, "v2", v2, 1, 0, true)
-	assertLUP152State(t, sw, v2, true, true)
+	assertLUP152State(t, sw, v2, v2Started, true)
 }
 
-// TestLUP152_LifecycleStress races Start/Stop, registrations of good, failing
-// and nil engines, and dispatch. Every v2 engine must see strictly alternating
-// Start/Stop (no overlapping or double Start, no Stop of an engine the switcher
-// did not start), every started engine is stopped exactly once, no engine may
-// be left running after the final Stop, and a failing engine is never stopped.
+// TestLUP152_InFlightDispatchDelaysV2Teardown: a VerifySeal, MaxReorgDepth or
+// Version call already running on the started v2 pins it. A concurrent
+// RegisterV2EngineErr(nil), RegisterV2EngineErr(replacement) or Stop unpublishes
+// v2 at once (later dispatch fails closed and never reaches it) but does not
+// stop it until the in-flight call returns, so that call never runs on a
+// stopping or stopped engine.
+func TestLUP152_InFlightDispatchDelaysV2Teardown(t *testing.T) {
+	calls := []struct {
+		name string
+		call func(*ConsensusSwitcher) error
+	}{
+		{"VerifySeal", func(sw *ConsensusSwitcher) error {
+			return sw.VerifySeal(nil, lup152PostMomentum())
+		}},
+		{"MaxReorgDepth", func(sw *ConsensusSwitcher) error {
+			if got := sw.MaxReorgDepth(lup152PostHeight, 0); got != 0 {
+				return fmt.Errorf("MaxReorgDepth = %d, want v2's 0", got)
+			}
+			return nil
+		}},
+		{"Version", func(sw *ConsensusSwitcher) error {
+			if got := sw.Version(); got != MomentumVersionV3 {
+				return fmt.Errorf("Version() = %d, want v2's %d", got, MomentumVersionV3)
+			}
+			return nil
+		}},
+	}
+	ops := []struct {
+		name string
+		run  func(sw *ConsensusSwitcher, replacement ConsensusEngine) error
+	}{
+		{"clear", func(sw *ConsensusSwitcher, _ ConsensusEngine) error { return sw.RegisterV2EngineErr(nil) }},
+		{"replace", func(sw *ConsensusSwitcher, nu ConsensusEngine) error { return sw.RegisterV2EngineErr(nu) }},
+		{"stop", func(sw *ConsensusSwitcher, _ ConsensusEngine) error { return sw.Stop() }},
+	}
+	for _, c := range calls {
+		for _, op := range ops {
+			t.Run(c.name+"/"+op.name, func(t *testing.T) {
+				v1 := newLUP152Engine(1)
+				sw := newLUP152Switcher(t, v1)
+				if err := sw.Start(context.Background()); err != nil {
+					t.Fatalf("sw.Start: %v", err)
+				}
+				defer func() { _ = sw.Stop() }()
+				old := newDispatchGatedLUP152Engine(MomentumVersionV3)
+				if err := sw.RegisterV2EngineErr(old); err != nil {
+					t.Fatalf("RegisterV2EngineErr(old): %v", err)
+				}
+				nu := newLUP152Engine(MomentumVersionV3)
+
+				callDone := lup152Go(func() error { return c.call(sw) })
+				lup152WaitClosed(t, old.dispatchEnter, c.name+" to enter old v2")
+				opDone := lup152Go(func() error { return op.run(sw, nu) })
+				lup152WaitFor(t, "old v2 to be unpublished", func() bool { return lup152Unpublished(sw) })
+				if err := sw.VerifySeal(nil, lup152PostMomentum()); !errors.Is(err, ErrConsensusV2NotConfigured) {
+					t.Fatalf("VerifySeal while old v2 drains err = %v, want ErrConsensusV2NotConfigured", err)
+				}
+				if got := sw.MaxReorgDepth(lup152PostHeight, 0); got != 0 {
+					t.Fatalf("MaxReorgDepth while old v2 drains = %d, want 0", got)
+				}
+				if got := sw.Version(); got != 1 {
+					t.Fatalf("Version() while old v2 drains = %d, want v1's 1", got)
+				}
+				select {
+				case err := <-opDone:
+					t.Fatalf("%s returned (%v) while %s was still running on old v2", op.name, err, c.name)
+				case <-time.After(50 * time.Millisecond):
+				}
+				if n := old.stopCalls.Load(); n != 0 {
+					t.Fatalf("old v2 stopped (%d calls) while %s was still running on it", n, c.name)
+				}
+				if n := old.dispatchCalls.Load(); n != 1 {
+					t.Fatalf("old v2 dispatched %d times, want only the in-flight call", n)
+				}
+				assertLUP152Lifecycle(t, "replacement before old drained", nu, 0, 0, false)
+
+				close(old.dispatchGate)
+				if err := lup152WaitErr(t, callDone, c.name); err != nil {
+					t.Fatalf("in-flight %s: %v", c.name, err)
+				}
+				if err := lup152WaitErr(t, opDone, op.name); err != nil {
+					t.Fatalf("%s: %v", op.name, err)
+				}
+				// One Start, one Stop, and the call overlapped neither.
+				assertLUP152Lifecycle(t, "old", old, 1, 1, false)
+				if n := old.unstartedCalls.Load(); n != 0 {
+					t.Fatalf("in-flight %s ran on old v2 after it was stopped", c.name)
+				}
+				if n := old.dispatchCalls.Load(); n != 1 {
+					t.Fatalf("old v2 dispatched %d times after it was unpublished", n-1)
+				}
+				switch op.name {
+				case "clear":
+					assertLUP152State(t, sw, nil, v2Idle, true)
+					assertLUP152FailClosed(t, sw, v1)
+				case "replace":
+					assertLUP152State(t, sw, nu, v2Started, true)
+					assertLUP152RoutesTo(t, sw, nu)
+					assertLUP152Lifecycle(t, "replacement", nu, 1, 0, true)
+				case "stop":
+					// Registered and stopped (routable again only as a stopped
+					// registration, like v1).
+					assertLUP152State(t, sw, old, v2Idle, false)
+					assertLUP152Lifecycle(t, "v1", v1, 1, 1, false)
+				}
+				if n := old.dispatchCalls.Load(); n != 1 {
+					t.Fatalf("old v2 dispatched %d times after it was unpublished", n-1)
+				}
+			})
+		}
+	}
+}
+
+// TestLUP152_ColdStartDrainsStoppedModeDispatch: a dispatch call that reached
+// v2 while the switcher was stopped (the stopped-registration exception) pins
+// it; switcher.Start withdraws v2 from dispatch at once but calls v2.Start only
+// after that call has returned.
+func TestLUP152_ColdStartDrainsStoppedModeDispatch(t *testing.T) {
+	v1 := newLUP152Engine(1)
+	sw := newLUP152Switcher(t, v1)
+	v2 := newDispatchGatedLUP152Engine(MomentumVersionV3)
+	if err := sw.RegisterV2EngineErr(v2); err != nil {
+		t.Fatalf("RegisterV2EngineErr on stopped switcher: %v", err)
+	}
+
+	callDone := lup152Go(func() error { return sw.VerifySeal(nil, lup152PostMomentum()) })
+	lup152WaitClosed(t, v2.dispatchEnter, "stopped-mode VerifySeal to enter v2")
+	startDone := lup152Go(func() error { return sw.Start(context.Background()) })
+	lup152WaitFor(t, "v2 to be withdrawn from dispatch", func() bool { return lup152Unpublished(sw) })
+	select {
+	case <-v2.entered:
+		t.Fatal("v2.Start called while a dispatch call was still running on it")
+	case err := <-startDone:
+		t.Fatalf("sw.Start returned (%v) before the in-flight dispatch call drained", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	assertLUP152State(t, sw, v2, v2Starting, true)
+	assertLUP152Lifecycle(t, "v2 while draining", v2, 0, 0, false)
+
+	close(v2.dispatchGate)
+	if err := lup152WaitErr(t, callDone, "stopped-mode VerifySeal"); err != nil {
+		t.Fatalf("stopped-mode VerifySeal: %v", err)
+	}
+	if err := lup152WaitErr(t, startDone, "sw.Start"); err != nil {
+		t.Fatalf("sw.Start: %v", err)
+	}
+	assertLUP152State(t, sw, v2, v2Started, true)
+	assertLUP152RoutesTo(t, sw, v2)
+	assertLUP152Lifecycle(t, "v2", v2, 1, 0, true)
+	if err := sw.Stop(); err != nil {
+		t.Fatalf("sw.Stop: %v", err)
+	}
+	assertLUP152Lifecycle(t, "v2 after Stop", v2, 1, 1, false)
+}
+
+// TestLUP152_QueuedStartHonorsContext: a Start queued behind another lifecycle
+// owner (a slow registration, or a restart waiting out a blocked Stop
+// teardown) returns ctx.Err() as soon as its ctx is cancelled, without waiting
+// for that owner, and starts nothing.
+func TestLUP152_QueuedStartHonorsContext(t *testing.T) {
+	t.Run("behind slow registration", func(t *testing.T) {
+		v1 := newLUP152Engine(1)
+		sw := newLUP152Switcher(t, v1)
+		contended := lup152ContendedSignal(sw)
+		if err := sw.Start(context.Background()); err != nil {
+			t.Fatalf("sw.Start: %v", err)
+		}
+		v2 := newGatedLUP152Engine(MomentumVersionV3, nil)
+		regDone := lup152Go(func() error { return sw.RegisterV2EngineErr(v2) })
+		lup152WaitClosed(t, v2.entered, "v2.Start to be entered")
+		if err := lup152WaitErr(t, lup152Go(sw.Stop), "Stop during slow registration"); err != nil {
+			t.Fatalf("sw.Stop: %v", err)
+		}
+
+		first := lup152Go(func() error { return sw.Start(context.Background()) })
+		lup152WaitClosed(t, contended, "first restart to queue behind the registration")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		second := lup152Go(func() error { return sw.Start(ctx) })
+		lup152WaitClosed(t, contended, "second restart to queue behind the registration")
+		cancel()
+		if err := lup152WaitErr(t, second, "cancelled queued Start"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("queued sw.Start(ctx) err = %v, want context.Canceled", err)
+		}
+		select {
+		case err := <-first:
+			t.Fatalf("first queued Start returned (%v) while the registration owned the lifecycle", err)
+		case err := <-regDone:
+			t.Fatalf("registration returned (%v) before its v2.Start was released", err)
+		default:
+		}
+		assertLUP152Lifecycle(t, "v1 while queued", v1, 1, 1, false)
+
+		close(v2.gate)
+		if err := lup152WaitErr(t, regDone, "RegisterV2EngineErr"); !errors.Is(err, ErrConsensusV2StartAborted) {
+			t.Fatalf("RegisterV2EngineErr err = %v, want ErrConsensusV2StartAborted", err)
+		}
+		if err := lup152WaitErr(t, first, "first queued Start"); err != nil {
+			t.Fatalf("first queued Start: %v", err)
+		}
+		assertLUP152State(t, sw, nil, v2Idle, true)
+		assertLUP152Lifecycle(t, "v1 restarted once", v1, 2, 1, true)
+		assertLUP152Lifecycle(t, "v2", v2, 1, 1, false)
+		if err := sw.Stop(); err != nil {
+			t.Fatalf("sw.Stop: %v", err)
+		}
+		assertLUP152Lifecycle(t, "v1 after Stop", v1, 2, 2, false)
+	})
+
+	t.Run("behind blocked Stop teardown", func(t *testing.T) {
+		v1 := newLUP152Engine(1)
+		sw := newLUP152Switcher(t, v1)
+		contended := lup152ContendedSignal(sw)
+		if err := sw.Start(context.Background()); err != nil {
+			t.Fatalf("sw.Start: %v", err)
+		}
+		v2 := newLUP152Engine(MomentumVersionV3)
+		v2.stopGate = make(chan struct{})
+		if err := sw.RegisterV2EngineErr(v2); err != nil {
+			t.Fatalf("RegisterV2EngineErr: %v", err)
+		}
+		stopDone := lup152Go(sw.Stop)
+		lup152WaitClosed(t, v2.stopEntered, "v2.Stop to be entered")
+
+		// The first restart takes lifecycle ownership and waits out the
+		// teardown; the second queues behind it.
+		first := lup152Go(func() error { return sw.Start(context.Background()) })
+		lup152WaitFor(t, "first restart to take lifecycle ownership", func() bool {
+			return len(sw.lifecycleSem()) == 1
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		second := lup152Go(func() error { return sw.Start(ctx) })
+		lup152WaitClosed(t, contended, "second restart to queue behind the first")
+		cancel()
+		if err := lup152WaitErr(t, second, "cancelled queued Start"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("queued sw.Start(ctx) err = %v, want context.Canceled", err)
+		}
+		select {
+		case err := <-first:
+			t.Fatalf("first restart returned (%v) while Stop was still stopping v2", err)
+		case err := <-stopDone:
+			t.Fatalf("sw.Stop returned (%v) before v2.Stop was released", err)
+		default:
+		}
+		assertLUP152Lifecycle(t, "v2 while queued", v2, 1, 1, true)
+
+		close(v2.stopGate)
+		if err := lup152WaitErr(t, stopDone, "sw.Stop"); err != nil {
+			t.Fatalf("sw.Stop: %v", err)
+		}
+		if err := lup152WaitErr(t, first, "first restart"); err != nil {
+			t.Fatalf("first restart: %v", err)
+		}
+		assertLUP152State(t, sw, v2, v2Started, true)
+		assertLUP152Lifecycle(t, "v2 restarted once", v2, 2, 1, true)
+		assertLUP152Lifecycle(t, "v1 restarted once", v1, 2, 1, true)
+		if err := sw.Stop(); err != nil {
+			t.Fatalf("sw.Stop: %v", err)
+		}
+		assertLUP152Lifecycle(t, "v2 after Stop", v2, 2, 2, false)
+	})
+}
+
+// TestLUP152_LifecycleStress races Start (sometimes with a cancelled ctx),
+// Stop from two goroutines (so Stop overtakes in-flight Starts and
+// registrations), registrations of good, transiently failing, failing and nil
+// engines, and dispatch. Every engine (v1 included) must see strictly
+// alternating Start/Stop: no overlapping or double Start, no Stop overlapping a
+// Start, no Stop of an engine the switcher did not start, exactly one Stop per
+// successful Start, and no leaked listener. No v2 dispatch call may overlap
+// that engine's Start or Stop, no engine may be left running after the final
+// Stop, and a failing engine is never stopped.
 func TestLUP152_LifecycleStress(t *testing.T) {
 	v1 := newLUP152Engine(1)
 	sw := newLUP152Switcher(t, v1)
@@ -957,6 +1576,7 @@ func TestLUP152_LifecycleStress(t *testing.T) {
 	for i := range goods {
 		goods[i] = newLUP152Engine(MomentumVersionV3)
 	}
+	goods[len(goods)-1].honorCtx = true // fails transiently under a cancelled ctx
 	bads := make([]*lup152Engine, 2)
 	for i := range bads {
 		bads[i] = newFailingLUP152Engine()
@@ -964,8 +1584,10 @@ func TestLUP152_LifecycleStress(t *testing.T) {
 
 	const iters = 300
 	regsDone := make(chan struct{})
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
 	var lwg sync.WaitGroup
-	lwg.Add(1)
+	lwg.Add(2)
 	go func() { // lifecycle: keeps toggling until every registrar has finished
 		defer lwg.Done()
 		for i := 0; ; i++ {
@@ -974,9 +1596,27 @@ func TestLUP152_LifecycleStress(t *testing.T) {
 				return
 			default:
 			}
-			_ = sw.Start(context.Background())
+			ctx := context.Background()
+			if i%5 == 4 {
+				ctx = cancelled
+			}
+			_ = sw.Start(ctx)
 			runtime.Gosched()
 			if i%3 != 0 {
+				_ = sw.Stop()
+			}
+			runtime.Gosched()
+		}
+	}()
+	go func() { // stopper: overtakes in-flight Starts and registrations
+		defer lwg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-regsDone:
+				return
+			default:
+			}
+			if i%8 == 0 {
 				_ = sw.Stop()
 			}
 			runtime.Gosched()
@@ -1032,42 +1672,59 @@ func TestLUP152_LifecycleStress(t *testing.T) {
 	}
 
 	sw.mu.RLock()
-	running, v2Started, stopping := sw.running, sw.v2Started, sw.stopping
+	running, stopping := sw.running, sw.stopping
+	v1Starting, v1Started := sw.v1Starting, sw.v1Started
+	state := v2Idle
+	if sw.v2 != nil {
+		state = sw.v2.state
+	}
 	sw.mu.RUnlock()
-	if running || v2Started || stopping != nil {
-		t.Fatalf("after final Stop: running=%v v2Started=%v stopping=%v", running, v2Started, stopping != nil)
+	if running || stopping != nil || v1Starting || v1Started || (state != v2Idle && state != v2StartFailed) {
+		t.Fatalf("after final Stop: running=%v stopping=%v v1Starting=%v v1Started=%v v2 state=%s",
+			running, stopping != nil, v1Starting, v1Started, state)
 	}
-	if v1.started.Load() {
-		t.Fatal("v1 left running after final Stop")
-	}
-	for i, e := range goods {
-		label := fmt.Sprintf("goods[%d]", i)
+	checkBalanced := func(label string, e *lup152Engine, checkDispatch bool) {
+		t.Helper()
 		if e.started.Load() {
 			t.Fatalf("%s left running after final Stop", label)
 		}
 		if n := e.overlapStarts.Load() + e.doubleStarts.Load() + e.startInStop.Load(); n != 0 {
 			t.Fatalf("%s: %d overlapping/double Start calls", label, n)
 		}
+		if n := e.stopInStart.Load(); n != 0 {
+			t.Fatalf("%s: Stop called %d times while its Start was in flight", label, n)
+		}
 		if n := e.stopUnstarted.Load(); n != 0 {
 			t.Fatalf("%s: switcher stopped it %d times while not started", label, n)
 		}
-		if starts, stops := e.startCalls.Load(), e.stopCalls.Load(); starts != stops {
-			t.Fatalf("%s: %d Start vs %d Stop calls (unbalanced lifecycle)", label, starts, stops)
+		if starts, stops := e.startOKs.Load(), e.stopCalls.Load(); starts != stops {
+			t.Fatalf("%s: %d successful Start vs %d Stop calls (unbalanced lifecycle)", label, starts, stops)
 		}
+		if n := e.listeners.Load(); n != 0 {
+			t.Fatalf("%s: %d listeners leaked", label, n)
+		}
+		if checkDispatch {
+			if n := e.lifecycleInDispatch.Load() + e.dispatchInLifecycle.Load(); n != 0 {
+				t.Fatalf("%s: %d dispatch calls overlapped its Start/Stop", label, n)
+			}
+		}
+	}
+	// v1 is never pinned (it is always routable), so only its lifecycle is checked.
+	checkBalanced("v1", v1, false)
+	for i, e := range goods {
+		checkBalanced(fmt.Sprintf("goods[%d]", i), e, true)
 	}
 	for i, e := range bads {
 		label := fmt.Sprintf("bads[%d]", i)
+		checkBalanced(label, e, true)
 		if n := e.stopCalls.Load(); n != 0 {
 			t.Fatalf("%s: never-started engine stopped %d times", label, n)
 		}
-		if n := e.overlapStarts.Load(); n != 0 {
-			t.Fatalf("%s: %d overlapping Start calls", label, n)
-		}
 	}
-	// Coverage sanity: the race exercised late registration on a running switcher.
+	// Coverage sanity: the race started v2 engines.
 	var started int64
 	for _, e := range goods {
-		started += e.startCalls.Load()
+		started += e.startOKs.Load()
 	}
 	if started == 0 {
 		t.Fatal("stress never started a v2 engine")
