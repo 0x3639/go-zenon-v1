@@ -437,6 +437,9 @@ func newReorgPruneFixture(t *testing.T, opts reorgPruneOptions) *reorgPruneFixtu
 			MomentumVM:   env.mvm,
 			Params:       env.params,
 			Clock:        env.clock,
+			SealVerifier: opts.seal,
+
+			InsecureSkipSealVerificationForTesting: opts.seal == nil,
 		})
 		if err != nil {
 			t.Fatalf("pipeline.New: %v", err)
@@ -451,6 +454,8 @@ func newReorgPruneFixture(t *testing.T, opts reorgPruneOptions) *reorgPruneFixtu
 		Pipeline:     pipe,
 		Params:       env.params,
 		Clock:        env.clock,
+
+		InsecureSkipSealVerificationForTesting: opts.seal == nil,
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)

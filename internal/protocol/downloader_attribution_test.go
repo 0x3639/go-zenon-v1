@@ -944,6 +944,8 @@ func TestProtocolManager_LUP184_BlocksMsgFallbackOnlyForFetcherRequests(t *testi
 		MomentumVM:   env.mvm,
 		Params:       env.params,
 		Clock:        env.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)

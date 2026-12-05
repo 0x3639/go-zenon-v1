@@ -135,11 +135,15 @@ func newStageSyncFixture(t *testing.T) *stageSyncFixture {
 	}
 	fork := buildForkChain(t, env.producer, env.params.ChainIdentifier(), local[stageForkParent-1], stageForkLen, 11)
 
+	// The Pipeline and the ReorgManager must enforce one seal verification
+	// policy (LUP-188): both get the very same verifier instance.
+	seal := &staticAndProducerSealVerifier{expectedPub: env.producer.pub}
 	pipe, err := pipeline.New(pipeline.Config{
 		MomentumPool: env.mp,
 		NomStore:     env.nomStore,
 		HotCache:     env.hotCache,
 		MomentumVM:   env.mvm,
+		SealVerifier: seal,
 		Params:       env.params,
 		Clock:        env.clock,
 	})
@@ -152,7 +156,7 @@ func newStageSyncFixture(t *testing.T) *stageSyncFixture {
 		AccountPool:  env.ap,
 		MomentumVM:   env.mvm,
 		Pipeline:     pipe,
-		SealVerifier: &staticAndProducerSealVerifier{expectedPub: env.producer.pub},
+		SealVerifier: seal,
 		Params:       env.params,
 		Clock:        env.clock,
 	})

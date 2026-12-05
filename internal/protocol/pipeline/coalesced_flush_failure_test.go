@@ -88,6 +88,8 @@ func newFlushFailurePipeline(t *testing.T, node *testNode) *pipeline.Pipeline {
 		MaxBatchSize:     8,
 		PreverifyWorkers: 2,
 		PrefetchWorkers:  4,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New: %v", err)
@@ -288,6 +290,8 @@ func TestPipelineAtomicChunkFinalFlushFailureRollsBackBoundaryFlush(t *testing.T
 		PreverifyWorkers:    2,
 		PrefetchWorkers:     4,
 		OnMomentumCommitted: func(*nom.Momentum) { committed.Add(1) },
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New: %v", err)

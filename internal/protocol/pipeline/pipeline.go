@@ -77,8 +77,21 @@ type Config struct {
 	HotCache *storage.HotStateCache
 	// MomentumVM is required for deterministic state transition execution.
 	MomentumVM *supervisor.MomentumVM
-	// SealVerifier optionally verifies producer / consensus seals in Stage 4.
+	// SealVerifier is REQUIRED: Stage 4 passes it to MomentumVM.ApplyMomentum,
+	// which only then runs verifier.VerifyMomentumTransaction (momentum hash,
+	// Ed25519 signature, and producer / consensus seal, i.e. DPoS producer
+	// election for LegacyDposV1). New rejects a nil or typed-nil SealVerifier
+	// with engine.ErrSealVerifierRequired unless
+	// InsecureSkipSealVerificationForTesting is set.
 	SealVerifier engine.SealVerifier
+	// InsecureSkipSealVerificationForTesting permits a nil SealVerifier, in
+	// which case Stage 4 imports momentums WITHOUT authenticating them: the
+	// momentum hash, Ed25519 signature and producer election are all left
+	// unchecked. It exists solely for tests whose fixtures are not produced by
+	// an elected producer. Production code MUST NOT set it. Setting it
+	// together with a non-nil SealVerifier is rejected with
+	// engine.ErrSealVerifierConflict.
+	InsecureSkipSealVerificationForTesting bool
 	// Params overrides MomentumVM.Supervisor().Params() when non-nil.
 	Params *common.ProtocolParams
 	// Clock supplies local wall-clock time for verifier.VerifyMomentum.
@@ -697,9 +710,17 @@ type streamResponse struct {
 }
 
 // New constructs a 4-stage sync Pipeline.
+//
+// It fails closed with engine.ErrSealVerifierRequired when cfg.SealVerifier is
+// nil or typed-nil and cfg.InsecureSkipSealVerificationForTesting is false,
+// and with engine.ErrSealVerifierConflict when both are set.
 func New(cfg Config) (*Pipeline, error) {
 	if cfg.MomentumPool == nil || cfg.MomentumVM == nil {
 		return nil, ErrNilPipelineConfig
+	}
+	sealVerifier, err := engine.ResolveSealVerifier(cfg.SealVerifier, cfg.InsecureSkipSealVerificationForTesting)
+	if err != nil {
+		return nil, fmt.Errorf("pipeline: %w", err)
 	}
 	params := cfg.Params
 	if params == nil {
@@ -739,7 +760,7 @@ func New(cfg Config) (*Pipeline, error) {
 		nomStore:         cfg.NomStore,
 		hotCache:         cfg.HotCache,
 		mvm:              cfg.MomentumVM,
-		sealVerifier:     cfg.SealVerifier,
+		sealVerifier:     sealVerifier,
 		params:           params,
 		clock:            clk,
 		maxBatchSize:     maxBatch,
@@ -747,6 +768,22 @@ func New(cfg Config) (*Pipeline, error) {
 		prefetchWorkers:  prefWorkers,
 		onCommitted:      cfg.OnMomentumCommitted,
 	}, nil
+}
+
+// SealVerificationEnabled reports whether Stage 4 authenticates momentum
+// producer / consensus seals. It is false only for pipelines constructed with
+// Config.InsecureSkipSealVerificationForTesting.
+func (p *Pipeline) SealVerificationEnabled() bool {
+	return p.sealVerifier != nil
+}
+
+// SealVerifier returns the verifier Stage 4 passes to
+// MomentumVM.ApplyMomentum, or an untyped nil for pipelines constructed with
+// Config.InsecureSkipSealVerificationForTesting. protocol.NewReorgManager uses
+// it to require that the ReorgManager and the Pipeline it imports through
+// enforce the same seal verification policy.
+func (p *Pipeline) SealVerifier() engine.SealVerifier {
+	return p.sealVerifier
 }
 
 // Start launches the streaming Stage 1 -> Stage 2 -> Stage 3/4 actor goroutines

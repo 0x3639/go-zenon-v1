@@ -160,6 +160,8 @@ func TestPipeline_P6_09_IntraChunkHistoricalLookupMatchesSerialBitForBit(t *test
 		MomentumVM:   serialNode.mvm,
 		Params:       serialNode.params,
 		Clock:        serialNode.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("serial pipeline.New: %v", err)
@@ -171,6 +173,8 @@ func TestPipeline_P6_09_IntraChunkHistoricalLookupMatchesSerialBitForBit(t *test
 		MomentumVM:   pipeNode.mvm,
 		Params:       pipeNode.params,
 		Clock:        pipeNode.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("pipelined pipeline.New: %v", err)
@@ -241,6 +245,8 @@ func BenchmarkPipeline_P6_09_256ChunkIntraChunkMA(b *testing.B) {
 			MomentumVM:   node.mvm,
 			Params:       node.params,
 			Clock:        node.clock,
+
+			InsecureSkipSealVerificationForTesting: true,
 		})
 		if err != nil {
 			node.close()
@@ -357,6 +363,8 @@ func TestPipeline_P6_09_ChunkWiresChainCacheAndReleasesMemoizedViews(t *testing.
 		MomentumVM:   serialNode.mvm,
 		Params:       serialNode.params,
 		Clock:        serialNode.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -368,6 +376,8 @@ func TestPipeline_P6_09_ChunkWiresChainCacheAndReleasesMemoizedViews(t *testing.
 		MomentumVM:   pipeNode.mvm,
 		Params:       pipeNode.params,
 		Clock:        pipeNode.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -163,6 +163,8 @@ func TestPublishRawTransactionReorgFenceRetriesStateDependentChecks(t *testing.T
 					MomentumVM:   env.mvm,
 					Params:       env.params,
 					Clock:        env.clock,
+
+					InsecureSkipSealVerificationForTesting: true,
 				})
 				if err != nil {
 					t.Fatalf("NewProtocolManager: %v", err)
@@ -358,6 +360,8 @@ func TestPublishRawTransactionSubmitTxJoinsEnclosingTicket(t *testing.T) {
 		MomentumVM:   env.mvm,
 		Params:       env.params,
 		Clock:        env.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)

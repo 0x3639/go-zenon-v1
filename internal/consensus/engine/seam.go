@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -95,6 +96,109 @@ type SealVerifier interface {
 	// (frontierHeight, finalizedHeight). LegacyDposV1 clamps at
 	// EffectiveMaxReorgDepth; BFT v2 engines return 0 (instant finality).
 	MaxReorgDepth(frontierHeight, finalizedHeight uint64) uint64
+}
+
+// IsNilSealVerifier reports whether v carries no usable SealVerifier: either a
+// nil interface or a typed-nil value (e.g. a (*ConsensusSwitcher)(nil) stored
+// in a SealVerifier), whose `v != nil` check passes but whose methods would
+// dereference a nil receiver. Constructors that require momentum seal
+// authentication (pipeline.New, protocol.NewReorgManager,
+// protocol.NewProtocolManager) treat both forms as absent so they fail closed
+// rather than silently skipping, or panicking during, Stage-4 seal checks.
+func IsNilSealVerifier(v SealVerifier) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func,
+		reflect.Chan, reflect.Interface, reflect.UnsafePointer:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+// SameSealVerifier reports whether a and b are provably the same seal
+// verification policy, so two components holding them (a Pipeline and the
+// ReorgManager that routes batch imports through it) cannot disagree about
+// which momentums are authentic. It never panics, whatever the verifiers'
+// dynamic types are.
+//
+//   - Both nil or typed-nil (no seal verification): true.
+//   - Exactly one nil or typed-nil: false.
+//   - Different dynamic types: false.
+//   - Same dynamic type whose values are comparable (pointers such as
+//     *ConsensusSwitcher, channels, structs/arrays of comparable values):
+//     Go equality, i.e. pointer identity or field-wise equality.
+//   - Maps: the same map (identical map pointer).
+//   - Slices: the same backing array, length and capacity.
+//   - Anything else (funcs, structs/arrays holding a func, map or slice):
+//     false. reflect exposes only a func's code pointer, which two closures
+//     with different captured state share, so their identity cannot be
+//     proven; callers must fail closed and share a comparable (e.g. pointer)
+//     verifier instead.
+func SameSealVerifier(a, b SealVerifier) bool {
+	aNil, bNil := IsNilSealVerifier(a), IsNilSealVerifier(b)
+	if aNil || bNil {
+		return aNil && bNil
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	// Value.Comparable inspects interface-typed fields dynamically, so `==`
+	// cannot hit the "comparing uncomparable type" runtime panic below.
+	if va.Comparable() && vb.Comparable() {
+		return a == b
+	}
+	switch va.Kind() {
+	case reflect.Map:
+		return va.UnsafePointer() == vb.UnsafePointer()
+	case reflect.Slice:
+		return va.UnsafePointer() == vb.UnsafePointer() &&
+			va.Len() == vb.Len() && va.Cap() == vb.Cap()
+	default:
+		return false
+	}
+}
+
+// Seal-authentication configuration errors returned (wrapped) by
+// ResolveSealVerifier and therefore by pipeline.New,
+// protocol.NewReorgManager and protocol.NewProtocolManager.
+var (
+	// ErrSealVerifierRequired reports a nil or typed-nil SealVerifier without
+	// the InsecureSkipSealVerificationForTesting opt-out. Without a
+	// SealVerifier, momentum import would skip
+	// verifier.VerifyMomentumTransaction and so never check that a momentum's
+	// producer was elected for its slot.
+	ErrSealVerifierRequired = errors.New("consensus: SealVerifier is required to authenticate momentum producers (a nil or typed-nil SealVerifier is permitted only with InsecureSkipSealVerificationForTesting)")
+	// ErrSealVerifierConflict reports InsecureSkipSealVerificationForTesting
+	// set together with a non-nil SealVerifier, which is ambiguous about
+	// whether seals are checked.
+	ErrSealVerifierConflict = errors.New("consensus: InsecureSkipSealVerificationForTesting must not be combined with a non-nil SealVerifier")
+)
+
+// ResolveSealVerifier validates a constructor's (SealVerifier,
+// InsecureSkipSealVerificationForTesting) pair and returns the verifier the
+// constructed component must use:
+//   - usable verifier, insecureSkip false: returns v.
+//   - nil or typed-nil verifier, insecureSkip false: ErrSealVerifierRequired.
+//   - nil or typed-nil verifier, insecureSkip true: returns an untyped nil, so
+//     downstream `!= nil` guards never invoke methods on a typed-nil value.
+//   - usable verifier, insecureSkip true: ErrSealVerifierConflict.
+func ResolveSealVerifier(v SealVerifier, insecureSkip bool) (SealVerifier, error) {
+	isNil := IsNilSealVerifier(v)
+	switch {
+	case !isNil && insecureSkip:
+		return nil, ErrSealVerifierConflict
+	case isNil && !insecureSkip:
+		return nil, ErrSealVerifierRequired
+	case isNil:
+		return nil, nil
+	default:
+		return v, nil
+	}
 }
 
 // PillarEpochStat summarizes a single pillar's momentum participation and

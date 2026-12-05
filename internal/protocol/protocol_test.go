@@ -743,6 +743,8 @@ func TestReorgDepthBoundsStrictLongestChainAndFinalityWatermark(t *testing.T) {
 		MomentumVM:   env.mvm,
 		Params:       env.params,
 		Clock:        env.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New: %v", err)
@@ -755,6 +757,8 @@ func TestReorgDepthBoundsStrictLongestChainAndFinalityWatermark(t *testing.T) {
 		Pipeline:     pipe,
 		Params:       env.params,
 		Clock:        env.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)
@@ -863,6 +867,8 @@ func TestReorgFailedMidBatchRestoresCanonicalAndAccountPoolBitForBit(t *testing.
 		MomentumVM:   env.mvm,
 		Params:       env.params,
 		Clock:        env.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)
@@ -1066,6 +1072,8 @@ func TestDownloaderWindowedSyncOriginDropAndReadyToProduce60sStall(t *testing.T)
 		MomentumVM:   env.mvm,
 		Params:       env.params,
 		Clock:        env.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)
@@ -1310,6 +1318,8 @@ func TestProtocolManagerLoopbackAndZeroLeak(t *testing.T) {
 		MomentumVM:   envA.mvm,
 		Params:       envA.params,
 		Clock:        envA.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager A: %v", err)
@@ -1323,6 +1333,8 @@ func TestProtocolManagerLoopbackAndZeroLeak(t *testing.T) {
 		MomentumVM:   envB.mvm,
 		Params:       envB.params,
 		Clock:        envB.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager B: %v", err)
@@ -1420,6 +1432,8 @@ func TestProtocolManagerStatusMismatchTimeoutBudgetDisconnectAndBroadcast(t *tes
 		Params:        env.params,
 		Clock:         env.clock,
 		StatusTimeout: 120 * time.Millisecond,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -1620,6 +1634,8 @@ func TestProtocolManagerLiveDivergedSideChainReorgAndUnsolicitedGuards(t *testin
 		MomentumVM:   envA.mvm,
 		Params:       envA.params,
 		Clock:        envA.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager A: %v", err)
@@ -1633,6 +1649,8 @@ func TestProtocolManagerLiveDivergedSideChainReorgAndUnsolicitedGuards(t *testin
 		MomentumVM:   envB.mvm,
 		Params:       envB.params,
 		Clock:        envB.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager B: %v", err)
@@ -1767,6 +1785,8 @@ func TestReorgUnlockBeforeCallbackAndZeroSpuriousCallbacksOnFailedReorg(t *testi
 			cbHeights = append(cbHeights, m.Height)
 			cbMu.Unlock()
 		},
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New: %v", err)
@@ -1780,6 +1800,8 @@ func TestReorgUnlockBeforeCallbackAndZeroSpuriousCallbacksOnFailedReorg(t *testi
 		Pipeline:     pipe,
 		Params:       env.params,
 		Clock:        env.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)
@@ -2026,6 +2048,8 @@ func TestAdmitAccountBlockContractReceiveRulesAndContentSelector(t *testing.T) {
 		MomentumVM:   mvm,
 		Params:       params,
 		Clock:        clk,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -2351,6 +2375,8 @@ func TestDownloaderUnverifiedFakeHashFanoutProtectionAndVerifiedParallelism(t *t
 			MomentumVM:   env.mvm,
 			Params:       env.params,
 			Clock:        env.clock,
+
+			InsecureSkipSealVerificationForTesting: true,
 		})
 		if err != nil {
 			t.Fatalf("NewReorgManager: %v", err)
@@ -2441,6 +2467,8 @@ func TestProtocolManagerPersistentRequestBudgetAndQuarantineOnReconnect(t *testi
 		MomentumVM:   env.mvm,
 		Params:       env.params,
 		Clock:        env.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -2752,6 +2780,8 @@ func TestProtocolOnFatalErrorPropagation(t *testing.T) {
 		OnFatalError: func(err error) {
 			pmFatalCh <- err
 		},
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -2845,6 +2875,8 @@ func TestDownloaderOversizedNewestFirstTailTruncation(t *testing.T) {
 		MomentumVM:   env.mvm,
 		Params:       env.params,
 		Clock:        env.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)

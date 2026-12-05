@@ -186,6 +186,8 @@ func newFenceTestPM(t *testing.T, env *protoTestEnv) *protocol.ProtocolManager {
 		MomentumVM:   env.mvm,
 		Params:       env.params,
 		Clock:        env.clock,
+
+		InsecureSkipSealVerificationForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
