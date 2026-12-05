@@ -54,6 +54,14 @@ const (
 	DefaultMaxSubsPerConn            = 64
 	DefaultMaxSubsGlobal             = 4096
 
+	// ledger.publishRawTransaction momentum-reorg admission bounds (LUP-196):
+	// one end-to-end parking budget per publish, well below HTTPWriteTimeout
+	// so clients reliably receive the retryable -32000 verdict, and a cap on
+	// concurrently parked publishes so a reorg stall cannot exhaust the HTTP
+	// request semaphore or per-connection WS call slots.
+	DefaultPublishReorgWaitBudget = 5 * time.Second
+	DefaultMaxParkedPublishes     = 64
+
 	// Pagination & parameter caps (spec/08 §3.2).
 	MaxPageSize           = 1024
 	MaxUnreceivedPageSize = 50
@@ -278,6 +286,14 @@ type Config struct {
 	MaxBatchResponseBytes    int
 	WSPingInterval           time.Duration
 	WSFrameReadTimeout       time.Duration
+	// PublishReorgWaitBudget is the single end-to-end budget one
+	// ledger.publishRawTransaction may spend parked on momentum reorg windows
+	// (<= 0: DefaultPublishReorgWaitBudget).
+	PublishReorgWaitBudget time.Duration
+	// MaxParkedPublishes caps publishRawTransaction calls parked on a reorg
+	// window at once; further publishes fail fast with a retryable -32000
+	// (<= 0: DefaultMaxParkedPublishes).
+	MaxParkedPublishes int
 }
 
 // DefaultConfig returns a Config populated with spec/08 §3.1 / §4.1 defaults.
@@ -299,6 +315,8 @@ func DefaultConfig() Config {
 		MaxBatchCalls:            MaxBatchCalls,
 		MaxBatchResponseBytes:    MaxBatchResponseBytes,
 		WSPingInterval:           WSPingInterval,
+		PublishReorgWaitBudget:   DefaultPublishReorgWaitBudget,
+		MaxParkedPublishes:       DefaultMaxParkedPublishes,
 	}
 }
 
@@ -337,6 +355,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.WSPingInterval <= 0 {
 		c.WSPingInterval = WSPingInterval
+	}
+	if c.PublishReorgWaitBudget <= 0 {
+		c.PublishReorgWaitBudget = DefaultPublishReorgWaitBudget
+	}
+	if c.MaxParkedPublishes <= 0 {
+		c.MaxParkedPublishes = DefaultMaxParkedPublishes
 	}
 	return c
 }
