@@ -725,9 +725,21 @@ type delegationUndoEntry struct {
 	hadPrev        bool
 	prevPillar     PillarInfoRecord
 	prevPillarName string
-	prevBal        common.Uint256
-	restorePrevBal bool // true when a scoped undelegation evicted addr from znnBalances
-	clearBalOnUndo bool // true when a scoped first-delegation loaded addr into znnBalances
+	// prevBal is, for undoKindZnnBalance, addr's balance before the change.
+	// For undoKindDelegationInfo it is addr's znnBalances entry (zero = none)
+	// captured when the mutation was applied, used by the two flags below.
+	prevBal common.Uint256
+	// restorePrevBal is set on every undelegation, scoped or not: undo writes
+	// prevBal (the backer's exact balance when it undelegated) back into
+	// znnBalances before re-attaching it. The balance is captured at apply
+	// time because nothing later can rebuild it: a scoped index evicts the
+	// backer and reader-backed patches skip its [0x08] changes (LUP-139).
+	restorePrevBal bool
+	// clearBalOnUndo is set when a scoped first delegation loaded addr's
+	// balance into znnBalances (or SetBalanceStore converted an unscoped first
+	// delegation): undo detaches addr, then puts prevBal back (zero = evict),
+	// so znnBalances ends exactly as it was before the load.
+	clearBalOnUndo bool
 }
 
 type delegationUndoBlock struct {
@@ -831,20 +843,130 @@ func (idx *DelegationIndex) BackerCount() int {
 // SetBalanceStore attaches a backing VersionedStore so znnBalances is scoped
 // strictly to currently delegating addresses (loading a backer's [0x08] ZNN
 // balance on first delegation and deleting it on undelegation).
+//
+// Attaching a store to a warm index (one that applied patches with a nil
+// reader, possibly interleaved with reader-backed ones) first rewrites every
+// retained undo block into scoped form via scopeRetainedHistoryLocked, so
+// pruning non-delegating balances never changes what
+// GetPillarBackersForFrontier, SnapshotAllBackersForFrontier or RollbackTo
+// report for a height inside the retained window (LUP-139). A rebuild whose
+// unscoped scan is still running when the store is attached scopes its result
+// before publishing it.
+//
+// Detaching (s == nil) keeps znnBalances, history and the scoped undo records
+// as they are, so historical reads and rollbacks stay exact. Non-delegating
+// balances are not repopulated: rebuild idx (RebuildFromStore /
+// RebuildFromReader) before relying on unscoped first-delegation balances.
 func (idx *DelegationIndex) SetBalanceStore(s *storage.VersionedStore) {
 	if idx == nil {
 		return
 	}
 	idx.mu.Lock()
+	defer idx.mu.Unlock()
 	idx.balanceStore = s
-	if s != nil {
-		for addr := range idx.znnBalances {
-			if _, delegated := idx.backerToPillar[addr]; !delegated {
-				delete(idx.znnBalances, addr)
-			}
+	if s == nil {
+		return
+	}
+	idx.scopeRetainedHistoryLocked()
+	pruneNonDelegatorBalances(idx.znnBalances, idx.backerToPillar)
+}
+
+// pruneNonDelegatorBalances deletes from bals every address that has no entry
+// in delegations, leaving exactly the scoped znnBalances contents.
+func pruneNonDelegatorBalances(bals map[types.Address]common.Uint256, delegations map[types.Address]string) {
+	for addr := range bals {
+		if _, delegated := delegations[addr]; !delegated {
+			delete(bals, addr)
 		}
 	}
-	idx.mu.Unlock()
+}
+
+// scopeRetainedHistoryLocked rewrites idx.history into exactly the undo records
+// a scoped index (balanceStore attached) would have produced for the same
+// patches, so that once non-delegating addresses are pruned from znnBalances
+// every retained height still replays and reconstructs exactly:
+//
+//   - undelegation: nothing to do. Every undelegation, scoped or not, already
+//     carries restorePrevBal with the exact balance captured when it was
+//     applied, so no balance is ever inferred here (an inference walking back
+//     across reader-backed blocks, which skip non-delegators' [0x08] changes,
+//     cannot be exact);
+//   - first delegation (!hadPrev, delegated afterwards): clearBalOnUndo = true
+//     with prevBal = 0, so rolling back past it evicts the balance again (a
+//     scoped index caches no non-delegator, so there is no entry to restore);
+//   - [0x08] balance change of an address not delegating at that point:
+//     dropped, as a scoped index never records it (rolling back to a height
+//     where that address delegates crosses its undelegation, which restores
+//     the exact balance), and blocks left empty are removed.
+//
+// The walk runs newest to oldest — the order RollbackTo replays — tracking
+// each touched address's delegation state at that point, seeded from
+// backerToPillar. It reads no balances, so it may run before or after
+// pruning, and it is idempotent on history that is already scoped.
+// Caller must hold idx.mu (write).
+func (idx *DelegationIndex) scopeRetainedHistoryLocked() {
+	if len(idx.history) == 0 {
+		return
+	}
+	delegatedAt := make(map[types.Address]bool)
+	isDelegated := func(addr types.Address) bool {
+		if d, ok := delegatedAt[addr]; ok {
+			return d
+		}
+		_, d := idx.backerToPillar[addr]
+		return d
+	}
+
+	var keep []bool
+	for bIdx := len(idx.history) - 1; bIdx >= 0; bIdx-- {
+		changes := idx.history[bIdx].changes
+		if cap(keep) < len(changes) {
+			keep = make([]bool, len(changes))
+		}
+		keep = keep[:len(changes)] // every slot is assigned below
+		dropped := 0
+		for cIdx := len(changes) - 1; cIdx >= 0; cIdx-- {
+			u := &changes[cIdx]
+			keep[cIdx] = true
+			switch u.kind {
+			case undoKindDelegationInfo:
+				if !u.hadPrev && isDelegated(u.addr) {
+					// First delegation. A reader-backed one may have
+					// recorded a stale pre-load cache entry in prevBal;
+					// once scoped, the entry to restore is "none".
+					u.clearBalOnUndo = true
+					u.prevBal = common.ZeroUint256()
+				}
+				delegatedAt[u.addr] = u.hadPrev
+			case undoKindZnnBalance:
+				if !isDelegated(u.addr) {
+					keep[cIdx] = false
+					dropped++
+				}
+			}
+		}
+		if dropped > 0 {
+			n := 0
+			for cIdx := range changes {
+				if keep[cIdx] {
+					changes[n] = changes[cIdx]
+					n++
+				}
+			}
+			clear(changes[n:])
+			idx.history[bIdx].changes = changes[:n]
+		}
+	}
+
+	n := 0
+	for _, blk := range idx.history {
+		if len(blk.changes) > 0 {
+			idx.history[n] = blk
+			n++
+		}
+	}
+	clear(idx.history[n:])
+	idx.history = idx.history[:n]
 }
 
 // ZnnBalanceCacheLen returns the number of addresses currently stored in
@@ -1422,35 +1544,41 @@ func (idx *DelegationIndex) ApplyPatchWithReader(height uint64, patch *storage.P
 
 		case undoKindDelegationInfo:
 			prevName, hadPrev := idx.backerToPillar[m.addr]
+			// prevBal: m.addr's cache entry before this mutation (zero =
+			// none), recorded for the two flags (see delegationUndoEntry).
 			var restorePrevBal, clearBalOnUndo bool
 			var prevBal common.Uint256
 
-			if scoped {
-				if !m.deleted && !hadPrev {
-					loadedBal, loadErr := loadBalance(m.addr)
-					if loadErr != nil {
-						_ = idx.replayUndoEntriesLocked(undo)
-						return loadErr
-					}
-					if !loadedBal.IsZero() {
-						idx.znnBalances[m.addr] = loadedBal
-					}
-					clearBalOnUndo = true
-				} else if m.deleted && hadPrev {
-					prevBal = idx.znnBalances[m.addr]
-					restorePrevBal = true
+			switch {
+			case m.deleted && hadPrev:
+				// Undelegation: always record the exact balance, scoped or
+				// not, so rollback and history never have to infer it.
+				prevBal = idx.znnBalances[m.addr]
+				restorePrevBal = true
+			case scoped && !m.deleted && !hadPrev:
+				prevBal = idx.znnBalances[m.addr]
+				loadedBal, loadErr := loadBalance(m.addr)
+				if loadErr != nil {
+					_ = idx.replayUndoEntriesLocked(undo)
+					return loadErr
 				}
+				// The pre-patch store balance is authoritative: a zero
+				// load must also evict any stale RAM entry left by
+				// unscoped patches, not leave it weighting the pillar.
+				// Undo (and the error unwind) puts prevBal back.
+				putCachedZnnBalance(idx.znnBalances, m.addr, loadedBal)
+				clearBalOnUndo = true
 			}
 
 			changed, err := idx.setDelegationLocked(m.addr, !m.deleted, m.pillarName)
 			if err != nil {
 				if clearBalOnUndo {
-					delete(idx.znnBalances, m.addr)
+					putCachedZnnBalance(idx.znnBalances, m.addr, prevBal)
 				}
 				_ = idx.replayUndoEntriesLocked(undo)
 				return err
 			}
-			if restorePrevBal {
+			if restorePrevBal && scoped {
 				delete(idx.znnBalances, m.addr)
 			}
 			undo = append(undo, delegationUndoEntry{
@@ -1699,6 +1827,16 @@ func (idx *DelegationIndex) setZnnBalanceLocked(addr types.Address, newBal commo
 	return false, nil
 }
 
+// putCachedZnnBalance stores bal as addr's cached ZNN balance without touching
+// any pillar weight, keeping the invariant that znnBalances never holds zero.
+func putCachedZnnBalance(bals map[types.Address]common.Uint256, addr types.Address, bal common.Uint256) {
+	if bal.IsZero() {
+		delete(bals, addr)
+	} else {
+		bals[addr] = bal
+	}
+}
+
 func (idx *DelegationIndex) replayUndoEntriesLocked(entries []delegationUndoEntry) bool {
 	snapDirty := false
 	for i := len(entries) - 1; i >= 0; i-- {
@@ -1710,17 +1848,13 @@ func (idx *DelegationIndex) replayUndoEntriesLocked(entries []delegationUndoEntr
 			}
 		case undoKindDelegationInfo:
 			if u.restorePrevBal {
-				if u.prevBal.IsZero() {
-					delete(idx.znnBalances, u.addr)
-				} else {
-					idx.znnBalances[u.addr] = u.prevBal
-				}
+				putCachedZnnBalance(idx.znnBalances, u.addr, u.prevBal)
 			}
 			if changed, _ := idx.setDelegationLocked(u.addr, u.hadPrev, u.prevPillarName); changed {
 				snapDirty = true
 			}
 			if u.clearBalOnUndo {
-				delete(idx.znnBalances, u.addr)
+				putCachedZnnBalance(idx.znnBalances, u.addr, u.prevBal)
 			}
 		case undoKindZnnBalance:
 			bal := common.ZeroUint256()
@@ -2088,6 +2222,12 @@ func (idx *DelegationIndex) rebuildFromReaderWithHash(r storage.KVReader, height
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	if !scoped && idx.balanceStore != nil {
+		// SetBalanceStore attached a store while this unscoped scan ran
+		// unlocked: scope the result now, or publishing it would undo the
+		// attach's pruning and cache every non-delegator again (LUP-139).
+		pruneNonDelegatorBalances(znnBalances, backerToPillar)
+	}
 	idx.baseHeight = height
 	idx.baseHash = hash
 	idx.height = height

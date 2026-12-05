@@ -3,6 +3,8 @@ package common
 import (
 	"encoding/hex"
 	"errors"
+	"math"
+	"strings"
 	"testing"
 )
 
@@ -372,5 +374,57 @@ func TestProtocolParamsImmutabilityAndValidation(t *testing.T) {
 		if _, err := p1.With(fn); !errors.Is(err, ErrInvalidProtocolParams) {
 			t.Fatalf("invalidMutators[%d] err = %v, want ErrInvalidProtocolParams", idx, err)
 		}
+	}
+}
+
+// TestProtocolParamsMaxRewardEpochsPerCallValidation pins LUP-150: a
+// non-positive post-DynamicPlasmaSpork reward batch size would make every
+// pillar/sentinel/stake Update() settle zero epochs, so Validate must reject it.
+func TestProtocolParamsMaxRewardEpochsPerCallValidation(t *testing.T) {
+	t.Parallel()
+
+	base := AlphanetParams()
+	if got := base.Config().MaxRewardEpochsPerCall; got != 50 {
+		t.Fatalf("Alphanet MaxRewardEpochsPerCall = %d, want 50", got)
+	}
+	if err := base.Config().Validate(); err != nil {
+		t.Fatalf("Alphanet defaults failed Validate: %v", err)
+	}
+
+	for _, v := range []int{1, 50, math.MaxInt32, math.MaxInt} {
+		cfg := base.Config()
+		cfg.MaxRewardEpochsPerCall = v
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("MaxRewardEpochsPerCall=%d: Validate err = %v, want nil", v, err)
+		}
+		p, err := NewProtocolParams(cfg)
+		if err != nil || p == nil {
+			t.Fatalf("MaxRewardEpochsPerCall=%d: NewProtocolParams = (%v, %v), want valid params", v, p, err)
+		}
+		if got := p.Config().MaxRewardEpochsPerCall; got != v {
+			t.Fatalf("MaxRewardEpochsPerCall=%d: stored %d", v, got)
+		}
+	}
+
+	for _, v := range []int{0, -1, math.MinInt} {
+		cfg := base.Config()
+		cfg.MaxRewardEpochsPerCall = v
+		err := cfg.Validate()
+		if !errors.Is(err, ErrInvalidProtocolParams) {
+			t.Fatalf("MaxRewardEpochsPerCall=%d: Validate err = %v, want ErrInvalidProtocolParams", v, err)
+		}
+		// Pin the rejection to this check rather than an unrelated invariant.
+		if !strings.Contains(err.Error(), "MaxRewardEpochsPerCall") {
+			t.Fatalf("MaxRewardEpochsPerCall=%d: err %q does not name the field", v, err)
+		}
+		if p, err := NewProtocolParams(cfg); p != nil || !errors.Is(err, ErrInvalidProtocolParams) {
+			t.Fatalf("MaxRewardEpochsPerCall=%d: NewProtocolParams = (%v, %v), want (nil, ErrInvalidProtocolParams)", v, p, err)
+		}
+		if p, err := base.With(func(c *ProtocolParamsConfig) { c.MaxRewardEpochsPerCall = v }); p != nil || !errors.Is(err, ErrInvalidProtocolParams) {
+			t.Fatalf("MaxRewardEpochsPerCall=%d: With = (%v, %v), want (nil, ErrInvalidProtocolParams)", v, p, err)
+		}
+	}
+	if got := base.Config().MaxRewardEpochsPerCall; got != 50 {
+		t.Fatalf("rejected overrides mutated base params: MaxRewardEpochsPerCall = %d", got)
 	}
 }

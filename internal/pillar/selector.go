@@ -187,7 +187,7 @@ type ContentSelectorConfig struct {
 	AccountPool  *chain.AccountPool
 	MomentumVM   *supervisor.MomentumVM
 	Params       *common.ProtocolParams
-	StoreLoader  verifier.MomentumStoreLoader
+	StoreLoader  verifier.MomentumStoreLoader // optional; defaults to MomentumPool.GetMomentumStoreAt when MomentumPool is set (#74)
 	SealVerifier engine.SealVerifier
 }
 
@@ -219,7 +219,7 @@ func NewContentSelector(cfg ContentSelectorConfig) *ContentSelector {
 		ap:           cfg.AccountPool,
 		mvm:          cfg.MomentumVM,
 		params:       params,
-		storeLoader:  cfg.StoreLoader,
+		storeLoader:  historicalStoreLoader(cfg.MomentumPool, cfg.StoreLoader),
 		sealVerifier: cfg.SealVerifier,
 	}
 }
