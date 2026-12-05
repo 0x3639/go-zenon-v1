@@ -90,18 +90,27 @@ type VersionedOptions struct {
 	// mutations matching KnownNewKey (when not already staged in BatchCommitter),
 	// Add and BatchCommitter.Stage record rollback Delete(k) directly without
 	// probing HotStateCache or the backing KVEngine snapshot.
-	// Default: IsNomWriteOnceKey (via DefaultVersionedOptions).
+	//
+	// The predicate must never match a key that can be overwritten: Pop would
+	// then delete the key instead of restoring its prior value. A classifier is
+	// therefore only valid for the key layout it was written for; the nom store
+	// sets IsNomKnownNewKey explicitly.
+	// Default: nil (via DefaultVersionedOptions), so every Put reads the prior
+	// value and the rollback patch is exact for any key layout.
 	KnownNewKey func(logicalKey []byte) bool
 }
 
-// DefaultVersionedOptions returns the standard options for nom VersionedStore
-// (native physical deletes enabled, forward patches persisted, unlimited
-// history, write-once nom key rollback fast path enabled).
+// DefaultVersionedOptions returns the standard VersionedStore options (native
+// physical deletes enabled, forward patches persisted, unlimited history).
+//
+// KnownNewKey stays nil: a layout-specific classifier would silently drop the
+// prior value of any key it misclassifies (for example a 33-byte key starting
+// with 0x05 in a non-nom store). The nom store opts in with
+// KnownNewKey = IsNomKnownNewKey.
 func DefaultVersionedOptions() VersionedOptions {
 	return VersionedOptions{
 		FullDelete:          true,
 		StoreForwardPatches: true,
-		KnownNewKey:         IsNomWriteOnceKey,
 	}
 }
 
