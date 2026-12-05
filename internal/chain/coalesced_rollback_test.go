@@ -815,11 +815,15 @@ func TestCommitCoalescedBatchRejectedBatchInvisibleToConcurrentReaders(t *testin
 	fx := newCoalescedRollbackFixture(t)
 	baseHH := fx.base.Identifier()
 
-	// sporkMayLead is set while SporkIndex may lead the published frontier by
+	// sporkLeadSeq is odd while SporkIndex may lead the published frontier by
 	// design (from its advance for a batch whose bc.Commit() then fails, until
-	// the rejection is undone). ChainCache is only prepared in memory before
-	// bc.Commit(), so it must never lead.
-	var sporkMayLead atomic.Bool
+	// the rejection is undone), and even otherwise. A reader samples it before
+	// and after looking at SporkIndex and is strict unless a lead window
+	// overlapped the look (seqlock), so a flag read just before the window
+	// opened can never excuse or condemn the wrong observation. ChainCache is
+	// only prepared in memory before bc.Commit(), so it must never lead.
+	var sporkLeadSeq atomic.Uint64
+	sporkLedSince := func(seq uint64) bool { return seq%2 == 1 || sporkLeadSeq.Load() != seq }
 	var reads atomic.Int64
 	var readerErr atomic.Pointer[error]
 	fail := func(format string, args ...any) {
@@ -873,8 +877,8 @@ func TestCommitCoalescedBatchRejectedBatchInvisibleToConcurrentReaders(t *testin
 					fail("TimestampIndex identifier = %+v, want base %+v", got, baseHH)
 					return
 				}
-				lead := sporkMayLead.Load()
-				if got := fx.mp.SporkIndex().Identifier(); got != baseHH && !lead {
+				seq := sporkLeadSeq.Load()
+				if got := fx.mp.SporkIndex().Identifier(); got != baseHH && !sporkLedSince(seq) {
 					fail("SporkIndex identifier = %+v, want base %+v", got, baseHH)
 					return
 				}
@@ -892,7 +896,7 @@ func TestCommitCoalescedBatchRejectedBatchInvisibleToConcurrentReaders(t *testin
 				}
 				// SporkMaskForFrontier serves only the live SporkIndex tip; while
 				// it leads, base readers fall back to the store by design.
-				if _, ok := fx.mp.SporkIndex().SporkMaskForFrontier(baseHH); !ok && !lead {
+				if _, ok := fx.mp.SporkIndex().SporkMaskForFrontier(baseHH); !ok && !sporkLedSince(seq) {
 					fail("SporkMaskForFrontier(base) missed")
 					return
 				}
@@ -931,13 +935,15 @@ func TestCommitCoalescedBatchRejectedBatchInvisibleToConcurrentReaders(t *testin
 			points = append(points, p)
 			gate(p)
 			if p == coalescedHookCachePrepared && fault == coalescedFaultNomCommit {
-				// The SporkIndex advance comes next.
-				sporkMayLead.Store(true)
+				// The SporkIndex advance comes next: open the lead window.
+				sporkLeadSeq.Add(1)
 			}
 		}
 		a := fx.commit(bc, items, fault)
 		fx.mp.coalescedHook = nil
-		sporkMayLead.Store(false)
+		if sporkLeadSeq.Load()%2 == 1 {
+			sporkLeadSeq.Add(1) // rejection undone: SporkIndex is back at the base
+		}
 
 		if p := readerErr.Load(); p != nil {
 			t.Fatalf("iter %d (%s): concurrent reader: %v", iter, fault, *p)

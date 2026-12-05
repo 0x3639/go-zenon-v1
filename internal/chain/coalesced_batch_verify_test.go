@@ -415,6 +415,15 @@ func TestCommitCoalescedBatchRejectsItemsNotMatchingStagedBatch(t *testing.T) {
 					t.Fatalf("CommitCoalescedBatch err = %v, want errors.Is %v", err, want)
 				}
 			}
+			// A committer/items mismatch is a local condition (#76): exactly
+			// the ErrHeightMismatch rejections are ErrLocalStateFailure, so
+			// the downloader never drops the origin peer for them.
+			if local, mismatch := errors.Is(err, ErrLocalStateFailure), errors.Is(err, storage.ErrHeightMismatch); local != mismatch {
+				t.Fatalf("CommitCoalescedBatch err = %v: ErrLocalStateFailure=%v but ErrHeightMismatch=%v", err, local, mismatch)
+			}
+			if errors.Is(err, ErrCanonicalStateUncertain) {
+				t.Fatalf("CommitCoalescedBatch err = %v: a pre-commit mismatch reported as ErrCanonicalStateUncertain", err)
+			}
 			if ev != nil {
 				t.Fatalf("CommitCoalescedBatch returned events with error %v", err)
 			}
@@ -463,8 +472,8 @@ func TestCommitCoalescedBatchRejectsStaleBaseFrontier(t *testing.T) {
 	}
 
 	ev, err := f.mp.CommitCoalescedBatch(bc, items)
-	if !errors.Is(err, storage.ErrHeightMismatch) {
-		t.Fatalf("CommitCoalescedBatch with stale base err = %v, want ErrHeightMismatch", err)
+	if !errors.Is(err, storage.ErrHeightMismatch) || !errors.Is(err, ErrLocalStateFailure) {
+		t.Fatalf("CommitCoalescedBatch with stale base err = %v, want a local ErrHeightMismatch", err)
 	}
 	if ev != nil {
 		t.Fatalf("CommitCoalescedBatch returned events with error %v", err)
@@ -523,8 +532,8 @@ func TestCommitCoalescedBatchChecksBaseBeforeSporkWork(t *testing.T) {
 	before := f.capture(t)
 
 	_, err = f.mp.CommitCoalescedBatch(bc, f.items(t, m3))
-	if !errors.Is(err, storage.ErrHeightMismatch) || errors.Is(err, ErrUnknownActiveSpork) {
-		t.Fatalf("CommitCoalescedBatch(stale base + unknown spork) err = %v, want ErrHeightMismatch before any spork work", err)
+	if !errors.Is(err, storage.ErrHeightMismatch) || !errors.Is(err, ErrLocalStateFailure) || errors.Is(err, ErrUnknownActiveSpork) {
+		t.Fatalf("CommitCoalescedBatch(stale base + unknown spork) err = %v, want a local ErrHeightMismatch before any spork work", err)
 	}
 	assertReleased(t, bc)
 	if after := f.capture(t); after != before {
@@ -542,8 +551,8 @@ func TestCommitCoalescedBatchRejectsClosedCommitter(t *testing.T) {
 	before := f.capture(t)
 
 	_, err := f.mp.CommitCoalescedBatch(bc, f.items(t, f.m3, f.m4))
-	if !errors.Is(err, storage.ErrHeightMismatch) || !errors.Is(err, storage.ErrClosed) {
-		t.Fatalf("CommitCoalescedBatch(aborted bc) err = %v, want ErrHeightMismatch and ErrClosed", err)
+	if !errors.Is(err, storage.ErrHeightMismatch) || !errors.Is(err, storage.ErrClosed) || !errors.Is(err, ErrLocalStateFailure) {
+		t.Fatalf("CommitCoalescedBatch(aborted bc) err = %v, want a local ErrHeightMismatch and ErrClosed", err)
 	}
 	f.assertUntouched(t, before)
 	f.commitCanonical(t)
@@ -645,8 +654,8 @@ func TestCommitCoalescedBatchRejectsCommitterFromAnotherStore(t *testing.T) {
 	}
 
 	ev, err := f.mp.CommitCoalescedBatch(bc, f.items(t, f.m3, f.m4))
-	if !errors.Is(err, storage.ErrHeightMismatch) {
-		t.Fatalf("CommitCoalescedBatch(committer from another store) err = %v, want ErrHeightMismatch", err)
+	if !errors.Is(err, storage.ErrHeightMismatch) || !errors.Is(err, ErrLocalStateFailure) {
+		t.Fatalf("CommitCoalescedBatch(committer from another store) err = %v, want a local ErrHeightMismatch", err)
 	}
 	if ev != nil {
 		t.Fatalf("CommitCoalescedBatch returned events with error %v", err)
@@ -698,8 +707,8 @@ func TestCommitCoalescedBatchRejectsCommitterAfterPopAndReAdd(t *testing.T) {
 	before := f.capture(t)
 
 	ev, err := f.mp.CommitCoalescedBatch(bc, f.items(t, m3))
-	if !errors.Is(err, storage.ErrHeightMismatch) || errors.Is(err, ErrUnknownActiveSpork) {
-		t.Fatalf("CommitCoalescedBatch(committer predating Pop + re-add) err = %v, want ErrHeightMismatch before any spork work", err)
+	if !errors.Is(err, storage.ErrHeightMismatch) || !errors.Is(err, ErrLocalStateFailure) || errors.Is(err, ErrUnknownActiveSpork) {
+		t.Fatalf("CommitCoalescedBatch(committer predating Pop + re-add) err = %v, want a local ErrHeightMismatch before any spork work", err)
 	}
 	if ev != nil {
 		t.Fatalf("CommitCoalescedBatch returned events with error %v", err)
