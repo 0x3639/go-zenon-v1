@@ -458,6 +458,9 @@ func (n *Node) startLocked(ctx context.Context) error {
 		Clock:        n.clock,
 		Logger:       n.logger,
 		OnFatalError: n.recordFatalError,
+		// Spill sync reorg candidates next to the chain data, not into a
+		// /tmp that may be RAM-backed. The DataPath lock makes it ours alone.
+		SpillDir: n.cfg.DataPath,
 	})
 	if err != nil {
 		if ownsNetKey {
