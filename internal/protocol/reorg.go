@@ -109,6 +109,11 @@ type ReorgManager struct {
 	clock      common.Clock
 	logger     common.Logger
 
+	// testHookBeforeInsertLock, when non-nil, runs after the pre-L1 cooldown
+	// scan and Stage-2/3 work and immediately before L1 AcquireInsert(). Tests
+	// only (export_test.go); always nil in production.
+	testHookBeforeInsertLock func()
+
 	// beforeReorgPrune, when set (tests only), runs under L1 immediately
 	// before the post-reorg AccountPool prune pass.
 	beforeReorgPrune func()
@@ -366,30 +371,49 @@ func (rm *ReorgManager) applyBatchInternal(
 		}
 	}
 
-	// Check local transient cooldown for far-acknowledged embedded receives
-	// (30s ImportDeferredError without quarantining peer; spec/08 §2.2).
-	if inCD, rem := rm.embCache.InCooldown(batch[0].Momentum.Hash); inCD {
-		return ReorgOutcome{}, &ImportDeferredError{
-			MomentumHash: batch[0].Momentum.Hash,
-			RetryAfter:   rem,
+	// Pre-L1 deferred-import cooldown scan (30s ImportDeferredError without
+	// quarantining the peer; spec/08 §2.2) over EVERY candidate, not only
+	// batch[0] (LUP-193). It is scoped to direct frontier extensions: there
+	// batch[0] cannot already be canonical, so a cooled-down batch[0] safely
+	// defers the whole batch before any Stage-2/3 work, and a cooled-down
+	// batch[k > 0] bounds Stage-2/3 to the importable prefix batch[:k]. Any
+	// other shape (canonical lead, side chain) goes straight to applyLocked,
+	// which trims the already-canonical lead BEFORE consulting cooldowns, so a
+	// cooled-down hash that is already canonical never defers a valid reorg.
+	//
+	// This scan is only an optimisation: cooldowns can start or expire before
+	// L1 is acquired (a concurrent Fetcher/Downloader import may defer a
+	// candidate in between), so applyLocked re-checks them authoritatively.
+	fastBatch, fastPre := batch, pre
+	if batch[0].Momentum.Height == rm.mp.Height()+1 && batch[0].Momentum.PreviousHash == rm.mp.Hash() {
+		deferIdx, deferErr := rm.firstDeferredCandidate(batch)
+		if deferIdx == 0 {
+			return ReorgOutcome{}, deferErr
+		}
+		if deferIdx > 0 {
+			fastBatch = batch[:deferIdx]
+			if pre != nil {
+				fastPre = pre[:deferIdx]
+			}
 		}
 	}
 
 	// P6-08: Run Stage-2 parallel stateless pre-verification and Stage-3 MVCC
-	// prefetch strictly OUTSIDE L1 AcquireInsert() on the fast frontier-extension path!
+	// prefetch strictly OUTSIDE L1 AcquireInsert() on the fast frontier-extension
+	// path, over the importable prefix only (never the cooled-down candidate).
 	var readAhead *pipeline.ReadAheadCache
 	if rm.pipe != nil &&
-		batch[0].Momentum.Height == rm.mp.Height()+1 &&
-		batch[0].Momentum.PreviousHash == rm.mp.Hash() {
-		if pre == nil {
+		fastBatch[0].Momentum.Height == rm.mp.Height()+1 &&
+		fastBatch[0].Momentum.PreviousHash == rm.mp.Hash() {
+		if fastPre == nil {
 			var preErr error
-			pre, preErr = rm.pipe.Preverify(ctx, batch)
+			fastPre, preErr = rm.pipe.Preverify(ctx, fastBatch)
 			if preErr != nil {
 				return ReorgOutcome{}, preErr
 			}
 		}
-		if len(batch) <= pipeline.DefaultMaxBatchSize {
-			if ra, raErr := rm.pipe.Prefetch(ctx, batch); raErr == nil {
+		if len(fastBatch) <= pipeline.DefaultMaxBatchSize {
+			if ra, raErr := rm.pipe.Prefetch(ctx, fastBatch); raErr == nil {
 				readAhead = ra
 			}
 		}
@@ -398,6 +422,9 @@ func (rm *ReorgManager) applyBatchInternal(
 	nowUnix := uint64(rm.clock.Now().Unix())
 
 	applyLocked := func() (ReorgOutcome, func(), error) {
+		if rm.testHookBeforeInsertLock != nil {
+			rm.testHookBeforeInsertLock()
+		}
 		rm.mp.AcquireInsert()
 		defer rm.mp.ReleaseInsert()
 
@@ -405,19 +432,12 @@ func (rm *ReorgManager) applyBatchInternal(
 		ourHash := rm.mp.Hash()
 		finalizedHeight := rm.mp.FinalizedHeight()
 
-		// Fast path: batch directly extends the live canonical frontier.
+		// Fast path: batch directly extends the live canonical frontier. The
+		// non-atomic fast path commits every importable segment and stops at
+		// the first candidate still inside its cooldown, re-checked under L1
+		// (LUP-193).
 		if batch[0].Momentum.Height == ourHeight+1 && batch[0].Momentum.PreviousHash == ourHash {
-			imported, failedIdx, notifyFn, err := rm.importFastPathLocked(ctx, batch, pre, readAhead, nowUnix)
-			outcome := ReorgOutcome{
-				Imported:  imported,
-				Reorged:   false,
-				NewHeight: rm.mp.Height(),
-				NewHash:   rm.mp.Hash(),
-			}
-			if err != nil {
-				return outcome, notifyFn, rm.classifyImportError(originPeer, batch, failedIdx, ourHeight, err)
-			}
-			return outcome, notifyFn, nil
+			return rm.applyFastPathLocked(ctx, originPeer, batch, fastPre, readAhead, ourHeight, nowUnix)
 		}
 
 		// Side-chain / reorg path.
@@ -593,6 +613,113 @@ func (rm *ReorgManager) applyBatchInternal(
 	return outcome, err
 }
 
+// firstDeferredCandidate returns the index of the first candidate in batch
+// whose hash is inside its local deferred-import cooldown, together with the
+// matching *ImportDeferredError, or (-1, nil) when no candidate is cooling down.
+// It never refreshes a cooldown and never quarantines the serving peer.
+func (rm *ReorgManager) firstDeferredCandidate(batch []*nom.DetailedMomentum) (int, *ImportDeferredError) {
+	for i, dm := range batch {
+		if inCD, rem := rm.embCache.InCooldown(dm.Momentum.Hash); inCD {
+			return i, &ImportDeferredError{
+				MomentumHash: dm.Momentum.Hash,
+				RetryAfter:   rem,
+			}
+		}
+	}
+	return -1, nil
+}
+
+// applyFastPathLocked imports a batch that directly extends the canonical
+// frontier. Callers MUST hold L1 AcquireInsert(). pre (optional) holds Stage-2
+// verdicts for a prefix of batch, and readAhead (optional) is the Stage-3 cache
+// anchored at the frontier batch[0] extends.
+//
+// Deferred-import cooldowns are re-checked here under L1 (LUP-193): a
+// concurrent importer may have deferred a candidate after this call's pre-L1
+// scan, and a cooldown may expire while an earlier segment commits. The batch
+// is therefore imported segment by segment, re-checking cooldowns over the
+// remaining candidates before each segment:
+//   - a cooled-down candidate at the head of the remainder stops the import and
+//     returns *ImportDeferredError with the RetryAfter computed at that moment,
+//     after every earlier segment committed (never a stale pre-commit value);
+//   - a cooled-down candidate later in the remainder bounds the next segment;
+//   - once a cooldown has expired the remainder keeps importing in this call
+//     instead of reporting a deferral that no longer holds.
+//
+// Committed segments stay committed (non-atomic fast path). The returned
+// notifyFn fires their callbacks in commit order and MUST be invoked only after
+// L1 is released.
+func (rm *ReorgManager) applyFastPathLocked(
+	ctx context.Context,
+	originPeer p2p.NodeID,
+	batch []*nom.DetailedMomentum,
+	pre []*pipeline.PreverifiedDetailed,
+	readAhead *pipeline.ReadAheadCache,
+	frontierHeight uint64,
+	nowUnix uint64,
+) (ReorgOutcome, func(), error) {
+	var (
+		imported int
+		notifies []func()
+		err      error
+	)
+	for start := 0; start < len(batch); {
+		deferIdx, deferErr := rm.firstDeferredCandidate(batch[start:])
+		if deferIdx == 0 {
+			err = deferErr
+			break
+		}
+		end := len(batch)
+		if deferIdx > 0 {
+			end = start + deferIdx
+		}
+		// Stage-2 verdicts may cover only a prefix of batch (computed outside
+		// L1 for the then-importable prefix); split there so pre-verified and
+		// fully verified segments never mix.
+		var segPre []*pipeline.PreverifiedDetailed
+		if start < len(pre) {
+			end = min(end, len(pre))
+			segPre = pre[start:end]
+		}
+		// readAhead is anchored at the pre-import frontier: valid for the first
+		// segment only.
+		segReadAhead := readAhead
+		if start > 0 {
+			segReadAhead = nil
+		}
+		seg := batch[start:end]
+		n, failedIdx, notifyFn, segErr := rm.importFastPathLocked(ctx, seg, segPre, segReadAhead, nowUnix)
+		imported += n
+		if notifyFn != nil {
+			notifies = append(notifies, notifyFn)
+		}
+		if segErr != nil {
+			err = rm.classifyImportError(originPeer, seg, failedIdx, frontierHeight, segErr)
+			break
+		}
+		start = end
+	}
+
+	var notifyFn func()
+	switch len(notifies) {
+	case 0:
+	case 1:
+		notifyFn = notifies[0]
+	default:
+		notifyFn = func() {
+			for _, fn := range notifies {
+				fn()
+			}
+		}
+	}
+	return ReorgOutcome{
+		Imported:  imported,
+		Reorged:   false,
+		NewHeight: rm.mp.Height(),
+		NewHash:   rm.mp.Hash(),
+	}, notifyFn, err
+}
+
 // pruneStaleAccountPoolLocked evicts uncommitted AccountPool blocks that the
 // acknowledgement recency rule definitively rejects at the post-reorg frontier
 // and returns their deletion notifications without dispatching them. The
@@ -655,10 +782,11 @@ func (rm *ReorgManager) canonicalPrefixLenLocked(batch []*nom.DetailedMomentum) 
 
 // prevalidateSideChainLocked runs every pre-rollback check that needs the fork
 // ancestor's historical store: forkHH must be canonical, the side chain must
-// strictly outgrow ourHeight, every side momentum must pass static
-// verification, and the side head must pass header and seal verification
-// against the fork ancestor. The pinned fork-ancestor view is released on every
-// path, including a verifier or seal-verifier panic. Caller holds L1.
+// strictly outgrow ourHeight, no side momentum may be inside its deferred-import
+// cooldown, every side momentum must pass static verification, and the side
+// head must pass header and seal verification against the fork ancestor. The
+// pinned fork-ancestor view is released on every path, including a verifier or
+// seal-verifier panic. Caller holds L1.
 func (rm *ReorgManager) prevalidateSideChainLocked(
 	originPeer p2p.NodeID,
 	sideChain []*nom.DetailedMomentum,
@@ -682,6 +810,18 @@ func (rm *ReorgManager) prevalidateSideChainLocked(
 	if batchTail.Height <= ourHeight {
 		return fmt.Errorf("%w: candidate tail height %d <= frontier height %d",
 			ErrBatchInconclusive, batchTail.Height, ourHeight)
+	}
+
+	// Side-chain import is all-or-nothing, so a cooled-down candidate
+	// anywhere in sideChain dooms the attempt. Defer right after the cheap
+	// structural checks and BEFORE any cryptographic pre-validation
+	// (VerifyMomentumStatic / VerifyMomentum / VerifySeal), canonical
+	// snapshot or rollback, so a redelivered side chain costs zero crypto
+	// and zero rollback/restore churn during the cooldown (LUP-193). The
+	// already-canonical lead is never re-executed and is deliberately not
+	// consulted: the caller passes only the non-canonical side chain.
+	if _, sideDeferErr := rm.firstDeferredCandidate(sideChain); sideDeferErr != nil {
+		return sideDeferErr
 	}
 
 	// Pre-validate static hashes/Ed25519 across the entire sideChain AND
