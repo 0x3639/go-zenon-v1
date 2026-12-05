@@ -496,6 +496,32 @@ func (c ProtocolParamsConfig) Validate() error {
 		return fmt.Errorf("%w: MaxDetailedMomentumWireSize must be > 0, got %d",
 			ErrInvalidProtocolParams, c.MaxDetailedMomentumWireSize)
 	}
+	// Signed sizing caps must be strictly positive. Per field:
+	//   - MaxMomentumContentPreDP is converted with uint64(...) by the pre-DP
+	//     verifier (verifyMomentumContent): a negative value wraps to an
+	//     effectively unbounded cap, and zero rejects every non-empty momentum
+	//     (empty momentums still pass). The block selector ignores values <= 0
+	//     and falls back to PreDPMaxAccountBlocks (100), so a non-positive value
+	//     would also split selector and verifier.
+	//   - MaxDescendantDepth is compared directly against len(descendants) in
+	//     the VM, so a non-positive value rejects every embedded call that emits
+	//     a descendant.
+	//   - MaxUncommittedBlocksPerAccount and MaxDataLength are validated for
+	//     config consistency; their runtime paths currently use package
+	//     constants (chain.MaxUncommittedBlocksPerAccount, pow.MaxDataLength).
+	for _, f := range [...]struct {
+		name  string
+		value int
+	}{
+		{"MaxUncommittedBlocksPerAccount", c.MaxUncommittedBlocksPerAccount},
+		{"MaxDescendantDepth", c.MaxDescendantDepth},
+		{"MaxDataLength", c.MaxDataLength},
+		{"MaxMomentumContentPreDP", c.MaxMomentumContentPreDP},
+	} {
+		if f.value <= 0 {
+			return fmt.Errorf("%w: %s must be > 0, got %d", ErrInvalidProtocolParams, f.name, f.value)
+		}
+	}
 	if c.PoWDifficultyPerPlasma == 0 || c.AccountBlockBasePlasma == 0 || c.PlasmaPerFusionUnit == 0 {
 		return ErrInvalidProtocolParams
 	}
