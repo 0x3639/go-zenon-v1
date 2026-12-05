@@ -83,11 +83,21 @@ func newProtoTestEnv(t *testing.T, funded []pKey) *protoTestEnv {
 	return newProtoTestEnvWith(t, funded, protoTestEnvOptions{})
 }
 
+// newProtoTestEnvWithEngines is newProtoTestEnv over caller-supplied NomStore
+// and ChainCache engines (for example fault-injecting wrappers). The env owns
+// and closes both engines.
+func newProtoTestEnvWithEngines(t *testing.T, funded []pKey, nomEng, cacheEng storage.KVEngine) *protoTestEnv {
+	t.Helper()
+	return newProtoTestEnvWith(t, funded, protoTestEnvOptions{nomEngine: nomEng, cacheEngine: cacheEng})
+}
+
 // protoTestEnvOptions customizes newProtoTestEnvWith. The zero value matches
 // newProtoTestEnv.
 type protoTestEnvOptions struct {
 	// nomEngine backs the nom VersionedStore (default: a fresh MemEngine).
 	nomEngine storage.KVEngine
+	// cacheEngine backs the ChainCache (default: a fresh MemEngine).
+	cacheEngine storage.KVEngine
 	// extraGenesis adds entries (for example spork records) to the genesis patch.
 	extraGenesis func(*storage.Patch)
 }
@@ -102,6 +112,10 @@ func newProtoTestEnvWith(t *testing.T, funded []pKey, envOpts protoTestEnvOption
 	if nomEng == nil {
 		nomEng = storage.NewMemEngine()
 	}
+	cacheEng := envOpts.cacheEngine
+	if cacheEng == nil {
+		cacheEng = storage.NewMemEngine()
+	}
 	hot := storage.NewHotStateCache(4 << 20)
 	opts := storage.DefaultVersionedOptions()
 	opts.HotCache = hot
@@ -109,7 +123,6 @@ func newProtoTestEnvWith(t *testing.T, funded []pKey, envOpts protoTestEnvOption
 	if err != nil {
 		t.Fatalf("NewVersionedStore: %v", err)
 	}
-	cacheEng := storage.NewMemEngine()
 	cc, err := cache.NewChainCache(cacheEng)
 	if err != nil {
 		t.Fatalf("NewChainCache: %v", err)
