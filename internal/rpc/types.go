@@ -261,6 +261,8 @@ type Config struct {
 	MaxBatchResponseBytes    int
 	WSPingInterval           time.Duration
 	WSFrameReadTimeout       time.Duration
+	// Logger, when set, reports RPC panics the servers recover from.
+	Logger common.Logger
 }
 
 // DefaultConfig returns a Config populated with spec/08 §3.1 / §4.1 defaults.

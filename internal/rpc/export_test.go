@@ -1,8 +1,11 @@
 package rpc
 
 import (
+	"fmt"
+	"sync"
 	"time"
 
+	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
@@ -97,4 +100,43 @@ func SetBridgeListSelectHook(fn func(passes, peak int)) func() {
 	return func() {
 		bridgeListSelectHook.Store(prev)
 	}
+}
+
+// ErrorLogRecord is one error-level log record: its message and its key/value
+// fields formatted as strings.
+type ErrorLogRecord struct {
+	Msg    string
+	Fields map[string]string
+}
+
+// ErrorLogRecorder is a common.Logger for tests that keeps every error-level
+// record and drops the other levels.
+type ErrorLogRecorder struct {
+	mu      sync.Mutex
+	records []ErrorLogRecord
+}
+
+func (l *ErrorLogRecorder) Error(msg string, keyvals ...any) {
+	rec := ErrorLogRecord{Msg: msg, Fields: make(map[string]string, len(keyvals)/2)}
+	for i := 0; i+1 < len(keyvals); i += 2 {
+		rec.Fields[fmt.Sprint(keyvals[i])] = fmt.Sprint(keyvals[i+1])
+	}
+	l.mu.Lock()
+	l.records = append(l.records, rec)
+	l.mu.Unlock()
+}
+
+func (l *ErrorLogRecorder) Crit(string, ...any)       {}
+func (l *ErrorLogRecorder) Warn(string, ...any)       {}
+func (l *ErrorLogRecorder) Info(string, ...any)       {}
+func (l *ErrorLogRecorder) Debug(string, ...any)      {}
+func (l *ErrorLogRecorder) With(...any) common.Logger { return l }
+
+// Take returns the error records logged so far and forgets them.
+func (l *ErrorLogRecorder) Take() []ErrorLogRecord {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := l.records
+	l.records = nil
+	return out
 }

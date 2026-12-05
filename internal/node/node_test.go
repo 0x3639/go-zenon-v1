@@ -2,6 +2,7 @@ package node
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -1506,6 +1507,78 @@ func TestConfigMaxConcurrentWSRequestsPlumbing(t *testing.T) {
 		}
 		if got := cfg.Clone().RPC.ToServerConfig().MaxConcurrentWSRequests; got != tc.want {
 			t.Fatalf("config %s -> rpc.Config.MaxConcurrentWSRequests = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+}
+
+// lockedLogBuffer is a concurrency-safe io.Writer for a node's LogWriter.
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestNodeRPCLogsRecoveredHandlerPanics verifies the node hands its logger to
+// the RPC server: a panicking RPC handler is answered with -32000 "method
+// handler crashed" and reported in the node log with its method and stack.
+func TestNodeRPCLogsRecoveredHandlerPanics(t *testing.T) {
+	dir := t.TempDir()
+	genCfg, err := BuildTestGenesis(321, 1_700_000_000,
+		[]*wallet.KeyPair{NewDeterministicKeyPair(0x01)}, NewDeterministicKeyPair(0x55), nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+	emptyPS := ""
+	cfg := DefaultConfig()
+	cfg.DataPath = dir
+	cfg.WalletPath = filepath.Join(dir, "wallet")
+	cfg.LogLevel = "error"
+	cfg.RPC.EnableHTTP = false
+	cfg.RPC.EnableWS = false
+	cfg.Net.PeerstoreDir = &emptyPS
+
+	var logs lockedLogBuffer
+	n, err := New(cfg, Options{
+		GenesisConfig:       genCfg,
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+		DisableP2P:          true,
+		DisableDiscovery:    true,
+		DisableAutoSlotLoop: true,
+		LogWriter:           &logs,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := n.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = n.Stop() }()
+
+	disp := n.RPC().Dispatcher()
+	disp.RegisterMethod("test.panic", func(context.Context, json.RawMessage) (any, error) {
+		panic("handler panic")
+	})
+	raw, hasResp := disp.HandlePayload(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"test.panic"}`))
+	if want := `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"method handler crashed"}}`; !hasResp || string(raw) != want {
+		t.Fatalf("panic reply = (%s, %v), want %s", raw, hasResp, want)
+	}
+	// Error records are flushed before the logging call returns.
+	out := logs.String()
+	for _, want := range []string{`level=error`, `msg="RPC method crashed"`, `method=test.panic`, `panic="handler panic"`, `stack="goroutine `, `TestNodeRPCLogsRecoveredHandlerPanics`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("node log misses %q after a handler panic:\n%s", want, out)
 		}
 	}
 }

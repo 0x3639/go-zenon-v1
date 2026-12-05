@@ -300,7 +300,7 @@ func TestWSPipelinedOverloadPreservesExactIDs(t *testing.T) {
 // TestWSCallSlotAdmissionNeverLeaksSlots covers acquireCallSlot and runCall
 // directly (LUP-205): an admitted call holds exactly one per-connection and one
 // global slot, a refused call holds neither, both stages share one
-// backpressure window, and a panicking handler is answered with -32603 while
+// backpressure window, and a panicking handler is answered with -32000 while
 // every slot and the reply reservation come back.
 func TestWSCallSlotAdmissionNeverLeaksSlots(t *testing.T) {
 	origTimeout := wsCallBackpressureTimeout
@@ -397,8 +397,8 @@ func TestWSCallSlotAdmissionNeverLeaksSlots(t *testing.T) {
 		t.Fatalf("shared-budget timeout held = (%d, %d), want (0, 1)", conn, global)
 	}
 
-	// A panicking handler is recovered inside runCall, as serveConn runs it:
-	// the call gets -32603 with its id and nothing leaks.
+	// A panicking handler is recovered by the dispatcher inside runCall, as
+	// serveConn runs it: the call gets -32000 with its id and nothing leaks.
 	wsCallBackpressureTimeout = 30 * time.Millisecond
 	disp := NewDispatcher(MaxBatchCalls, MaxBatchResponseBytes)
 	disp.RegisterMethod("test.panic", func(context.Context, json.RawMessage) (any, error) {
@@ -424,11 +424,11 @@ func TestWSCallSlotAdmissionNeverLeaksSlots(t *testing.T) {
 		c.releaseResponseSlot() // what the writer does on dequeue
 		var resp RPCResponse
 		if err := json.Unmarshal(raw, &resp); err != nil || resp.Error == nil ||
-			resp.Error.Code != ErrCodeInternalError || string(resp.ID) != "1" {
-			t.Fatalf("panic reply = %s (err=%v), want -32603 with id 1", raw, err)
+			resp.Error.Code != ErrCodeDefault || resp.Error.Message != "method handler crashed" || string(resp.ID) != "1" {
+			t.Fatalf("panic reply = %s (err=%v), want -32000 \"method handler crashed\" with id 1", raw, err)
 		}
 	default:
-		t.Fatalf("panicking handler queued no -32603 reply")
+		t.Fatalf("panicking handler queued no -32000 reply")
 	}
 	if n := len(c.respSlots); n != 0 {
 		t.Fatalf("panicking handler leaked %d reply reservations", n)
@@ -442,6 +442,112 @@ func TestWSCallSlotAdmissionNeverLeaksSlots(t *testing.T) {
 	bare.releaseCallSlots()
 	if len(bare.callSem) != 0 {
 		t.Fatalf("serverless release left %d per-conn slots held", len(bare.callSem))
+	}
+}
+
+// encodePanicResult is a handler result whose JSON encoding panics.
+type encodePanicResult struct{}
+
+func (encodePanicResult) MarshalJSON() ([]byte, error) { panic("encode panic") }
+
+// TestWSDispatchPanicSafetyNetSettlesReservation covers runCall's safety net
+// for a panic outside any handler directly. While the payload can still be
+// classified, its call gets -32603 through the reply reservation. When even
+// that panics (a nil dispatcher here), the call gets no reply, the reservation
+// is returned and the connection is closed. Both are logged and neither
+// panic leaves runCall.
+func TestWSDispatchPanicSafetyNetSettlesReservation(t *testing.T) {
+	logger := new(ErrorLogRecorder)
+	newConn := func(d *Dispatcher) (*wsConn, net.Conn) {
+		serverSide, clientSide := net.Pipe()
+		t.Cleanup(func() { _ = serverSide.Close(); _ = clientSide.Close() })
+		return &wsConn{
+			id:         7,
+			conn:       serverSide,
+			respCh:     make(chan []byte, 2),
+			respSlots:  make(chan struct{}, 2),
+			callSem:    make(chan struct{}, 1),
+			closedCh:   make(chan struct{}),
+			server:     &WSServer{cfg: Config{Logger: logger}, callGate: make(chan struct{}, 1)},
+			dispatcher: d,
+		}, clientSide
+	}
+	run := func(c *wsConn, payload string) {
+		t.Helper()
+		ctx := context.Background()
+		if !c.reserveResponseSlot(ctx) {
+			t.Fatalf("reserve reply slot failed")
+		}
+		if admitted, alive := c.acquireCallSlot(ctx); !admitted || !alive {
+			t.Fatalf("acquire = (%v, %v), want (true, true)", admitted, alive)
+		}
+		func() {
+			defer c.releaseCallSlots()
+			c.runCall(ctx, []byte(payload))
+		}()
+		if len(c.callSem) != 0 || len(c.server.callGate) != 0 {
+			t.Fatalf("dispatch panic leaked call slots: conn=%d global=%d", len(c.callSem), len(c.server.callGate))
+		}
+	}
+	closed := func(c *wsConn) bool {
+		select {
+		case <-c.closedCh:
+			return true
+		default:
+			return false
+		}
+	}
+
+	// The result's encoding panics: -32603 for the call, connection kept.
+	disp := NewDispatcher(MaxBatchCalls, MaxBatchResponseBytes)
+	disp.RegisterMethod("test.badresult", func(context.Context, json.RawMessage) (any, error) {
+		return encodePanicResult{}, nil
+	})
+	c, _ := newConn(disp)
+	run(c, `{"jsonrpc":"2.0","id":1,"method":"test.badresult"}`)
+	select {
+	case raw := <-c.respCh:
+		if want := `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}`; string(raw) != want {
+			t.Fatalf("dispatch panic reply = %s, want %s", raw, want)
+		}
+		if n := len(c.respSlots); n != 1 {
+			t.Fatalf("queued reply holds %d reservations, want 1", n)
+		}
+		c.releaseResponseSlot() // what the writer does on dequeue
+	default:
+		t.Fatalf("dispatch panic queued no -32603 reply")
+	}
+	if closed(c) {
+		t.Fatalf("an answered dispatch panic closed the connection")
+	}
+	records := logger.Take()
+	if len(records) != 1 || records[0].Msg != "WS RPC dispatch crashed outside a method handler" ||
+		records[0].Fields["conn"] != "7" || records[0].Fields["panic"] != "encode panic" ||
+		!strings.Contains(records[0].Fields["stack"], "encodePanicResult") {
+		t.Fatalf("dispatch panic log = %+v", records)
+	}
+
+	// Classifying the payload panics as well: no reply, reservation returned,
+	// connection closed.
+	c, clientSide := newConn(nil)
+	run(c, `{"jsonrpc":"2.0","id":2,"method":"test.badresult"}`)
+	if n := len(c.respCh); n != 0 {
+		t.Fatalf("unanswerable dispatch panic queued %d replies", n)
+	}
+	if n := len(c.respSlots); n != 0 {
+		t.Fatalf("unanswerable dispatch panic leaked %d reply reservations", n)
+	}
+	if !closed(c) {
+		t.Fatalf("unanswerable dispatch panic left the connection open")
+	}
+	_ = clientSide.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := clientSide.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("client read after unanswerable dispatch panic = %v, want EOF", err)
+	}
+	records = logger.Take()
+	if len(records) != 2 || records[0].Msg != "WS RPC dispatch crashed outside a method handler" ||
+		records[1].Msg != "WS RPC internal error reply crashed; closing connection" || records[1].Fields["conn"] != "7" {
+		t.Fatalf("unanswerable dispatch panic log = %+v", records)
 	}
 }
 
@@ -534,7 +640,7 @@ func TestWSReplyReservationNeverBlocksCallWorkers(t *testing.T) {
 }
 
 // TestRejectPayloadMatchesDispatchClassification checks that rejectPayload,
-// used for WS overload and handler-panic replies, answers every payload exactly
+// used for WS overload and internal-error replies, answers every payload exactly
 // as HandlePayload does when each handler fails with the same error, without
 // running any handler; and that its batch scan honours the configured
 // MaxBatchCalls with bounded work and the configured MaxBatchResponseBytes.

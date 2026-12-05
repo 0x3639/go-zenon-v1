@@ -66,8 +66,9 @@ var wsWriteTimeout = 10 * time.Second
 // or server-wide WS call limit.
 const wsOverloadMsg = "too many concurrent websocket calls"
 
-// wsHandlerCrashedMsg is the -32603 message for calls whose handler panicked.
-const wsHandlerCrashedMsg = "method handler crashed"
+// wsInternalErrorMsg is the -32603 message for the calls of a payload whose
+// dispatch panicked outside any handler.
+const wsInternalErrorMsg = "internal error"
 
 // Subscription stream identifiers for ledger.subscribe (spec/08 §3.2).
 const (
@@ -671,16 +672,47 @@ func (c *wsConn) runCall(ctx context.Context, payload []byte) {
 	}
 }
 
-// dispatchCall runs the handler(s) for payload. Like upstream go-zenon's
-// per-callback recover (rpc/server/service.go), a handler panic does not take
-// the node down: every call in payload that expects a reply gets -32603.
+// dispatchCall runs payload through the dispatcher. A handler panic never
+// reaches it: the dispatcher recovers each call on its own and answers that
+// call with -32000 "method handler crashed", as upstream go-zenon does, while
+// the rest of a batch still runs (Dispatcher.invokeHandler). The recover here
+// is only a safety net for a panic outside any handler, such as a result whose
+// encoding panics, which upstream does not survive: it is logged, and the
+// payload is answered with -32603 for every call that expects a reply, so the
+// call's reply reservation is always settled and the node stays up.
 func (c *wsConn) dispatchCall(ctx context.Context, payload []byte) (resp []byte, hasResp bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			resp, hasResp = c.dispatcher.rejectPayload(payload, ErrCodeInternalError, wsHandlerCrashedMsg)
+			logRecoveredPanic(c.panicLogger(), "WS RPC dispatch crashed outside a method handler", r, "conn", c.id)
+			resp, hasResp = c.internalErrorReply(payload)
 		}
 	}()
 	return c.dispatcher.HandlePayload(withWSConn(ctx, c), payload)
+}
+
+// internalErrorReply builds the -32603 reply to a payload whose dispatch
+// panicked outside any handler. It runs no handler. If classifying the
+// payload panics as well, there is nothing left to answer with: that is
+// logged too, the call gets no reply and the connection is closed, so its
+// client is not left waiting.
+func (c *wsConn) internalErrorReply(payload []byte) (resp []byte, hasResp bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			logRecoveredPanic(c.panicLogger(), "WS RPC internal error reply crashed; closing connection", r, "conn", c.id)
+			resp, hasResp = nil, false
+			c.closeNow()
+		}
+	}()
+	return c.dispatcher.rejectPayload(payload, ErrCodeInternalError, wsInternalErrorMsg)
+}
+
+// panicLogger returns the server's logger for recovered panics, or nil when
+// there is none or the connection has no server (unit tests).
+func (c *wsConn) panicLogger() common.Logger {
+	if c.server == nil {
+		return nil
+	}
+	return c.server.cfg.Logger
 }
 
 func (c *wsConn) writeFrame(opcode byte, payload []byte) error {

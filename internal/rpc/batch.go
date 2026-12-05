@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/0x3639/go-zenon-v1/internal/codec/jsonx"
+	"github.com/0x3639/go-zenon-v1/internal/common"
 )
 
 // HandlerFunc handles one JSON-RPC 2.0 method call.
@@ -76,6 +78,7 @@ type Dispatcher struct {
 	mu           sync.RWMutex
 	handlers     map[string]HandlerFunc
 	modules      map[string]string
+	logger       common.Logger // optional; reports recovered handler panics
 	maxBatch     int
 	maxRespBytes int
 }
@@ -95,6 +98,21 @@ func NewDispatcher(maxBatchCalls, maxBatchRespBytes int) *Dispatcher {
 		maxBatch:     maxBatchCalls,
 		maxRespBytes: maxBatchRespBytes,
 	}
+}
+
+// SetLogger sets the logger that reports recovered handler panics. A nil
+// logger, the default, reports nothing.
+func (d *Dispatcher) SetLogger(logger common.Logger) {
+	d.mu.Lock()
+	d.logger = logger
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) panicLogger() common.Logger {
+	d.mu.RLock()
+	logger := d.logger
+	d.mu.RUnlock()
+	return logger
 }
 
 // RegisterModule records a namespace in rpc.modules (version "1.0").
@@ -211,19 +229,60 @@ func extractFirstJSONValue(trimmed []byte, maxDepth int) ([]byte, error) {
 	return nil, jsonx.ErrInvalidJSON
 }
 
-// callRunner produces the outcome of one well-formed call to a registered
-// method. HandlePayload runs the handler; rejectPayload substitutes a fixed
-// error without running anything.
-type callRunner func(ctx context.Context, fn HandlerFunc, params json.RawMessage) (any, error)
+// callRunner produces the outcome of one well-formed call to the registered
+// method named method. HandlePayload runs the handler; rejectPayload
+// substitutes a fixed error without running anything.
+type callRunner func(ctx context.Context, method string, fn HandlerFunc, params json.RawMessage) (any, error)
 
-func invokeHandler(ctx context.Context, fn HandlerFunc, params json.RawMessage) (any, error) {
+// errHandlerCrashed is the outcome of a call whose handler panicked. It is a
+// plain error, so toRPCError reports it with the default code -32000, as
+// upstream go-zenon does (rpc/server/service.go callback.call, json.go
+// errorMessage).
+var errHandlerCrashed = errors.New("method handler crashed")
+
+// invokeHandler runs the handler of one call and recovers a panic in it for
+// that call alone, as upstream go-zenon's callback.call does: the panic is
+// logged with the method name and stack, and the call fails with
+// errHandlerCrashed. Every other call of the same batch still runs and keeps
+// its own reply, over HTTP and WS alike.
+func (d *Dispatcher) invokeHandler(ctx context.Context, method string, fn HandlerFunc, params json.RawMessage) (result any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			logRecoveredPanic(d.panicLogger(), "RPC method crashed", r, "method", method)
+			result, err = nil, errHandlerCrashed
+		}
+	}()
 	return fn(ctx, params)
+}
+
+// maxPanicLogStackBytes and maxPanicLogValueBytes bound what one recovered
+// panic adds to the log: its stack (64 KiB, as upstream) and its value.
+const (
+	maxPanicLogStackBytes = 64 << 10
+	maxPanicLogValueBytes = 4 << 10
+)
+
+// logRecoveredPanic logs the recovered panic value r at error level with the
+// stack of the calling goroutine. Call it from the deferred function that
+// recovered r, so the panicking frames are still on the stack. A nil logger
+// logs nothing, and a panic while logging is swallowed: reporting a crash
+// must not cause another.
+func logRecoveredPanic(logger common.Logger, msg string, r any, keyvals ...any) {
+	if logger == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	stack := make([]byte, maxPanicLogStackBytes)
+	stack = stack[:runtime.Stack(stack, false)]
+	logger.Error(msg, append(keyvals,
+		"panic", truncateForEcho(fmt.Sprint(r), maxPanicLogValueBytes),
+		"stack", string(stack))...)
 }
 
 // HandlePayload parses and executes a single or batch JSON-RPC 2.0 payload.
 // Returns (responseJSON, hasResponse). Notifications return (nil, false).
 func (d *Dispatcher) HandlePayload(ctx context.Context, raw []byte) ([]byte, bool) {
-	return d.handlePayload(ctx, raw, invokeHandler)
+	return d.handlePayload(ctx, raw, d.invokeHandler)
 }
 
 // rejectPayload returns the reply HandlePayload would give for raw if every
@@ -235,7 +294,7 @@ func (d *Dispatcher) HandlePayload(ctx context.Context, raw []byte) ([]byte, boo
 // (-32003 on the tail).
 func (d *Dispatcher) rejectPayload(raw []byte, code int, msg string) ([]byte, bool) {
 	rejection := &RPCError{Code: code, Message: msg}
-	return d.handlePayload(context.Background(), raw, func(context.Context, HandlerFunc, json.RawMessage) (any, error) {
+	return d.handlePayload(context.Background(), raw, func(context.Context, string, HandlerFunc, json.RawMessage) (any, error) {
 		return nil, rejection
 	})
 }
@@ -354,7 +413,7 @@ func (d *Dispatcher) executeOneRaw(ctx context.Context, raw json.RawMessage, run
 		}, true
 	}
 
-	result, err := run(ctx, fn, req.Params)
+	result, err := run(ctx, method, fn, req.Params)
 	if isNotification {
 		return RPCResponse{}, false
 	}

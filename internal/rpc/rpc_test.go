@@ -2487,11 +2487,17 @@ func TestHTTPCrossOriginCSRFGuardAndBatchContextCancellation(t *testing.T) {
 
 func startWSGlobalGateServer(t *testing.T, disp *rpc.Dispatcher, maxConcurrent int) *rpc.WSServer {
 	t.Helper()
+	return startWSGlobalGateServerWithLogger(t, disp, maxConcurrent, nil)
+}
+
+func startWSGlobalGateServerWithLogger(t *testing.T, disp *rpc.Dispatcher, maxConcurrent int, logger common.Logger) *rpc.WSServer {
+	t.Helper()
 	cfg := rpc.DefaultConfig()
 	cfg.EnableHTTP = false
 	cfg.WSPort = 0
 	cfg.MaxWSConnectionsPerIP = 0
 	cfg.MaxConcurrentWSRequests = maxConcurrent
+	cfg.Logger = logger
 	srv := rpc.NewWSServer(cfg, disp, rpc.NewSubscriptionManager(rpc.DefaultMaxSubsPerConn, rpc.DefaultMaxSubsGlobal))
 	if err := srv.Start(context.Background()); err != nil {
 		t.Fatalf("WSServer.Start: %v", err)
@@ -2989,39 +2995,372 @@ func TestWSOverloadRepliesFollowDispatchClassification(t *testing.T) {
 	expectWSResult(t, readWSText(t, c), "null", "pong")
 }
 
-// TestWSHandlerPanicIsRecoveredAndConnectionStaysUsable verifies that a
-// panicking handler neither crashes the node nor leaks a slot: the call gets
-// -32603 with its id (each call of a batch likewise, a notification nothing),
-// and the same connection keeps serving calls under a global cap of one.
-func TestWSHandlerPanicIsRecoveredAndConnectionStaysUsable(t *testing.T) {
-	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
-	disp.RegisterMethod("test.panic", func(context.Context, json.RawMessage) (any, error) {
-		panic("handler panic")
+// -----------------------------------------------------------------------------
+// Handler panics: recovered per call with -32000, as upstream go-zenon does
+// (rpc/server/service.go callback.call, json.go errorMessage)
+// -----------------------------------------------------------------------------
+
+// handlerCrashedReply is the exact reply upstream go-zenon gives a call whose
+// handler panicked.
+func handlerCrashedReply(id string) string {
+	return `{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32000,"message":"method handler crashed"}}`
+}
+
+// crashingRPCHandler is a named handler so a logged stack can be checked for it.
+func crashingRPCHandler(context.Context, json.RawMessage) (any, error) {
+	panic("handler panic")
+}
+
+// crashingResult is a handler result whose JSON encoding panics, i.e. a panic
+// in dispatch outside any handler.
+type crashingResult struct{}
+
+func (crashingResult) MarshalJSON() ([]byte, error) { panic("encode panic") }
+
+// newHandlerPanicDispatcher returns a dispatcher that logs to logger and
+// serves test.before / test.after / test.ping (results "before", "after",
+// "pong"; every run is counted in ran), test.panic (crashingRPCHandler) and
+// test.badresult (a crashingResult).
+func newHandlerPanicDispatcher(logger common.Logger) (disp *rpc.Dispatcher, ran *atomic.Int64) {
+	disp = rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+	disp.SetLogger(logger)
+	ran = new(atomic.Int64)
+	for method, result := range map[string]string{"test.before": "before", "test.after": "after", "test.ping": "pong"} {
+		disp.RegisterMethod(method, func(context.Context, json.RawMessage) (any, error) {
+			ran.Add(1)
+			return result, nil
+		})
+	}
+	disp.RegisterMethod("test.panic", crashingRPCHandler)
+	disp.RegisterMethod("test.badresult", func(context.Context, json.RawMessage) (any, error) {
+		return crashingResult{}, nil
 	})
-	disp.RegisterMethod("test.ping", func(context.Context, json.RawMessage) (any, error) {
-		return "pong", nil
+	return disp, ran
+}
+
+// handlerPanicCases are payloads with a panicking handler, the exact reply
+// each must get ("" for none), how many sibling handlers must still run and
+// how many panics must be logged.
+var handlerPanicCases = []struct {
+	name       string
+	payload    string
+	wantReply  string
+	wantRan    int64
+	wantPanics int
+}{
+	{
+		name:       "single call",
+		payload:    `{"jsonrpc":"2.0","id":1,"method":"test.panic"}`,
+		wantReply:  handlerCrashedReply("1"),
+		wantPanics: 1,
+	},
+	{
+		name:       "single call with string id and params",
+		payload:    `{"jsonrpc":"2.0","id":"a","method":"test.panic","params":[1,2]}`,
+		wantReply:  handlerCrashedReply(`"a"`),
+		wantPanics: 1,
+	},
+	{
+		name:       "single call with null id",
+		payload:    `{"jsonrpc":"2.0","id":null,"method":"test.panic"}`,
+		wantReply:  handlerCrashedReply("null"),
+		wantPanics: 1,
+	},
+	{
+		name:       "notification",
+		payload:    `{"jsonrpc":"2.0","method":"test.panic"}`,
+		wantPanics: 1,
+	},
+	{
+		name: "batch before, panic, after",
+		payload: `[{"jsonrpc":"2.0","id":1,"method":"test.before"},` +
+			`{"jsonrpc":"2.0","id":2,"method":"test.panic"},` +
+			`{"jsonrpc":"2.0","id":3,"method":"test.after"}]`,
+		wantReply: `[{"jsonrpc":"2.0","id":1,"result":"before"},` +
+			handlerCrashedReply("2") + `,` +
+			`{"jsonrpc":"2.0","id":3,"result":"after"}]`,
+		wantRan:    2,
+		wantPanics: 1,
+	},
+	{
+		name: "batch with panicking first and last calls",
+		payload: `[{"jsonrpc":"2.0","id":1,"method":"test.panic"},` +
+			`{"jsonrpc":"2.0","id":2,"method":"test.ping"},` +
+			`{"jsonrpc":"2.0","id":3,"method":"test.panic"}]`,
+		wantReply: `[` + handlerCrashedReply("1") + `,` +
+			`{"jsonrpc":"2.0","id":2,"result":"pong"},` +
+			handlerCrashedReply("3") + `]`,
+		wantRan:    1,
+		wantPanics: 2,
+	},
+	{
+		name: "batch with a panicking notification between calls",
+		payload: `[{"jsonrpc":"2.0","id":1,"method":"test.before"},` +
+			`{"jsonrpc":"2.0","method":"test.panic"},` +
+			`{"jsonrpc":"2.0","id":3,"method":"test.after"}]`,
+		wantReply: `[{"jsonrpc":"2.0","id":1,"result":"before"},` +
+			`{"jsonrpc":"2.0","id":3,"result":"after"}]`,
+		wantRan:    2,
+		wantPanics: 1,
+	},
+	{
+		name:       "batch of panicking notifications only",
+		payload:    `[{"jsonrpc":"2.0","method":"test.panic"},{"jsonrpc":"2.0","method":"test.panic"}]`,
+		wantPanics: 2,
+	},
+}
+
+// expectHandlerPanicsLogged asserts logger holds exactly want records, each
+// naming test.panic, the panic value and a stack that reaches the handler.
+func expectHandlerPanicsLogged(t *testing.T, logger *rpc.ErrorLogRecorder, want int) {
+	t.Helper()
+	records := logger.Take()
+	if len(records) != want {
+		t.Fatalf("logged %d handler panics, want %d: %+v", len(records), want, records)
+	}
+	for i, rec := range records {
+		if rec.Msg != "RPC method crashed" || rec.Fields["method"] != "test.panic" || rec.Fields["panic"] != "handler panic" {
+			t.Fatalf("panic log[%d] = msg %q method %q panic %q, want \"RPC method crashed\" / test.panic / handler panic",
+				i, rec.Msg, rec.Fields["method"], rec.Fields["panic"])
+		}
+		if stack := rec.Fields["stack"]; !strings.Contains(stack, "crashingRPCHandler") || !strings.Contains(stack, "goroutine ") {
+			t.Fatalf("panic log[%d] stack does not reach the handler:\n%s", i, stack)
+		}
+	}
+}
+
+// TestHandlerPanicIsRecoveredPerCall verifies the upstream go-zenon contract
+// on the dispatcher, HTTP and WS: a panicking handler fails its own call with
+// -32000 "method handler crashed" and is logged with its method and stack,
+// while every other call of the batch runs and keeps its normal reply.
+func TestHandlerPanicIsRecoveredPerCall(t *testing.T) {
+	t.Run("dispatcher", func(t *testing.T) {
+		logger := new(rpc.ErrorLogRecorder)
+		disp, ran := newHandlerPanicDispatcher(logger)
+		for _, tc := range handlerPanicCases {
+			ran.Store(0)
+			raw, hasResp := disp.HandlePayload(context.Background(), []byte(tc.payload))
+			if hasResp != (tc.wantReply != "") || string(raw) != tc.wantReply {
+				t.Fatalf("%s: reply = (%s, %v), want %q", tc.name, raw, hasResp, tc.wantReply)
+			}
+			if got := ran.Load(); got != tc.wantRan {
+				t.Fatalf("%s: %d sibling handlers ran, want %d", tc.name, got, tc.wantRan)
+			}
+			expectHandlerPanicsLogged(t, logger, tc.wantPanics)
+		}
 	})
-	srv := startWSGlobalGateServer(t, disp, 1)
+
+	t.Run("http", func(t *testing.T) {
+		logger := new(rpc.ErrorLogRecorder)
+		disp, ran := newHandlerPanicDispatcher(logger)
+		cfg := rpc.DefaultConfig()
+		cfg.HTTPVirtualHosts = []string{"localhost"}
+		h := rpc.NewHTTPServer(cfg, disp).Handler()
+		for _, tc := range handlerPanicCases {
+			ran.Store(0)
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.payload))
+			req.Host = "localhost"
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			wantBody := tc.wantReply
+			if wantBody != "" {
+				wantBody += "\n"
+			}
+			if rec.Code != http.StatusOK || rec.Body.String() != wantBody {
+				t.Fatalf("%s: HTTP %d body %q, want 200 %q", tc.name, rec.Code, rec.Body.String(), wantBody)
+			}
+			if got := ran.Load(); got != tc.wantRan {
+				t.Fatalf("%s: %d sibling handlers ran, want %d", tc.name, got, tc.wantRan)
+			}
+			expectHandlerPanicsLogged(t, logger, tc.wantPanics)
+		}
+	})
+
+	t.Run("ws", func(t *testing.T) {
+		logger := new(rpc.ErrorLogRecorder)
+		disp, ran := newHandlerPanicDispatcher(logger)
+		// A global cap of one: a slot leaked by any panic stalls the next call.
+		srv := startWSGlobalGateServer(t, disp, 1)
+		c := dialWSGlobalGate(t, srv)
+		for i, tc := range handlerPanicCases {
+			ran.Store(0)
+			sendWSText(t, c, tc.payload)
+			// Replies are queued in read order, so the ping reply arriving
+			// first proves the payload before it produced none.
+			pingID := fmt.Sprint(1000 + i)
+			sendWSText(t, c, `{"jsonrpc":"2.0","id":`+pingID+`,"method":"test.ping"}`)
+			if tc.wantReply != "" {
+				if got := string(readWSText(t, c)); got != tc.wantReply {
+					t.Fatalf("%s: reply = %s, want %s", tc.name, got, tc.wantReply)
+				}
+			}
+			expectWSResult(t, readWSText(t, c), pingID, "pong")
+			if got := ran.Load(); got != tc.wantRan+1 {
+				t.Fatalf("%s: %d sibling handlers ran, want %d", tc.name, got, tc.wantRan+1)
+			}
+			expectHandlerPanicsLogged(t, logger, tc.wantPanics)
+		}
+
+		// More panics than the connection has call slots or queued replies:
+		// no call slot and no reply reservation may leak.
+		for i := 0; i < rpc.WSOutboundQueueCap+rpc.MaxWSCallsPerConn; i++ {
+			id := fmt.Sprint(2000 + i)
+			sendWSText(t, c, `{"jsonrpc":"2.0","id":`+id+`,"method":"test.panic"}`)
+			if got := string(readWSText(t, c)); got != handlerCrashedReply(id) {
+				t.Fatalf("panic %d: reply = %s, want %s", i, got, handlerCrashedReply(id))
+			}
+			sendWSText(t, c, `{"jsonrpc":"2.0","method":"test.panic"}`)
+		}
+		sendWSText(t, c, `{"jsonrpc":"2.0","id":5,"method":"test.ping"}`)
+		expectWSResult(t, readWSText(t, c), "5", "pong")
+		waitWSGlobalCallsInFlight(t, srv, 0)
+		if got := srv.ActiveConnections(); got != 1 {
+			t.Fatalf("ActiveConnections after handler panics = %d, want 1", got)
+		}
+		expectHandlerPanicsLogged(t, logger, 2*(rpc.WSOutboundQueueCap+rpc.MaxWSCallsPerConn))
+	})
+}
+
+// TestHandlerPanicValuesAndLoggerFailures covers the recovery itself: error
+// and runtime-error panic values are answered like any other, a large panic
+// value is logged truncated, and a missing or failing logger changes nothing
+// about the reply.
+func TestHandlerPanicValuesAndLoggerFailures(t *testing.T) {
+	const call = `{"jsonrpc":"2.0","id":7,"method":"test.crash"}`
+	huge := strings.Repeat("x", 1<<20)
+	for _, tc := range []struct {
+		name      string
+		handler   rpc.HandlerFunc
+		wantPanic string // exact logged value; "" to skip
+	}{
+		{"error value", func(context.Context, json.RawMessage) (any, error) { panic(fmt.Errorf("boom %d", 7)) }, "boom 7"},
+		{"runtime error", func(context.Context, json.RawMessage) (any, error) {
+			var m map[string]int
+			m["x"] = 1
+			return nil, nil
+		}, "assignment to entry in nil map"},
+		{"nil value", func(context.Context, json.RawMessage) (any, error) { panic(nil) }, ""},
+		{"huge value", func(context.Context, json.RawMessage) (any, error) { panic(huge) }, ""},
+	} {
+		logger := new(rpc.ErrorLogRecorder)
+		disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+		disp.SetLogger(logger)
+		disp.RegisterMethod("test.crash", tc.handler)
+		raw, hasResp := disp.HandlePayload(context.Background(), []byte(call))
+		if !hasResp || string(raw) != handlerCrashedReply("7") {
+			t.Fatalf("%s: reply = (%s, %v), want %s", tc.name, raw, hasResp, handlerCrashedReply("7"))
+		}
+		records := logger.Take()
+		if len(records) != 1 || records[0].Fields["method"] != "test.crash" {
+			t.Fatalf("%s: logged %+v, want one record for test.crash", tc.name, records)
+		}
+		logged := records[0].Fields["panic"]
+		if tc.wantPanic != "" && !strings.Contains(logged, tc.wantPanic) {
+			t.Fatalf("%s: logged panic %q, want it to contain %q", tc.name, logged, tc.wantPanic)
+		}
+		if len(logged) > 8<<10 {
+			t.Fatalf("%s: logged a %d B panic value, want it truncated", tc.name, len(logged))
+		}
+	}
+
+	// No logger, a logger that panics and a typed-nil logger: same reply.
+	var typedNil *common.RingLogger
+	for name, logger := range map[string]common.Logger{
+		"no logger":        nil,
+		"panicking logger": panickingLogger{},
+		"typed-nil logger": typedNil,
+	} {
+		disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+		disp.SetLogger(logger)
+		disp.RegisterMethod("test.crash", crashingRPCHandler)
+		disp.RegisterMethod("test.ping", func(context.Context, json.RawMessage) (any, error) { return "pong", nil })
+		raw, _ := disp.HandlePayload(context.Background(), []byte(`[`+call+`,{"jsonrpc":"2.0","id":8,"method":"test.ping"}]`))
+		if want := `[` + handlerCrashedReply("7") + `,{"jsonrpc":"2.0","id":8,"result":"pong"}]`; string(raw) != want {
+			t.Fatalf("%s: reply = %s, want %s", name, raw, want)
+		}
+	}
+}
+
+// panickingLogger is a common.Logger whose every method panics.
+type panickingLogger struct{}
+
+func (panickingLogger) Crit(string, ...any)       { panic("logger panic") }
+func (panickingLogger) Error(string, ...any)      { panic("logger panic") }
+func (panickingLogger) Warn(string, ...any)       { panic("logger panic") }
+func (panickingLogger) Info(string, ...any)       { panic("logger panic") }
+func (panickingLogger) Debug(string, ...any)      { panic("logger panic") }
+func (panickingLogger) With(...any) common.Logger { panic("logger panic") }
+
+// TestWSDispatchPanicOutsideHandlerIsContained verifies the WS safety net for
+// a panic outside any handler (here a result whose encoding panics): it is
+// logged, every call of the payload that expects a reply gets -32603
+// "internal error", nothing leaks and the connection keeps serving calls.
+func TestWSDispatchPanicOutsideHandlerIsContained(t *testing.T) {
+	handlerLog := new(rpc.ErrorLogRecorder)
+	serverLog := new(rpc.ErrorLogRecorder)
+	disp, _ := newHandlerPanicDispatcher(handlerLog)
+	srv := startWSGlobalGateServerWithLogger(t, disp, 1, serverLog)
 	c := dialWSGlobalGate(t, srv)
 
-	sendWSText(t, c, `{"jsonrpc":"2.0","id":1,"method":"test.panic"}`)
-	expectWSError(t, readWSText(t, c), rpc.ErrCodeInternalError, "1")
-	sendWSText(t, c, `{"jsonrpc":"2.0","id":2,"method":"test.ping"}`)
-	expectWSResult(t, readWSText(t, c), "2", "pong")
-
-	sendWSText(t, c, `{"jsonrpc":"2.0","method":"test.panic"}`)
-	sendWSText(t, c, `[{"jsonrpc":"2.0","id":3,"method":"test.panic"},{"jsonrpc":"2.0","method":"test.panic"},{"jsonrpc":"2.0","id":"p4","method":"test.ping"}]`)
-	expectWSBatchErrors(t, readWSText(t, c), rpc.ErrCodeInternalError, "3", `"p4"`)
-
-	// More panics than the connection has call slots: none may leak.
-	for i := 0; i < rpc.MaxWSCallsPerConn+8; i++ {
-		sendWSText(t, c, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test.panic"}`, 100+i))
-		expectWSError(t, readWSText(t, c), rpc.ErrCodeInternalError, fmt.Sprint(100+i))
+	expectInternalError := func(raw []byte, wantIDs ...string) {
+		t.Helper()
+		var replies []rpc.RPCResponse
+		if len(wantIDs) == 1 && !bytes.HasPrefix(raw, []byte("[")) {
+			replies = make([]rpc.RPCResponse, 1)
+			if err := json.Unmarshal(raw, &replies[0]); err != nil {
+				t.Fatalf("unmarshal %s: %v", raw, err)
+			}
+		} else if err := json.Unmarshal(raw, &replies); err != nil {
+			t.Fatalf("unmarshal %s: %v", raw, err)
+		}
+		if len(replies) != len(wantIDs) {
+			t.Fatalf("reply = %s, want %d internal errors", raw, len(wantIDs))
+		}
+		for i, wantID := range wantIDs {
+			r := replies[i]
+			if r.Error == nil || r.Error.Code != rpc.ErrCodeInternalError || r.Error.Message != "internal error" || string(r.ID) != wantID {
+				t.Fatalf("reply[%d] = %s, want -32603 \"internal error\" with id %s", i, raw, wantID)
+			}
+		}
 	}
-	waitWSGlobalCallsInFlight(t, srv, 0)
+	expectLogged := func(want int) {
+		t.Helper()
+		records := serverLog.Take()
+		if len(records) != want {
+			t.Fatalf("server logged %d dispatch panics, want %d: %+v", len(records), want, records)
+		}
+		for _, rec := range records {
+			if rec.Msg != "WS RPC dispatch crashed outside a method handler" || rec.Fields["panic"] != "encode panic" ||
+				!strings.Contains(rec.Fields["stack"], "crashingResult") {
+				t.Fatalf("dispatch panic log = %q panic %q stack:\n%s", rec.Msg, rec.Fields["panic"], rec.Fields["stack"])
+			}
+		}
+	}
+
+	sendWSText(t, c, `{"jsonrpc":"2.0","id":1,"method":"test.badresult"}`)
+	expectInternalError(readWSText(t, c), "1")
+	expectLogged(1)
+
+	// A notification's result is never encoded, so it cannot panic there.
+	sendWSText(t, c, `{"jsonrpc":"2.0","method":"test.badresult"}`)
+	sendWSText(t, c, `[{"jsonrpc":"2.0","id":2,"method":"test.ping"},{"jsonrpc":"2.0","id":3,"method":"test.badresult"},{"jsonrpc":"2.0","method":"test.ping"},{"jsonrpc":"2.0","id":"p4","method":"test.ping"}]`)
+	expectInternalError(readWSText(t, c), "2", "3", `"p4"`)
+	expectLogged(1)
+
+	for i := 0; i < rpc.WSOutboundQueueCap+rpc.MaxWSCallsPerConn; i++ {
+		id := fmt.Sprint(100 + i)
+		sendWSText(t, c, `{"jsonrpc":"2.0","id":`+id+`,"method":"test.badresult"}`)
+		expectInternalError(readWSText(t, c), id)
+	}
+	expectLogged(rpc.WSOutboundQueueCap + rpc.MaxWSCallsPerConn)
 	sendWSText(t, c, `{"jsonrpc":"2.0","id":5,"method":"test.ping"}`)
 	expectWSResult(t, readWSText(t, c), "5", "pong")
+	waitWSGlobalCallsInFlight(t, srv, 0)
 	if got := srv.ActiveConnections(); got != 1 {
-		t.Fatalf("ActiveConnections after handler panics = %d, want 1", got)
+		t.Fatalf("ActiveConnections after dispatch panics = %d, want 1", got)
+	}
+	if records := handlerLog.Take(); len(records) != 0 {
+		t.Fatalf("a panic outside any handler was logged as a handler panic: %+v", records)
 	}
 }
