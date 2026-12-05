@@ -158,13 +158,15 @@ func decodeArray(t *testing.T, raw []byte, n int) []RPCResponse {
 func assertOverloadArray(t *testing.T, raw []byte, n int) {
 	t.Helper()
 	for i, r := range decodeArray(t, raw, n) {
-		if string(r.ID) != fmt.Sprint(i+1) || r.Error == nil || r.Error.Code != ErrCodeLimitExceeded || r.Error.Message != wsOverloadMsg {
+		if string(r.ID) != fmt.Sprint(i+1) || r.Error == nil || r.Error.Code != ErrCodeLimitExceeded || r.Error.Message != wantWSOverloadMsg {
 			t.Fatalf("%d calls: response[%d] = id %s err %+v", n, i, r.ID, r.Error)
 		}
 	}
 }
 
-const wsOverloadMsg = "too many concurrent websocket calls"
+// wantWSOverloadMsg pins the -32005 message text independently of the
+// production wsOverloadMsg constant.
+const wantWSOverloadMsg = "too many concurrent websocket calls"
 
 func TestScanJSONArray(t *testing.T) {
 	type want struct {
@@ -552,7 +554,7 @@ func TestOversizedBatchOverHTTPReturns32600(t *testing.T) {
 // TestWSOverloadErrorBatchBounds pins the overload reply for the default cap
 // and a configured one: a batch the dispatcher rejects whole (empty or over
 // its cap) gets the dispatcher's exact -32600 reply, and an admissible batch
-// gets -32005 per call.
+// gets -32005 per call and the dispatcher's -32600 per non-object element.
 func TestWSOverloadErrorBatchBounds(t *testing.T) {
 	ctx := context.Background()
 	for _, maxBatch := range []int{MaxBatchCalls, 5} {
@@ -593,12 +595,17 @@ func TestWSOverloadErrorBatchBounds(t *testing.T) {
 				assertOverloadArray(t, raw, n)
 			}
 
-			// maxBatch non-object elements -> one null-id -32005 per element.
+			// maxBatch non-object elements are not calls, so none of them
+			// would have run: each gets the dispatcher's own null-id -32600,
+			// and the whole reply equals the dispatcher's (LUP-205).
 			raw, _ := marshalWSOverloadError(d, zeroArrayOfLen(maxBatch))
 			for i, r := range decodeArray(t, raw, maxBatch) {
-				if string(r.ID) != "null" || r.Error == nil || r.Error.Code != ErrCodeLimitExceeded {
+				if string(r.ID) != "null" || r.Error == nil || r.Error.Code != ErrCodeInvalidRequest || r.Error.Message != "invalid batch element" {
 					t.Fatalf("zero element %d = id %s err %+v", i, r.ID, r.Error)
 				}
+			}
+			if want, _ := d.HandlePayload(ctx, zeroArrayOfLen(maxBatch)); !bytes.Equal(raw, want) {
+				t.Fatalf("overload reply to non-object elements differs from the dispatcher reply")
 			}
 
 			// Notifications only, up to the cap -> no response, as before.

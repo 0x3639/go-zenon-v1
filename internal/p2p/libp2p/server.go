@@ -50,6 +50,11 @@ const (
 	discWriteTimeout              = 200 * time.Millisecond
 	maxTrackedPeerDialStates      = 2048
 
+	// DefaultDialHintTTL bounds how long unverified cutover dial hints stay maintain-loop
+	// candidates (LUP-179). A hint that has not produced a verified outbound connection
+	// within this window is dropped; verified peers live on in PeerDB.
+	DefaultDialHintTTL = 10 * time.Minute
+
 	libp2pWriteQueueSize = 64
 	libp2pReadQueueSize  = 64
 )
@@ -261,11 +266,26 @@ type peerDialState struct {
 
 // ServerConfig configures a Modern Libp2pServer (spec/08 §1.3).
 type ServerConfig struct {
-	Key                      *p2p.PrivateKey
-	Name                     string
-	ListenAddr               string
-	Protocols                []p2p.Protocol
-	BootstrapPeers           []string
+	Key        *p2p.PrivateKey
+	Name       string
+	ListenAddr string
+	Protocols  []p2p.Protocol
+	// BootstrapPeers are operator-configured libp2p multiaddrs. Their peer IDs are
+	// trusted and permanently exempt from the inbound per-origin cap.
+	BootstrapPeers []string
+	// DialHints are untrusted libp2p multiaddrs (e.g. legacy peers migrated at
+	// Libp2pSpork cutover). Their peer IDs are NOT added to the bootstrap exemption
+	// set, so inbound connections from them remain subject to maxInboundPerOrigin
+	// (LUP-179). Addresses are merged per peer ID with BootstrapPeers, so a hint can
+	// supply the live endpoint of a configured peer whose configured address is stale.
+	// Up to the outbound target are dialed at Start; the maintain loop retries the
+	// rest, sharing its budget with PeerDB seeds, until DialHintTTL expires or a
+	// handshake over a connection this node dialled verifies the peer. Hints are
+	// never DHT bootstrap peers.
+	DialHints []string
+	// DialHintTTL bounds how long DialHints remain retry candidates
+	// (DefaultDialHintTTL when <= 0).
+	DialHintTTL              time.Duration
 	MinConnectedPeers        int
 	MaxPeers                 int
 	DialLoopInterval         time.Duration
@@ -295,6 +315,7 @@ type Libp2pServer struct {
 	peerDB               *PeerDB
 	bootstrapInfos       []peer.AddrInfo
 	bootstrapIDs         map[peer.ID]struct{}
+	dialHints            []dialHint
 	peers                map[p2p.NodeID]*libp2pPeer
 	inFlightHandshakes   map[peer.ID]struct{}
 	inFlightOriginCounts map[string]int
@@ -338,6 +359,9 @@ func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
 	if cfg.DialLoopInterval <= 0 {
 		cfg.DialLoopInterval = DefaultLibp2pDialLoopInterval
 	}
+	if cfg.DialHintTTL <= 0 {
+		cfg.DialHintTTL = DefaultDialHintTTL
+	}
 	clock := cfg.Clock
 	if clock == nil {
 		clock = common.NewRealClock()
@@ -377,7 +401,7 @@ func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
 }
 
 // Start creates the libp2p Host (TCP + Noise XX + Yamux), starts Kademlia Server DHT
-// (/znn/kad/1.0.0), registers /znn/eth/1, and dials valid bootstrap peers.
+// (/znn/kad/1.0.0), registers /znn/eth/1, and dials valid bootstrap peers and dial hints.
 func (s *Libp2pServer) Start(ctx context.Context) error {
 	s.mu.Lock()
 	if s.started {
@@ -440,30 +464,25 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 	}
 
 	// Parse bootstrap peers: legacy "enode://..." entries warn and skip without aborting boot!
-	var bootstrapInfos []peer.AddrInfo
-	for _, raw := range s.cfg.BootstrapPeers {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "enode://") {
-			if s.logger != nil {
-				s.logger.Warn("libp2p: skipping legacy enode bootstrap entry", "addr", trimmed)
-			}
-			continue
-		}
-		ai, err := peer.AddrInfoFromString(trimmed)
-		if err != nil {
-			if s.logger != nil {
-				s.logger.Warn("libp2p: ignoring invalid bootstrap multiaddr", "addr", trimmed, "err", err)
-			}
-			continue
-		}
-		if ai.ID == h.ID() {
-			continue
-		}
+	// Only these operator-configured identities join the per-origin exemption set.
+	bootstrapInfos := mergeAddrInfosByID(s.parsePeerAddrList(s.cfg.BootstrapPeers, h.ID(), "bootstrap"))
+	for _, ai := range bootstrapInfos {
 		s.bootstrapIDs[ai.ID] = struct{}{}
-		bootstrapInfos = append(bootstrapInfos, *ai)
+	}
+	// Dial hints are dialed but never granted the exemption. Keep at most MaxPeers of
+	// them (the switcher lists connected legacy peers first): more could never be
+	// connected at once.
+	hintInfos := mergeAddrInfosByID(s.parsePeerAddrList(s.cfg.DialHints, h.ID(), "dial hint"))
+	if len(hintInfos) > s.cfg.MaxPeers {
+		if s.logger != nil {
+			s.logger.Warn("libp2p: truncating dial hints", "hints", len(hintInfos), "kept", s.cfg.MaxPeers)
+		}
+		hintInfos = hintInfos[:s.cfg.MaxPeers]
+	}
+	hintExpiry := s.clock.Now().Add(s.cfg.DialHintTTL)
+	dialHints := make([]dialHint, 0, len(hintInfos))
+	for _, ai := range hintInfos {
+		dialHints = append(dialHints, dialHint{info: ai, expiresAt: hintExpiry})
 	}
 
 	var kdht *dht.IpfsDHT
@@ -475,6 +494,9 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 			dht.DisableProviders(),
 			dht.DisableValues(),
 		}
+		// Only operator-configured peers are durable DHT bootstrap/recovery contacts.
+		// Cutover dial hints reach the routing table only through the connections they
+		// actually make, so dead hints cannot crowd out seeders when it runs empty.
 		if len(bootstrapInfos) > 0 {
 			dhtOpts = append(dhtOpts, dht.BootstrapPeers(bootstrapInfos...))
 		}
@@ -491,6 +513,7 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 	s.kdht = kdht
 	s.peerDB = peerDB
 	s.bootstrapInfos = bootstrapInfos
+	s.dialHints = dialHints
 	s.started = true
 	s.tg = common.NewTaskGroup(ctx)
 	s.mu.Unlock()
@@ -503,7 +526,16 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 		})
 	}
 
-	for _, ai := range bootstrapInfos {
+	// One dial per peer ID: a configured peer's targets carry any hint addresses for the
+	// same identity, so a stale configured endpoint cannot claim the per-ID dial slot and
+	// hide the live one (LUP-179).
+	bootTargets, hintOnly := bootstrapDialTargets(bootstrapInfos, hintInfos, peerDB)
+	for _, ai := range bootTargets {
+		s.dialAddrInfoAuto(ai)
+	}
+	// Dial live cutover hints immediately, bounded by the outbound target; the maintain
+	// loop retries the rest within its shared budget until they expire.
+	for _, ai := range hintOnly[:min(len(hintOnly), max(s.outboundTarget(), 1))] {
 		s.dialAddrInfoAuto(ai)
 	}
 
@@ -672,6 +704,36 @@ func (s *Libp2pServer) AddPeer(raw string) error {
 		_ = s.dialAddrInfo(ctx, *ai)
 	})
 	return nil
+}
+
+// parsePeerAddrList parses "/.../p2p/<peerID>" multiaddr strings, warning on and
+// skipping legacy "enode://" entries, invalid multiaddrs, and our own peer ID.
+func (s *Libp2pServer) parsePeerAddrList(raws []string, self peer.ID, kind string) []peer.AddrInfo {
+	var out []peer.AddrInfo
+	for _, raw := range raws {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "enode://") {
+			if s.logger != nil {
+				s.logger.Warn("libp2p: skipping legacy enode "+kind+" entry", "addr", trimmed)
+			}
+			continue
+		}
+		ai, err := peer.AddrInfoFromString(trimmed)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("libp2p: ignoring invalid "+kind+" multiaddr", "addr", trimmed, "err", err)
+			}
+			continue
+		}
+		if ai.ID == self {
+			continue
+		}
+		out = append(out, *ai)
+	}
+	return out
 }
 
 func parseMultiaddrSlice(rawAddrs []string) []ma.Multiaddr {
@@ -848,68 +910,102 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	targetMin := min(s.cfg.MinConnectedPeers, s.cfg.MaxPeers)
-	if targetMin <= 0 {
-		return
-	}
 
 	s.maintMu.Lock()
 	defer s.maintMu.Unlock()
 
-	s.mu.RLock()
+	now := s.clock.Now()
+	s.mu.Lock()
 	if s.stopped || s.host == nil {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return
 	}
-	activeCount := len(s.peers)
+	s.pruneDialHintsLocked(now)
+	needed := s.outboundDeficitLocked()
 	dialingCount := len(s.dialingPeers)
 	h := s.host
 	kdht := s.kdht
 	peerDB := s.peerDB
 	bootInfos := append([]peer.AddrInfo(nil), s.bootstrapInfos...)
-	s.mu.RUnlock()
+	hintInfos := make([]peer.AddrInfo, 0, len(s.dialHints))
+	for _, hint := range s.dialHints {
+		hintInfos = append(hintInfos, hint.info)
+	}
+	s.mu.Unlock()
 
-	if activeCount >= targetMin || activeCount >= s.cfg.MaxPeers {
+	if needed <= 0 {
 		return
 	}
 
-	// Candidates are tried in priority order (bootstrap, PeerDB seeds, DHT
-	// routing table, peerstore) until needed dials have been scheduled.
-	needed := targetMin - activeCount
-	dialed := 0
-	done := func() bool { return dialed >= needed }
-	seen := make(map[peer.ID]struct{}, len(bootInfos)+targetMin*2)
-	tryDial := func(ai peer.AddrInfo) {
-		if ai.ID == "" || ai.ID == h.ID() || len(ai.Addrs) == 0 {
-			return
-		}
-		if _, dup := seen[ai.ID]; dup {
-			return
-		}
-		if _, err := NodeIDFromPeerID(ai.ID); err != nil {
-			return
-		}
-		seen[ai.ID] = struct{}{}
-		if s.dialAddrInfoAuto(ai) {
-			dialed++
-		}
+	// Candidates are kept one per peer ID. A repeated ID adds its addresses to the
+	// existing candidate rather than being dropped, so a stale address from one source
+	// cannot hide a live one from another (LUP-179).
+	cands := newDialCandidates(h.ID())
+	bootTargets, hintOnly := bootstrapDialTargets(bootInfos, hintInfos, peerDB)
+	var bootTier, hintTier []int
+	for _, ai := range bootTargets {
+		bootTier = cands.add(bootTier, ai)
+	}
+	for _, ai := range hintOnly {
+		// Hint address first, then any PeerDB-verified addresses. PeerDB seeds are
+		// drawn from seedQueue only as dial slots need them, so a hint's PeerDB
+		// addresses are merged here rather than when its own seed comes up.
+		ai.Addrs = appendUniqueAddrs(appendUniqueAddrs(nil, ai.Addrs...), peerDBAddrs(peerDB, ai.ID)...)
+		hintTier = cands.add(hintTier, ai)
 	}
 
-	for _, bi := range bootInfos {
-		if done() {
-			break
+	dialed := 0
+	done := func() bool { return dialed >= needed }
+	// dialNext dials the first eligible candidate of tier from *pos on, if any.
+	dialNext := func(tier []int, pos *int) {
+		for *pos < len(tier) {
+			c := cands.infos[tier[*pos]]
+			*pos++
+			if s.dialAddrInfoAuto(c) {
+				dialed++
+				return
+			}
 		}
-		tryDial(bi)
 	}
+	// dialNew dials ai if its peer ID is not a candidate yet this tick, and reports
+	// whether a dial was scheduled. A repeated ID only adds ai's addresses to the
+	// existing candidate, which is dialed in its own tier.
+	dialNew := func(ai peer.AddrInfo) bool {
+		tier := cands.add(nil, ai)
+		if len(tier) == 0 || !s.dialAddrInfoAuto(cands.infos[tier[0]]) {
+			return false
+		}
+		dialed++
+		return true
+	}
+
+	var bootPos, hintPos int
+	for !done() && bootPos < len(bootTier) {
+		dialNext(bootTier, &bootPos)
+	}
+	// Unverified cutover hints share the remaining budget with origin-diverse PeerDB
+	// seeds slot for slot (seed first), so dead hints cannot crowd PeerDB out. The
+	// seeds come from seedQueue (LUP-174): every seed of a PeerDB.Seeds batch is
+	// examined before the next batch is requested, and each seed dial hands the next
+	// slot to a hint.
 	if peerDB != nil && !done() {
-		s.dialQueuedSeedsLocked(peerDB, max(targetMin*2, 16), done, tryDial)
+		s.dialQueuedSeedsLocked(peerDB, max(s.outboundTarget()*2, 16), done, func(ai peer.AddrInfo) {
+			if dialNew(ai) && !done() {
+				dialNext(hintTier, &hintPos)
+			}
+		})
 	}
+	// No queued seed is left to dial this tick, so hints take the remaining slots.
+	for !done() && hintPos < len(hintTier) {
+		dialNext(hintTier, &hintPos)
+	}
+	// Then the DHT routing table and the peerstore.
 	if kdht != nil && !done() {
 		for _, pid := range kdht.RoutingTable().ListPeers() {
 			if done() {
 				break
 			}
-			tryDial(peer.AddrInfo{ID: pid, Addrs: h.Peerstore().Addrs(pid)})
+			dialNew(peer.AddrInfo{ID: pid, Addrs: h.Peerstore().Addrs(pid)})
 		}
 	}
 	if !done() {
@@ -917,11 +1013,11 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 			if done() {
 				break
 			}
-			tryDial(peer.AddrInfo{ID: pid, Addrs: h.Peerstore().Addrs(pid)})
+			dialNew(peer.AddrInfo{ID: pid, Addrs: h.Peerstore().Addrs(pid)})
 		}
 	}
 
-	if kdht != nil && activeCount+dialingCount+dialed < targetMin {
+	if kdht != nil && dialingCount+dialed < needed {
 		kdht.RefreshRoutingTable()
 	}
 }
@@ -967,6 +1063,173 @@ func (s *Libp2pServer) dialQueuedSeedsLocked(peerDB *PeerDB, batch int, done fun
 			tryDial(peer.AddrInfo{ID: id, Addrs: addrs})
 		}
 	}
+}
+
+// outboundTarget is the number of outbound peers the dial loops aim for.
+func (s *Libp2pServer) outboundTarget() int {
+	return min(s.cfg.MinConnectedPeers, s.cfg.MaxPeers)
+}
+
+// outboundDeficitLocked reports how many more outbound peers the maintain loop should
+// dial (upstream go-zenon p2p/libp2p outboundDeficit): MinConnectedPeers minus the
+// peers this node dialed, limited to the free slots. Inbound peers do not count, so a
+// node whose slots were taken inbound keeps replacing peers it chose. s.mu must be held.
+func (s *Libp2pServer) outboundDeficitLocked() int {
+	outbound := 0
+	for _, p := range s.peers {
+		if !p.inbound {
+			outbound++
+		}
+	}
+	deficit := s.cfg.MinConnectedPeers - outbound
+	if free := s.cfg.MaxPeers - len(s.peers); deficit > free {
+		deficit = free
+	}
+	return max(deficit, 0)
+}
+
+// pruneDialHintsLocked drops cutover dial hints whose DialHintTTL has expired. s.mu
+// must be held.
+func (s *Libp2pServer) pruneDialHintsLocked(now time.Time) {
+	kept := s.dialHints[:0]
+	for _, hint := range s.dialHints {
+		if now.Before(hint.expiresAt) {
+			kept = append(kept, hint)
+		}
+	}
+	clear(s.dialHints[len(kept):])
+	s.dialHints = kept
+}
+
+// dropDialHintLocked forgets the cutover dial hint for pid once a handshake over a
+// connection this node dialled has verified the peer (PeerDB now records its address).
+// s.mu must be held.
+func (s *Libp2pServer) dropDialHintLocked(pid peer.ID) {
+	for i, hint := range s.dialHints {
+		if hint.info.ID == pid {
+			s.dialHints = append(s.dialHints[:i], s.dialHints[i+1:]...)
+			return
+		}
+	}
+}
+
+// dialHint is an unverified cutover dial hint that stays a retry candidate until
+// expiresAt.
+type dialHint struct {
+	info      peer.AddrInfo
+	expiresAt time.Time
+}
+
+// peerDBAddrs returns the addresses PeerDB holds for pid, if any.
+func peerDBAddrs(peerDB *PeerDB, pid peer.ID) []ma.Multiaddr {
+	if peerDB == nil {
+		return nil
+	}
+	rec, ok := peerDB.Get(pid)
+	if !ok {
+		return nil
+	}
+	return parseMultiaddrSlice(rec.Addrs)
+}
+
+// dialCandidates collects maintain-loop dial candidates, one per peer ID.
+type dialCandidates struct {
+	self  peer.ID
+	infos []peer.AddrInfo
+	index map[peer.ID]int
+}
+
+func newDialCandidates(self peer.ID) *dialCandidates {
+	return &dialCandidates{self: self, index: make(map[peer.ID]int)}
+}
+
+// add merges ai into the set and, when its peer ID is new, appends its index to tier.
+// The addresses of a repeated peer ID are merged into the existing candidate.
+func (c *dialCandidates) add(tier []int, ai peer.AddrInfo) []int {
+	if ai.ID == "" || ai.ID == c.self || len(ai.Addrs) == 0 {
+		return tier
+	}
+	if i, ok := c.index[ai.ID]; ok {
+		c.infos[i].Addrs = appendUniqueAddrs(c.infos[i].Addrs, ai.Addrs...)
+		return tier
+	}
+	if _, err := NodeIDFromPeerID(ai.ID); err != nil {
+		return tier
+	}
+	c.index[ai.ID] = len(c.infos)
+	c.infos = append(c.infos, peer.AddrInfo{ID: ai.ID, Addrs: appendUniqueAddrs(nil, ai.Addrs...)})
+	return append(tier, len(c.infos)-1)
+}
+
+// bootstrapDialTargets returns one dial target per configured bootstrap peer ID, whose
+// addresses are the cutover-hint addresses for that ID first (the endpoint observed live
+// at cutover), then its configured addresses, then any PeerDB-verified addresses. Hints
+// for other IDs are returned separately in hintOnly. Exemption from the origin cap stays
+// keyed on the configured IDs alone; merging only adds addresses to try.
+func bootstrapDialTargets(boot, hints []peer.AddrInfo, peerDB *PeerDB) (targets, hintOnly []peer.AddrInfo) {
+	bootIDs := make(map[peer.ID]struct{}, len(boot))
+	for _, b := range boot {
+		bootIDs[b.ID] = struct{}{}
+	}
+	hintAddrs := make(map[peer.ID][]ma.Multiaddr, len(hints))
+	for _, hint := range hints {
+		if _, isBoot := bootIDs[hint.ID]; isBoot {
+			hintAddrs[hint.ID] = appendUniqueAddrs(hintAddrs[hint.ID], hint.Addrs...)
+			continue
+		}
+		hintOnly = append(hintOnly, hint)
+	}
+	targets = make([]peer.AddrInfo, 0, len(boot))
+	for _, b := range boot {
+		addrs := appendUniqueAddrs(nil, hintAddrs[b.ID]...)
+		addrs = appendUniqueAddrs(addrs, b.Addrs...)
+		if peerDB != nil {
+			if rec, ok := peerDB.Get(b.ID); ok {
+				addrs = appendUniqueAddrs(addrs, parseMultiaddrSlice(rec.Addrs)...)
+			}
+		}
+		targets = append(targets, peer.AddrInfo{ID: b.ID, Addrs: addrs})
+	}
+	return targets, hintOnly
+}
+
+// mergeAddrInfosByID merges entries that share a peer ID into one, keeping the order in
+// which IDs and addresses first appear.
+func mergeAddrInfosByID(infos []peer.AddrInfo) []peer.AddrInfo {
+	if len(infos) == 0 {
+		return nil
+	}
+	index := make(map[peer.ID]int, len(infos))
+	out := make([]peer.AddrInfo, 0, len(infos))
+	for _, ai := range infos {
+		if i, ok := index[ai.ID]; ok {
+			out[i].Addrs = appendUniqueAddrs(out[i].Addrs, ai.Addrs...)
+			continue
+		}
+		index[ai.ID] = len(out)
+		out = append(out, peer.AddrInfo{ID: ai.ID, Addrs: appendUniqueAddrs(nil, ai.Addrs...)})
+	}
+	return out
+}
+
+// appendUniqueAddrs appends the addresses of src not already in dst.
+func appendUniqueAddrs(dst []ma.Multiaddr, src ...ma.Multiaddr) []ma.Multiaddr {
+	for _, a := range src {
+		if a == nil {
+			continue
+		}
+		dup := false
+		for _, d := range dst {
+			if d.Equal(a) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			dst = append(dst, a)
+		}
+	}
+	return dst
 }
 
 func (s *Libp2pServer) dialAddrInfo(ctx context.Context, ai peer.AddrInfo) error {
@@ -1331,6 +1594,11 @@ func (s *Libp2pServer) setupStream(
 	// dialing in reset its own backoff (LUP-176).
 	if dialConfirmed {
 		delete(s.dialCooldowns, remotePeerID)
+		// The dial verified this endpoint and PeerDB records it below, so the
+		// unverified cutover hint for this identity is no longer needed. A stream
+		// we opened over the peer's inbound connection verifies no endpoint and
+		// TouchInbound stores no address, so that hint is kept (LUP-179).
+		s.dropDialHintLocked(remotePeerID)
 	}
 	// The dial that owns the dialingPeers marker is over. Any other admission
 	// (inbound, or an unclaimed AddPeer dial) leaves the owner's marker alone.

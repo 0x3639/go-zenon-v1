@@ -80,7 +80,7 @@ type protoTestEnv struct {
 
 func newProtoTestEnv(t *testing.T, funded []pKey) *protoTestEnv {
 	t.Helper()
-	return newProtoTestEnvWithEngines(t, funded, storage.NewMemEngine(), storage.NewMemEngine())
+	return newProtoTestEnvWith(t, funded, protoTestEnvOptions{})
 }
 
 // newProtoTestEnvWithEngines is newProtoTestEnv over caller-supplied NomStore
@@ -88,10 +88,34 @@ func newProtoTestEnv(t *testing.T, funded []pKey) *protoTestEnv {
 // and closes both engines.
 func newProtoTestEnvWithEngines(t *testing.T, funded []pKey, nomEng, cacheEng storage.KVEngine) *protoTestEnv {
 	t.Helper()
+	return newProtoTestEnvWith(t, funded, protoTestEnvOptions{nomEngine: nomEng, cacheEngine: cacheEng})
+}
+
+// protoTestEnvOptions customizes newProtoTestEnvWith. The zero value matches
+// newProtoTestEnv.
+type protoTestEnvOptions struct {
+	// nomEngine backs the nom VersionedStore (default: a fresh MemEngine).
+	nomEngine storage.KVEngine
+	// cacheEngine backs the ChainCache (default: a fresh MemEngine).
+	cacheEngine storage.KVEngine
+	// extraGenesis adds entries (for example spork records) to the genesis patch.
+	extraGenesis func(*storage.Patch)
+}
+
+func newProtoTestEnvWith(t *testing.T, funded []pKey, envOpts protoTestEnvOptions) *protoTestEnv {
+	t.Helper()
 	prod := makePKey(1)
 	sporkK := makePKey(2)
 	params := common.AlphanetParams().WithGenesis(int64(protoTestGenesisTs), sporkK.addr)
 
+	nomEng := envOpts.nomEngine
+	if nomEng == nil {
+		nomEng = storage.NewMemEngine()
+	}
+	cacheEng := envOpts.cacheEngine
+	if cacheEng == nil {
+		cacheEng = storage.NewMemEngine()
+	}
 	hot := storage.NewHotStateCache(4 << 20)
 	opts := storage.DefaultVersionedOptions()
 	opts.HotCache = hot
@@ -141,6 +165,9 @@ func newProtoTestEnvWithEngines(t *testing.T, funded []pKey, nomEng, cacheEng st
 		fusedKey[len(plasmaPref)+1] = 0x02
 		copy(fusedKey[len(plasmaPref)+2:], k.addr[:])
 		genPatch.Put(fusedKey, bal32[:])
+	}
+	if envOpts.extraGenesis != nil {
+		envOpts.extraGenesis(genPatch)
 	}
 
 	genMom := &nom.Momentum{

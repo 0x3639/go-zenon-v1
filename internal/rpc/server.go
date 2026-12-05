@@ -480,6 +480,7 @@ type Server struct {
 func NewServer(cfg Config, backend Backend) *Server {
 	cfg = cfg.withDefaults()
 	disp := NewDispatcher(cfg.MaxBatchCalls, cfg.MaxBatchResponseBytes)
+	disp.SetLogger(cfg.Logger)
 	subs := NewSubscriptionManager(cfg.MaxSubscriptionsPerConn, cfg.MaxSubscriptions)
 	lc := newRPCLifecycle()
 

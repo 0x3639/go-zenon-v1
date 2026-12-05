@@ -476,7 +476,9 @@ func (n *Node) startLocked(ctx context.Context) error {
 	n.stateMu.Unlock()
 
 	// 7. RPC server (HTTP + RFC 6455 WS).
-	rpcSrv := rpc.NewServer(n.cfg.RPC.ToServerConfig(), n.buildRPCBackend())
+	rpcCfg := n.cfg.RPC.ToServerConfig()
+	rpcCfg.Logger = n.logger
+	rpcSrv := rpc.NewServer(rpcCfg, n.buildRPCBackend())
 	if err := rpcSrv.Start(ctx); err != nil {
 		return fmt.Errorf("node: start RPC server: %w", err)
 	}

@@ -47,16 +47,28 @@ const (
 	wsCloseTooBig     uint16 = 1009
 
 	wsOutboundQueueCap  = 256
-	wsWriteTimeout      = 10 * time.Second
 	wsCloseWriteBudget  = 200 * time.Millisecond
 	wsReadGrace         = 15 * time.Second
 	wsInitialChunkBytes = 64 * 1024
 )
 
 // wsCallBackpressureTimeout bounds how long a pipelined WebSocket RPC call
-// waits for one of the 64 per-connection worker slots before returning -32005
-// with the caller's exact request id (P7-12). Overridable in internal tests.
+// waits, in total, for one of the 64 per-connection worker slots and one of the
+// MaxConcurrentWSRequests server-wide slots before returning -32005 with the
+// caller's exact request id (P7-12, LUP-205). Overridable in tests.
 var wsCallBackpressureTimeout = 500 * time.Millisecond
+
+// wsWriteTimeout bounds each server frame write; a client that reads nothing
+// for this long is disconnected. Overridable in tests.
+var wsWriteTimeout = 10 * time.Second
+
+// wsOverloadMsg is the -32005 message for calls refused by the per-connection
+// or server-wide WS call limit.
+const wsOverloadMsg = "too many concurrent websocket calls"
+
+// wsInternalErrorMsg is the -32603 message for the calls of a payload whose
+// dispatch panicked outside any handler.
+const wsInternalErrorMsg = "internal error"
 
 // Subscription stream identifiers for ledger.subscribe (spec/08 §3.2).
 const (
@@ -480,7 +492,8 @@ type wsConn struct {
 	conn       net.Conn
 	br         *bufio.Reader
 	writeMu    sync.Mutex
-	respCh     chan []byte   // RPC responses: blocking backpressure (never dropped, P7-12)
+	respCh     chan []byte   // RPC responses (never dropped, P7-12); every entry holds a respSlots token
+	respSlots  chan struct{} // Reserved respCh capacity: taken before a call is admitted, returned when the writer dequeues its reply
 	subCh      chan []byte   // Subscription notifications: non-blocking drop for slow subscribers
 	callSem    chan struct{} // Bounded 64 concurrent calls/conn with backpressure wait
 	closeOnce  sync.Once
@@ -490,14 +503,39 @@ type wsConn struct {
 	subs       *SubscriptionManager
 }
 
-func (c *wsConn) sendResponse(ctx context.Context, payload []byte) {
+// reserveResponseSlot reserves room in respCh for one reply, waiting until
+// the writer frees some or the connection goes away. It is the connection's
+// outbound backpressure point and runs before the call takes any call slot or
+// worker goroutine, so a client that stops reading stalls only its own read
+// loop (LUP-205).
+func (c *wsConn) reserveResponseSlot(ctx context.Context) bool {
+	select {
+	case c.respSlots <- struct{}{}:
+		return true
+	case <-c.closedCh:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// releaseResponseSlot returns a reservation that will not carry a reply.
+func (c *wsConn) releaseResponseSlot() {
+	<-c.respSlots
+}
+
+// sendReserved queues payload for the writer using the caller's reservation
+// and never blocks: each queued reply holds its reservation until the writer
+// dequeues it, and there are only cap(respCh) reservations, so respCh always
+// has room for the caller's reply.
+func (c *wsConn) sendReserved(payload []byte) {
 	cp := append([]byte(nil), payload...)
 	select {
-	case <-c.closedCh:
-		return
-	case <-ctx.Done():
-		return
 	case c.respCh <- cp:
+	default:
+		// Unreachable while the invariant above holds; fail loudly, never block.
+		c.releaseResponseSlot()
+		c.closeNow()
 	}
 }
 
@@ -515,105 +553,166 @@ func (c *wsConn) enqueueSub(payload []byte) {
 	}
 }
 
-func (c *wsConn) acquireCallSlot(ctx context.Context) (admitted bool, alive bool) {
+// wsBackpressureBudget is the single wsCallBackpressureTimeout window shared by
+// both admission stages of one WS call. The timer is created lazily, so the
+// uncontended fast path allocates nothing.
+type wsBackpressureBudget struct {
+	timer *time.Timer
+}
+
+func (b *wsBackpressureBudget) expired() <-chan time.Time {
+	if b.timer == nil {
+		b.timer = time.NewTimer(wsCallBackpressureTimeout)
+	}
+	return b.timer.C
+}
+
+func (b *wsBackpressureBudget) stop() {
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+}
+
+// waitSlot takes one token from sem, waiting at most until the shared budget
+// expires. alive is false when the connection or its context is gone.
+func (c *wsConn) waitSlot(ctx context.Context, sem chan struct{}, budget *wsBackpressureBudget) (admitted bool, alive bool) {
 	select {
-	case c.callSem <- struct{}{}:
+	case sem <- struct{}{}:
 		return true, true
 	default:
 	}
-	timer := time.NewTimer(wsCallBackpressureTimeout)
-	defer timer.Stop()
 	select {
-	case c.callSem <- struct{}{}:
+	case sem <- struct{}{}:
 		return true, true
 	case <-c.closedCh:
 		return false, false
 	case <-ctx.Done():
 		return false, false
-	case <-timer.C:
+	case <-budget.expired():
 		return false, true
 	}
 }
 
-// marshalWSOverloadError builds the reply to a WS message that timed out
-// waiting for a call slot: -32005 with the exact request id for every call
-// that would have run. A batch that d rejects as a whole (empty, or more than
-// d's configured call cap) gets d's own -32600 reply instead, byte for byte,
-// so the batch-size error is the same whether or not a slot was free
-// (spec/08 §3.1; upstream go-zenon answers both before slot acquisition).
+// marshalWSOverloadError builds the reply to a WS message refused by the
+// per-connection or server-wide call limit, without running any handler:
+// -32005 with the exact request id for every call that would have run, and
+// otherwise exactly what d.HandlePayload answers. In particular a batch that
+// d rejects as a whole (empty, or more than d's configured call cap) gets d's
+// own -32600 reply, byte for byte and after the same bounded scan, so the
+// batch-size error is the same whether or not a slot was free (spec/08 §3.1,
+// LUP-197).
 func marshalWSOverloadError(d *Dispatcher, payload []byte) ([]byte, bool) {
-	const overloadMsg = "too many concurrent websocket calls"
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 {
-		return MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg), true
-	}
-	firstVal, err := extractFirstJSONValue(trimmed, jsonx.MaxDescendantDepth)
-	if err != nil {
-		return MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg), true
-	}
-	switch firstVal[0] {
-	case '{':
-		var idProbe struct {
-			ID json.RawMessage `json:"id,omitempty"`
-		}
-		if err := json.Unmarshal(firstVal, &idProbe); err != nil {
-			return MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg), true
-		}
-		if len(bytes.TrimSpace(idProbe.ID)) == 0 {
-			return nil, false
-		}
-		id := idProbe.ID
-		if !isValidRPCID(id) {
-			id = json.RawMessage("null")
-		}
-		return MarshalErrorResponse(id, ErrCodeLimitExceeded, overloadMsg), true
+	return d.rejectPayload(payload, ErrCodeLimitExceeded, wsOverloadMsg)
+}
 
-	case '[':
-		// This runs on the read loop, outside any call slot, so an oversized
-		// batch must be answered without decoding all of it (LUP-197, #60).
-		items, errResp := d.splitBatch(firstVal)
-		if errResp != nil {
-			return errResp, true
-		}
-		var buf bytes.Buffer
-		buf.WriteByte('[')
-		emitted := 0
-		for _, item := range items {
-			it := bytes.TrimSpace(item)
-			if len(it) == 0 || it[0] != '{' {
-				if emitted > 0 {
-					buf.WriteByte(',')
-				}
-				buf.Write(MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg))
-				emitted++
-				continue
-			}
-			var idProbe struct {
-				ID json.RawMessage `json:"id,omitempty"`
-			}
-			_ = json.Unmarshal(it, &idProbe)
-			if len(bytes.TrimSpace(idProbe.ID)) == 0 {
-				continue
-			}
-			id := idProbe.ID
-			if !isValidRPCID(id) {
-				id = json.RawMessage("null")
-			}
-			if emitted > 0 {
-				buf.WriteByte(',')
-			}
-			buf.Write(MarshalErrorResponse(id, ErrCodeLimitExceeded, overloadMsg))
-			emitted++
-		}
-		if emitted == 0 {
-			return nil, false
-		}
-		buf.WriteByte(']')
-		return buf.Bytes(), true
-
-	default:
-		return MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg), true
+// globalCallGate returns the server-wide WS call semaphore, or nil when the
+// connection has no server (unit tests).
+func (c *wsConn) globalCallGate() chan struct{} {
+	if c.server == nil {
+		return nil
 	}
+	return c.server.callGate
+}
+
+// acquireCallSlot admits one WS call. It takes a per-connection slot
+// (MaxWSCallsPerConn, P7-12) and then a server-wide slot
+// (Config.MaxConcurrentWSRequests, LUP-205), both within one shared
+// wsCallBackpressureTimeout window. The caller must already hold a response
+// reservation, so admission never waits on a slow reader while holding a
+// slot. When admitted, the caller holds both slots and returns them with
+// releaseCallSlots once the call's goroutine is done. When not admitted, it
+// holds neither.
+func (c *wsConn) acquireCallSlot(ctx context.Context) (admitted bool, alive bool) {
+	var budget wsBackpressureBudget
+	defer budget.stop()
+
+	if admitted, alive = c.waitSlot(ctx, c.callSem, &budget); !admitted {
+		return false, alive
+	}
+	gate := c.globalCallGate()
+	if gate == nil {
+		return true, true
+	}
+	if admitted, alive = c.waitSlot(ctx, gate, &budget); !admitted {
+		c.releaseConnCallSlot()
+		return false, alive
+	}
+	return true, true
+}
+
+// releaseGlobalCallSlot returns the server-wide slot taken by acquireCallSlot.
+func (c *wsConn) releaseGlobalCallSlot() {
+	if gate := c.globalCallGate(); gate != nil {
+		<-gate
+	}
+}
+
+// releaseConnCallSlot returns the per-connection slot taken by acquireCallSlot.
+func (c *wsConn) releaseConnCallSlot() {
+	<-c.callSem
+}
+
+// releaseCallSlots returns both slots taken by a successful acquireCallSlot.
+func (c *wsConn) releaseCallSlots() {
+	c.releaseConnCallSlot()
+	c.releaseGlobalCallSlot()
+}
+
+// runCall executes one admitted call: it runs the handler(s) and hands the
+// reply to the writer through the call's response reservation, which never
+// blocks, so it returns as soon as the handler does however slowly the client
+// reads. The caller keeps the call's per-connection and server-wide slots until
+// runCall returns, which bounds live call goroutines across all connections by
+// MaxConcurrentWSRequests (LUP-205).
+func (c *wsConn) runCall(ctx context.Context, payload []byte) {
+	if resp, hasResp := c.dispatchCall(ctx, payload); hasResp {
+		c.sendReserved(resp)
+	} else {
+		c.releaseResponseSlot()
+	}
+}
+
+// dispatchCall runs payload through the dispatcher. A handler panic never
+// reaches it: the dispatcher recovers each call on its own and answers that
+// call with -32000 "method handler crashed", as upstream go-zenon does, while
+// the rest of a batch still runs (Dispatcher.invokeHandler). The recover here
+// is only a safety net for a panic outside any handler, such as a result whose
+// encoding panics, which upstream does not survive: it is logged, and the
+// payload is answered with -32603 for every call that expects a reply, so the
+// call's reply reservation is always settled and the node stays up.
+func (c *wsConn) dispatchCall(ctx context.Context, payload []byte) (resp []byte, hasResp bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			logRecoveredPanic(c.panicLogger(), "WS RPC dispatch crashed outside a method handler", r, "conn", c.id)
+			resp, hasResp = c.internalErrorReply(payload)
+		}
+	}()
+	return c.dispatcher.HandlePayload(withWSConn(ctx, c), payload)
+}
+
+// internalErrorReply builds the -32603 reply to a payload whose dispatch
+// panicked outside any handler. It runs no handler. If classifying the
+// payload panics as well, there is nothing left to answer with: that is
+// logged too, the call gets no reply and the connection is closed, so its
+// client is not left waiting.
+func (c *wsConn) internalErrorReply(payload []byte) (resp []byte, hasResp bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			logRecoveredPanic(c.panicLogger(), "WS RPC internal error reply crashed; closing connection", r, "conn", c.id)
+			resp, hasResp = nil, false
+			c.closeNow()
+		}
+	}()
+	return c.dispatcher.rejectPayload(payload, ErrCodeInternalError, wsInternalErrorMsg)
+}
+
+// panicLogger returns the server's logger for recovered panics, or nil when
+// there is none or the connection has no server (unit tests).
+func (c *wsConn) panicLogger() common.Logger {
+	if c.server == nil {
+		return nil
+	}
+	return c.server.cfg.Logger
 }
 
 func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
@@ -670,6 +769,7 @@ type WSServer struct {
 	dispatcher *Dispatcher
 	subs       *SubscriptionManager
 	lc         *rpcLifecycle
+	callGate   chan struct{} // WS call goroutines across all conns (MaxConcurrentWSRequests, LUP-205); held from admission until runCall returns
 	nextConnID atomic.Uint64
 
 	mu       sync.Mutex
@@ -704,6 +804,7 @@ func NewWSServer(cfg Config, dispatcher *Dispatcher, subs *SubscriptionManager) 
 		dispatcher: dispatcher,
 		subs:       subs,
 		lc:         newRPCLifecycle(),
+		callGate:   make(chan struct{}, cfg.MaxConcurrentWSRequests),
 		conns:      make(map[uint64]*wsConn, 32),
 	}
 }
@@ -1223,6 +1324,7 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		conn:       netConn,
 		br:         bufrw.Reader,
 		respCh:     make(chan []byte, wsOutboundQueueCap),
+		respSlots:  make(chan struct{}, wsOutboundQueueCap),
 		subCh:      make(chan []byte, wsOutboundQueueCap),
 		callSem:    make(chan struct{}, MaxWSCallsPerConn),
 		closedCh:   make(chan struct{}),
@@ -1278,6 +1380,7 @@ func (s *WSServer) serveConn(srvCtx context.Context, wc *wsConn) {
 			case <-wc.closedCh:
 				return
 			case msg := <-wc.respCh:
+				wc.releaseResponseSlot()
 				if err := wc.writeFrame(wsOpText, msg); err != nil {
 					wc.closeNow()
 					return
@@ -1360,26 +1463,35 @@ func (s *WSServer) serveConn(srvCtx context.Context, wc *wsConn) {
 			return
 		}
 
-		// Enforce 64 concurrent calls/connection with bounded backpressure (P7-12).
+		// LUP-205: reserve room for this payload's reply first. A client
+		// that stops reading blocks here holding no call slot and no worker.
+		if !wc.reserveResponseSlot(callCtx) {
+			return
+		}
+		// Enforce 64 concurrent calls/connection (P7-12) and
+		// MaxConcurrentWSRequests across all connections (LUP-205) with
+		// bounded backpressure; overload -> -32005 for each call that would
+		// have run, classified exactly as HandlePayload would.
 		admitted, alive := wc.acquireCallSlot(callCtx)
 		if !alive {
+			wc.releaseResponseSlot()
 			return
 		}
 		if !admitted {
 			if errBytes, hasResp := marshalWSOverloadError(wc.dispatcher, payload); hasResp {
-				wc.sendResponse(callCtx, errBytes)
+				wc.sendReserved(errBytes)
+			} else {
+				wc.releaseResponseSlot()
 			}
 			continue
 		}
 		reqPayload := payload
 		if !connTG.Go(func(ctx context.Context) {
-			defer func() { <-wc.callSem }()
-			respBytes, hasResp := wc.dispatcher.HandlePayload(withWSConn(ctx, wc), reqPayload)
-			if hasResp {
-				wc.sendResponse(ctx, respBytes)
-			}
+			defer wc.releaseCallSlots()
+			wc.runCall(ctx, reqPayload)
 		}) {
-			<-wc.callSem
+			wc.releaseCallSlots()
+			wc.releaseResponseSlot()
 			return
 		}
 		if callCtx.Err() != nil {
