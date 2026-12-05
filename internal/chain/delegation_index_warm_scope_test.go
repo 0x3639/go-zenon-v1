@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"math/rand"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -1147,5 +1148,48 @@ func TestDelegationIndexRebuildConcurrentSetBalanceStore(t *testing.T) {
 			t.Fatalf("iteration %d: RebuildFromStore: %v", i, rebuildErr)
 		}
 		assertLup139ScopedRebuild(t, fmt.Sprintf("iteration %d", i), vs, idx)
+	}
+}
+
+// cloneUndoHistory deep-copies an undo history for later comparison.
+func cloneUndoHistory(hist []delegationUndoBlock) []delegationUndoBlock {
+	out := make([]delegationUndoBlock, len(hist))
+	for i, blk := range hist {
+		out[i] = delegationUndoBlock{height: blk.height, changes: append([]delegationUndoEntry(nil), blk.changes...)}
+	}
+	return out
+}
+
+// TestDelegationStageDoesNotAliasUndoHistory: a DelegationStage (the private
+// copy CommitCoalescedBatch applies a batch to, #76) must own its undo records.
+// SetBalanceStore rewrites and compacts the live index's retained undo blocks
+// in place (scopeRetainedHistoryLocked, LUP-139), so a stage sharing their
+// backing arrays would have its history rewritten under it and Publish would
+// install blocks whose lengths no longer match their contents.
+func TestDelegationStageDoesNotAliasUndoHistory(t *testing.T) {
+	h := warmUnscoped(t, 64)
+	stage, err := h.idx.BeginStage(h.idx.Identifier())
+	if err != nil {
+		t.Fatalf("BeginStage: %v", err)
+	}
+	liveBefore := cloneUndoHistory(h.idx.history)
+	want := cloneUndoHistory(stage.work.history)
+	if !reflect.DeepEqual(want, liveBefore) {
+		t.Fatalf("stage undo history differs from the live index at BeginStage")
+	}
+	for i := range stage.work.history {
+		live, staged := h.idx.history[i].changes, stage.work.history[i].changes
+		if len(live) > 0 && &live[0] == &staged[0] {
+			t.Fatalf("stage undo block at height %d shares its backing array with the live index", h.idx.history[i].height)
+		}
+	}
+
+	// Scoping the live index rewrites its retained undo records in place.
+	h.idx.SetBalanceStore(h.vs)
+	if reflect.DeepEqual(cloneUndoHistory(h.idx.history), liveBefore) {
+		t.Fatalf("SetBalanceStore did not rewrite the live undo history: the test no longer exercises in-place scoping")
+	}
+	if !reflect.DeepEqual(stage.work.history, want) {
+		t.Fatalf("the stage's undo history changed when the live index scoped its own:\n got %+v\nwant %+v", stage.work.history, want)
 	}
 }

@@ -33,7 +33,9 @@ type readyBlock struct {
 	bytes  int64 // block cache size estimate
 	// deliverer is the peer that delivered dm in reply to a request for hash
 	// (cachedBlock.origin). An import failure of dm that its hash does not
-	// decide is held against this peer, not the session origin (LUP-184).
+	// decide is held against this peer, not the session origin (LUP-184). A
+	// block retained across an import deferral goes back into the block cache
+	// under the same peer (LUP-193).
 	deliverer p2p.NodeID
 }
 

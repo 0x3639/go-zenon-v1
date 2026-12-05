@@ -762,6 +762,77 @@ func TestDeliverBlocks_LUP184_RequestMustOutliveVerification(t *testing.T) {
 	})
 }
 
+// DeliverBlocksClaimed names the session's momentums in every reply, taken or
+// not. A reply the session ignores as unsolicited, discards as forged, or
+// drops because its request ended while it was verified still carries hashes
+// the session imports itself, so the caller keeps them from the Fetcher
+// (LUP-186): otherwise a peer could announce those hashes, have the Fetcher
+// ask it for them, and get them imported behind the session's back by
+// answering with a reply the Downloader does not take.
+func TestDeliverBlocksClaimed_LUP184_ClaimsRepliesItDoesNotTake(t *testing.T) {
+	origin, helper, stranger := newAttrStubPeer(1), newAttrStubPeer(2), newAttrStubPeer(3)
+	f := newAttrFixture(t, 6, origin, helper, stranger)
+	stray := attrChain(8)[7] // height 9: not queued by the session
+	f.dispatch(origin, 0, 1)
+	f.dispatch(helper, 2, 3)
+
+	expect := func(what string, from *attrStubPeer, blocks []*nom.DetailedMomentum, wantAdded int, want ...int) {
+		t.Helper()
+		added, claimed := f.d.DeliverBlocksClaimed(from.id, blocks)
+		if added != wantAdded {
+			t.Fatalf("%s: added = %d, want %d", what, added, wantAdded)
+		}
+		if len(claimed) != len(want) {
+			t.Fatalf("%s: claimed %d momentums, want %d", what, len(claimed), len(want))
+		}
+		for _, i := range want {
+			if _, ok := claimed[f.hash(i)]; !ok {
+				t.Fatalf("%s: height %d, queued by the session, was not claimed", what, f.chain[i].Momentum.Height)
+			}
+		}
+	}
+
+	expect("peer with nothing in flight", stranger,
+		[]*nom.DetailedMomentum{forgedUnder(f.chain[0]), f.chain[2], nil, stray}, 0, 0, 2)
+	expect("peer asked for other hashes", helper,
+		[]*nom.DetailedMomentum{f.chain[0], f.chain[4], stray}, 0, 0, 4)
+	expect("only momentums the session does not hold", helper, []*nom.DetailedMomentum{stray}, 0)
+	f.expectInFlight(helper, 1, "unsolicited replies")
+	f.expectUntouched(helper, "unsolicited replies")
+
+	// A reply whose request is reclaimed while its items are verified.
+	f.d.verifyDelivered = func(dm *nom.DetailedMomentum) error {
+		f.d.mu.Lock()
+		f.d.reclaimPeerRequestsLocked(helper.id)
+		f.d.mu.Unlock()
+		return verifyDeliveredMomentum(dm)
+	}
+	expect("request ended during verification", helper,
+		[]*nom.DetailedMomentum{f.chain[2], f.chain[3], stray}, 0, 2, 3)
+	f.d.verifyDelivered = verifyDeliveredMomentum
+	f.expectNotCached(2, "request ended during verification")
+
+	// A forged reply: discarded, its deliverer rejected, its hashes still the
+	// session's.
+	f.dispatch(helper, 2, 3)
+	expect("forged reply", helper,
+		[]*nom.DetailedMomentum{forgedUnder(f.chain[2]), f.chain[3], stray}, 0, 2, 3)
+	f.expectRejected(helper, "forged reply")
+	f.expectNotCached(2, "forged reply")
+	f.expectNotCached(3, "forged reply")
+
+	// A taken reply claims what it cached, and momentums cached before.
+	expect("taken reply", origin, []*nom.DetailedMomentum{f.chain[0], f.chain[1], stray}, 2, 0, 1)
+	expect("cached momentums from a peer that was not asked", stranger,
+		[]*nom.DetailedMomentum{f.chain[1], f.chain[5]}, 0, 1, 5)
+
+	// No session: nothing is claimed.
+	f.d.mu.Lock()
+	f.d.resetSessionLocked()
+	f.d.mu.Unlock()
+	expect("no session", origin, []*nom.DetailedMomentum{f.chain[0], f.chain[1]}, 0)
+}
+
 // A rejected deliverer is made ineligible in the same critical section that
 // reclaims its requests and purges its cached blocks: by the time anything
 // else can take mu it has no requests, no cached blocks, no byte budget and

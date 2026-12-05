@@ -1220,6 +1220,12 @@ func (p *Pipeline) executeSingleWriterDirect(
 		preChunkHeight := p.mp.Height()
 		handleErr := func(failIdx int, origErr error) error {
 			res.FirstFailedIndex = failIdx
+			// Fail-stop: once canonical state is uncertain, perform zero further
+			// canonical writes (no chunk rollback). Already-committed heights
+			// stay reported in res.
+			if errors.Is(origErr, chain.ErrCanonicalStateUncertain) {
+				return origErr
+			}
 			if opts.AtomicChunk && p.mp.Height() > preChunkHeight {
 				_, rbErr := p.mp.RollbackToDeferred(preChunkHeight)
 				deferredEvents = chain.DeferredChainEvents{}
@@ -1417,10 +1423,10 @@ func (p *Pipeline) executeCoalescedChunk(
 			ev, err := p.mp.CommitCoalescedBatch(bc, commitItems)
 			if err != nil {
 				// CommitCoalescedBatch consumed bc (committed or aborted) on
-				// this attempt, so the stage can't be flushed again. Drop it
-				// so a later handleChunkErr doesn't retry the closed committer
-				// and replace err (possibly ErrCanonicalStateUncertain) with a
-				// closed-committer ErrHeightMismatch.
+				// this attempt: the batch was rejected without being published,
+				// or reported as ErrCanonicalStateUncertain. Drop the stage so
+				// a later handleChunkErr flush cannot resubmit the closed
+				// committer and replace err with a spurious ErrHeightMismatch.
 				closeStage()
 				return err
 			}
@@ -1444,8 +1450,19 @@ func (p *Pipeline) executeCoalescedChunk(
 
 		handleChunkErr := func(failIdx int, origErr error) error {
 			res.FirstFailedIndex = failIdx
+			// Fail-stop: once canonical state is uncertain, perform zero further
+			// canonical writes. Neither flush the remaining staged heights nor
+			// roll back earlier spork-boundary flushes; those stay reported in res.
+			if errors.Is(origErr, chain.ErrCanonicalStateUncertain) {
+				closeStage()
+				return origErr
+			}
 			if !opts.AtomicChunk {
+				// Commit the valid heights staged before failIdx. If that flush
+				// fails, they failed too.
+				pendingStart := failIdx - len(staged)
 				if flushErr := flushStage(); flushErr != nil {
+					res.FirstFailedIndex = pendingStart
 					return flushErr
 				}
 				return origErr
@@ -1598,8 +1615,11 @@ func (p *Pipeline) executeCoalescedChunk(
 
 			// Flush immediately at any spork activation or mutation boundary (spec/02 §4.2).
 			if sporkChanged || sporkBoundaryAt(stagedSporkIdx, m.Height) {
+				// A failed flush rejects every staged height, so the first failed
+				// index is the first height of this stage, not i.
+				stageStart := i + 1 - len(staged)
 				if err := flushStage(); err != nil {
-					return handleChunkErr(i, err)
+					return handleChunkErr(stageStart, err)
 				}
 				if i+1 < len(items) {
 					if err := openStage(); err != nil {
@@ -1609,7 +1629,14 @@ func (p *Pipeline) executeCoalescedChunk(
 			}
 		}
 
-		return flushStage()
+		// The final flush gets the same recovery as a mid-chunk flush: under
+		// AtomicChunk an earlier spork-boundary flush must be rolled back and
+		// its callbacks dropped.
+		stageStart := len(items) - len(staged)
+		if err := flushStage(); err != nil {
+			return handleChunkErr(stageStart, err)
+		}
+		return nil
 	}
 
 	err := runLocked()

@@ -55,7 +55,8 @@ type PruneTargetSource interface {
 //
 // Concurrency model (OWNERSHIP.tsv):
 //   - Mutations (Init, Add, AddWithPrunes, AddCoalescedBatch, Pop, PopTo,
-//     PruneAccountCache, Close) serialize on mu.
+//     PruneAccountCache, Close) serialize on mu. PrepareCoalescedBatch keeps mu
+//     held until the returned batch is committed or aborted.
 //   - Readers (GetBeneficiaryFusedQsr, GetChainPlasma, GetSporkRaw, GetAllSporksRaw,
 //     Height, Hash, HashAt) acquire lock-free MVCC FrontierViews without taking mu.
 type ChainCache struct {
@@ -105,7 +106,7 @@ func (c *ChainCache) HashAt(height uint64) (types.Hash, error) {
 
 // CoalescedCacheStep holds a sequential momentum height, hash, forward nom
 // MomentumStore patch, and optional per-momentum account prune targets to
-// extract and stage inside AddCoalescedBatch.
+// extract and stage inside PrepareCoalescedBatch / AddCoalescedBatch.
 type CoalescedCacheStep struct {
 	Height       uint64
 	Hash         types.Hash
@@ -340,22 +341,73 @@ func (c *ChainCache) AddWithPrunes(height uint64, hash types.Hash, nomPatch *sto
 
 // AddCoalescedBatch extracts cache mutations (and any per-step PruneTargets)
 // for each sequential step in order and commits all steps to VersionedStore in
-// a single coalesced KVBatch.
+// a single coalesced KVBatch. It is PrepareCoalescedBatch followed immediately
+// by Commit.
 func (c *ChainCache) AddCoalescedBatch(steps []CoalescedCacheStep) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return storage.ErrClosed
-	}
-	if len(steps) == 0 {
-		return nil
-	}
-
-	bc, err := c.store.NewBatchCommitter()
+	p, err := c.PrepareCoalescedBatch(steps)
 	if err != nil {
 		return err
 	}
-	defer bc.Abort()
+	return p.Commit()
+}
+
+// PreparedCoalescedBatch is a coalesced ChainCache batch that
+// PrepareCoalescedBatch has fully extracted, validated and staged in private
+// memory, but not written. Until Commit, the cache is exactly as it was: no
+// engine write, no published frontier, nothing a reader can observe, and no
+// rollback patch or hash metadata pruned from the RollbackCacheSize window.
+//
+// A prepared batch holds the cache's mutation lock, so no other mutation
+// (Add, Pop, PopTo, PruneAccountCache, Init, Close) can run until it is
+// released by exactly one Commit or Abort. Lock-free readers are not blocked.
+// It is not safe for concurrent use.
+type PreparedCoalescedBatch struct {
+	c      *ChainCache // nil for an empty batch (no lock held, nothing staged)
+	bc     *storage.BatchCommitter
+	plasma map[types.Address][]byte
+	done   bool
+}
+
+// PrepareCoalescedBatch runs every deterministic part of AddCoalescedBatch for
+// steps against the current cache frontier: the height sequence check, nom
+// patch extraction and value validation, unchanged-ChainPlasma dedup, inline
+// prune computation, and per-height rollback staging. It writes nothing. Any
+// failure returns an error and leaves the cache untouched and unlocked.
+//
+// On success the caller must call Commit or Abort on the result exactly once.
+// Commit can then fail only on the engine write itself, because the cache
+// cannot move between Prepare and Commit.
+func (c *ChainCache) PrepareCoalescedBatch(steps []CoalescedCacheStep) (*PreparedCoalescedBatch, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, storage.ErrClosed
+	}
+	if len(steps) == 0 {
+		c.mu.Unlock()
+		return &PreparedCoalescedBatch{}, nil
+	}
+	p, err := c.stageCoalescedBatchLocked(steps)
+	if err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
+	return p, nil // c.mu stays held until p.Commit or p.Abort
+}
+
+// stageCoalescedBatchLocked stages steps into a BatchCommitter anchored on the
+// current frontier without committing it. Caller holds c.mu.
+func (c *ChainCache) stageCoalescedBatchLocked(steps []CoalescedCacheStep) (*PreparedCoalescedBatch, error) {
+	bc, err := c.store.NewBatchCommitter()
+	if err != nil {
+		return nil, err
+	}
+	staged := false
+	defer func() {
+		if !staged {
+			bc.Abort()
+		}
+	}()
 
 	baseView := bc.BaseView()
 	batchPlasma := make(map[types.Address][]byte, 16)
@@ -373,7 +425,7 @@ func (c *ChainCache) AddCoalescedBatch(steps []CoalescedCacheStep) error {
 
 	for _, step := range steps {
 		if step.Height != bc.CurrentHeight()+1 {
-			return storage.ErrHeightMismatch
+			return nil, storage.ErrHeightMismatch
 		}
 		cachePatch, err := extractPatch(
 			step.Height,
@@ -397,27 +449,73 @@ func (c *ChainCache) AddCoalescedBatch(steps []CoalescedCacheStep) error {
 			},
 		)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if len(step.PruneTargets) > 0 {
 			for addr, ackH := range deduplicatePruneTargets(step.PruneTargets) {
 				if err := appendInlinePrunes(baseView, batchHeights, BeneficiaryQsrPrefix(addr), ackH, cachePatch); err != nil {
-					return err
+					return nil, err
 				}
 				if err := appendInlinePrunes(baseView, batchHeights, ChainPlasmaPrefix(addr), ackH, cachePatch); err != nil {
-					return err
+					return nil, err
 				}
 			}
 		}
 		if err := bc.StageOwned(step.Height, step.Hash, cachePatch); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := bc.Commit(); err != nil {
+	staged = true
+	return &PreparedCoalescedBatch{c: c, bc: bc, plasma: batchPlasma}, nil
+}
+
+// Len returns the number of heights staged in p (0 once committed or aborted).
+func (p *PreparedCoalescedBatch) Len() int {
+	if p == nil || p.done || p.bc == nil {
+		return 0
+	}
+	return p.bc.Len()
+}
+
+// Commit writes the prepared batch in a single coalesced KVBatch, publishes
+// the new cache frontier, and releases the cache's mutation lock. Everything
+// deterministic was resolved by PrepareCoalescedBatch, so an error here is an
+// engine write failure and the cache is left at its pre-batch frontier. p is
+// consumed either way. Commit on a nil or empty batch is a no-op, and on a
+// batch that was already committed or aborted it returns storage.ErrClosed.
+func (p *PreparedCoalescedBatch) Commit() error {
+	if p == nil {
+		return nil
+	}
+	if p.done {
+		return storage.ErrClosed
+	}
+	p.done = true
+	c := p.c
+	if c == nil {
+		return nil
+	}
+	defer c.mu.Unlock()
+	if err := p.bc.Commit(); err != nil {
 		return err
 	}
-	c.recordCommittedPlasmaLocked(batchPlasma)
+	c.recordCommittedPlasmaLocked(p.plasma)
 	return nil
+}
+
+// Abort discards the prepared batch and releases the cache's mutation lock.
+// The cache is exactly as it was before PrepareCoalescedBatch. Safe on a nil
+// batch and after Commit or Abort (no-op).
+func (p *PreparedCoalescedBatch) Abort() {
+	if p == nil || p.done {
+		return
+	}
+	p.done = true
+	if p.c == nil {
+		return
+	}
+	p.bc.Abort()
+	p.c.mu.Unlock()
 }
 
 // Pop reverts the cache frontier by one momentum height.

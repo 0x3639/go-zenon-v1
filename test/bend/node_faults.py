@@ -852,12 +852,12 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             file_rel="internal/protocol/reorg.go",
             replacements=(
                 (
-                    "\t\t// Enforce strict longest-chain rule: batchTail.Height MUST be strictly > ourHeight!\n"
-                    "\t\tbatchTail := sideChain[len(sideChain)-1].Momentum\n"
-                    "\t\tif batchTail.Height <= ourHeight {",
-                    "\t\t// Enforce strict longest-chain rule: batchTail.Height MUST be strictly > ourHeight!\n"
-                    "\t\tbatchTail := sideChain[len(sideChain)-1].Momentum\n"
-                    "\t\tif batchTail.Height < ourHeight {",
+                    "\t// Enforce strict longest-chain rule: batchTail.Height MUST be strictly > ourHeight!\n"
+                    "\tbatchTail := sideChain[len(sideChain)-1].Momentum\n"
+                    "\tif batchTail.Height <= ourHeight {",
+                    "\t// Enforce strict longest-chain rule: batchTail.Height MUST be strictly > ourHeight!\n"
+                    "\tbatchTail := sideChain[len(sideChain)-1].Momentum\n"
+                    "\tif batchTail.Height < ourHeight {",
                 ),
                 (
                     "\t\timported, failedIdx, insNotify, importErr := rm.importContiguousLocked(ctx, sideChain, nowUnix, true)\n"

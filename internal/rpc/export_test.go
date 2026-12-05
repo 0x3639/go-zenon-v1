@@ -1,6 +1,11 @@
 package rpc
 
 import (
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
 )
@@ -20,6 +25,34 @@ func SetDetailedMomentumScanHook(fn func(height uint64, hash types.Hash)) func()
 		detailedMomentumScanHook.Store(prev)
 	}
 }
+
+// WSOutboundQueueCap exposes the per-connection RPC response queue depth.
+const WSOutboundQueueCap = wsOutboundQueueCap
+
+// SetWSCallBackpressureTimeout overrides how long a WS call waits for
+// admission and returns a restore function. Register the restore with
+// t.Cleanup before starting a server so it runs after the server stops.
+// Callers must not use t.Parallel.
+func SetWSCallBackpressureTimeout(d time.Duration) func() {
+	prev := wsCallBackpressureTimeout
+	wsCallBackpressureTimeout = d
+	return func() { wsCallBackpressureTimeout = prev }
+}
+
+// SetWSWriteTimeout overrides the per-frame WS write deadline and returns a
+// restore function. Register the restore before starting a server so it runs
+// after the server stops. Callers must not use t.Parallel.
+func SetWSWriteTimeout(d time.Duration) func() {
+	prev := wsWriteTimeout
+	wsWriteTimeout = d
+	return func() { wsWriteTimeout = prev }
+}
+
+// WSGlobalCallsInFlight reports how many server-wide WS call slots are held.
+func WSGlobalCallsInFlight(s *WSServer) int { return len(s.callGate) }
+
+// WSGlobalCallCap reports the effective MaxConcurrentWSRequests of s.
+func WSGlobalCallCap(s *WSServer) int { return cap(s.callGate) }
 
 // SetVmContextWrapper makes b wrap every contract VmContext that its handlers
 // build through contractVmContext (LUP-191). It only changes b, so each test
@@ -76,4 +109,43 @@ func SetBridgeListSelectHook(fn func(passes, peak int)) func() {
 	return func() {
 		bridgeListSelectHook.Store(prev)
 	}
+}
+
+// ErrorLogRecord is one error-level log record: its message and its key/value
+// fields formatted as strings.
+type ErrorLogRecord struct {
+	Msg    string
+	Fields map[string]string
+}
+
+// ErrorLogRecorder is a common.Logger for tests that keeps every error-level
+// record and drops the other levels.
+type ErrorLogRecorder struct {
+	mu      sync.Mutex
+	records []ErrorLogRecord
+}
+
+func (l *ErrorLogRecorder) Error(msg string, keyvals ...any) {
+	rec := ErrorLogRecord{Msg: msg, Fields: make(map[string]string, len(keyvals)/2)}
+	for i := 0; i+1 < len(keyvals); i += 2 {
+		rec.Fields[fmt.Sprint(keyvals[i])] = fmt.Sprint(keyvals[i+1])
+	}
+	l.mu.Lock()
+	l.records = append(l.records, rec)
+	l.mu.Unlock()
+}
+
+func (l *ErrorLogRecorder) Crit(string, ...any)       {}
+func (l *ErrorLogRecorder) Warn(string, ...any)       {}
+func (l *ErrorLogRecorder) Info(string, ...any)       {}
+func (l *ErrorLogRecorder) Debug(string, ...any)      {}
+func (l *ErrorLogRecorder) With(...any) common.Logger { return l }
+
+// Take returns the error records logged so far and forgets them.
+func (l *ErrorLogRecorder) Take() []ErrorLogRecord {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := l.records
+	l.records = nil
+	return out
 }

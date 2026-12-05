@@ -675,6 +675,9 @@ func (pm *ProtocolManager) HandlePeer(peer p2p.Peer, rw p2p.MsgReadWriter) error
 		pm.peerSetMu.Lock()
 		delete(pm.peers, peer.ID())
 		pm.peerSetMu.Unlock()
+		// Re-ask hashes this peer announced but never delivered from
+		// their other announcers (LUP-186).
+		pm.fetcher.UnregisterPeer(peer.ID())
 	}()
 
 	for {
@@ -928,17 +931,29 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if err != nil {
 			return p2p.DiscProtocolError
 		}
-		delivered := pm.downloader.DeliverBlocks(pp.ID(), items)
-		if delivered == 0 && len(items) > 0 {
-			// LUP-184: only items answering a fetch the Fetcher made from pp
-			// (NewBlockHashesMsg) fall back to it. A sync reply the Downloader
-			// did not take, or a block nobody asked pp for, never reaches
-			// import attributed to pp, nor moves pp's advertised head.
-			for _, dm := range pm.fetcher.TakeRequested(pp.ID(), items) {
-				pp.queue.MarkKnownBlock(dm.Momentum.Hash)
-				pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
-				_, _ = pm.fetcher.Enqueue(pp.ID(), dm)
-			}
+		// The Downloader is offered every reply first. It caches the momentums
+		// it asked pp for and claims every momentum of the reply its sync
+		// session holds, cached from this reply or not. Of the others, those
+		// answering a fetch the Fetcher made from pp for an announcement go
+		// to it one by one, however many the reply carries (upstream
+		// handler.go BlocksMsg, LUP-186).
+		//
+		// The order matters. Offered a reply first, the Fetcher took every
+		// momentum whose hash any peer had announced, so a peer announcing
+		// the hashes a syncing node was about to download had the sync
+		// origin's replies imported by the Fetcher instead: the session's
+		// requests timed out, and its retried batch, canonical by then, got
+		// the honest origin dropped.
+		//
+		// Nothing else in the reply is imported (LUP-184). A sync reply the
+		// Downloader did not take, or a block nobody asked pp for, never
+		// reaches import attributed to pp, nor moves pp's advertised head.
+		_, claimed := pm.downloader.DeliverBlocksClaimed(pp.ID(), items)
+		requested, _ := pm.fetcher.Filter(pp.ID(), items, claimed)
+		for _, dm := range requested {
+			pp.queue.MarkKnownBlock(dm.Momentum.Hash)
+			pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
+			_, _ = pm.fetcher.EnqueueRequested(pp.ID(), dm)
 		}
 		return nil
 

@@ -501,6 +501,89 @@ func TestReorgManager_LUP184_AttributedBatchRejectsTheCulprit(t *testing.T) {
 	})
 }
 
+// ReorgManager imports a batch in pieces: the fast path segment by segment
+// around deferred-import cooldowns (LUP-193), the side-chain path without the
+// canonical lead of the batch. A rejection inside a piece still belongs to
+// the deliverer of that momentum, counted from the start of the batch.
+func TestReorgManager_LUP184_AttributionFollowsBatchOffsets(t *testing.T) {
+	session := makeNodeID(1700)
+	deliverers := func(n int) []p2p.NodeID {
+		out := make([]p2p.NodeID, n)
+		for i := range out {
+			out[i] = makeNodeID(uint64(1701 + i))
+		}
+		return out
+	}
+	expectOnly := func(t *testing.T, r *attrRun, err error, peers []p2p.NodeID, culprit int) {
+		t.Helper()
+		rej, ok := protocol.IsSideChainRejected(err)
+		if !ok {
+			t.Fatalf("ApplyAttributedBatch = %v, want a SideChainRejected", err)
+		}
+		if rej.OriginPeer != peers[culprit] {
+			at := "a peer that delivered nothing"
+			for i, id := range peers {
+				if id == rej.OriginPeer {
+					at = fmt.Sprintf("the deliverer of batch[%d]", i)
+				}
+			}
+			if rej.OriginPeer == session {
+				at = "the session peer"
+			}
+			t.Fatalf("rejection attributed to %s, want the deliverer of batch[%d]", at, culprit)
+		}
+		for i, id := range peers {
+			if got := r.rm.Quarantine().IsQuarantined(id); got != (i == culprit) {
+				t.Fatalf("deliverer of batch[%d] quarantined = %v, want %v", i, got, i == culprit)
+			}
+		}
+		if r.rm.Quarantine().IsQuarantined(session) {
+			t.Fatalf("the session peer was quarantined for bytes it did not deliver")
+		}
+	}
+
+	t.Run("fast-path segment after a cooldown", func(t *testing.T) {
+		// With a Pipeline, Stage-2 runs before L1 over the prefix ahead of the
+		// cooled-down candidate only. The cooldown expires before L1 is
+		// taken, so the rest of the batch imports as a second segment.
+		r := newAttrRunWith(t, 6, attrRunConfig{preverified: true})
+		peers := deliverers(6)
+		batch := append([]*nom.DetailedMomentum(nil), r.chain...)
+		batch[4] = otherSignature(r.chain[4])
+		r.rm.EmbeddedReceiveCache().MarkDeferred(r.chain[2].Momentum.Hash, errors.New("far embedded receive"))
+		r.rm.SetTestHookBeforeInsertLock(func() { r.env.clock.Advance(protocol.ImportDeferredCooldown) })
+
+		outcome, err := r.rm.ApplyAttributedBatch(context.Background(),
+			protocol.BatchAttribution{Session: session, Deliverers: peers}, batch)
+		expectOnly(t, r, err, peers, 4)
+		if outcome.Imported < 2 || r.env.mp.Height() < r.chain[1].Momentum.Height {
+			t.Fatalf("outcome = %+v at height %d: the segment ahead of the cooldown did not commit", outcome, r.env.mp.Height())
+		}
+		if r.env.mp.Height() >= r.chain[4].Momentum.Height {
+			t.Fatalf("height = %d: the momentum with the forged signature was imported", r.env.mp.Height())
+		}
+	})
+
+	t.Run("side chain behind a canonical lead", func(t *testing.T) {
+		r := newAttrRun(t, 4)
+		if _, err := r.rm.ApplyBatch(context.Background(), session, r.chain[:3]); err != nil {
+			t.Fatalf("ApplyBatch(canonical chain) = %v, want nil", err)
+		}
+		// A longer branch on top of chain[0], listed from chain[0] on.
+		fork := buildForkChain(t, r.env.producer, r.env.params.ChainIdentifier(), r.chain[0].Momentum, 4, 7)
+		batch := []*nom.DetailedMomentum{r.chain[0], fork[0], fork[1], otherSignature(fork[2]), fork[3]}
+		peers := deliverers(len(batch))
+
+		_, err := r.rm.ApplyAttributedBatch(context.Background(),
+			protocol.BatchAttribution{Session: session, Deliverers: peers}, batch)
+		expectOnly(t, r, err, peers, 3)
+		if r.env.mp.Height() != r.chain[2].Momentum.Height || r.env.mp.Hash() != r.chain[2].Momentum.Hash {
+			t.Fatalf("frontier = %s@%d, want the canonical chain untouched at %d",
+				r.env.mp.Hash(), r.env.mp.Height(), r.chain[2].Momentum.Height)
+		}
+	})
+}
+
 // expectNobodyDropped asserts no peer was dropped, quarantined or backed off.
 func (r *attrRun) expectNobodyDropped(peers ...*trackingSyncPeer) {
 	r.t.Helper()
@@ -694,30 +777,151 @@ func TestDownloader_LUP184_PreverifiedHelperSignatureForgeryIsBlamedOnTheHelper(
 	r.expectGenuineTip()
 }
 
-// The Fetcher takes from a BlocksMsg only what it asked that peer for, once.
-func TestFetcher_LUP184_TakeRequested(t *testing.T) {
-	asker, other := makeNodeID(1541), makeNodeID(1542)
+// A momentum retained across a local import deferral (LUP-193) goes back into
+// the block cache and is imported again later. It keeps the peer that
+// delivered it on the way: the retried chunk is attributed to the same
+// deliverers as the deferred one, not to the session origin, and no momentum
+// of it is fetched a second time.
+func TestDownloader_LUP184_DeferredRequeueKeepsDeliverers(t *testing.T) {
+	helperID := makeNodeID(1562)
+	var (
+		mu      sync.Mutex
+		first   map[types.Hash]p2p.NodeID // deliverer of each momentum of the deferred chunk
+		retried int
+		wrong   string
+	)
+	r := newAttrRunWith(t, 300, attrRunConfig{
+		beforeImport: func(_ int, attr protocol.BatchAttribution, batch []*nom.DetailedMomentum) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if first == nil {
+				// Defer the first chunk that carries a helper delivery.
+				mixed := false
+				for i := range batch {
+					if attr.DelivererAt(i) == helperID {
+						mixed = true
+						break
+					}
+				}
+				if !mixed {
+					return nil
+				}
+				first = make(map[types.Hash]p2p.NodeID, len(batch))
+				for i, dm := range batch {
+					first[dm.Momentum.Hash] = attr.DelivererAt(i)
+				}
+				// No RetryAfter: the session retains the chunk and submits
+				// it again at once, so the test waits on no clock.
+				return &protocol.ImportDeferredError{MomentumHash: batch[0].Momentum.Hash}
+			}
+			for i, dm := range batch {
+				want, ok := first[dm.Momentum.Hash]
+				if !ok {
+					continue
+				}
+				retried++
+				if got := attr.DelivererAt(i); got != want && wrong == "" {
+					wrong = fmt.Sprintf("height %d delivered by %s is attributed to %s after the deferral",
+						dm.Momentum.Height, want.ShortHex(), got.ShortHex())
+				}
+			}
+			return nil
+		},
+	})
+	origin := r.peer(1561, func(id p2p.NodeID) func([]types.Hash) error { return r.serve(id, genuine) })
+	helper := r.peer(1562, func(id p2p.NodeID) func([]types.Hash) error { return r.serve(id, genuine) })
+	if helper.id != helperID {
+		t.Fatalf("helper id = %s, want %s", helper.id.ShortHex(), helperID.ShortHex())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := r.dl.SynchroniseWith(ctx, origin); err != nil {
+		t.Fatalf("SynchroniseWith(origin) = %v, want nil: the deferred chunk imports on its retry", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	from := map[p2p.NodeID]int{}
+	for _, id := range first {
+		from[id]++
+	}
+	if from[origin.id] == 0 || from[helper.id] == 0 || len(from) != 2 {
+		t.Fatalf("deferred chunk deliverers = %v, want a chunk mixing the origin's and the helper's deliveries", from)
+	}
+	if wrong != "" {
+		t.Fatal(wrong)
+	}
+	if retried != len(first) {
+		t.Fatalf("%d of the %d deferred momentums were imported again", retried, len(first))
+	}
+	requests := map[types.Hash]int{}
+	for _, p := range []*trackingSyncPeer{origin, helper} {
+		p.mu.Lock()
+		for _, req := range p.blockReqs {
+			for _, h := range req {
+				requests[h]++
+			}
+		}
+		p.mu.Unlock()
+	}
+	for h := range first {
+		if requests[h] != 1 {
+			t.Fatalf("momentum %s of the deferred chunk was requested %d times, want once (retained, not re-fetched)", h, requests[h])
+		}
+	}
+	r.expectHonest(origin)
+	r.expectHonest(helper)
+	r.expectGenuineTip()
+}
+
+// The Fetcher takes from a BlocksMsg only what it asked that peer for, one
+// item per hash, and only until the fetch is answered. A peer that merely
+// announced the hash too, and waits as an alternate, was not asked.
+func TestFetcher_LUP184_FilterTakesOnlyWhatItAskedThePeerFor(t *testing.T) {
+	asker, alternate, other := makeNodeID(1541), makeNodeID(1542), makeNodeID(1543)
 	a := authenticHeader(2, makeHash(1))
 	b := authenticHeader(3, a.Momentum.Hash)
 	stray := authenticHeader(4, b.Momentum.Hash)
 	f := protocol.NewFetcher(protocol.FetcherConfig{
+		IsSynced:      func() bool { return true },
 		RequestBlocks: func(p2p.NodeID, []types.Hash) error { return nil },
 	})
-	if n := f.Notify(asker, []types.Hash{a.Momentum.Hash, b.Momentum.Hash}); n != 2 {
-		t.Fatalf("Notify = %d, want 2", n)
+	hashes := []types.Hash{a.Momentum.Hash, b.Momentum.Hash}
+	if n := f.Notify(asker, hashes); n != 2 {
+		t.Fatalf("Notify(asker) = %d, want 2", n)
 	}
-	if got := f.TakeRequested(other, []*nom.DetailedMomentum{a, b}); len(got) != 0 {
-		t.Fatalf("items fetched from another peer: TakeRequested = %d items, want 0", len(got))
+	if n := f.Notify(alternate, hashes); n != 0 {
+		t.Fatalf("Notify(alternate) = %d, want 0: the hashes are being fetched from the asker", n)
 	}
-	got := f.TakeRequested(asker, []*nom.DetailedMomentum{stray, a, nil, a})
-	if len(got) != 1 || got[0] != a {
-		t.Fatalf("TakeRequested(stray, a, nil, a) = %v, want [a]", got)
+	for _, from := range []p2p.NodeID{other, alternate} {
+		requested, rest := f.Filter(from, []*nom.DetailedMomentum{a, b}, nil)
+		if len(requested) != 0 {
+			t.Fatalf("items fetched from another peer: Filter(%s) requested %d items, want 0", from.ShortHex(), len(requested))
+		}
+		if len(rest) != 2 || rest[0] != a || rest[1] != b {
+			t.Fatalf("Filter(%s) rest = %v, want [a b]", from.ShortHex(), rest)
+		}
 	}
-	if got := f.TakeRequested(asker, []*nom.DetailedMomentum{a}); len(got) != 0 {
-		t.Fatalf("an answered fetch was taken again: %d items", len(got))
+	requested, rest := f.Filter(asker, []*nom.DetailedMomentum{stray, a, nil, a}, nil)
+	if len(requested) != 1 || requested[0] != a {
+		t.Fatalf("Filter(stray, a, nil, a) requested = %v, want [a]", requested)
 	}
-	if got := f.TakeRequested(asker, []*nom.DetailedMomentum{b}); len(got) != 1 || got[0] != b {
-		t.Fatalf("TakeRequested(b) = %v, want [b]", got)
+	if len(rest) != 2 || rest[0] != stray || rest[1] != nil {
+		t.Fatalf("Filter(stray, a, nil, a) rest = %v, want [stray nil]", rest)
+	}
+	if ok, err := f.EnqueueRequested(asker, a); !ok || err != nil {
+		t.Fatalf("EnqueueRequested(a) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if requested, _ := f.Filter(asker, []*nom.DetailedMomentum{a}, nil); len(requested) != 0 {
+		t.Fatalf("an answered fetch was taken again: %d items", len(requested))
+	}
+	// The unanswered fetch is still the asker's alone.
+	if requested, _ := f.Filter(alternate, []*nom.DetailedMomentum{b}, nil); len(requested) != 0 {
+		t.Fatalf("Filter(alternate, b) requested %d items, want 0", len(requested))
+	}
+	if requested, _ := f.Filter(asker, []*nom.DetailedMomentum{b}, nil); len(requested) != 1 || requested[0] != b {
+		t.Fatalf("Filter(b) requested = %v, want [b]", requested)
 	}
 }
 
