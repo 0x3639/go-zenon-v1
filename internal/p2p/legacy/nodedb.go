@@ -1252,12 +1252,51 @@ func (db *NodeDB) PeerTCP(id p2p.NodeID) uint16 {
 // Otherwise the peer-confirmed port is kept, so a third party's record cannot
 // redirect TCP dials. A zero TCP port falls back to the UDP port.
 func (db *NodeDB) CommitBond(n *p2p.Enode, tcpConfirmed bool, pingAt, pongAt time.Time) (*p2p.Enode, uint64, error) {
+	rec, gen, _, err := db.commitBond(n, tcpConfirmed, pingAt, pongAt, nil)
+	return rec, gen, err
+}
+
+// BondGeneration returns id's current bond generation: 0 when id's bond has
+// not changed since the nodeDB was opened, or id is not persisted. A caller
+// about to probe an endpoint it verified earlier reads it first and passes it
+// to RefreshBond.
+func (db *NodeDB) BondGeneration(id p2p.NodeID) uint64 {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return db.bondGens[id]
+}
+
+// RefreshBond is CommitBond for the Pong that answered a liveness probe of n,
+// a UDP endpoint the caller verified earlier and still holds in its routing
+// table. since is id's bond generation (BondGeneration) read before the probe's
+// Ping was sent.
+//
+// The probed endpoint may be older than the nodeDB's. If id's bond changed
+// after since, because another Pong re-bonded the peer or migrated it to
+// another endpoint while the probe was in flight, that newer bond is left
+// untouched and refreshed is false. Generations are never reused, so a bond
+// made after since is always detected, also when id was deleted in between.
+//
+// Otherwise the Pong is recorded exactly as CommitBond records one, with n.TCP
+// not peer-confirmed: one atomic batch through writeLocked that stores the
+// endpoint, the times, ":bondip" and ":bondport" and bumps the generation. A
+// bond that merely aged out is thus renewed in place, and a NodeID that
+// ExpireNodes or a capacity eviction removed is admitted again under the
+// per-IP and global limits. The refreshed bond is always indexed, so it expires
+// by its new Pong time and never leaves keys the index does not know.
+func (db *NodeDB) RefreshBond(n *p2p.Enode, since uint64, pingAt, pongAt time.Time) (stored *p2p.Enode, gen uint64, refreshed bool, err error) {
+	return db.commitBond(n, false, pingAt, pongAt, &since)
+}
+
+// commitBond implements CommitBond and, with a non-nil since, RefreshBond. It
+// reports whether the bond was written.
+func (db *NodeDB) commitBond(n *p2p.Enode, tcpConfirmed bool, pingAt, pongAt time.Time, since *uint64) (*p2p.Enode, uint64, bool, error) {
 	var ip net.IP
 	if n != nil {
 		ip = canonicalNodeIP(n.IP)
 	}
 	if ip == nil || n.UDP == 0 {
-		return nil, 0, errors.New("legacy nodedb: invalid bond endpoint")
+		return nil, 0, false, errors.New("legacy nodedb: invalid bond endpoint")
 	}
 	id := n.ID
 	pongSec := pongAt.UTC().Unix()
@@ -1268,7 +1307,10 @@ func (db *NodeDB) CommitBond(n *p2p.Enode, tcpConfirmed bool, pingAt, pongAt tim
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.closed {
-		return nil, 0, storage.ErrClosed
+		return nil, 0, false, storage.ErrClosed
+	}
+	if since != nil && db.bondGens[id] > *since {
+		return nil, 0, false, nil
 	}
 	tcp := n.TCP
 	if tcp == 0 {
@@ -1315,9 +1357,9 @@ func (db *NodeDB) CommitBond(n *p2p.Enode, tcpConfirmed bool, pingAt, pongAt tim
 		}
 		return nil
 	}); err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
-	return rec, db.bumpGenLocked(id), nil
+	return rec, db.bumpGenLocked(id), true, nil
 }
 
 // ConfirmPeerTCP records tcp as id's peer-confirmed TCP port, seen in a signed
