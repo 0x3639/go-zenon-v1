@@ -124,20 +124,26 @@ func (r *AcknowledgementRequirement) Check(block *nom.AccountBlock) error {
 	if block == nil {
 		return nom.ErrNilAccountBlock
 	}
+	return r.CheckAcknowledgement(block.Address, block.MomentumAcknowledged)
+}
+
+// CheckAcknowledgement validates (addr, ma) against all Issue #227
+// acknowledgement recency rules without requiring a copied AccountBlock.
+func (r *AcknowledgementRequirement) CheckAcknowledgement(addr types.Address, ma types.HashHeight) error {
 	// Rule 1: Inactive before DynamicPlasmaSpork.
 	if r == nil || !r.active {
 		return nil
 	}
 	// Rule 2: Embedded contract blocks are always exempt.
-	if types.IsEmbeddedAddress(block.Address) {
+	if types.IsEmbeddedAddress(addr) {
 		return nil
 	}
 	// Rule 3: Acknowledging the frontier/parent momentum itself always passes.
-	if block.MomentumAcknowledged == r.frontierHH {
+	if ma == r.frontierHH {
 		return nil
 	}
 	// Rule 4: MomentumAcknowledged must be canonical in store.
-	canonical, err := r.store.IsCanonical(block.MomentumAcknowledged)
+	canonical, err := r.store.IsCanonical(ma)
 	if err != nil {
 		return err
 	}
@@ -145,7 +151,7 @@ func (r *AcknowledgementRequirement) Check(block *nom.AccountBlock) error {
 		return ErrABMAMissing
 	}
 	// Rule 5: MomentumAcknowledged must not predate any spork enforced at frontier.
-	if block.MomentumAcknowledged.Height < r.minAckHeight {
+	if ma.Height < r.minAckHeight {
 		return ErrABMAStale
 	}
 	// Rule 5b: Every spork enforced at frontier must also be active/enforced as of
@@ -153,12 +159,12 @@ func (r *AcknowledgementRequirement) Check(block *nom.AccountBlock) error {
 	// against M.Height <= 1, and spork records landing at a height h > M.Height
 	// whose EnforcementHeight <= M.Height).
 	if len(r.enforcedIDs) > 0 {
-		if block.MomentumAcknowledged.Height <= 1 {
+		if ma.Height <= 1 {
 			return ErrABMAStale
 		}
 		allActive, known, err := r.store.areAllSporksActiveAtHistoricalHeight(
 			r.frontierHH,
-			block.MomentumAcknowledged,
+			ma,
 			r.enforcedIDs,
 		)
 		if err != nil {

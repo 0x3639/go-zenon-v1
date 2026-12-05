@@ -920,12 +920,15 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 	var apBatches []accountDeletionBatch
 	if mp.accountPool != nil {
 		if len(tx.Detailed.AccountBlocks) > 0 {
-			apBatches = mp.accountPool.reconcileMomentumCommitted(tx.Detailed.AccountBlocks)
+			apBatches = mp.accountPool.reconcileMomentumCommittedAt(tx.Detailed.AccountBlocks, m.Height)
 		}
 		if needPrune || mp.accountPool.consumeForceAddDirty() {
 			if pruned := mp.pruneStaleAccountPoolAfterCommit(m.Height); len(pruned) > 0 {
 				apBatches = append(apBatches, pruned...)
 			}
+		}
+		if expired := mp.pruneExpiredAccountPoolAfterCommit(); len(expired) > 0 {
+			apBatches = append(apBatches, expired...)
 		}
 	}
 
@@ -1145,7 +1148,7 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		batchZnn = &batchZnnKVReader{base: preView}
 	}
 
-	var allBlocks []*nom.AccountBlock
+	var allBlocks []committedAccountBlock
 	lastH := items[len(items)-1].Detailed.Momentum.Height
 	for i, item := range items {
 		m := item.Detailed.Momentum
@@ -1170,8 +1173,11 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 				PruneTargets: extractAccountAcks(item.Detailed.AccountBlocks),
 			})
 		}
-		if len(item.Detailed.AccountBlocks) > 0 {
-			allBlocks = append(allBlocks, item.Detailed.AccountBlocks...)
+		for _, blk := range item.Detailed.AccountBlocks {
+			allBlocks = append(allBlocks, committedAccountBlock{
+				block:          blk,
+				momentumHeight: m.Height,
+			})
 		}
 		if wantBasic {
 			inserted = append(inserted, m.Copy())
@@ -1236,12 +1242,15 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	var apBatches []accountDeletionBatch
 	if mp.accountPool != nil {
 		if len(allBlocks) > 0 {
-			apBatches = mp.accountPool.reconcileMomentumCommitted(allBlocks)
+			apBatches = mp.accountPool.reconcileMomentumCommittedBlocks(allBlocks)
 		}
 		if needPrune || mp.accountPool.consumeForceAddDirty() {
 			if pruned := mp.pruneStaleAccountPoolAfterCommit(lastH); len(pruned) > 0 {
 				apBatches = append(apBatches, pruned...)
 			}
+		}
+		if expired := mp.pruneExpiredAccountPoolAfterCommit(); len(expired) > 0 {
+			apBatches = append(apBatches, expired...)
 		}
 	}
 
@@ -1377,6 +1386,30 @@ func (mp *MomentumPool) pruneStaleAccountPoolAfterCommit(newFrontierH uint64) []
 		return nil
 	}
 	batches, _ := mp.accountPool.pruneStaleUncommittedDeferred(req)
+	return batches
+}
+
+// pruneExpiredAccountPoolAfterCommit prunes expired stalled user-block heads
+// using the live canonical frontier height observed when pruning runs, so even
+// an un-fenced concurrent RollbackTo cannot cause pruning against a stale height.
+func (mp *MomentumPool) pruneExpiredAccountPoolAfterCommit() []accountDeletionBatch {
+	if mp.accountPool == nil || !mp.accountPool.HasAnyUncommittedUserBlocks() {
+		return nil
+	}
+	earliest := mp.accountPool.earliestExpiryHeight.Load()
+	if earliest == 0 {
+		return nil
+	}
+	view := mp.nomStore.AcquireView()
+	if view == nil {
+		return nil
+	}
+	curH := view.Height
+	view.Release()
+	if curH <= 1 || curH < earliest || !mp.sporkIdx.IsSporkActiveAt(curH, types.DynamicPlasmaSpork) {
+		return nil
+	}
+	batches, _ := mp.accountPool.pruneExpiredAtLiveFrontierDeferred(mp.sporkIdx)
 	return batches
 }
 

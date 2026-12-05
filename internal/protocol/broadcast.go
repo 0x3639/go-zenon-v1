@@ -78,6 +78,18 @@ func (s *KnownSet) Add(h types.Hash) bool {
 	return true
 }
 
+// Delete removes h from the set if present, returning true if it was removed.
+func (s *KnownSet) Delete(h types.Hash) bool {
+	s.mu.Lock()
+	elem, ok := s.items[h]
+	if ok {
+		s.ll.Remove(elem)
+		delete(s.items, h)
+	}
+	s.mu.Unlock()
+	return ok
+}
+
 // Len returns the current number of tracked hashes.
 func (s *KnownSet) Len() int {
 	s.mu.Lock()
@@ -170,11 +182,15 @@ func (q *BroadcastQueue) signalLocked() {
 // Under q.mu, 0 <= q.bytes <= q.maxBytes and len(q.queue) <= q.maxMsgs always
 // hold, so q.maxBytes-q.bytes cannot overflow, unlike q.bytes+size.
 func (q *BroadcastQueue) enqueueLocked(code uint64, payload []byte) error {
+	return q.enqueueWithLimitsLocked(code, payload, q.maxMsgs, q.maxBytes)
+}
+
+func (q *BroadcastQueue) enqueueWithLimitsLocked(code uint64, payload []byte, limitMsgs, limitBytes int) error {
 	if q.closed {
 		return ErrQueueClosed
 	}
 	size := len(payload)
-	if len(q.queue) >= q.maxMsgs || size > q.maxBytes-q.bytes {
+	if len(q.queue) >= limitMsgs || q.bytes > limitBytes || size > limitBytes-q.bytes {
 		return ErrTxQueueOverflow
 	}
 	q.queue = append(q.queue, queuedMsg{
@@ -208,6 +224,35 @@ func (q *BroadcastQueue) EnqueueTx(txHashes []types.Hash, payload []byte) error 
 		q.knownTxs.Add(h)
 	}
 	return nil
+}
+
+// EnqueueTxBestEffort attempts to enqueue a TxMsg payload only when the queue
+// is open and stays within BOTH softMaxMsgs and softMaxBytes (each clamped to
+// the queue's hard maxMsgs/maxBytes caps). On refusal it allocates nothing,
+// leaves knownTxs unchanged, and returns false without signaling an overflow
+// disconnect. Used by background re-broadcast of stuck uncommitted user blocks
+// so best-effort liveness recovery never disconnects peers or starves live
+// gossip/momentum headroom.
+func (q *BroadcastQueue) EnqueueTxBestEffort(txHashes []types.Hash, payload []byte, softMaxMsgs, softMaxBytes int) bool {
+	q.mu.Lock()
+	limitMsgs := q.maxMsgs
+	if softMaxMsgs > 0 && softMaxMsgs < limitMsgs {
+		limitMsgs = softMaxMsgs
+	}
+	limitBytes := q.maxBytes
+	if softMaxBytes > 0 && softMaxBytes < limitBytes {
+		limitBytes = softMaxBytes
+	}
+	err := q.enqueueWithLimitsLocked(TxMsg, payload, limitMsgs, limitBytes)
+	q.mu.Unlock()
+	if err != nil {
+		return false
+	}
+
+	for _, h := range txHashes {
+		q.knownTxs.Add(h)
+	}
+	return true
 }
 
 // EnqueueMomentum attempts to enqueue a NewBlockMsg (0x17) or NewBlockHashesMsg

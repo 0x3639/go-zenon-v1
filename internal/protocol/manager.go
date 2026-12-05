@@ -292,6 +292,12 @@ type ProtocolManager struct {
 	tgMu sync.Mutex
 	tg   *common.TaskGroup
 
+	// rebroadcaster manages bounded, price-aware re-gossip of stuck uncommitted
+	// user blocks on canonical momentum commits (owned by tg).
+	rebroadcastWake     chan struct{}
+	rebroadcastListener *rebroadcastMomentumListener
+	rebroadcaster       *txRebroadcaster
+
 	// deferredTxBytes is the TxMsg wire size currently retained by all peers'
 	// deferred admission queues (bounded by MaxDeferredTxBytes).
 	deferredTxBytes atomic.Int64
@@ -386,21 +392,24 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 	}
 
 	pm = &ProtocolManager{
-		mp:            cfg.MomentumPool,
-		ap:            ap,
-		sup:           sup,
-		mvm:           cfg.MomentumVM,
-		params:        params,
-		genesisHash:   genHash,
-		statusTimeout: statusTO,
-		clock:         clk,
-		logger:        cfg.Logger,
-		pipe:          pipe,
-		reorg:         reorg,
-		peers:         make(map[p2p.NodeID]*ProtocolPeer, 16),
-		budgetLL:      list.New(),
-		budgets:       make(map[p2p.NodeID]*list.Element, 64),
+		mp:              cfg.MomentumPool,
+		ap:              ap,
+		sup:             sup,
+		mvm:             cfg.MomentumVM,
+		params:          params,
+		genesisHash:     genHash,
+		statusTimeout:   statusTO,
+		clock:           clk,
+		logger:          cfg.Logger,
+		pipe:            pipe,
+		reorg:           reorg,
+		peers:           make(map[p2p.NodeID]*ProtocolPeer, 16),
+		budgetLL:        list.New(),
+		budgets:         make(map[p2p.NodeID]*list.Element, 64),
+		rebroadcastWake: make(chan struct{}, 1),
+		rebroadcaster:   newTxRebroadcaster(),
 	}
+	pm.rebroadcastListener = &rebroadcastMomentumListener{pm: pm}
 
 	pm.downloader = NewDownloader(DownloaderConfig{
 		CurrentHead:       pm.currentHead,
@@ -446,8 +455,20 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		Clock:        clk,
 	})
 
-	pm.mempool = NewGossipMempoolV1(ap, pm.AdmitAccountBlock, pm.BroadcastTxs)
+	pm.mempool = NewGossipMempoolV1(ap, pm.AdmitAccountBlock, pm.broadcastLocalTxs)
 	return pm, nil
+}
+
+// broadcastLocalTxs disseminates freshly admitted local RPC blocks, clearing any
+// stale per-peer KnownTxs entries first so identical signed bytes resubmitted
+// after an earlier eviction propagate immediately.
+func (pm *ProtocolManager) broadcastLocalTxs(blocks []*nom.AccountBlock) {
+	for _, blk := range blocks {
+		if blk != nil {
+			pm.ForgetKnownTx(blk.Hash)
+		}
+	}
+	pm.BroadcastTxs(blocks)
 }
 
 // Protocol returns the p2p.Protocol descriptor for "eth"/61 (Length 16).
@@ -460,7 +481,8 @@ func (pm *ProtocolManager) Protocol() p2p.Protocol {
 	}
 }
 
-// Start launches Pipeline, Downloader, and Fetcher under a parent TaskGroup.
+// Start launches Pipeline, Downloader, Fetcher, and the bounded uncommitted-tx
+// rebroadcaster under a parent TaskGroup.
 func (pm *ProtocolManager) Start(ctx context.Context) error {
 	pm.tgMu.Lock()
 	defer pm.tgMu.Unlock()
@@ -474,17 +496,25 @@ func (pm *ProtocolManager) Start(ctx context.Context) error {
 	}
 	pm.downloader.Start(tg.Context())
 	pm.fetcher.Start(tg.Context())
+	if pm.mp != nil && pm.rebroadcastListener != nil {
+		pm.mp.RegisterListener(pm.rebroadcastListener)
+	}
+	tg.Go(pm.runTxRebroadcaster)
 	pm.tg = tg
 	return nil
 }
 
 // Stop shuts down ProtocolManager, disconnects active peers, and joins all
-// Pipeline, Downloader, Fetcher, and per-peer writer goroutines cleanly.
+// Pipeline, Downloader, Fetcher, rebroadcaster, and per-peer writer goroutines cleanly.
 func (pm *ProtocolManager) Stop() {
 	pm.tgMu.Lock()
 	tg := pm.tg
 	pm.tg = nil
 	pm.tgMu.Unlock()
+
+	if pm.mp != nil && pm.rebroadcastListener != nil {
+		pm.mp.UnregisterListener(pm.rebroadcastListener)
+	}
 
 	// Disconnect active peers outside peerSetMu.
 	for _, p := range pm.snapshotPeers() {
@@ -1256,7 +1286,7 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 	if pm.ap == nil || pm.sup == nil {
 		return fmt.Errorf("protocol: AccountPool and Supervisor required for tx admission")
 	}
-	return pm.ap.AdmitAccountBlockTransactionWith(ctx, policy, func(admit chain.AdmitFunc) error {
+	runAttempt := func(admit chain.AdmitWithGraceFunc) error {
 		ms, release := pm.mp.GetFrontierMomentumStore()
 		if ms == nil {
 			return chain.ErrMomentumPoolClosed
@@ -1267,17 +1297,50 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 		if fErr != nil {
 			frontier = nil
 		}
-		if gossip && gossipTxFilteredAt(ms, frontier, blk) {
-			return errGossipTxFiltered
+		if gossip {
+			if gossipTxFilteredAt(ms, frontier, blk) {
+				return errGossipTxFiltered
+			}
+			// O(1) duplicate suppression for user blocks already in AccountPool
+			// (avoids redundant Ed25519/PoW/VM work on periodic re-broadcasts).
+			if !types.IsEmbeddedAddress(blk.Address) && pm.ap.HasUncommittedBlock(blk.Address, blk.Identifier()) {
+				return errGossipTxFiltered
+			}
 		}
 
 		var (
 			isDP   bool
 			pF, pW uint64 = pow.MinResourcePrice, pow.MinResourcePrice
+			grace  chain.PriceGrace
 		)
 		if frontier != nil {
 			isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
 			pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
+			// Allow a 1-step parent-momentum price grace window on P2P TxMsg
+			// gossip admission to eliminate the single-momentum rising-price
+			// boundary drop race; ContentSelector and momentum verification
+			// still strictly enforce ValidPrice against the exact momentum prices.
+			if gossip && isDP && frontier.Height > 1 && !types.IsEmbeddedAddress(blk.Address) {
+				if parent, pErr := ms.ByHeight(frontier.Height - 1); pErr == nil && parent != nil && parent.Hash == frontier.PreviousHash {
+					grace.FusionPrice, grace.WorkPrice = pow.ActivePrices(parent.Version, parent.NextFusionPrice, parent.NextWorkPrice)
+				}
+			}
+		}
+
+		// Cheap pre-verification price reject for gossiped user blocks on
+		// accounts with no uncommitted entries (guaranteed not to be a Case-2
+		// competing fork replacement): drops underpriced gossip spam before
+		// Ed25519/PoW/VM work using a strict lower bound on canonical BasePlasma.
+		if gossip && isDP && pF >= pow.MinResourcePrice && pW >= pow.MinResourcePrice &&
+			!types.IsEmbeddedAddress(blk.Address) && !pm.ap.HasUncommittedBlocks(blk.Address) {
+			minBase := minUserBlockBasePlasma(blk)
+			valid := pow.ValidPrice(blk.FusedPlasma, blk.Difficulty, minBase, pF, pW, true)
+			if !valid && grace.FusionPrice >= pow.MinResourcePrice && grace.WorkPrice >= pow.MinResourcePrice {
+				valid = pow.ValidPrice(blk.FusedPlasma, blk.Difficulty, minBase, grace.FusionPrice, grace.WorkPrice, true)
+			}
+			if !valid {
+				return pow.ErrBlockPriceTooSmall
+			}
 		}
 
 		vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
@@ -1291,8 +1354,32 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 		if err != nil {
 			return err
 		}
-		return admit(tx, isDP, pF, pW)
+		return admit(tx, isDP, pF, pW, grace)
+	}
+	if gossip {
+		return pm.ap.AdmitAccountBlockTransactionWithGrace(ctx, policy, runAttempt)
+	}
+	return pm.ap.AdmitAccountBlockTransactionWith(ctx, policy, func(admit chain.AdmitFunc) error {
+		return runAttempt(func(tx *chain.AccountBlockTransaction, isDP bool, pF, pW uint64, _ chain.PriceGrace) error {
+			return admit(tx, isDP, pF, pW)
+		})
 	})
+}
+
+// minUserBlockBasePlasma returns a strict, spork-independent lower bound on
+// canonical BasePlasma for a non-embedded user AccountBlock so underpriced
+// gossip spam can be rejected before running Ed25519/PoW/VM verification.
+func minUserBlockBasePlasma(blk *nom.AccountBlock) uint64 {
+	if blk == nil || blk.IsReceiveBlock() {
+		return pow.AccountBlockBasePlasma
+	}
+	if types.IsEmbeddedAddress(blk.ToAddress) {
+		return pow.EmbeddedSimplePlasma
+	}
+	if len(blk.Data) > pow.MaxDataLength {
+		return pow.AccountBlockBasePlasma
+	}
+	return pow.AccountBlockBasePlasma + uint64(len(blk.Data))*pow.ABByteDataPlasma
 }
 
 // BroadcastMomentum propagates dm across connected peers that do not yet know

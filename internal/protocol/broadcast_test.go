@@ -252,6 +252,86 @@ func TestBroadcastQueueCapBoundaries(t *testing.T) {
 	}
 }
 
+func TestKnownSetDelete(t *testing.T) {
+	ks := protocol.NewKnownSet(3)
+	h1, h2, h3, h4 := makeHash(0x9001), makeHash(0x9002), makeHash(0x9003), makeHash(0x9004)
+	ks.Add(h1)
+	ks.Add(h2)
+	ks.Add(h3)
+
+	if !ks.Delete(h2) {
+		t.Fatal("Delete(h2) = false, want true")
+	}
+	if ks.Delete(h2) {
+		t.Fatal("second Delete(h2) = true, want false")
+	}
+	if ks.Has(h2) || ks.Len() != 2 {
+		t.Fatalf("after Delete(h2): has=%v len=%d, want false, 2", ks.Has(h2), ks.Len())
+	}
+	// Adding h4 now fits without evicting h1 because h2 freed a slot.
+	ks.Add(h4)
+	if !ks.Has(h1) || !ks.Has(h3) || !ks.Has(h4) || ks.Len() != 3 {
+		t.Fatalf("after Add(h4): h1=%v h3=%v h4=%v len=%d", ks.Has(h1), ks.Has(h3), ks.Has(h4), ks.Len())
+	}
+}
+
+func TestBroadcastQueueEnqueueTxBestEffort(t *testing.T) {
+	q := protocol.NewBroadcastQueue(4, 20)
+	h1, h2, h3 := makeHash(0x9101), makeHash(0x9102), makeHash(0x9103)
+
+	// Soft cap (2 msgs, 10 bytes): first 6-byte enqueue succeeds & marks known.
+	buf := []byte{1, 2, 3, 4, 5, 6}
+	if !q.EnqueueTxBestEffort([]types.Hash{h1}, buf, 2, 10) {
+		t.Fatal("first EnqueueTxBestEffort failed unexpectedly")
+	}
+	// Mutating caller's buffer must not affect queued copy.
+	buf[0] = 0xff
+	if !q.KnownTxs().Has(h1) {
+		t.Fatal("EnqueueTxBestEffort did not mark h1 known")
+	}
+
+	// Second enqueue exceeding softMaxBytes (6+5 > 10) is refused with 0 allocs
+	// and WITHOUT closing the queue or marking h2 known.
+	five := []byte{1, 2, 3, 4, 5}
+	h2Slice := []types.Hash{h2}
+	var ok bool
+	allocs := testing.AllocsPerRun(20, func() {
+		ok = q.EnqueueTxBestEffort(h2Slice, five, 2, 10)
+	})
+	if ok {
+		t.Fatal("EnqueueTxBestEffort accepted payload exceeding softMaxBytes")
+	}
+	if allocs != 0 {
+		t.Fatalf("refused EnqueueTxBestEffort allocated %.1f allocs/op, want 0", allocs)
+	}
+	if q.KnownTxs().Has(h2) || q.IsClosed() {
+		t.Fatalf("refused EnqueueTxBestEffort mutated knownTxs (%v) or closed queue (%v)", q.KnownTxs().Has(h2), q.IsClosed())
+	}
+
+	// Normal EnqueueTx pushes queue bytes above softMaxBytes (6+8=14 > 10):
+	// best-effort must safely refuse (no signed underflow on limitBytes-q.bytes!).
+	if err := q.EnqueueTx([]types.Hash{h2}, make([]byte, 8)); err != nil {
+		t.Fatalf("normal EnqueueTx: %v", err)
+	}
+	if q.EnqueueTxBestEffort([]types.Hash{h3}, []byte{1}, 4, 10) {
+		t.Fatal("EnqueueTxBestEffort accepted when queued bytes already exceeded softMaxBytes")
+	}
+	if q.KnownTxs().Has(h3) {
+		t.Fatal("refused EnqueueTxBestEffort marked h3 known")
+	}
+
+	// Verify first message payload remained isolated from caller mutation.
+	msg, popped := q.Pop()
+	if !popped || msg.Code != protocol.TxMsg || !bytes.Equal(msg.Payload, []byte{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("Pop = (%+v, %v), want original 6-byte payload", msg, popped)
+	}
+
+	q.Close()
+	if q.EnqueueTxBestEffort([]types.Hash{h3}, []byte{1}, 2, 10) {
+		t.Fatal("EnqueueTxBestEffort succeeded on closed queue")
+	}
+}
+
 // Differential check of the admission, FIFO, byte accounting, known-marking
 // and Close semantics against a model of the pre-fix predicate
 // (closed || len+1 > maxMsgs || bytes+size > maxBytes) over a long random
