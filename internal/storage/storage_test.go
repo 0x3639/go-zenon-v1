@@ -1064,10 +1064,32 @@ func TestVersionedStorePruneHashAtHeightAndResetAll(t *testing.T) {
 	if gotMeta, err := store.GetMetadata([]byte("user-meta")); err != nil || string(gotMeta) != "keep" {
 		t.Fatalf("user metadata lost in ResetAll: (%q, %v)", gotMeta, err)
 	}
-	// ResetAll must refuse when FinalityWatermark > 0.
+	// Finalizing a height the store does not have is ignored (finality never
+	// exceeds the frontier), so it cannot block ResetAll.
 	store.SetFinalizedHeight(1)
+	if got := store.FinalizedHeight(); got != 0 {
+		t.Fatalf("SetFinalizedHeight(1) at height 0 set FinalizedHeight = %d, want 0", got)
+	}
+
+	// ResetAll must refuse when FinalityWatermark > 0: commit height 1 and
+	// finalize it, so the watermark names a real committed height.
+	p1 := NewPatch()
+	p1.Put([]byte("k1"), []byte{0x11})
+	if err := store.Add(1, testHash(101), p1); err != nil {
+		t.Fatalf("Add(1) after ResetAll: %v", err)
+	}
+	store.SetFinalizedHeight(1)
+	if got := store.FinalizedHeight(); got != 1 {
+		t.Fatalf("FinalizedHeight = %d, want 1", got)
+	}
 	if err := store.ResetAll(); !errors.Is(err, ErrBelowFinalizedHeight) {
 		t.Fatalf("ResetAll with FinalityWatermark=1 = %v, want ErrBelowFinalizedHeight", err)
+	}
+	if f := store.Frontier(); f.Height != 1 || f.Hash != testHash(101) {
+		t.Fatalf("frontier after refused ResetAll = %+v, want height 1", f)
+	}
+	if val, ok := hot.Get([]byte("k1")); !ok || !bytes.Equal(val, []byte{0x11}) {
+		t.Fatalf("refused ResetAll cleared HotCache[k1] = (%x, %v)", val, ok)
 	}
 }
 

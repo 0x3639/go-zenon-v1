@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
@@ -26,6 +27,25 @@ const StatusHandshakeTimeout = 5 * time.Second
 
 // PeerBudgetCacheCap bounds persistent per-NodeID RequestBudget entries across reconnects.
 const PeerBudgetCacheCap = 2048
+
+// Deferred TxMsg admission bounds (LUP-196). The peer read loop never parks on
+// the AccountPool reorg fence; TxMsg blocks that meet an open momentum reorg
+// window are handed (in order, with the rest of their message) to the peer's
+// deferred admission worker, within these bounds, or dropped without
+// penalizing the peer.
+const (
+	// MaxDeferredTxBatchesPerPeer bounds the TxMsg tails queued for one peer's
+	// deferred admission worker.
+	MaxDeferredTxBatchesPerPeer = 4
+	// MaxDeferredTxBytes bounds, across ALL peers, the TxMsg wire bytes
+	// retained by deferred admission queues (each deferred tail is charged its
+	// whole message payload size).
+	MaxDeferredTxBytes = 32 << 20
+)
+
+// errGossipTxFiltered is the internal verdict for a TxMsg block skipped by the
+// spec/08 §2.1 gossip filters: not admitted, not broadcast, no peer penalty.
+var errGossipTxFiltered = errors.New("protocol: gossiped tx skipped by TxMsg admission filters")
 
 // ProtocolManager sentinel errors.
 var (
@@ -49,6 +69,21 @@ type ProtocolPeer struct {
 	headHeight uint64
 
 	writeMu sync.Mutex
+
+	// deferredTxs hands TxMsg blocks that met an open momentum reorg window
+	// off the read loop to this peer's deferred admission worker (LUP-196);
+	// nil when no worker runs (blocks are then dropped). deferredPending
+	// counts batches queued or being admitted, so later TxMsg blocks queue
+	// behind them and per-peer gossip order is preserved.
+	deferredTxs     chan deferredTxBatch
+	deferredPending atomic.Int64
+}
+
+// deferredTxBatch is a TxMsg tail awaiting deferred admission; charge is the
+// wire size accounted against ProtocolManager.deferredTxBytes.
+type deferredTxBatch struct {
+	blocks []*nom.AccountBlock
+	charge int64
 }
 
 // NewProtocolPeer constructs a ProtocolPeer with fresh RequestBudget & BroadcastQueue.
@@ -239,6 +274,10 @@ type ProtocolManager struct {
 
 	tgMu sync.Mutex
 	tg   *common.TaskGroup
+
+	// deferredTxBytes is the TxMsg wire size currently retained by all peers'
+	// deferred admission queues (bounded by MaxDeferredTxBytes).
+	deferredTxBytes atomic.Int64
 }
 
 // NewProtocolManager constructs a fully wired ProtocolManager.
@@ -587,6 +626,7 @@ func (pm *ProtocolManager) HandlePeer(peer p2p.Peer, rw p2p.MsgReadWriter) error
 	}
 
 	pp := newProtocolPeerWithBudget(peer, rw, pm.getOrCreateBudget(peer.ID(), peer.RemoteAddr()))
+	pp.deferredTxs = make(chan deferredTxBatch, MaxDeferredTxBatchesPerPeer)
 
 	// Simultaneous StatusMsg (0x10) exchange with 5s timeout (spec/08 §2.1).
 	remoteStatus, err := pm.exchangeStatus(pp)
@@ -617,10 +657,15 @@ func (pm *ProtocolManager) HandlePeer(peer p2p.Peer, rw p2p.MsgReadWriter) error
 	// HandlePeer ALWAYS drains and joins it before returning (zero leaks!).
 	peerTG := common.NewTaskGroup(pm.baseContext())
 	peerTG.Go(pp.runWriter)
+	// Deferred TxMsg admission worker, bound to this peer session's context:
+	// it (never the read loop) parks on the AccountPool reorg fence, and peer
+	// disconnect / node shutdown releases it immediately (LUP-196).
+	peerTG.Go(func(ctx context.Context) { pm.runDeferredTxAdmissions(ctx, pp) })
 
 	defer func() {
 		pp.queue.Close()
 		peerTG.Stop()
+		pm.releaseDeferredTxs(pp)
 		pm.downloader.UnregisterPeer(peer.ID())
 		pm.peerSetMu.Lock()
 		delete(pm.peers, peer.ID())
@@ -791,22 +836,7 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if err != nil {
 			return p2p.DiscProtocolError
 		}
-		var accepted []*nom.AccountBlock
-		for _, blk := range blocks {
-			if blk == nil {
-				continue
-			}
-			pp.queue.MarkKnownTx(blk.Hash)
-			if !pm.shouldAcceptGossipTx(blk) {
-				continue
-			}
-			if err := pm.AdmitAccountBlock(ctx, blk); err == nil {
-				accepted = append(accepted, blk)
-			}
-		}
-		if len(accepted) > 0 {
-			pm.BroadcastTxs(accepted)
-		}
+		pm.handleTxMsg(ctx, pp, blocks, len(msg.Payload))
 		return nil
 
 	case GetBlockHashesMsg:
@@ -989,68 +1019,235 @@ func deduplicateHashes(hashes []types.Hash) []types.Hash {
 	return out
 }
 
-// shouldAcceptGossipTx applies the exact spec/08 §2.1 TxMsg admission filters:
+// handleTxMsg admits gossiped TxMsg blocks on the peer read loop WITHOUT ever
+// parking on the AccountPool reorg fence (LUP-196): admissions use a NoWait
+// policy, and the first block that meets an open momentum reorg window is,
+// together with the rest of its message, handed to the peer's bounded
+// deferred admission worker (or dropped once those bounds are exhausted). The
+// read loop therefore keeps serving sync requests/replies (e.g. BlocksMsg for
+// the downloader) while a reorg is in flight. Filter verdicts, refusals and
+// drops never penalize the peer.
+func (pm *ProtocolManager) handleTxMsg(ctx context.Context, pp *ProtocolPeer, blocks []*nom.AccountBlock, wireBytes int) {
+	for _, blk := range blocks {
+		if blk != nil {
+			pp.queue.MarkKnownTx(blk.Hash)
+		}
+	}
+	var accepted []*nom.AccountBlock
+	for i, blk := range blocks {
+		if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
+			continue
+		}
+		if pp.deferredPending.Load() > 0 {
+			// Earlier blocks from this peer are still awaiting deferred
+			// admission: queue behind them to preserve gossip order.
+			pm.deferTxs(pp, blocks[i:], wireBytes)
+			break
+		}
+		err := pm.admitGossipTx(ctx, blk, chain.AdmissionWaitPolicy{NoWait: true})
+		if errors.Is(err, chain.ErrAccountPoolReorgInProgress) {
+			pm.deferTxs(pp, blocks[i:], wireBytes)
+			break
+		}
+		if err == nil {
+			accepted = append(accepted, blk)
+		}
+	}
+	if len(accepted) > 0 {
+		pm.BroadcastTxs(accepted)
+	}
+}
+
+// deferTxs queues blocks (a TxMsg tail) for pp's deferred admission worker,
+// charging wireBytes against the global MaxDeferredTxBytes budget. Over budget,
+// with a full per-peer queue, or without a worker, the blocks are dropped
+// (gossip is best-effort; the peer is not penalized). Read-loop only.
+func (pm *ProtocolManager) deferTxs(pp *ProtocolPeer, blocks []*nom.AccountBlock, wireBytes int) {
+	if pp.deferredTxs == nil || len(blocks) == 0 {
+		return
+	}
+	charge := int64(wireBytes)
+	if charge <= 0 {
+		charge = 1
+	}
+	if pm.deferredTxBytes.Add(charge) > MaxDeferredTxBytes {
+		pm.deferredTxBytes.Add(-charge)
+		pm.logDeferredTxDrop(pp, len(blocks), "global deferred TxMsg byte budget exhausted")
+		return
+	}
+	pp.deferredPending.Add(1)
+	select {
+	case pp.deferredTxs <- deferredTxBatch{blocks: blocks, charge: charge}:
+	default:
+		pp.deferredPending.Add(-1)
+		pm.deferredTxBytes.Add(-charge)
+		pm.logDeferredTxDrop(pp, len(blocks), "per-peer deferred TxMsg queue full")
+	}
+}
+
+func (pm *ProtocolManager) logDeferredTxDrop(pp *ProtocolPeer, n int, reason string) {
+	if pm.logger != nil {
+		pm.logger.Debug("dropping gossiped txs deferred by momentum reorg",
+			"peer", pp.ID().ShortHex(),
+			"txs", n,
+			"reason", reason,
+		)
+	}
+}
+
+// runDeferredTxAdmissions admits TxMsg tails the read loop deferred because
+// they met an open momentum reorg window. Unlike the read loop it may park on
+// the fence, bounded by one MaxAdmissionReorgWait budget per batch and by the
+// peer session ctx (disconnect / node shutdown wake it immediately).
+func (pm *ProtocolManager) runDeferredTxAdmissions(ctx context.Context, pp *ProtocolPeer) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case batch := <-pp.deferredTxs:
+			pm.admitDeferredTxBatch(ctx, batch)
+			pm.deferredTxBytes.Add(-batch.charge)
+			pp.deferredPending.Add(-1)
+		}
+	}
+}
+
+func (pm *ProtocolManager) admitDeferredTxBatch(ctx context.Context, batch deferredTxBatch) {
+	deadline := time.Now().Add(chain.MaxAdmissionReorgWait)
+	var accepted []*nom.AccountBlock
+	for _, blk := range batch.blocks {
+		if ctx.Err() != nil {
+			return
+		}
+		if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
+			continue
+		}
+		// One parking budget per batch: once spent, remaining blocks are
+		// still admitted when no window is open, but never park again.
+		policy := chain.AdmissionWaitPolicy{NoWait: true}
+		if remaining := time.Until(deadline); remaining > 0 {
+			policy = chain.AdmissionWaitPolicy{MaxWait: remaining}
+		}
+		if err := pm.admitGossipTx(ctx, blk, policy); err == nil {
+			accepted = append(accepted, blk)
+		}
+	}
+	if len(accepted) > 0 {
+		pm.BroadcastTxs(accepted)
+	}
+}
+
+// releaseDeferredTxs discards batches still queued for pp once both its read
+// loop and its deferred admission worker have stopped, returning their bytes
+// to the global budget.
+func (pm *ProtocolManager) releaseDeferredTxs(pp *ProtocolPeer) {
+	if pp.deferredTxs == nil {
+		return
+	}
+	for {
+		select {
+		case batch := <-pp.deferredTxs:
+			pm.deferredTxBytes.Add(-batch.charge)
+			pp.deferredPending.Add(-1)
+		default:
+			return
+		}
+	}
+}
+
+// admitGossipTx applies the exact spec/08 §2.1 TxMsg admission filters and
+// admits blk under policy:
 //  1. Skip ContractSend (blockType == 4),
 //  2. Skip blocks already committed in MomentumStore,
 //  3. Skip embedded contract blocks with frontier.Height - MA.Height >= 360.
-func (pm *ProtocolManager) shouldAcceptGossipTx(blk *nom.AccountBlock) bool {
+//
+// Filters 2 and 3 read chain state, so they run INSIDE the same AccountPool
+// admission attempt and against the same pinned frontier view as validation
+// (LUP-196): a skip verdict reached against a losing side chain or a
+// rolled-back frontier is discarded and re-evaluated after the reorg window,
+// exactly like a validation verdict. Returns errGossipTxFiltered when skipped.
+func (pm *ProtocolManager) admitGossipTx(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy) error {
 	if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
-		return false
+		return errGossipTxFiltered
 	}
-	ms, release := pm.mp.GetFrontierMomentumStore()
-	if ms == nil {
-		return false
-	}
-	defer release()
+	return pm.admitAccountBlock(ctx, blk, policy, true)
+}
 
+// gossipTxFilteredAt reports whether filters 2-3 of admitGossipTx skip blk at
+// the pinned frontier view ms (frontier may be nil if unreadable).
+func gossipTxFilteredAt(ms *chain.MomentumStore, frontier *nom.Momentum, blk *nom.AccountBlock) bool {
 	if hdr, err := ms.GetAccountHeaderByHash(blk.Hash); err == nil && hdr != nil {
-		return false
+		return true
 	}
 	if types.IsEmbeddedAddress(blk.Address) {
-		frontierH := pm.mp.Height()
+		var frontierH uint64
+		if frontier != nil {
+			frontierH = frontier.Height
+		}
 		if IsFarEmbeddedAck(frontierH, blk.MomentumAcknowledged.Height) {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // AdmitAccountBlock verifies and inserts a single AccountBlock into AccountPool
-// via Supervisor.ApplyBlock.
-func (pm *ProtocolManager) AdmitAccountBlock(_ context.Context, blk *nom.AccountBlock) error {
+// via Supervisor.ApplyBlock (RPC SubmitTx / mempool path).
+//
+// Validation and insertion run inside AccountPool.AdmitAccountBlockTransaction
+// so the block is never validated against transient momentum-reorg state and
+// never reported admitted and then silently discarded by a failed reorg's
+// AccountPool restore (LUP-196). Holds no lock while waiting on the fence.
+// Under a ctx carrying an enclosing admission (AccountPool.ContextWithAdmission)
+// it joins that attempt instead of taking its own ticket.
+func (pm *ProtocolManager) AdmitAccountBlock(ctx context.Context, blk *nom.AccountBlock) error {
+	return pm.admitAccountBlock(ctx, blk, chain.AdmissionWaitPolicy{}, false)
+}
+
+func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy, gossip bool) error {
 	if blk == nil {
 		return ErrNilBlock
 	}
 	if pm.ap == nil || pm.sup == nil {
 		return fmt.Errorf("protocol: AccountPool and Supervisor required for tx admission")
 	}
-	ms, release := pm.mp.GetFrontierMomentumStore()
-	if ms == nil {
-		return chain.ErrMomentumPoolClosed
-	}
-	defer release()
+	return pm.ap.AdmitAccountBlockTransactionWith(ctx, policy, func(admit chain.AdmitFunc) error {
+		ms, release := pm.mp.GetFrontierMomentumStore()
+		if ms == nil {
+			return chain.ErrMomentumPoolClosed
+		}
+		defer release()
 
-	var (
-		isDP   bool
-		pF, pW uint64 = pow.MinResourcePrice, pow.MinResourcePrice
-	)
-	if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
-		isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
-		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
-	}
+		frontier, fErr := ms.Frontier()
+		if fErr != nil {
+			frontier = nil
+		}
+		if gossip && gossipTxFilteredAt(ms, frontier, blk) {
+			return errGossipTxFiltered
+		}
 
-	vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
-	tx, err := pm.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
-		StrictPoW:            true,
-		ContractReceiveRules: true,
-		External:             true,
-		MomentumStore:        ms,
-		StoreLoader:          pm.mp.GetMomentumStoreAt,
+		var (
+			isDP   bool
+			pF, pW uint64 = pow.MinResourcePrice, pow.MinResourcePrice
+		)
+		if frontier != nil {
+			isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
+			pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
+		}
+
+		vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
+		tx, err := pm.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
+			StrictPoW:            true,
+			ContractReceiveRules: true,
+			External:             true,
+			MomentumStore:        ms,
+			StoreLoader:          pm.mp.GetMomentumStoreAt,
+		})
+		if err != nil {
+			return err
+		}
+		return admit(tx, isDP, pF, pW)
 	})
-	if err != nil {
-		return err
-	}
-	return pm.ap.AddAccountBlockTransaction(tx, isDP, pF, pW)
 }
 
 // BroadcastMomentum propagates dm across connected peers that do not yet know

@@ -1577,7 +1577,7 @@ func registerEmbeddedLiquidityAPI(d *Dispatcher, b *Backend) {
 	})
 
 	// 5. embedded.liquidity.getFrontierRewardByPage([addr, pIdx, pSize<=1024])
-	d.RegisterMethod("embedded.liquidity.getFrontierRewardByPage", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("embedded.liquidity.getFrontierRewardByPage", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -1590,7 +1590,7 @@ func registerEmbeddedLiquidityAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		return queryRewardHistoryByPage(b, types.LiquidityContract, addr, pIdx, pSize)
+		return queryRewardHistoryByPage(ctx, b, types.LiquidityContract, addr, pIdx, pSize)
 	})
 
 	// 6. embedded.liquidity.getTimeChallengesInfo([]) -> {"count", "list"} with PascalCase items!
