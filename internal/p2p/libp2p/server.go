@@ -289,6 +289,17 @@ type Libp2pServer struct {
 	stopped              bool
 	tg                   *common.TaskGroup
 	peerWG               sync.WaitGroup
+
+	// maintMu serializes maintainPeersOnce and guards seedQueue. Lock order:
+	// maintMu, then mu; and maintMu, then PeerDB.seedMu, then PeerDB.mu.
+	// Nothing acquires maintMu while holding mu.
+	maintMu sync.Mutex
+	// seedQueue holds the PeerDB seeds from the latest PeerDB.Seeds batch
+	// that maintainPeersOnce has not examined yet, in Seeds order. Each tick
+	// resumes here and refills from Seeds only when the queue is empty, so a
+	// tick that needs one dial does not discard the rest of the batch while
+	// the PeerDB rotation moves past it. Cleared on Stop.
+	seedQueue []peer.ID
 }
 
 // NewServer constructs a Libp2pServer ready to Start.
@@ -530,6 +541,10 @@ func (s *Libp2pServer) Stop() error {
 	if peerDB != nil {
 		_ = peerDB.Close()
 	}
+	// tg.Stop joined maintainPeersLoop, so no tick runs after this point.
+	s.maintMu.Lock()
+	s.seedQueue = nil
+	s.maintMu.Unlock()
 	return nil
 }
 
@@ -796,6 +811,9 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 		return
 	}
 
+	s.maintMu.Lock()
+	defer s.maintMu.Unlock()
+
 	s.mu.RLock()
 	if s.stopped || s.host == nil {
 		s.mu.RUnlock()
@@ -813,9 +831,13 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 		return
 	}
 
+	// Candidates are tried in priority order (bootstrap, PeerDB seeds, DHT
+	// routing table, peerstore) until needed dials have been scheduled.
+	needed := targetMin - activeCount
+	dialed := 0
+	done := func() bool { return dialed >= needed }
 	seen := make(map[peer.ID]struct{}, len(bootInfos)+targetMin*2)
-	var candidates []peer.AddrInfo
-	addCandidate := func(ai peer.AddrInfo) {
+	tryDial := func(ai peer.AddrInfo) {
 		if ai.ID == "" || ai.ID == h.ID() || len(ai.Addrs) == 0 {
 			return
 		}
@@ -826,48 +848,82 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 			return
 		}
 		seen[ai.ID] = struct{}{}
-		candidates = append(candidates, ai)
+		if s.dialAddrInfoAuto(ai) {
+			dialed++
+		}
 	}
 
 	for _, bi := range bootInfos {
-		addCandidate(bi)
-	}
-	if peerDB != nil {
-		for _, seed := range peerDB.Seeds(max(targetMin*2, 16)) {
-			addrs := parseMultiaddrSlice(seed.Record.Addrs)
-			if len(addrs) > 0 {
-				addCandidate(peer.AddrInfo{ID: seed.ID, Addrs: addrs})
-			}
-		}
-	}
-	if kdht != nil {
-		for _, pid := range kdht.RoutingTable().ListPeers() {
-			addrs := h.Peerstore().Addrs(pid)
-			if len(addrs) > 0 {
-				addCandidate(peer.AddrInfo{ID: pid, Addrs: addrs})
-			}
-		}
-	}
-	for _, pid := range h.Peerstore().PeersWithAddrs() {
-		addrs := h.Peerstore().Addrs(pid)
-		if len(addrs) > 0 {
-			addCandidate(peer.AddrInfo{ID: pid, Addrs: addrs})
-		}
-	}
-
-	needed := targetMin - activeCount
-	dialed := 0
-	for _, c := range candidates {
-		if dialed >= needed {
+		if done() {
 			break
 		}
-		if s.dialAddrInfoAuto(c) {
-			dialed++
+		tryDial(bi)
+	}
+	if peerDB != nil && !done() {
+		s.dialQueuedSeedsLocked(peerDB, max(targetMin*2, 16), done, tryDial)
+	}
+	if kdht != nil && !done() {
+		for _, pid := range kdht.RoutingTable().ListPeers() {
+			if done() {
+				break
+			}
+			tryDial(peer.AddrInfo{ID: pid, Addrs: h.Peerstore().Addrs(pid)})
+		}
+	}
+	if !done() {
+		for _, pid := range h.Peerstore().PeersWithAddrs() {
+			if done() {
+				break
+			}
+			tryDial(peer.AddrInfo{ID: pid, Addrs: h.Peerstore().Addrs(pid)})
 		}
 	}
 
 	if kdht != nil && activeCount+dialingCount+dialed < targetMin {
 		kdht.RefreshRoutingTable()
+	}
+}
+
+// dialQueuedSeedsLocked examines PeerDB seeds from s.seedQueue in order until
+// done reports true. Each examined seed leaves the queue whether or not a dial
+// was scheduled: a seed that is connected, already dialing, cooling down,
+// seen earlier this tick, deleted from PeerDB or left without addresses is
+// skipped. The queue is refilled with PeerDB.Seeds(batch) only when it is
+// empty, at most once per call, so every seed in a batch is examined before
+// the PeerDB rotation advances to the next batch, even when each tick needs a
+// single dial. s.maintMu must be held.
+func (s *Libp2pServer) dialQueuedSeedsLocked(peerDB *PeerDB, batch int, done func() bool, tryDial func(peer.AddrInfo)) {
+	refilled := false
+	for !done() {
+		if len(s.seedQueue) == 0 {
+			if refilled {
+				return
+			}
+			refilled = true
+			seeds := peerDB.Seeds(batch)
+			if len(seeds) == 0 {
+				return
+			}
+			queue := make([]peer.ID, len(seeds))
+			for i, seed := range seeds {
+				queue[i] = seed.ID
+			}
+			s.seedQueue = queue
+		}
+		id := s.seedQueue[0]
+		s.seedQueue = s.seedQueue[1:]
+		if len(s.seedQueue) == 0 {
+			s.seedQueue = nil
+		}
+		// Use the current record: it may have been deleted or its
+		// addresses updated since the batch was taken.
+		rec, ok := peerDB.Get(id)
+		if !ok {
+			continue
+		}
+		if addrs := parseMultiaddrSlice(rec.Addrs); len(addrs) > 0 {
+			tryDial(peer.AddrInfo{ID: id, Addrs: addrs})
+		}
 	}
 }
 
