@@ -277,8 +277,11 @@ type AccountPool struct {
 	maxUncommittedAccounts    int
 	maxUncommittedBlocksTotal int
 
-	cachedRel     atomic.Pointer[cachedViewRelease]
-	momHelpers    atomic.Pointer[accountPoolMomentumHelpers]
+	cachedRel  atomic.Pointer[cachedViewRelease]
+	momHelpers atomic.Pointer[accountPoolMomentumHelpers]
+	// forceAddDirty asks MomentumPool to run a recency prune on its next commit.
+	// It is set when blocks enter without the admission recency check (force-add,
+	// snapshot restore) and when a prune keeps a block it could not judge.
 	forceAddDirty atomic.Bool
 
 	// fence is the seqlock-style reorg admission fence. A new immutable
@@ -1841,19 +1844,45 @@ func (ap *AccountPool) restoreUncommittedLocked(snap *AccountPoolSnapshot) {
 }
 
 // PruneStaleUncommitted evaluates req.FilterUncommittedChain across all
-// uncommitted user accounts, evicting each account's first failing block and
-// every higher-height descendant while deleting emptied account managers.
-// Blocks whose historical spork state cannot be read are kept for a later
-// prune (see FilterUncommittedChain).
+// uncommitted user accounts, evicting each account's first definitively
+// rejected block and every higher-height descendant while deleting emptied
+// account managers. Blocks whose check hits an indeterminate error (storage
+// I/O, a closed snapshot, unreadable historical spork state) are kept, and the
+// pool re-arms its prune so the next momentum commit re-evaluates them (see
+// FilterUncommittedChain).
 func (ap *AccountPool) PruneStaleUncommitted(req *AcknowledgementRequirement) int {
 	batches, totalEvicted := ap.pruneStaleUncommittedDeferred(req)
 	ap.notifyDeletionBatches(batches)
 	return totalEvicted
 }
 
+// PruneStaleUncommittedDeferred evicts exactly like PruneStaleUncommitted but
+// does not invoke listeners. It returns the number of evicted blocks and a
+// notify func, never nil, that dispatches their DeleteAccountBlock events.
+//
+// Callers that must evict while holding L1 AcquireInsert(), so that req's
+// pinned frontier is still the live one, use it to keep listeners out from
+// under L1: they MUST call notify only after releasing L1 (spec/02 §6
+// Unlock-Before-Callback Law). Lock order is L1 chainInsertMu -> L4 apMu, as
+// in MomentumPool's per-commit prune.
+func (ap *AccountPool) PruneStaleUncommittedDeferred(req *AcknowledgementRequirement) (evicted int, notify func()) {
+	batches, evicted := ap.pruneStaleUncommittedDeferred(req)
+	if len(batches) == 0 {
+		return evicted, func() {}
+	}
+	return evicted, func() { ap.notifyDeletionBatches(batches) }
+}
+
 // pruneStaleUncommittedDeferred performs state eviction under ap.mu and returns
 // pending deletion notifications WITHOUT invoking listeners so callers such as
 // MomentumPool can fire callbacks strictly outside opMu and L1 AcquireInsert().
+//
+// When a block is kept only because its check hit an indeterminate error, this
+// pass has not judged it. MomentumPool consumes its prune triggers before the
+// pass runs, so forceAddDirty is set again here: the next momentum commit then
+// prunes once more, and keeps doing so until every kept block gets a verdict.
+// Without it a block that turned stale during a transient read failure would
+// sit in the pool until an unrelated rollback or spork change.
 func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequirement) ([]accountDeletionBatch, int) {
 	if req == nil || !req.Active() {
 		return nil, 0
@@ -1861,6 +1890,7 @@ func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequire
 
 	var batches []accountDeletionBatch
 	totalEvicted := 0
+	rearm := false
 
 	ap.mu.Lock()
 	if len(ap.managers) == 0 {
@@ -1875,7 +1905,10 @@ func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequire
 		for i, e := range mgr.entries {
 			blocks[i] = e.block
 		}
-		kept, evicted := req.FilterUncommittedChain(blocks)
+		kept, evicted, indeterminate := req.filterUncommittedChain(blocks)
+		if indeterminate {
+			rearm = true
+		}
 		if len(evicted) == 0 {
 			continue
 		}
@@ -1893,6 +1926,9 @@ func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequire
 			clear(mgr.entries[len(kept):])
 			mgr.entries = mgr.entries[:len(kept)]
 		}
+	}
+	if rearm {
+		ap.forceAddDirty.Store(true)
 	}
 	ap.mu.Unlock()
 	return batches, totalEvicted

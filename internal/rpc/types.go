@@ -42,6 +42,7 @@ const (
 
 	MaxHTTPBodySize                  = 5 * 1024 * 1024  // 5 MiB -> HTTP 413
 	DefaultMaxConcurrentHTTPRequests = 256              // -> HTTP 503 + -32005
+	DefaultMaxConcurrentWSRequests   = 256              // in-flight WS calls across all conns -> -32005 (LUP-205)
 	DefaultMaxHTTPConnections        = 1024             // TCP conn cap
 	DefaultMaxWSConnections          = 1024             // TCP conn cap
 	MaxBatchCalls                    = 1000             // 1..1,000 -> -32600
@@ -280,12 +281,15 @@ type Config struct {
 	MaxSubscriptions         int
 	MaxWSConnectionsPerIP    int
 	MaxConcurrentHTTPRequest int
+	MaxConcurrentWSRequests  int
 	MaxHTTPConnections       int
 	MaxWSConnections         int
 	MaxBatchCalls            int
 	MaxBatchResponseBytes    int
 	WSPingInterval           time.Duration
 	WSFrameReadTimeout       time.Duration
+	// Logger, when set, reports RPC panics the servers recover from.
+	Logger common.Logger
 	// PublishReorgWaitBudget is the single end-to-end budget one
 	// ledger.publishRawTransaction may spend parked on momentum reorg windows
 	// (<= 0: DefaultPublishReorgWaitBudget).
@@ -310,6 +314,7 @@ func DefaultConfig() Config {
 		MaxSubscriptions:         DefaultMaxSubsGlobal,
 		MaxWSConnectionsPerIP:    0,
 		MaxConcurrentHTTPRequest: DefaultMaxConcurrentHTTPRequests,
+		MaxConcurrentWSRequests:  DefaultMaxConcurrentWSRequests,
 		MaxHTTPConnections:       DefaultMaxHTTPConnections,
 		MaxWSConnections:         DefaultMaxWSConnections,
 		MaxBatchCalls:            MaxBatchCalls,
@@ -340,6 +345,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxConcurrentHTTPRequest <= 0 {
 		c.MaxConcurrentHTTPRequest = DefaultMaxConcurrentHTTPRequests
+	}
+	if c.MaxConcurrentWSRequests <= 0 {
+		c.MaxConcurrentWSRequests = DefaultMaxConcurrentWSRequests
 	}
 	if c.MaxHTTPConnections <= 0 {
 		c.MaxHTTPConnections = DefaultMaxHTTPConnections
