@@ -412,8 +412,7 @@ func (c *RPCClient) SubscribeMomentums(minCount int, timeout time.Duration) ([]s
 	var keyBytes [16]byte
 	_, _ = rand.Read(keyBytes[:])
 	wsKey := base64.StdEncoding.EncodeToString(keyBytes[:])
-	hs := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", c.WSAddr, wsKey)
-	if _, err := conn.Write([]byte(hs)); err != nil {
+	if _, err := conn.Write([]byte(wsUpgradeRequest(c.WSAddr, wsKey))); err != nil {
 		return nil, err
 	}
 	br := bufio.NewReader(conn)
@@ -462,6 +461,13 @@ func (c *RPCClient) SubscribeMomentums(minCount int, timeout time.Duration) ([]s
 		}
 	}
 	return hashes, nil
+}
+
+// wsUpgradeRequest is the RFC 6455 opening handshake the fuzzer sends. It
+// carries no Origin header: generated configs leave WSOrigins empty, which every
+// implementation treats as "admit clients that send no Origin" (LUP-132, #5).
+func wsUpgradeRequest(hostPort, key string) string {
+	return fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", hostPort, key)
 }
 
 func wsWriteFrame(w io.Writer, opcode byte, payload []byte) error {
