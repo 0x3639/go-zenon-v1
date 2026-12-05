@@ -85,7 +85,7 @@ func TestLUP142_DownloaderKeepsOriginWhenHistoricalSporkStateUnavailable(t *test
 			m, err := ms.ByHash(h)
 			return err == nil && m != nil
 		},
-		ImportBatch:  rm.ApplyBatch,
+		ImportBatch:  rm.ApplyAttributedBatch,
 		Quarantine:   rm.Quarantine(),
 		OnDropPeer:   func(p2p.NodeID, p2p.DiscReason) { dropped.Add(1) },
 		OnFatalError: func(error) { fatal.Add(1) },

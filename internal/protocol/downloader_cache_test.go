@@ -59,6 +59,17 @@ func cacheTestBlock(t testing.TB, h types.Hash, height uint64, size int64) *nom.
 	return dm
 }
 
+// trustDeliveries turns off d's delivery check (LUP-184). The cache tests stand
+// synthetic hashes in for momentum hashes, and a body may claim a height other
+// than the one its hash is queued at, as a block listed at the wrong height by
+// a lying origin does. Only cache budgeting is under test here;
+// downloader_attribution_internal_test.go covers the delivery check.
+func trustDeliveries(d *Downloader) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.verifyDelivered = func(*nom.DetailedMomentum) error { return nil }
+}
+
 // cacheHarness drives a Downloader's cache directly. Position i of the queue
 // holds hashes[i] at height base+i.
 type cacheHarness struct {
@@ -87,6 +98,7 @@ func newCacheHarness(t *testing.T, n int) *cacheHarness {
 		c.hashes = append(c.hashes, h)
 		c.pos[h] = i
 	}
+	trustDeliveries(c.d)
 	c.d.mu.Lock()
 	c.d.syncing = true
 	c.d.sessionOrigin = c.peer
@@ -557,6 +569,9 @@ func TestBlockCacheIgnoresHashesWithoutQueueSlot(t *testing.T) {
 	c.queueHashes(c.base, rivals)
 	c.check()
 
+	// The reply answers a request, so only the missing queue slot keeps the
+	// block out of the cache (an unsolicited reply is ignored outright).
+	c.request(rivals[3])
 	c.d.DeliverBlocks(c.peer, []*nom.DetailedMomentum{cacheTestBlock(t, rivals[3], c.base+3, 4*mib)})
 	c.check()
 	if got := c.cacheBytes(); got != 0 {
@@ -655,7 +670,7 @@ func newLargeSync(t *testing.T, n int, size int64) *largeSync {
 			defer s.headMu.Unlock()
 			return curHash, s.curH
 		},
-		ImportBatch: func(_ context.Context, _ p2p.NodeID, batch []*nom.DetailedMomentum) (ReorgOutcome, error) {
+		ImportBatch: func(_ context.Context, _ BatchAttribution, batch []*nom.DetailedMomentum) (ReorgOutcome, error) {
 			s.headMu.Lock()
 			defer s.headMu.Unlock()
 			for _, dm := range batch {
@@ -667,6 +682,8 @@ func newLargeSync(t *testing.T, n int, size int64) *largeSync {
 			return ReorgOutcome{Imported: len(batch), NewHeight: s.curH, NewHash: curHash}, nil
 		},
 	})
+
+	trustDeliveries(s.dl)
 
 	s.peer = &cacheTestPeer{id: cacheTestNodeID(2), d: s.dl, first: genesisH + 1, byHash: map[types.Hash]*nom.DetailedMomentum{}}
 	prev := genesis

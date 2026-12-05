@@ -219,12 +219,12 @@ func TestReorgDeferredDownloaderRetainsSuffixAcrossCooldown(t *testing.T) {
 				}
 				if mode == modePreverified {
 					cfg.PreverifyBatch = h.pipe.Preverify
-					cfg.ImportPreverified = func(ctx context.Context, origin p2p.NodeID, pre []*pipeline.PreverifiedDetailed) (protocol.ReorgOutcome, error) {
-						return observe(h.rm.ApplyBatchPreverified(ctx, origin, pre))
+					cfg.ImportPreverified = func(ctx context.Context, attr protocol.BatchAttribution, pre []*pipeline.PreverifiedDetailed) (protocol.ReorgOutcome, error) {
+						return observe(h.rm.ApplyAttributedBatchPreverified(ctx, attr, pre))
 					}
 				} else {
-					cfg.ImportBatch = func(ctx context.Context, origin p2p.NodeID, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
-						return observe(h.rm.ApplyBatch(ctx, origin, batch))
+					cfg.ImportBatch = func(ctx context.Context, attr protocol.BatchAttribution, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+						return observe(h.rm.ApplyAttributedBatch(ctx, attr, batch))
 					}
 				}
 				var dl *protocol.Downloader
@@ -311,8 +311,11 @@ func TestReorgDeferredDownloaderRetainsChunksQueuedBehindDeferral(t *testing.T) 
 	blocksByHash := make(map[types.Hash]*nom.DetailedMomentum, total)
 	prev := genHash
 	for hgt := uint64(2); hgt <= 1+total; hgt++ {
-		mh := makeHash(300_000 + hgt)
-		blocksByHash[mh] = &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: hgt, PreviousHash: prev, Hash: mh}}
+		// Authentic headers: the Downloader caches only momentums that are
+		// what their hash names (LUP-184).
+		dm := authenticHeaderAt(hgt, prev, 300_000+hgt)
+		mh := dm.Momentum.Hash
+		blocksByHash[mh] = dm
 		hashesByNum[hgt] = mh
 		prev = mh
 	}
@@ -344,7 +347,7 @@ func TestReorgDeferredDownloaderRetainsChunksQueuedBehindDeferral(t *testing.T) 
 			defer headMu.Unlock()
 			return canon[h]
 		},
-		ImportBatch: func(_ context.Context, _ p2p.NodeID, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+		ImportBatch: func(_ context.Context, _ protocol.BatchAttribution, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
 			calls.Add(1)
 			first, last := batch[0].Momentum.Height, batch[len(batch)-1].Momentum.Height
 			holdsDeferred := first <= deferH && deferH <= last
@@ -520,7 +523,7 @@ func newDeferralSyncWorld(mode deferredImportMode) *deferralSyncWorld {
 			}
 			return pre, nil
 		}
-		cfg.ImportPreverified = func(_ context.Context, _ p2p.NodeID, pre []*pipeline.PreverifiedDetailed) (protocol.ReorgOutcome, error) {
+		cfg.ImportPreverified = func(_ context.Context, _ protocol.BatchAttribution, pre []*pipeline.PreverifiedDetailed) (protocol.ReorgOutcome, error) {
 			batch := make([]*nom.DetailedMomentum, len(pre))
 			for i, p := range pre {
 				batch[i] = p.Detailed
@@ -528,7 +531,7 @@ func newDeferralSyncWorld(mode deferredImportMode) *deferralSyncWorld {
 			return w.importBatch(batch)
 		}
 	} else {
-		cfg.ImportBatch = func(_ context.Context, _ p2p.NodeID, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+		cfg.ImportBatch = func(_ context.Context, _ protocol.BatchAttribution, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
 			return w.importBatch(batch)
 		}
 	}
@@ -580,8 +583,11 @@ func (w *deferralSyncWorld) extend(seed uint64, parent types.Hash, from, to uint
 	out := make(map[uint64]types.Hash, to-from+1)
 	prev := parent
 	for hgt := from; hgt <= to; hgt++ {
-		mh := makeHash(seed + hgt)
-		w.blocks[mh] = &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: hgt, PreviousHash: prev, Hash: mh}}
+		// Authentic headers (LUP-184); the seed keeps chains built on one
+		// parent apart.
+		dm := authenticHeaderAt(hgt, prev, seed+hgt)
+		mh := dm.Momentum.Hash
+		w.blocks[mh] = dm
 		out[hgt] = mh
 		prev = mh
 	}

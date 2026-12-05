@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/p2p"
 )
 
 func dirNames(t *testing.T, dir string) []string {
@@ -106,6 +107,76 @@ func TestReorgStageSpillsBeyondMemCapAndReadsBack(t *testing.T) {
 	}
 	if err := s.reset(); err != nil {
 		t.Fatalf("second reset: %v", err)
+	}
+}
+
+// LUP-184 x LUP-185: a staged block keeps the peer that delivered it whether
+// it stays in RAM or is spilled and read back, so a reorg candidate that fails
+// import is held against the peer whose bytes failed. Losing it would make
+// BatchAttribution.DelivererAt fall back to the session origin.
+func TestReorgStageKeepsDelivererAcrossSpill(t *testing.T) {
+	dir := t.TempDir()
+	s := newReorgStage(dir)
+	origin, helperA, helperB := cacheTestNodeID(1), cacheTestNodeID(2), cacheTestNodeID(3)
+	// The zero deliverer stands for "the session peer" and must stay zero.
+	deliverers := []p2p.NodeID{origin, helperA, origin, helperB, {}, helperA}
+	blocks := stageTestBlocks(t, len(deliverers), 100, 7*mib)
+	for i := range blocks {
+		blocks[i].deliverer = deliverers[i]
+		if err := s.add(blocks[i]); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+	if names := dirNames(t, dir); len(names) != 1 {
+		t.Fatalf("stage dir holds %v, want one spill file", names)
+	}
+	for i, sb := range s.blocks {
+		if spilled := sb.dm == nil; spilled != (i > 0) {
+			t.Fatalf("block %d spilled = %v, want only block 0 held in RAM", i, spilled)
+		}
+		if sb.deliverer != deliverers[i] {
+			t.Fatalf("staged block %d deliverer = %s, want %s", i, sb.deliverer.ShortHex(), deliverers[i].ShortHex())
+		}
+	}
+
+	got, err := s.take()
+	if err != nil {
+		t.Fatalf("take: %v", err)
+	}
+	if len(got) != len(blocks) {
+		t.Fatalf("take returned %d blocks, want %d", len(got), len(blocks))
+	}
+	attr := BatchAttribution{Session: origin, Deliverers: make([]p2p.NodeID, len(got))}
+	for i, rb := range got {
+		if rb.hash != blocks[i].hash || rb.dm == nil || rb.dm.Momentum.Hash != blocks[i].hash {
+			t.Fatalf("block %d did not read back in order", i)
+		}
+		if readBack := rb.dm != blocks[i].dm; readBack != (i > 0) {
+			t.Fatalf("block %d read back from disk = %v, want only block 0 served from RAM", i, readBack)
+		}
+		if rb.deliverer != deliverers[i] {
+			t.Fatalf("block %d came back attributed to %s, want its deliverer %s", i, rb.deliverer.ShortHex(), deliverers[i].ShortHex())
+		}
+		attr.Deliverers[i] = rb.deliverer
+	}
+	// What SynchroniseWith builds from the taken blocks blames each momentum's
+	// own deliverer; only the block nobody is recorded for falls to the session.
+	for i, want := range []p2p.NodeID{origin, helperA, origin, helperB, origin, helperA} {
+		if got := attr.DelivererAt(i); got != want {
+			t.Fatalf("DelivererAt(%d) = %s, want %s", i, got.ShortHex(), want.ShortHex())
+		}
+	}
+
+	if err := s.reset(); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	for i, sb := range s.blocks[:cap(s.blocks)] {
+		if !sb.deliverer.IsZero() || sb.dm != nil {
+			t.Fatalf("reset left block %d's deliverer or momentum in the stage", i)
+		}
+	}
+	if names := dirNames(t, dir); len(names) != 0 {
+		t.Fatalf("reset left %v behind", names)
 	}
 }
 

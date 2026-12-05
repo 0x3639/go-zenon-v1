@@ -379,10 +379,11 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 	pm.downloader = NewDownloader(DownloaderConfig{
 		CurrentHead:       pm.currentHead,
 		HasMomentum:       pm.hasMomentum,
-		ImportBatch:       reorg.ApplyBatch,
+		ImportBatch:       reorg.ApplyAttributedBatch,
 		PreverifyBatch:    pipe.Preverify,
-		ImportPreverified: reorg.ApplyBatchPreverified,
+		ImportPreverified: reorg.ApplyAttributedBatchPreverified,
 		Quarantine:        reorg.Quarantine(),
+		PeerAddr:          pm.peerRemoteAddr,
 		MinPeers:          cfg.MinPeers,
 		OnDropPeer:        pm.dropPeer,
 		OnFatalError:      cfg.OnFatalError,
@@ -930,11 +931,12 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if err != nil {
 			return p2p.DiscProtocolError
 		}
-		// The Downloader is offered every reply first and keeps the momentums
-		// of its sync session, whichever peer sent them. Of the others, those
-		// the Fetcher is fetching for an announcement go to it one by one,
-		// however many the reply carries (upstream handler.go BlocksMsg,
-		// LUP-186).
+		// The Downloader is offered every reply first. It caches the momentums
+		// it asked pp for and claims every momentum of the reply its sync
+		// session holds, cached from this reply or not. Of the others, those
+		// answering a fetch the Fetcher made from pp for an announcement go
+		// to it one by one, however many the reply carries (upstream
+		// handler.go BlocksMsg, LUP-186).
 		//
 		// The order matters. Offered a reply first, the Fetcher took every
 		// momentum whose hash any peer had announced, so a peer announcing
@@ -942,24 +944,16 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		// origin's replies imported by the Fetcher instead: the session's
 		// requests timed out, and its retried batch, canonical by then, got
 		// the honest origin dropped.
-		delivered, claimed := pm.downloader.DeliverBlocksClaimed(pp.ID(), items)
-		requested, rest := pm.fetcher.Filter(pp.ID(), items, claimed)
+		//
+		// Nothing else in the reply is imported (LUP-184). A sync reply the
+		// Downloader did not take, or a block nobody asked pp for, never
+		// reaches import attributed to pp, nor moves pp's advertised head.
+		_, claimed := pm.downloader.DeliverBlocksClaimed(pp.ID(), items)
+		requested, _ := pm.fetcher.Filter(pp.ID(), items, claimed)
 		for _, dm := range requested {
 			pp.queue.MarkKnownBlock(dm.Momentum.Hash)
 			pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
 			_, _ = pm.fetcher.EnqueueRequested(pp.ID(), dm)
-		}
-		if delivered == 0 && len(rest) > 0 {
-			// Skip expensive per-block Fetcher fallback on stale multi-block sync replies while actively syncing.
-			if len(rest) == 1 || pm.downloader.SyncInfo().State == SyncStateSyncDone {
-				for _, dm := range rest {
-					if dm != nil && dm.Momentum != nil {
-						pp.queue.MarkKnownBlock(dm.Momentum.Hash)
-						pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
-						_, _ = pm.fetcher.Enqueue(pp.ID(), dm)
-					}
-				}
-			}
 		}
 		return nil
 

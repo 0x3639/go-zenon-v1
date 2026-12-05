@@ -138,6 +138,13 @@ func (e *announceEntry) has(peer p2p.NodeID) bool {
 	return slices.Contains(e.peers, peer)
 }
 
+// asked reports whether the Fetcher made a fetch for the hash from peer: peer
+// is the current announcer or one that was replaced. An alternate still
+// waiting its turn was not asked (LUP-184).
+func (e *announceEntry) asked(peer p2p.NodeID) bool {
+	return slices.Contains(e.peers[:e.next], peer)
+}
+
 // removeAlternate drops peer from the alternates still waiting to be asked.
 func (e *announceEntry) removeAlternate(peer p2p.NodeID) bool {
 	for i := e.next; i < len(e.peers); i++ {
@@ -704,11 +711,18 @@ func (f *Fetcher) undoNotifyLocked(peerID p2p.NodeID, created, joined []sendItem
 	}
 }
 
-// Filter splits a BlocksMsg reply that arrived from origin, mirroring the
-// upstream fetcher's Filter. Momentums whose hash the Fetcher is fetching for
-// an announcement are returned in requested, in ascending height order, to be
-// handed to EnqueueRequested one by one. All others are returned in rest, in
-// reply order.
+// Filter splits a BlocksMsg reply that arrived from origin. Momentums that
+// answer a fetch the Fetcher made from origin for an announcement are returned
+// in requested, one per hash, in ascending height order, to be handed to
+// EnqueueRequested one by one. All others are returned in rest, in reply
+// order.
+//
+// Unlike the upstream fetcher's Filter, a tracked hash is matched to the peer
+// as well: a momentum the Fetcher is fetching, delivered by a peer it did not
+// ask for it, lands in rest and its fetch goes on. Nothing in rest was asked
+// of origin by the Fetcher: it is a stale sync reply or a block origin pushed
+// unsolicited, and must not reach import attributed to origin (spec/08 §2.1,
+// LUP-184).
 //
 // claimed holds the hashes of the reply that the Downloader's sync session
 // keeps (Downloader.DeliverBlocksClaimed). The session imports those itself,
@@ -748,7 +762,9 @@ func (f *Fetcher) Filter(origin p2p.NodeID, blocks []*nom.DetailedMomentum, clai
 		h := dm.Momentum.Hash
 		_, taken := claimed[h]
 		ent, ok := f.announces[h]
-		if !ok {
+		// A claimed hash stops being tracked whoever delivered it. An
+		// unclaimed one is the Fetcher's only when origin was asked for it.
+		if !ok || (!taken && !ent.asked(origin)) {
 			if !taken {
 				rest = append(rest, dm)
 			}

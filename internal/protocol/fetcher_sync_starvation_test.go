@@ -3,6 +3,7 @@ package protocol_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -374,7 +375,9 @@ func claimTestSession(t *testing.T, dl *protocol.Downloader, origin *trackingSyn
 
 // DeliverBlocksClaimed reports every momentum that belongs to the session,
 // from whichever peer and whether or not it was already cached, and nothing
-// else.
+// else. The claim does not depend on the reply being taken: the session only
+// caches what it asked the sender for (LUP-184), but a reply it ignores as
+// unsolicited still names its momentums, so they stay out of the Fetcher.
 func TestDownloaderClaimsSessionMomentums(t *testing.T) {
 	env := newProtoTestEnv(t, nil)
 	defer env.close()
@@ -429,18 +432,34 @@ func TestDownloaderClaimsSessionMomentums(t *testing.T) {
 			}
 		}
 	}
+	// A reply completes the request it answers, and the session asks the
+	// origin again for what is still missing: wait for that request before
+	// the next reply, which is unsolicited without it.
+	awaitRequest := func(n int) {
+		t.Helper()
+		waitForCondition(t, 5*time.Second, fmt.Sprintf("block request %d to the origin", n), func() bool {
+			return origin.blockReqCount() >= n
+		})
+	}
+
 	other := makeNodeID(6302)
-	expectClaim("session momentums from another peer, next to strays", other,
-		[]*nom.DetailedMomentum{chain[0], stray[0], chain[1], nil, stray[1]}, 2, chain[0], chain[1])
+	expectClaim("session momentums from a peer that was not asked, next to strays", other,
+		[]*nom.DetailedMomentum{chain[0], stray[0], chain[1], nil, stray[1]}, 0, chain[0], chain[1])
+	expectClaim("session momentums from the origin", origin.id,
+		[]*nom.DetailedMomentum{chain[1], chain[2]}, 2, chain[1], chain[2])
+	awaitRequest(2)
 	expectClaim("already cached momentums from the origin", origin.id,
-		[]*nom.DetailedMomentum{chain[1], chain[2]}, 1, chain[1], chain[2])
+		[]*nom.DetailedMomentum{chain[1], chain[2]}, 0, chain[1], chain[2])
+	expectClaim("already cached momentums from a peer that was not asked", other,
+		[]*nom.DetailedMomentum{chain[2]}, 0, chain[2])
 	expectClaim("only strays", origin.id, stray, 0)
-	expectClaim("empty reply", origin.id, nil, 0)
 
 	// DeliverBlocks is the same delivery without the report.
 	if added := dl.DeliverBlocks(origin.id, chain[3:5]); added != 2 {
 		t.Fatalf("DeliverBlocks added %d, want 2", added)
 	}
+	awaitRequest(3)
+	expectClaim("empty reply", origin.id, nil, 0)
 }
 
 // A momentum the session already handed to its importer is still the
@@ -455,7 +474,7 @@ func TestDownloaderClaimsMomentumsBeingImported(t *testing.T) {
 	dl := protocol.NewDownloader(protocol.DownloaderConfig{
 		CurrentHead: func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
 		HasMomentum: func(h types.Hash) bool { return h == env.genesis.Hash },
-		ImportBatch: func(ctx context.Context, _ p2p.NodeID, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+		ImportBatch: func(ctx context.Context, _ protocol.BatchAttribution, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
 			importing <- len(batch)
 			<-ctx.Done() // the import never completes
 			return protocol.ReorgOutcome{}, ctx.Err()
@@ -515,6 +534,12 @@ func TestDownloaderClaimsMomentumsBeingImported(t *testing.T) {
 // imported the same momentums from an announcement or gossip) is not held
 // against the origin. A batch that is inconclusive for any other reason still
 // drops it.
+//
+// Two guards keep the origin. ReorgManager reports such a batch as
+// ErrBatchAlreadyCanonical, which the session counts as completed progress
+// (LUP-184). An importer that reports it as a bare ErrBatchInconclusive is
+// covered by the session's own check that every hash of the batch is
+// canonical, which ends the session without a penalty (LUP-186).
 func TestDownloaderKeepsOriginWhenBatchBecameCanonical(t *testing.T) {
 	type outcome struct {
 		err        error
@@ -524,7 +549,17 @@ func TestDownloaderKeepsOriginWhenBatchBecameCanonical(t *testing.T) {
 		height     uint64
 		importerIn int32
 	}
-	run := func(t *testing.T, importedMeanwhile bool) outcome {
+	type importerVerdict int
+	const (
+		// The batch is not canonical and the importer calls it inconclusive.
+		notCanonical importerVerdict = iota
+		// The batch became canonical; the importer returns ReorgManager's verdict.
+		canonicalClassified
+		// The batch became canonical; the importer returns a bare ErrBatchInconclusive.
+		canonicalUnclassified
+	)
+	run := func(t *testing.T, verdict importerVerdict) outcome {
+		importedMeanwhile := verdict != notCanonical
 		env := newProtoTestEnv(t, nil)
 		defer env.close()
 		chain := buildForkChain(t, env.producer, env.params.ChainIdentifier(), env.genesis, 12, 10)
@@ -554,7 +589,7 @@ func TestDownloaderKeepsOriginWhenBatchBecameCanonical(t *testing.T) {
 				m, err := ms.ByHash(h)
 				return err == nil && m != nil
 			},
-			ImportBatch: func(ctx context.Context, origin p2p.NodeID, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+			ImportBatch: func(ctx context.Context, attr protocol.BatchAttribution, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
 				imports.Add(1)
 				if !importedMeanwhile {
 					// Inconclusive, and the batch is not canonical.
@@ -567,7 +602,14 @@ func TestDownloaderKeepsOriginWhenBatchBecameCanonical(t *testing.T) {
 						t.Errorf("fetcher-side import of height %d: %v", dm.Momentum.Height, err)
 					}
 				}
-				return rm.ApplyBatch(ctx, origin, batch)
+				out, err := rm.ApplyAttributedBatch(ctx, attr, batch)
+				if !errors.Is(err, protocol.ErrBatchAlreadyCanonical) {
+					t.Errorf("import of the canonical batch = %v, want ErrBatchAlreadyCanonical", err)
+				}
+				if verdict == canonicalUnclassified {
+					return protocol.ReorgOutcome{}, protocol.ErrBatchInconclusive
+				}
+				return out, err
 			},
 			OnDropPeer: func(id p2p.NodeID, _ p2p.DiscReason) {
 				dropMu.Lock()
@@ -616,13 +658,10 @@ func TestDownloaderKeepsOriginWhenBatchBecameCanonical(t *testing.T) {
 		return out
 	}
 
-	t.Run("imported by the fetcher meanwhile", func(t *testing.T) {
-		out := run(t, true)
-		if !errors.Is(out.err, protocol.ErrBatchInconclusive) {
-			t.Fatalf("session error = %v, want ErrBatchInconclusive", out.err)
-		}
-		if errors.Is(out.err, protocol.ErrSyncOriginRejected) {
-			t.Fatalf("session error = %v: the origin was judged rejected", out.err)
+	expectOriginKept := func(t *testing.T, out outcome) {
+		t.Helper()
+		if errors.Is(out.err, protocol.ErrSyncOriginRejected) || errors.Is(out.err, protocol.ErrSyncPeerRejected) {
+			t.Fatalf("session error = %v: a peer was judged rejected", out.err)
 		}
 		if out.dropped || out.backedOff {
 			t.Fatalf("honest origin disconnected=%v (%v) backedOff=%v for a batch the node already holds",
@@ -631,10 +670,26 @@ func TestDownloaderKeepsOriginWhenBatchBecameCanonical(t *testing.T) {
 		if out.height != 13 || out.importerIn != 1 {
 			t.Fatalf("height = %d after %d imports, want 13 after 1", out.height, out.importerIn)
 		}
+	}
+
+	t.Run("imported by the fetcher meanwhile", func(t *testing.T) {
+		out := run(t, canonicalClassified)
+		if out.err != nil {
+			t.Fatalf("session error = %v, want nil: an already canonical batch is completed progress", out.err)
+		}
+		expectOriginKept(t, out)
+	})
+
+	t.Run("imported by the fetcher meanwhile, importer reports inconclusive", func(t *testing.T) {
+		out := run(t, canonicalUnclassified)
+		if !errors.Is(out.err, protocol.ErrBatchInconclusive) {
+			t.Fatalf("session error = %v, want ErrBatchInconclusive", out.err)
+		}
+		expectOriginKept(t, out)
 	})
 
 	t.Run("inconclusive and not canonical", func(t *testing.T) {
-		out := run(t, false)
+		out := run(t, notCanonical)
 		if !errors.Is(out.err, protocol.ErrSyncOriginRejected) || !errors.Is(out.err, protocol.ErrBatchInconclusive) {
 			t.Fatalf("session error = %v, want ErrSyncOriginRejected wrapping ErrBatchInconclusive", out.err)
 		}

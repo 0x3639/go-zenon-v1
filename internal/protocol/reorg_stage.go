@@ -30,10 +30,18 @@ type readyBlock struct {
 	// height is the height the session origin's header chain queued hash at.
 	height uint64
 	dm     *nom.DetailedMomentum
-	origin p2p.NodeID // peer that delivered the block
-	bytes  int64      // block cache size estimate
+	bytes  int64 // block cache size estimate
+	// deliverer is the peer that delivered dm in reply to a request for hash
+	// (cachedBlock.origin). An import failure of dm that its hash does not
+	// decide is held against this peer, not the session origin (LUP-184). A
+	// block retained across an import deferral goes back into the block cache
+	// under the same peer (LUP-193).
+	deliverer p2p.NodeID
 }
 
+// stagedBlock is a readyBlock held by a reorgStage. Spilling moves only dm to
+// the stage file: hash, height, bytes and deliverer stay in RAM, so a block
+// read back by take is still attributed to the peer that delivered it.
 type stagedBlock struct {
 	readyBlock       // dm is nil while the block is spilled
 	off, n     int64 // location of the spilled RLP encoding in the stage file
@@ -98,7 +106,8 @@ func (s *reorgStage) add(rb readyBlock) error {
 }
 
 // take returns the staged blocks in order, reading spilled blocks back from the
-// stage file. It leaves the stage as it is; the caller resets it.
+// stage file. Every block keeps the deliverer it was added with, spilled or
+// not. It leaves the stage as it is; the caller resets it.
 func (s *reorgStage) take() ([]readyBlock, error) {
 	out := make([]readyBlock, 0, len(s.blocks))
 	for _, sb := range s.blocks {

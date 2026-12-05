@@ -43,6 +43,11 @@ type forkPeer struct {
 	perReply int                       // blocks per BlocksMsg; 0 sends every served block in one reply
 	onBlocks func(hashes []types.Hash) // runs on each GetBlocksMsg before the reply
 	after    func()                    // runs after each reply
+	// alter returns what is served in place of a block; nil serves it as it is.
+	alter func(*nom.DetailedMomentum) *nom.DetailedMomentum
+	// emptyReply answers a request none of which is served with an empty
+	// BlocksMsg, which completes the request, instead of not replying.
+	emptyReply bool
 
 	mu     sync.Mutex
 	discon bool
@@ -73,13 +78,20 @@ func (p *forkPeer) RequestBlocks(hashes []types.Hash) error {
 		if p.serve != nil && !p.serve(h) {
 			continue
 		}
-		out = append(out, p.blocks[h])
+		dm := p.blocks[h]
+		if p.alter != nil {
+			dm = p.alter(dm)
+		}
+		out = append(out, dm)
 		if p.perReply > 0 && len(out) == p.perReply {
 			break
 		}
 	}
 	if len(out) == 0 {
-		return nil // no reply: the request stays in flight
+		if p.emptyReply {
+			p.dl.DeliverBlocks(p.id, nil)
+		}
+		return nil // otherwise no reply: the request stays in flight
 	}
 	p.dl.DeliverBlocks(p.id, out)
 	if p.after != nil {
@@ -106,6 +118,8 @@ type stageSyncFixture struct {
 	dl    *protocol.Downloader
 	peer  *forkPeer
 	spill string
+	// onImport, when set, sees every batch handed to ReorgManager.
+	onImport func(attr protocol.BatchAttribution, batch []*nom.DetailedMomentum)
 
 	mu      sync.Mutex
 	dropped []p2p.NodeID
@@ -158,10 +172,19 @@ func newStageSyncFixture(t *testing.T) *stageSyncFixture {
 			m, err := ms.ByHash(h)
 			return err == nil && m != nil
 		},
-		ImportBatch:       rm.ApplyBatch,
-		PreverifyBatch:    pipe.Preverify,
-		ImportPreverified: rm.ApplyBatchPreverified,
-		Quarantine:        rm.Quarantine(),
+		ImportBatch:    rm.ApplyAttributedBatch,
+		PreverifyBatch: pipe.Preverify,
+		ImportPreverified: func(ctx context.Context, attr protocol.BatchAttribution, pre []*pipeline.PreverifiedDetailed) (protocol.ReorgOutcome, error) {
+			if f.onImport != nil {
+				batch := make([]*nom.DetailedMomentum, len(pre))
+				for i, it := range pre {
+					batch[i] = it.Detailed
+				}
+				f.onImport(attr, batch)
+			}
+			return rm.ApplyAttributedBatchPreverified(ctx, attr, pre)
+		},
+		Quarantine: rm.Quarantine(),
 		OnDropPeer: func(id p2p.NodeID, _ p2p.DiscReason) {
 			f.mu.Lock()
 			f.dropped = append(f.dropped, id)
@@ -365,5 +388,162 @@ func TestDownloaderStopRemovesStagedReorgSpill(t *testing.T) {
 	f.wantLocalChainUnchanged(t)
 	if f.peer.disconnected() {
 		t.Fatal("Stop dropped the origin")
+	}
+}
+
+// LUP-184 x LUP-185: a reorg candidate is staged, and spilled to disk, while
+// its tail downloads. A helper delivers one of the staged blocks: the genuine
+// header, which is what its hash names and so passes the delivery check, under
+// a signature the hash does not commit to. The candidate fails at import on
+// that block after it was spilled and read back. The failure belongs to the
+// helper that delivered those bytes: the honest origin, whose hash list was
+// sound, is neither dropped nor quarantined, and the next session with it
+// completes the reorg.
+func TestDownloaderBlamesDelivererOfSpilledReorgBlock(t *testing.T) {
+	f := newStageSyncFixture(t)
+	origin := f.peer
+	const targetIdx = 3 // fork[3], height 15: staged after fork[0] took the RAM budget, so spilled
+	target := f.fork[targetIdx].Momentum.Hash
+	if h := f.fork[targetIdx].Momentum.Height; h > stageLocalTip {
+		t.Fatalf("target height %d is above the local tip %d: it would not be staged", h, stageLocalTip)
+	}
+
+	// The helper serves the target, altered, and nothing else. The origin
+	// serves every block but the target, and holds the fork tip back until the
+	// target has been delivered, so the target is staged below the tip.
+	var (
+		forged          *nom.DetailedMomentum
+		originServesAll bool
+		tipServed       int
+	)
+	origin.emptyReply = true
+	origin.serve = func(h types.Hash) bool {
+		switch {
+		case originServesAll:
+			return true
+		case h == target:
+			return false
+		case h == origin.tip:
+			// Served once so the downloader backs up to the fork point.
+			tipServed++
+			return tipServed == 1 || forged != nil
+		}
+		return true
+	}
+	helper := &forkPeer{
+		id:         makeNodeID(186),
+		dl:         f.dl,
+		blocks:     origin.blocks,
+		tip:        origin.tip,
+		emptyReply: true,
+		serve:      func(h types.Hash) bool { return h == target },
+	}
+	helper.alter = func(dm *nom.DetailedMomentum) *nom.DetailedMomentum {
+		forged = otherSignature(dm)
+		return forged
+	}
+	f.dl.RegisterPeer(helper)
+
+	type importCall struct {
+		attr  protocol.BatchAttribution
+		batch []*nom.DetailedMomentum
+	}
+	var imports []importCall
+	f.onImport = func(attr protocol.BatchAttribution, batch []*nom.DetailedMomentum) {
+		imports = append(imports, importCall{
+			attr:  protocol.BatchAttribution{Session: attr.Session, Deliverers: slices.Clone(attr.Deliverers)},
+			batch: slices.Clone(batch),
+		})
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), stageTestTimeout)
+	defer cancel()
+	err := f.dl.SynchroniseWith(ctx, origin)
+	if !errors.Is(err, protocol.ErrSyncPeerRejected) || errors.Is(err, protocol.ErrSyncOriginRejected) {
+		t.Fatalf("SynchroniseWith = %v, want ErrSyncPeerRejected without ErrSyncOriginRejected", err)
+	}
+	rej, ok := protocol.IsSideChainRejected(err)
+	if !ok || rej.OriginPeer != helper.id || rej.MomentumHash != target {
+		t.Fatalf("import rejection = %v, want a SideChainRejected of the target attributed to the helper", err)
+	}
+	if forged == nil {
+		t.Fatal("the helper was never asked for the target block")
+	}
+
+	// The rejected batch is the whole candidate: the staged blocks, then the tip.
+	if len(imports) == 0 {
+		t.Fatal("no batch reached import")
+	}
+	failed := imports[len(imports)-1]
+	if len(failed.batch) != stageForkLen {
+		t.Fatalf("rejected batch holds %d momentums, want the %d of the fork", len(failed.batch), stageForkLen)
+	}
+	if failed.attr.Session != origin.id {
+		t.Fatalf("rejected batch session = %s, want the origin", failed.attr.Session.ShortHex())
+	}
+	if len(failed.attr.Deliverers) != len(failed.batch) {
+		t.Fatalf("rejected batch names %d deliverers for %d momentums", len(failed.attr.Deliverers), len(failed.batch))
+	}
+	for i, dm := range failed.batch {
+		if dm.Momentum.Hash != f.fork[i].Momentum.Hash {
+			t.Fatalf("rejected batch[%d] is not fork block %d", i, i)
+		}
+		want := origin.id
+		if i == targetIdx {
+			want = helper.id
+		}
+		// Deliverers[i] itself, not DelivererAt, which would hide a lost
+		// deliverer behind its fallback to the session peer.
+		if got := failed.attr.Deliverers[i]; got != want {
+			t.Fatalf("rejected batch[%d] (height %d) attributed to %s, want its deliverer %s",
+				i, dm.Momentum.Height, got.ShortHex(), want.ShortHex())
+		}
+	}
+	// Block 0 stayed in RAM; the target was spilled and read back from disk,
+	// still carrying the bytes the helper delivered.
+	if failed.batch[0] != f.fork[0] {
+		t.Fatal("fork block 0 was expected to be staged in RAM")
+	}
+	if got := failed.batch[targetIdx]; got == forged || got == f.fork[targetIdx] {
+		t.Fatal("the target block was never spilled to disk and read back")
+	} else if !slices.Equal(got.Momentum.Signature, forged.Momentum.Signature) {
+		t.Fatal("the target block read back from the spill is not what the helper delivered")
+	}
+
+	if !helper.disconnected() || !f.rm.Quarantine().IsQuarantined(helper.id) {
+		t.Fatalf("helper that delivered the altered block: disconnected=%v quarantined=%v, want both",
+			helper.disconnected(), f.rm.Quarantine().IsQuarantined(helper.id))
+	}
+	if got := f.droppedPeers(); !slices.Equal(got, []p2p.NodeID{helper.id}) {
+		t.Fatalf("dropped peers = %v, want only the helper", got)
+	}
+	if origin.disconnected() || f.rm.Quarantine().IsQuarantined(origin.id) || f.dl.IsUnproductive(origin.id) {
+		t.Fatalf("honest origin penalized for the helper's bytes: disconnected=%v quarantined=%v unproductive=%v",
+			origin.disconnected(), f.rm.Quarantine().IsQuarantined(origin.id), f.dl.IsUnproductive(origin.id))
+	}
+	if f.rm.Rejected().Contains(target) {
+		t.Fatal("a forged signature got the genuine hash remembered as rejected")
+	}
+	f.wantLocalChainUnchanged(t)
+	if names := f.stageFiles(t); len(names) != 0 {
+		t.Fatalf("stage files left behind: %v", names)
+	}
+
+	// The origin was never at fault: the next session with it reorgs onto the fork.
+	originServesAll = true
+	if err := f.dl.SynchroniseWith(ctx, origin); err != nil {
+		t.Fatalf("second SynchroniseWith(origin) = %v, want nil", err)
+	}
+	if h, want := f.env.mp.Height(), uint64(stageForkParent+stageForkLen); h != want || f.env.mp.Hash() != origin.tip {
+		t.Fatalf("frontier = %s@%d, want the fork tip %s@%d", f.env.mp.Hash(), h, origin.tip, want)
+	}
+	if origin.disconnected() || f.rm.Quarantine().IsQuarantined(origin.id) {
+		t.Fatal("honest origin penalized after the reorg")
+	}
+	if got := f.droppedPeers(); !slices.Equal(got, []p2p.NodeID{helper.id}) {
+		t.Fatalf("dropped peers = %v, want only the helper", got)
+	}
+	if names := f.stageFiles(t); len(names) != 0 {
+		t.Fatalf("stage files left behind: %v", names)
 	}
 }

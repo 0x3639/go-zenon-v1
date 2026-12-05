@@ -99,13 +99,15 @@ func lup189CacheAccountingErrLocked(d *Downloader) error {
 	return nil
 }
 
-// lup189Momentums builds n momentums at heights 1..n. Every momentum, its one
-// account block and that block's one descendant carry the same sig/pk slices
-// (shared backing, so large payloads cost no extra test memory).
+// lup189Momentums builds n momentums at heights 2..n+1: height 1 is genesis,
+// which sync never fetches and DeliverBlocks never takes from a reply
+// (LUP-184). Every momentum, its one account block and that block's one
+// descendant carry the same sig/pk slices (shared backing, so large payloads
+// cost no extra test memory).
 func lup189Momentums(n int, sig, pk []byte) []*nom.DetailedMomentum {
 	out := make([]*nom.DetailedMomentum, n)
 	for i := range out {
-		height := uint64(i + 1)
+		height := uint64(i + 2)
 		out[i] = &nom.DetailedMomentum{
 			Momentum: &nom.Momentum{
 				Height:    height,
@@ -127,9 +129,11 @@ func lup189Momentums(n int, sig, pk []byte) []*nom.DetailedMomentum {
 }
 
 // lup189SyncingDownloader returns a Downloader in an active session whose
-// queue wants every momentum in dms.
+// queue wants every momentum in dms. The momentums carry synthetic hashes, so
+// the delivery check is off (trustDeliveries).
 func lup189SyncingDownloader(dms []*nom.DetailedMomentum) *Downloader {
 	d := NewDownloader(DownloaderConfig{})
+	trustDeliveries(d)
 	d.mu.Lock()
 	d.syncing = true
 	for _, dm := range dms {
@@ -693,6 +697,21 @@ func TestLUP189_CacheBlockLockedReplacementReleasesPriorCharge(t *testing.T) {
 //
 // Since LUP-185 the byte cap binds at any cache size and an arrival evicts the
 // highest cached heights until the cap holds again. So the first arrival must
+// lup189Deliver hands dms to DeliverBlocks as peer's reply to one GetBlocksMsg
+// for exactly their hashes, recorded in flight as the scheduler would: a reply
+// that answers no request is ignored (LUP-184).
+func lup189Deliver(d *Downloader, peer p2p.NodeID, dms []*nom.DetailedMomentum) int {
+	d.mu.Lock()
+	req := &blockReq{peerID: peer, hashes: make([]types.Hash, len(dms)), sentAt: d.clock.Now()}
+	for i, dm := range dms {
+		req.hashes[i] = dm.Momentum.Hash
+		d.pendingBlocks[dm.Momentum.Hash] = req
+	}
+	d.peerBlockReqs[peer] = append(d.peerBlockReqs[peer], req)
+	d.mu.Unlock()
+	return d.DeliverBlocks(peer, dms)
+}
+
 // evict every seeded entry, highest first, and nothing below them; later
 // arrivals fit without evicting. blockCacheBytes must equal the saturating sum
 // of the charges through every admission, eviction and release until only
@@ -728,7 +747,7 @@ func TestLUP189_NearMaxCachedBytesCannotWrapAdmission(t *testing.T) {
 
 			d := lup189SyncingDownloader(append(append([]*nom.DetailedMomentum(nil), small...), filler...))
 			peer := lup189NodeID(1)
-			if added := d.DeliverBlocks(peer, filler); added != len(filler) {
+			if added := lup189Deliver(d, peer, filler); added != len(filler) {
 				t.Fatalf("filler admitted %d of %d", added, len(filler))
 			}
 			lup189AssertCacheAccounting(t, d)
@@ -749,7 +768,7 @@ func TestLUP189_NearMaxCachedBytesCannotWrapAdmission(t *testing.T) {
 			}
 
 			for i, dm := range small {
-				if added := d.DeliverBlocks(peer, []*nom.DetailedMomentum{dm}); added != 1 {
+				if added := lup189Deliver(d, peer, []*nom.DetailedMomentum{dm}); added != 1 {
 					t.Fatalf("small head-of-line momentum %d admitted %d, want 1", i, added)
 				}
 				d.mu.Lock()
@@ -794,7 +813,7 @@ func TestLUP189_DeliverBlocksChargesSignaturePayloadsAgainstByteCap(t *testing.T
 	deliverAscending := func(t *testing.T, d *Downloader, dms []*nom.DetailedMomentum) {
 		t.Helper()
 		for i := 0; i < len(dms); i += 64 {
-			d.DeliverBlocks(peer, dms[i:i+64])
+			lup189Deliver(d, peer, dms[i:i+64])
 			lup189AssertCacheAccounting(t, d)
 		}
 	}
@@ -861,7 +880,7 @@ func TestLUP189_EvictAndPopReleaseExactChargedBytes(t *testing.T) {
 		for i := hi - 1; i >= hi-64; i-- {
 			chunk = append(chunk, dms[i])
 		}
-		d.DeliverBlocks(peer, chunk)
+		lup189Deliver(d, peer, chunk)
 		lup189AssertCacheAccounting(t, d)
 	}
 
@@ -885,10 +904,10 @@ func TestLUP189_EvictAndPopReleaseExactChargedBytes(t *testing.T) {
 		charged := d.blockCache[h].bytes
 		before := d.blockCacheBytes
 		if !d.uncacheBlockLocked(h) {
-			t.Fatalf("height %d missing at pop", i+1)
+			t.Fatalf("height %d missing at pop", dms[i].Momentum.Height)
 		}
 		if released := before - d.blockCacheBytes; released != charged {
-			t.Fatalf("pop of height %d released %d bytes, charged %d", i+1, released, charged)
+			t.Fatalf("pop of height %d released %d bytes, charged %d", dms[i].Momentum.Height, released, charged)
 		}
 		if err := lup189CacheAccountingErrLocked(d); err != nil {
 			t.Fatal(err)
@@ -977,7 +996,7 @@ func TestLUP189_SyncSessionKeepsCacheBytesExactAcrossInsertEvictPop(t *testing.T
 			defer headMu.Unlock()
 			return canon[h]
 		},
-		ImportBatch: func(ctx context.Context, _ p2p.NodeID, batch []*nom.DetailedMomentum) (ReorgOutcome, error) {
+		ImportBatch: func(ctx context.Context, _ BatchAttribution, batch []*nom.DetailedMomentum) (ReorgOutcome, error) {
 			checkMu.Lock()
 			imports++
 			first := imports == 1
@@ -1029,6 +1048,8 @@ func TestLUP189_SyncSessionKeepsCacheBytesExactAcrossInsertEvictPop(t *testing.T
 			return ReorgOutcome{Imported: len(batch), NewHeight: curH, NewHash: curHash}, nil
 		},
 	})
+
+	trustDeliveries(d)
 
 	origin := &lup189Peer{id: lup189NodeID(52), head: tip, height: total + 1}
 	origin.onHashes = func(from, count uint64) {

@@ -153,7 +153,7 @@ func TestDownloaderLocalImportFailureKeepsHonestOrigin(t *testing.T) {
 	t.Run("classification", func(t *testing.T) {
 		clk := common.NewMockClock(time.Unix(int64(protoTestGenesisTs), 0).UTC())
 		genHash := makeHash(1)
-		dm2 := &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: 2, PreviousHash: genHash, Hash: makeHash(276)}}
+		dm2 := authenticHeader(2, genHash)
 		localErr := fmt.Errorf("import: %w", fmt.Errorf("%w: disk full", chain.ErrLocalStateFailure))
 
 		var fatal error
@@ -162,7 +162,7 @@ func TestDownloaderLocalImportFailureKeepsHonestOrigin(t *testing.T) {
 		dl = protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead: func() (types.Hash, uint64) { return genHash, 1 },
 			HasMomentum: func(h types.Hash) bool { return h == genHash },
-			ImportBatch: func(context.Context, p2p.NodeID, []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+			ImportBatch: func(context.Context, protocol.BatchAttribution, []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
 				return protocol.ReorgOutcome{}, localErr
 			},
 			OnDropPeer:   func(p2p.NodeID, p2p.DiscReason) { dropped = true },
@@ -205,11 +205,9 @@ func TestDownloaderLocalImportFailureKeepsHonestOrigin(t *testing.T) {
 		var dropped bool
 		var dl *protocol.Downloader
 		dl = protocol.NewDownloader(protocol.DownloaderConfig{
-			CurrentHead: func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
-			HasMomentum: func(h types.Hash) bool { return h == env.genesis.Hash },
-			ImportBatch: func(ctx context.Context, origin p2p.NodeID, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
-				return rm.ApplyBatch(ctx, origin, batch)
-			},
+			CurrentHead:  func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
+			HasMomentum:  func(h types.Hash) bool { return h == env.genesis.Hash },
+			ImportBatch:  rm.ApplyAttributedBatch,
 			OnDropPeer:   func(p2p.NodeID, p2p.DiscReason) { dropped = true },
 			OnFatalError: func(err error) { fatal = err },
 			Clock:        env.clock,

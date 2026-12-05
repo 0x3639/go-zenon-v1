@@ -28,11 +28,18 @@ var (
 	ErrBatchInconclusive      = errors.New("protocol: candidate side-chain does not strictly surpass canonical frontier height")
 	ErrBatchNonContiguous     = errors.New("protocol: candidate momentum batch is not contiguous")
 	ErrBatchRejectedCandidate = errors.New("protocol: candidate momentum batch contains previously rejected momentum")
+	// ErrBatchAlreadyCanonical reports a batch every momentum of which is
+	// already canonical (imported meanwhile, e.g. from gossip): there is
+	// nothing to import and nothing to hold against any peer. It wraps
+	// ErrBatchInconclusive for callers that only tell import from no import.
+	ErrBatchAlreadyCanonical = fmt.Errorf("%w: every momentum is already canonical", ErrBatchInconclusive)
 )
 
 // SideChainRejected is returned whenever a candidate batch or side-chain fails
 // consensus/validation rules, attributing the rejection strictly to OriginPeer
-// so ONLY OriginPeer is quarantined (spec/08 §2.2, spec/09 §3.7).
+// so ONLY OriginPeer is quarantined (spec/08 §2.2, spec/09 §3.7). OriginPeer is
+// the peer the failure belongs to (BatchAttribution.culprit): the deliverer of
+// the failing momentum, or the session peer for a verdict its hash list decides.
 type SideChainRejected struct {
 	OriginPeer   p2p.NodeID
 	MomentumHash types.Hash
@@ -62,6 +69,70 @@ func IsSideChainRejected(err error) (*SideChainRejected, bool) {
 		return target, true
 	}
 	return nil, false
+}
+
+// BatchAttribution names the peers an import batch is held against (spec/08
+// §2.2, LUP-184). A sync batch is ordered by one peer's hash list (Session) but
+// its momentums may be delivered by several peers, each answering only for the
+// bytes it served.
+type BatchAttribution struct {
+	// Session is the peer whose hash list ordered the batch.
+	Session p2p.NodeID
+	// Deliverers[i] is the peer that delivered batch[i]. A missing or zero
+	// entry means Session delivered it.
+	Deliverers []p2p.NodeID
+}
+
+// DelivererAt returns the peer that delivered batch[i].
+func (a BatchAttribution) DelivererAt(i int) p2p.NodeID {
+	if i >= 0 && i < len(a.Deliverers) && !a.Deliverers[i].IsZero() {
+		return a.Deliverers[i]
+	}
+	return a.Session
+}
+
+// from returns the attribution of batch[off:].
+func (a BatchAttribution) from(off int) BatchAttribution {
+	if off <= 0 {
+		return a
+	}
+	if off >= len(a.Deliverers) {
+		return BatchAttribution{Session: a.Session}
+	}
+	return BatchAttribution{Session: a.Session, Deliverers: a.Deliverers[off:]}
+}
+
+// culprit returns the peer a rejection of batch[idx] for cause belongs to.
+//
+// A momentum that is not what its hash names (nil, or ComputeHash() != Hash)
+// was forged by whoever delivered it. A verdict the hash list alone decides
+// on momentums that are what their hashes name belongs to Session, which
+// listed them: the batch does not chain, it names a hash remembered as
+// rejected, or a pure hash-committed header verdict (shouldBlacklistMomentumHash).
+// Every other failure (uncommitted body bytes, signature, public key or
+// producer verdicts, account-block verdicts) concerns bytes the hash does not
+// fix and belongs to the deliverer of batch[idx], so a helper serving altered
+// bytes under a listed hash never gets an honest session peer quarantined.
+func (a BatchAttribution) culprit(batch []*nom.DetailedMomentum, idx int, cause error) p2p.NodeID {
+	if errors.Is(cause, ErrBatchNonContiguous) {
+		for i, dm := range batch {
+			if dm == nil || dm.Momentum == nil || dm.Momentum.ComputeHash() != dm.Momentum.Hash {
+				return a.DelivererAt(i)
+			}
+		}
+		return a.Session
+	}
+	if idx < 0 || idx >= len(batch) {
+		return a.Session
+	}
+	dm := batch[idx]
+	if dm == nil || dm.Momentum == nil || dm.Momentum.ComputeHash() != dm.Momentum.Hash {
+		return a.DelivererAt(idx)
+	}
+	if errors.Is(cause, ErrBatchRejectedCandidate) || shouldBlacklistMomentumHash(dm.Momentum, cause) {
+		return a.Session
+	}
+	return a.DelivererAt(idx)
 }
 
 // ReorgConfig configures a ReorgManager.
@@ -258,6 +329,8 @@ func shouldBlacklistMomentumHash(m *nom.Momentum, err error) bool {
 	return m.ComputeHash() == m.Hash
 }
 
+// rejectOrigin records a rejection of m for cause and quarantines origin, the
+// peer the failure belongs to (see BatchAttribution.culprit).
 func (rm *ReorgManager) rejectOrigin(origin p2p.NodeID, m *nom.Momentum, cause error) error {
 	var hash types.Hash
 	var height uint64
@@ -321,7 +394,18 @@ func (rm *ReorgManager) ApplyBatch(
 	originPeer p2p.NodeID,
 	batch []*nom.DetailedMomentum,
 ) (ReorgOutcome, error) {
-	return rm.applyBatchInternal(ctx, originPeer, batch, nil)
+	return rm.applyBatchInternal(ctx, BatchAttribution{Session: originPeer}, batch, nil)
+}
+
+// ApplyAttributedBatch is ApplyBatch for a batch whose momentums were
+// delivered by several peers: a rejection is held against attr.culprit, the
+// peer the failure belongs to, rather than the session peer (LUP-184).
+func (rm *ReorgManager) ApplyAttributedBatch(
+	ctx context.Context,
+	attr BatchAttribution,
+	batch []*nom.DetailedMomentum,
+) (ReorgOutcome, error) {
+	return rm.applyBatchInternal(ctx, attr, batch, nil)
 }
 
 // ApplyBatchPreverified validates and imports a contiguous batch whose Stage-2
@@ -330,6 +414,16 @@ func (rm *ReorgManager) ApplyBatch(
 func (rm *ReorgManager) ApplyBatchPreverified(
 	ctx context.Context,
 	originPeer p2p.NodeID,
+	pre []*pipeline.PreverifiedDetailed,
+) (ReorgOutcome, error) {
+	return rm.ApplyAttributedBatchPreverified(ctx, BatchAttribution{Session: originPeer}, pre)
+}
+
+// ApplyAttributedBatchPreverified is ApplyBatchPreverified with per-momentum
+// deliverer attribution (see ApplyAttributedBatch).
+func (rm *ReorgManager) ApplyAttributedBatchPreverified(
+	ctx context.Context,
+	attr BatchAttribution,
 	pre []*pipeline.PreverifiedDetailed,
 ) (ReorgOutcome, error) {
 	if len(pre) == 0 {
@@ -341,12 +435,12 @@ func (rm *ReorgManager) ApplyBatchPreverified(
 			batch[i] = it.Detailed
 		}
 	}
-	return rm.applyBatchInternal(ctx, originPeer, batch, pre)
+	return rm.applyBatchInternal(ctx, attr, batch, pre)
 }
 
 func (rm *ReorgManager) applyBatchInternal(
 	ctx context.Context,
-	originPeer p2p.NodeID,
+	attr BatchAttribution,
 	batch []*nom.DetailedMomentum,
 	pre []*pipeline.PreverifiedDetailed,
 ) (ReorgOutcome, error) {
@@ -361,13 +455,13 @@ func (rm *ReorgManager) applyBatchInternal(
 		if badIdx >= 0 && badIdx < len(batch) && batch[badIdx] != nil {
 			badMom = batch[badIdx].Momentum
 		}
-		return ReorgOutcome{}, rm.rejectOrigin(originPeer, badMom, err)
+		return ReorgOutcome{}, rm.rejectOrigin(attr.culprit(batch, badIdx, err), badMom, err)
 	}
 
 	// Fast O(1) check against previously rejected candidate hashes.
-	for _, dm := range batch {
+	for i, dm := range batch {
 		if rm.rejected.Contains(dm.Momentum.Hash) {
-			return ReorgOutcome{}, rm.rejectOrigin(originPeer, dm.Momentum, ErrBatchRejectedCandidate)
+			return ReorgOutcome{}, rm.rejectOrigin(attr.culprit(batch, i, ErrBatchRejectedCandidate), dm.Momentum, ErrBatchRejectedCandidate)
 		}
 	}
 
@@ -437,7 +531,7 @@ func (rm *ReorgManager) applyBatchInternal(
 		// the first candidate still inside its cooldown, re-checked under L1
 		// (LUP-193).
 		if batch[0].Momentum.Height == ourHeight+1 && batch[0].Momentum.PreviousHash == ourHash {
-			return rm.applyFastPathLocked(ctx, originPeer, batch, fastPre, readAhead, ourHeight, nowUnix)
+			return rm.applyFastPathLocked(ctx, attr, batch, fastPre, readAhead, ourHeight, nowUnix)
 		}
 
 		// Side-chain / reorg path.
@@ -451,8 +545,9 @@ func (rm *ReorgManager) applyBatchInternal(
 			return ReorgOutcome{}, nil, err
 		}
 		if divIdx == len(batch) {
-			// Entire batch is already canonical; does not strictly extend frontier.
-			return ReorgOutcome{}, nil, ErrBatchInconclusive
+			// Entire batch is already canonical: nothing to import, and no
+			// fault of whoever listed or delivered it.
+			return ReorgOutcome{NewHeight: ourHeight, NewHash: ourHash}, nil, ErrBatchAlreadyCanonical
 		}
 
 		sideChain := batch[divIdx:]
@@ -474,7 +569,7 @@ func (rm *ReorgManager) applyBatchInternal(
 		// Verify the fork ancestor is canonical, enforce the strict longest-chain
 		// rule, and pre-validate the side chain against the fork ancestor BEFORE
 		// rolling back any canonical state!
-		if err := rm.prevalidateSideChainLocked(originPeer, sideChain, forkHH, ourHeight, nowUnix); err != nil {
+		if err := rm.prevalidateSideChainLocked(attr.from(divIdx), sideChain, forkHH, ourHeight, nowUnix); err != nil {
 			return ReorgOutcome{}, nil, err
 		}
 
@@ -573,7 +668,7 @@ func (rm *ReorgManager) applyBatchInternal(
 				return ReorgOutcome{}, nil, fatalErr
 			}
 			endWindow(apSnap)
-			return ReorgOutcome{}, nil, rm.classifyImportError(originPeer, sideChain, failedIdx, ourHeight, importErr)
+			return ReorgOutcome{}, nil, rm.classifyImportError(attr.from(divIdx), sideChain, failedIdx, ourHeight, importErr)
 		}
 
 		// Side-chain succeeded and strictly surpassed old frontier height: the
@@ -651,7 +746,7 @@ func (rm *ReorgManager) firstDeferredCandidate(batch []*nom.DetailedMomentum) (i
 // L1 is released.
 func (rm *ReorgManager) applyFastPathLocked(
 	ctx context.Context,
-	originPeer p2p.NodeID,
+	attr BatchAttribution,
 	batch []*nom.DetailedMomentum,
 	pre []*pipeline.PreverifiedDetailed,
 	readAhead *pipeline.ReadAheadCache,
@@ -694,7 +789,7 @@ func (rm *ReorgManager) applyFastPathLocked(
 			notifies = append(notifies, notifyFn)
 		}
 		if segErr != nil {
-			err = rm.classifyImportError(originPeer, seg, failedIdx, frontierHeight, segErr)
+			err = rm.classifyImportError(attr.from(start), seg, failedIdx, frontierHeight, segErr)
 			break
 		}
 		start = end
@@ -784,11 +879,12 @@ func (rm *ReorgManager) canonicalPrefixLenLocked(batch []*nom.DetailedMomentum) 
 // ancestor's historical store: forkHH must be canonical, the side chain must
 // strictly outgrow ourHeight, no side momentum may be inside its deferred-import
 // cooldown, every side momentum must pass static verification, and the side
-// head must pass header and seal verification against the fork ancestor. The
-// pinned fork-ancestor view is released on every path, including a verifier or
-// seal-verifier panic. Caller holds L1.
+// head must pass header and seal verification against the fork ancestor. A
+// rejection is held against attr.culprit, where attr is the attribution of
+// sideChain (LUP-184). The pinned fork-ancestor view is released on every
+// path, including a verifier or seal-verifier panic. Caller holds L1.
 func (rm *ReorgManager) prevalidateSideChainLocked(
-	originPeer p2p.NodeID,
+	attr BatchAttribution,
 	sideChain []*nom.DetailedMomentum,
 	forkHH types.HashHeight,
 	ourHeight uint64,
@@ -826,9 +922,9 @@ func (rm *ReorgManager) prevalidateSideChainLocked(
 
 	// Pre-validate static hashes/Ed25519 across the entire sideChain AND
 	// validate sideHead against forkTarget (header verifier + seal verifier).
-	for _, dm := range sideChain {
+	for i, dm := range sideChain {
 		if err := verifier.VerifyMomentumStatic(dm.Momentum); err != nil {
-			return rm.rejectOrigin(originPeer, dm.Momentum, err)
+			return rm.rejectOrigin(attr.culprit(sideChain, i, err), dm.Momentum, err)
 		}
 	}
 	sideHead := sideChain[0]
@@ -836,14 +932,14 @@ func (rm *ReorgManager) prevalidateSideChainLocked(
 		WithMomentumStoreLoader(rm.mp.GetMomentumStoreAt)
 	if err := verifier.VerifyMomentum(forkVctx, sideHead, nowUnix); err != nil {
 		if isValidationRejection(err) {
-			return rm.rejectOrigin(originPeer, sideHead.Momentum, err)
+			return rm.rejectOrigin(attr.culprit(sideChain, 0, err), sideHead.Momentum, err)
 		}
 		return err
 	}
 	if rm.seal != nil {
 		if err := rm.seal.VerifySeal(forkTarget, sideHead.Momentum); err != nil {
 			if isValidationRejection(err) {
-				return rm.rejectOrigin(originPeer, sideHead.Momentum, err)
+				return rm.rejectOrigin(attr.culprit(sideChain, 0, err), sideHead.Momentum, err)
 			}
 			return err
 		}
@@ -867,17 +963,18 @@ func (rm *ReorgManager) applyMomentumOnFrontierLocked(
 }
 
 func (rm *ReorgManager) classifyImportError(
-	originPeer p2p.NodeID,
+	attr BatchAttribution,
 	batch []*nom.DetailedMomentum,
 	failedIdx int,
 	frontierHeight uint64,
 	err error,
 ) error {
 	var failMom *nom.DetailedMomentum
-	if failedIdx >= 0 && failedIdx < len(batch) {
+	if failedIdx < 0 || failedIdx >= len(batch) {
+		failedIdx = 0
+	}
+	if failedIdx < len(batch) {
 		failMom = batch[failedIdx]
-	} else if len(batch) > 0 {
-		failMom = batch[0]
 	}
 
 	// Detect far-embedded-receive deferral (frontier - MA >= 360) on local
@@ -896,7 +993,7 @@ func (rm *ReorgManager) classifyImportError(
 		if failMom != nil {
 			m = failMom.Momentum
 		}
-		return rm.rejectOrigin(originPeer, m, err)
+		return rm.rejectOrigin(attr.culprit(batch, failedIdx, err), m, err)
 	}
 	return err
 }
