@@ -1128,6 +1128,7 @@ func TestPreverifiedBlockParityAndPrecedence(t *testing.T) {
 		HashOK:       true,
 		SigOK:        true,
 		PoWOK:        true,
+		hashSnap:     newAccountBlockHashSnapshot(tampered),
 		pubKeySnap:   append([]byte(nil), tampered.PublicKey...),
 		sigSnap:      append([]byte(nil), tampered.Signature...),
 		addrSnap:     tampered.Address,
