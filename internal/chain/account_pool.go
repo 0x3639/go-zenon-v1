@@ -1285,8 +1285,9 @@ func (ap *AccountPool) RestoreUncommitted(snap *AccountPoolSnapshot) {
 // PruneStaleUncommitted evaluates req.FilterUncommittedChain across all
 // uncommitted user accounts, evicting each account's first definitively
 // rejected block and every higher-height descendant while deleting emptied
-// account managers. Blocks whose check hits an indeterminate (storage) error
-// are kept.
+// account managers. Blocks whose check hits an indeterminate error (storage
+// I/O, a closed snapshot, unreadable historical spork state) are kept (see
+// FilterUncommittedChain).
 func (ap *AccountPool) PruneStaleUncommitted(req *AcknowledgementRequirement) int {
 	batches, totalEvicted := ap.pruneStaleUncommittedDeferred(req)
 	ap.notifyDeletionBatches(batches)

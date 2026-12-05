@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
 // Downloader timing, windowing, and cache constants (spec/08 §2.2, OWNERSHIP.tsv).
@@ -536,27 +538,164 @@ func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
 	return added
 }
 
+// Fixed per-object heap costs charged by estimateDetailedMomentumBytes. Each is
+// rounded up past the in-memory size of the structs it covers to absorb
+// allocator size-class slack; TestLUP189_CacheByteOverheadsCoverStructSizes
+// pins that.
+const (
+	// detailedMomentumOverheadBytes covers the DetailedMomentum and Momentum
+	// structs (the fixed Hash, PreviousHash and ChangesHash arrays, the scalar
+	// fields, and the Data/Content/PublicKey/Signature/AccountBlocks slice
+	// headers) plus the blockCache map entry holding its cachedBlock.
+	detailedMomentumOverheadBytes int64 = 512
+	// accountBlockOverheadBytes covers one AccountBlock struct (its fixed
+	// hashes, addresses, Amount, Nonce, ChangesHash, scalars and the
+	// DescendantBlocks/Data/PublicKey/Signature slice headers).
+	accountBlockOverheadBytes int64 = 512
+	// blockPointerSlotBytes covers one *AccountBlock slot in an AccountBlocks
+	// or DescendantBlocks backing array. Every slot up to cap is charged,
+	// including nil slots and spare capacity past len.
+	blockPointerSlotBytes int64 = 8
+	// momentumContentEntryBytes covers one MomentumContent AccountHeader slot,
+	// charged up to cap.
+	momentumContentEntryBytes int64 = 64
+)
+
+// addCacheBytes returns a+b for non-negative byte counts, saturating at
+// math.MaxInt64 rather than wrapping negative.
+func addCacheBytes(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// mulCacheBytes returns n*unit for a non-negative element count, saturating at
+// math.MaxInt64 rather than wrapping negative.
+func mulCacheBytes(n int, unit int64) int64 {
+	if n <= 0 || unit <= 0 {
+		return 0
+	}
+	if int64(n) > math.MaxInt64/unit {
+		return math.MaxInt64
+	}
+	return int64(n) * unit
+}
+
+// blockCursor is one level of estimateDetailedMomentumBytes' descendant walk:
+// the sibling slice at that level and the index of the next sibling to visit.
+type blockCursor struct {
+	blocks []*nom.AccountBlock
+	next   int
+}
+
+// estimateDetailedMomentumBytes is a conservative heap-footprint estimate of dm
+// for blockCache byte budgeting (GC/RSS < 400 MB target). It charges every
+// variable-length payload decoding allocates at arbitrary length: the
+// momentum's Data, Content, PublicKey and Signature, and the Data, PublicKey
+// and Signature of every AccountBlock and every DescendantBlock at any depth.
+// PublicKey and Signature are not covered by the momentum or account-block
+// hash, so even an authentic block can carry multi-MiB values there (LUP-189).
+//
+// Byte payloads are fresh per-field clones of their wire value, so len is
+// charged (allocator size-class rounding aside). Content, AccountBlocks and
+// DescendantBlocks may be grown with append by a decoder, so their backing
+// arrays are charged at cap; only the live elements below len are visited.
+//
+// Descendants are walked with an explicit stack of per-level cursors, never
+// recursion, because nom accepts nesting up to MaxDescendantDepth. The stack
+// holds one cursor per level of the current path, so scratch space is
+// O(depth) however wide any level is. dm must be acyclic, as wire decoding
+// guarantees: a block that is its own descendant would make the walk unbounded.
+// A node reachable through several parents is charged once per path, which
+// only overestimates. All arithmetic saturates at math.MaxInt64, and the walk
+// stops as soon as the estimate saturates.
 func estimateDetailedMomentumBytes(dm *nom.DetailedMomentum) int64 {
 	if dm == nil {
 		return 0
 	}
-	// Conservative heap footprint estimate for GC/RSS budgeting (< 400 MB target).
-	size := int64(512)
-	if dm.Momentum != nil {
-		size += int64(len(dm.Momentum.Content)*64 + len(dm.Momentum.Data))
+	size := detailedMomentumOverheadBytes
+	if m := dm.Momentum; m != nil {
+		size = addCacheBytes(size, mulCacheBytes(cap(m.Content), momentumContentEntryBytes))
+		size = addCacheBytes(size, int64(len(m.Data)))
+		size = addCacheBytes(size, int64(len(m.PublicKey)))
+		size = addCacheBytes(size, int64(len(m.Signature)))
 	}
-	for _, blk := range dm.AccountBlocks {
+	size = addCacheBytes(size, mulCacheBytes(cap(dm.AccountBlocks), blockPointerSlotBytes))
+	if len(dm.AccountBlocks) == 0 {
+		return size
+	}
+	stack := []blockCursor{{blocks: dm.AccountBlocks}}
+	for len(stack) > 0 && size < math.MaxInt64 {
+		top := &stack[len(stack)-1]
+		if top.next >= len(top.blocks) {
+			stack[len(stack)-1] = blockCursor{}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		blk := top.blocks[top.next]
+		top.next++
 		if blk == nil {
 			continue
 		}
-		size += 512 + int64(len(blk.Data))
-		for _, desc := range blk.DescendantBlocks {
-			if desc != nil {
-				size += 512 + int64(len(desc.Data))
-			}
+		size = addCacheBytes(size, accountBlockOverheadBytes)
+		size = addCacheBytes(size, int64(len(blk.Data)))
+		size = addCacheBytes(size, int64(len(blk.PublicKey)))
+		size = addCacheBytes(size, int64(len(blk.Signature)))
+		size = addCacheBytes(size, mulCacheBytes(cap(blk.DescendantBlocks), blockPointerSlotBytes))
+		if len(blk.DescendantBlocks) > 0 {
+			// top is not used past this append, which may move the stack.
+			stack = append(stack, blockCursor{blocks: blk.DescendantBlocks})
 		}
 	}
 	return size
+}
+
+// cacheBlockLocked stores cb in blockCache under h and charges exactly
+// cb.bytes to blockCacheBytes (saturating, never wrapping negative). An entry
+// already cached under h is released first, so replacing one never
+// double-charges.
+func (d *Downloader) cacheBlockLocked(h types.Hash, cb cachedBlock) {
+	if cb.bytes < 0 {
+		cb.bytes = 0
+	}
+	d.uncacheBlockLocked(h)
+	d.blockCache[h] = cb
+	d.blockCacheBytes = addCacheBytes(d.blockCacheBytes, cb.bytes)
+}
+
+// uncacheBlockLocked removes h from blockCache and releases exactly the bytes
+// charged when it was admitted, so insert, evict and pop stay symmetric.
+func (d *Downloader) uncacheBlockLocked(h types.Hash) bool {
+	cb, ok := d.blockCache[h]
+	if !ok {
+		return false
+	}
+	delete(d.blockCache, h)
+	if d.blockCacheBytes == math.MaxInt64 {
+		// The running total saturated, so subtracting would under-count the
+		// remaining entries. Re-derive it; only absurd estimates get here.
+		d.blockCacheBytes = d.cachedBytesLocked()
+		return true
+	}
+	d.blockCacheBytes -= cb.bytes
+	if d.blockCacheBytes < 0 {
+		d.blockCacheBytes = 0
+	}
+	return true
+}
+
+// cachedBytesLocked sums the bytes charged for every blockCache entry,
+// saturating at math.MaxInt64.
+func (d *Downloader) cachedBytesLocked() int64 {
+	var total int64
+	for _, cb := range d.blockCache {
+		total = addCacheBytes(total, cb.bytes)
+	}
+	return total
 }
 
 // evictHighestCachedLocked evicts the single cached block with strictly highest
@@ -567,26 +706,19 @@ func (d *Downloader) evictHighestCachedLocked(incomingHeight uint64) bool {
 	var (
 		victimHash   types.Hash
 		victimHeight uint64
-		victimBytes  int64
 		found        bool
 	)
 	for h, cb := range d.blockCache {
 		if cb.height > incomingHeight && (!found || cb.height > victimHeight) {
 			victimHash = h
 			victimHeight = cb.height
-			victimBytes = cb.bytes
 			found = true
 		}
 	}
 	if !found {
 		return false
 	}
-	delete(d.blockCache, victimHash)
-	d.blockCacheBytes -= victimBytes
-	if d.blockCacheBytes < 0 {
-		d.blockCacheBytes = 0
-	}
-	return true
+	return d.uncacheBlockLocked(victimHash)
 }
 
 // DeliverBlocks accepts a BlocksMsg (0x16) reply from peerID into the bounded
@@ -594,6 +726,12 @@ func (d *Downloader) evictHighestCachedLocked(incomingHeight uint64) bool {
 // on cache saturation (P6-01), immediately re-queues missing tails on partial
 // SoftResponseLimit replies without 9s stall or 1m peer ban (P6-04), and updates
 // per-peer EWMA throughput/RTT metrics (P6-02).
+//
+// Every momentum in blocks must be acyclic: no AccountBlock may be reachable
+// from its own DescendantBlocks. Wire decoding always yields trees, and the
+// byte estimate charged against BlockCacheMaxBytes walks every descendant, so
+// an in-process caller handing over a cyclic graph would make that walk
+// unbounded.
 func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMomentum) int {
 	d.mu.Lock()
 	if !d.syncing {
@@ -657,7 +795,9 @@ func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMome
 
 		dmSize := estimateDetailedMomentumBytes(dm)
 		overCount := len(d.blockCache) >= BlockCacheLimit
-		overBytes := d.blockCacheBytes+dmSize > BlockCacheMaxBytes && len(d.blockCache) >= HeadOfLinePrioritySlots
+		// Compare as dmSize > cap-cached: blockCacheBytes is never negative, so
+		// this cannot wrap even when dmSize saturates at math.MaxInt64.
+		overBytes := dmSize > BlockCacheMaxBytes-d.blockCacheBytes && len(d.blockCache) >= HeadOfLinePrioritySlots
 		if overCount || overBytes {
 			// P6-01: Check cache capacity BEFORE removing pendingBlocks; evict a
 			// strictly higher-height cached block if available so lower heights
@@ -670,13 +810,12 @@ func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMome
 			}
 		}
 
-		d.blockCache[h] = cachedBlock{
+		d.cacheBlockLocked(h, cachedBlock{
 			dm:     dm,
 			height: dm.Momentum.Height,
 			origin: peerID,
 			bytes:  dmSize,
-		}
-		d.blockCacheBytes += dmSize
+		})
 		delete(d.pendingBlocks, h)
 		delete(d.softRetryExclude, h)
 		delete(d.retryOnOrigin, h)
@@ -1134,7 +1273,25 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 						}
 						return false, res.err
 					}
-					if IsImportDeferred(res.err) || errors.Is(res.err, context.Canceled) || errors.Is(res.err, context.DeadlineExceeded) {
+					// Local, non-peer failures end the session WITHOUT disconnecting or
+					// backing off the origin: the batch was never judged invalid, so
+					// a later session simply retries it. This covers deferred far
+					// embedded receives, cancellation, and vmerr.ErrVerifierInternal
+					// (e.g. this node cannot load the historical MomentumStore a
+					// delayed embedded receive is anchored at, or a local DB/VM
+					// fault). ReorgManager never quarantines on these either
+					// (isValidationRejection); dropping here would evict honest
+					// peers one by one (issue #74 / LUP-225).
+					if IsImportDeferred(res.err) || errors.Is(res.err, vmerr.ErrVerifierInternal) ||
+						errors.Is(res.err, context.Canceled) || errors.Is(res.err, context.DeadlineExceeded) {
+						return false, res.err
+					}
+					// This node could not read the historical spork state an
+					// acknowledgement recency check needs (LUP-142). That is a
+					// local fault, not a verdict on the batch: end the session
+					// without disconnecting, backing off, or quarantining the
+					// origin, and without halting the node (not fatal).
+					if errors.Is(res.err, chain.ErrHistoricalSporkStateUnavailable) {
 						return false, res.err
 					}
 					if d.cfg.CurrentHead != nil {
@@ -1493,18 +1650,12 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 			if readyCount > 0 {
 				for i := 0; i < readyCount; i++ {
 					h := d.blockOrder[i].hash
-					if cb, ok := d.blockCache[h]; ok {
-						d.blockCacheBytes -= cb.bytes
-						delete(d.blockCache, h)
-					}
+					d.uncacheBlockLocked(h)
 					delete(d.hashQueueSet, h)
 					delete(d.pendingBlocks, h)
 					delete(d.softRetryExclude, h)
 					delete(d.retryOnOrigin, h)
 					d.inFlightImportSet[h] = struct{}{}
-				}
-				if d.blockCacheBytes < 0 {
-					d.blockCacheBytes = 0
 				}
 				d.blockOrder = d.blockOrder[readyCount:]
 				// Compact backing array to prevent monotonic slice memory growth.
