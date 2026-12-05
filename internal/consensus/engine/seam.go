@@ -36,6 +36,7 @@ var (
 	ErrMProducerInvalid           = errors.New("momentum producer is invalid")
 	ErrConsensusEngineUnavailable = errors.New("consensus: engine unavailable")
 	ErrConsensusV2NotConfigured   = errors.New("consensus: ConsensusV2Spork active but v2 engine is not configured")
+	ErrConsensusV2StartAborted    = errors.New("consensus: switcher stopped while v2 engine was starting")
 	ErrInvalidMomentum            = errors.New("consensus: nil or invalid momentum")
 	ErrNilMomentumStore           = errors.New("consensus: nil momentum store")
 	ErrWeightOverflow             = errors.New("consensus: delegation weight uint256 overflow")

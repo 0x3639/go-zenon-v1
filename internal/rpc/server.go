@@ -480,11 +480,14 @@ type Server struct {
 func NewServer(cfg Config, backend Backend) *Server {
 	cfg = cfg.withDefaults()
 	disp := NewDispatcher(cfg.MaxBatchCalls, cfg.MaxBatchResponseBytes)
+	disp.SetLogger(cfg.Logger)
 	subs := NewSubscriptionManager(cfg.MaxSubscriptionsPerConn, cfg.MaxSubscriptions)
 	lc := newRPCLifecycle()
 
 	enabled := ParseEnabledNamespaces(cfg.Endpoints)
-	registerAllAPIs(disp, &backend, subs, enabled)
+	registerAllAPIs(disp, &backend, subs, enabled, ledgerAPIOptions{
+		publish: newPublishAdmissionLimits(cfg.PublishReorgWaitBudget, cfg.MaxParkedPublishes),
+	})
 
 	s := &Server{
 		cfg:            cfg,

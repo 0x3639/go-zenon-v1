@@ -2874,50 +2874,83 @@ def Laws.hot_cache_coherent_after_add_and_pop(vs, p, k, hcoh, hs, hfin):
                       (p_add, (pe1, p_pop_orig))))))
 
 # Law 19: finality_watermark_forbids_deep_pop
-law nat_le_of_not_le:
-  for a: Nat
-  for b: Nat
-  for h: {Nat.is_le(a, b) == False{} : Bool}
-  {Nat.is_le(b, a) == True{} : Bool}
+# Pop only unblocks when finalized < height, so the popped height still covers finalized.
+law vs_pop_do_fin_le_height:
+  for blocked: Bool
+  for +h: Nat
+  for +fin: Nat
+  for fr: List<&2, M.KVEntry>
+  for hot: List<&2, M.KVEntry>
+  for fwds: List<&2, M.HeightPatch>
+  for +rbs: List<&2, M.HeightPatch>
+  for hb: {Nat.is_le(h, fin) == blocked : Bool}
+  for hinv: {Nat.is_le(fin, h) == True{} : Bool}
+  {Nat.is_le(M.vs_finalized(M.vs_pop_do(blocked, h, fin, fr, hot, fwds, rbs)),
+             M.vs_height(M.vs_pop_do(blocked, h, fin, fr, hot, fwds, rbs))) == True{} : Bool}
 
-def nat_le_of_not_le(a, b, h):
-  match a b:
-    case 0n 0n:
-      {==}
-    case 0n 1n+bp:
-      Arith.absurd({Nat.is_le(1n+bp, 0n) == True{} : Bool}, Arith.bool_true_ne_false(h))
-    case 1n+_ 0n:
-      {==}
-    case 1n+ap 1n+bp:
-      nat_le_of_not_le(ap, bp, h)
+def vs_pop_do_fin_le_height(blocked, h, fin, fr, hot, fwds, rbs, hb, hinv):
+  match blocked h:
+    case True{} _:
+      hinv
+    case False{} 0n:
+      Arith.absurd({Nat.is_le(fin, 0n) == True{} : Bool},
+        Arith.bool_true_ne_false(Equal.trans(Bool, True{}, Nat.is_le(0n, fin), False{},
+          Equal.sym(Bool, Nat.is_le(0n, fin), True{}, Arith.nat_le_zero(fin)), hb)))
+    case False{} 1n+hp:
+      Equal.trans(Bool, Nat.is_le(fin, hp), Nat.is_lt(fin, 1n+hp), True{},
+        Equal.sym(Bool, Nat.is_lt(fin, 1n+hp), Nat.is_le(fin, hp), Arith.nat_lt_succ_le(fin, hp)),
+        Arith.nat_le_false_implies_lt(1n+hp, fin, hb))
 
-law nat_max_ge_l_step:
-  for le: Bool
-  for +a: Nat
-  for +b: Nat
-  for hle: {Nat.is_le(a, b) == le : Bool}
-  {Nat.is_le(a, M.nat_max_step(le, a, b)) == True{} : Bool}
+# An applied advance names a height <= h; an ignored one keeps the old watermark.
+law vs_set_finalized_do_bounded:
+  for adv: Bool
+  for +h: Nat
+  for +fin: Nat
+  for +n: Nat
+  for fr: List<&2, M.KVEntry>
+  for hot: List<&2, M.KVEntry>
+  for fwds: List<&2, M.HeightPatch>
+  for rbs: List<&2, M.HeightPatch>
+  for hadv: {Bool.and(Nat.is_lt(fin, n), Nat.is_le(n, h)) == adv : Bool}
+  for hinv: {Nat.is_le(fin, h) == True{} : Bool}
+  {Nat.is_le(M.vs_finalized(M.vs_set_finalized_do(adv, h, fin, n, fr, hot, fwds, rbs)),
+             M.vs_height(M.vs_set_finalized_do(adv, h, fin, n, fr, hot, fwds, rbs))) == True{} : Bool}
 
-def nat_max_ge_l_step(le, a, b, hle):
-  match le:
+def vs_set_finalized_do_bounded(adv, h, fin, n, fr, hot, fwds, rbs, hadv, hinv):
+  match adv:
     case True{}:
-      hle
+      Arith.bool_and_elim_r(Nat.is_lt(fin, n), Nat.is_le(n, h), hadv)
     case False{}:
-      Arith.nat_le_refl(a)
+      hinv
 
-law nat_max_ge_r_step:
-  for le: Bool
-  for +a: Nat
-  for +b: Nat
-  for hle: {Nat.is_le(a, b) == le : Bool}
-  {Nat.is_le(b, M.nat_max_step(le, a, b)) == True{} : Bool}
+# SetFinalizedHeight is monotonic, advances to exactly n when allowed, and is otherwise a no-op.
+law vs_set_finalized_do_spec:
+  for adv: Bool
+  for +h: Nat
+  for +fin: Nat
+  for +n: Nat
+  for +fr: List<&2, M.KVEntry>
+  for +hot: List<&2, M.KVEntry>
+  for +fwds: List<&2, M.HeightPatch>
+  for +rbs: List<&2, M.HeightPatch>
+  for hadv: {Bool.and(Nat.is_lt(fin, n), Nat.is_le(n, h)) == adv : Bool}
+  {Nat.is_le(fin, M.vs_finalized(M.vs_set_finalized_do(adv, h, fin, n, fr, hot, fwds, rbs))) == True{} : Bool}
+  & ({adv == True{} : Bool} ->
+     {M.vs_finalized(M.vs_set_finalized_do(adv, h, fin, n, fr, hot, fwds, rbs)) == n : Nat})
+  & ({adv == False{} : Bool} ->
+     {M.vs_set_finalized_do(adv, h, fin, n, fr, hot, fwds, rbs) == M.VS{h, fin, fr, hot, fwds, rbs} : M.VersionedStore})
 
-def nat_max_ge_r_step(le, a, b, hle):
-  match le:
+def vs_set_finalized_do_spec(adv, h, fin, n, fr, hot, fwds, rbs, hadv):
+  match adv:
     case True{}:
-      Arith.nat_le_refl(b)
+      (Arith.nat_lt_implies_le(fin, n, Arith.bool_and_elim_l(Nat.is_lt(fin, n), Nat.is_le(n, h), hadv)),
+       (ht => {==},
+        hf => Arith.absurd({M.VS{h, n, fr, hot, fwds, rbs} == M.VS{h, fin, fr, hot, fwds, rbs} : M.VersionedStore},
+          Arith.bool_true_ne_false(hf))))
     case False{}:
-      nat_le_of_not_le(a, b, hle)
+      (Arith.nat_le_refl(fin),
+       (ht => Arith.absurd({fin == n : Nat}, Arith.bool_false_ne_true(ht)),
+        hf => {==}))
 
 law vs_pop_blocked_eq:
   for +h: Nat
@@ -2935,10 +2968,13 @@ def vs_pop_blocked_eq(h, fin, fr, hot, fwds, rbs, hle):
 
 def Laws.finality_watermark_forbids_deep_pop(vs, new_fin):
   match vs:
-    case M.VS{+h, +fin, fr, hot, fwds, rbs}:
+    case M.VS{+h, +fin, +fr, +hot, +fwds, +rbs}:
       (hle => vs_pop_blocked_eq(h, fin, fr, hot, fwds, rbs, hle),
-       (nat_max_ge_l_step(Nat.is_le(fin, new_fin), fin, new_fin, {==}),
-        nat_max_ge_r_step(Nat.is_le(fin, new_fin), fin, new_fin, {==})))
+       (hinv => vs_pop_do_fin_le_height(Nat.is_le(h, fin), h, fin, fr, hot, fwds, rbs, {==}, hinv),
+        (hinv => vs_set_finalized_do_bounded(Bool.and(Nat.is_lt(fin, new_fin), Nat.is_le(new_fin, h)),
+                   h, fin, new_fin, fr, hot, fwds, rbs, {==}, hinv),
+         vs_set_finalized_do_spec(Bool.and(Nat.is_lt(fin, new_fin), Nat.is_le(new_fin, h)),
+           h, fin, new_fin, fr, hot, fwds, rbs, {==}))))
 
 # =============================================================================
 # Section 5: ChainCache & End-to-End BatchCommitter Story (Laws 20-24)

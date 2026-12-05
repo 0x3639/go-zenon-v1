@@ -62,6 +62,21 @@ func makeHash(n uint64) types.Hash {
 	return h
 }
 
+// authenticHeader returns a header-only DetailedMomentum at height on top of
+// prev whose Hash is its ComputeHash(): the Downloader only caches momentums
+// that are what their hash names (LUP-184).
+func authenticHeader(height uint64, prev types.Hash) *nom.DetailedMomentum {
+	return authenticHeaderAt(height, prev, 0)
+}
+
+// authenticHeaderAt is authenticHeader with TimestampUnix set to ts, so that
+// headers at one height on one parent can still be told apart by hash.
+func authenticHeaderAt(height uint64, prev types.Hash, ts uint64) *nom.DetailedMomentum {
+	m := &nom.Momentum{Height: height, PreviousHash: prev, TimestampUnix: ts}
+	m.Hash = m.ComputeHash()
+	return &nom.DetailedMomentum{Momentum: m}
+}
+
 type protoTestEnv struct {
 	nomEng   storage.KVEngine
 	nomStore *storage.VersionedStore
@@ -80,11 +95,42 @@ type protoTestEnv struct {
 
 func newProtoTestEnv(t *testing.T, funded []pKey) *protoTestEnv {
 	t.Helper()
+	return newProtoTestEnvWith(t, funded, protoTestEnvOptions{})
+}
+
+// newProtoTestEnvWithEngines is newProtoTestEnv over caller-supplied NomStore
+// and ChainCache engines (for example fault-injecting wrappers). The env owns
+// and closes both engines.
+func newProtoTestEnvWithEngines(t *testing.T, funded []pKey, nomEng, cacheEng storage.KVEngine) *protoTestEnv {
+	t.Helper()
+	return newProtoTestEnvWith(t, funded, protoTestEnvOptions{nomEngine: nomEng, cacheEngine: cacheEng})
+}
+
+// protoTestEnvOptions customizes newProtoTestEnvWith. The zero value matches
+// newProtoTestEnv.
+type protoTestEnvOptions struct {
+	// nomEngine backs the nom VersionedStore (default: a fresh MemEngine).
+	nomEngine storage.KVEngine
+	// cacheEngine backs the ChainCache (default: a fresh MemEngine).
+	cacheEngine storage.KVEngine
+	// extraGenesis adds entries (for example spork records) to the genesis patch.
+	extraGenesis func(*storage.Patch)
+}
+
+func newProtoTestEnvWith(t *testing.T, funded []pKey, envOpts protoTestEnvOptions) *protoTestEnv {
+	t.Helper()
 	prod := makePKey(1)
 	sporkK := makePKey(2)
 	params := common.AlphanetParams().WithGenesis(int64(protoTestGenesisTs), sporkK.addr)
 
-	nomEng := storage.NewMemEngine()
+	nomEng := envOpts.nomEngine
+	if nomEng == nil {
+		nomEng = storage.NewMemEngine()
+	}
+	cacheEng := envOpts.cacheEngine
+	if cacheEng == nil {
+		cacheEng = storage.NewMemEngine()
+	}
 	hot := storage.NewHotStateCache(4 << 20)
 	opts := storage.DefaultVersionedOptions()
 	opts.HotCache = hot
@@ -92,7 +138,6 @@ func newProtoTestEnv(t *testing.T, funded []pKey) *protoTestEnv {
 	if err != nil {
 		t.Fatalf("NewVersionedStore: %v", err)
 	}
-	cacheEng := storage.NewMemEngine()
 	cc, err := cache.NewChainCache(cacheEng)
 	if err != nil {
 		t.Fatalf("NewChainCache: %v", err)
@@ -135,6 +180,9 @@ func newProtoTestEnv(t *testing.T, funded []pKey) *protoTestEnv {
 		fusedKey[len(plasmaPref)+1] = 0x02
 		copy(fusedKey[len(plasmaPref)+2:], k.addr[:])
 		genPatch.Put(fusedKey, bal32[:])
+	}
+	if envOpts.extraGenesis != nil {
+		envOpts.extraGenesis(genPatch)
 	}
 
 	genMom := &nom.Momentum{
@@ -1042,7 +1090,7 @@ func TestDownloaderWindowedSyncOriginDropAndReadyToProduce60sStall(t *testing.T)
 			m, err := ms.ByHash(h)
 			return err == nil && m != nil
 		},
-		ImportBatch: rm.ApplyBatch,
+		ImportBatch: rm.ApplyAttributedBatch,
 		Quarantine:  rm.Quarantine(),
 		Clock:       env.clock,
 	})
@@ -2172,14 +2220,14 @@ func TestDownloaderGenesisHashStallResistance(t *testing.T) {
 		dlOverlap = protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead: func() (types.Hash, uint64) { return genH, localH.Load() },
 			HasMomentum: func(h types.Hash) bool { return h == genH },
-			ImportBatch: func(_ context.Context, _ p2p.NodeID, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+			ImportBatch: func(_ context.Context, _ protocol.BatchAttribution, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
 				// Trigger single reorg rewind (nextHeaderH = 2 <= localHeight 5).
 				return protocol.ReorgOutcome{}, protocol.ErrBatchMisplaced
 			},
 			Clock: clk,
 		})
 
-		fork6 := &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: 6, PreviousHash: makeHash(55), Hash: makeHash(66)}}
+		fork6 := authenticHeader(6, makeHash(55))
 		var reqNum atomic.Int32
 		peer := &trackingSyncPeer{
 			id:         makeNodeID(902),
@@ -2241,7 +2289,7 @@ func TestDownloaderUnverifiedFakeHashFanoutProtectionAndVerifiedParallelism(t *t
 		dl = protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead: func() (types.Hash, uint64) { return genHash, 1 },
 			HasMomentum: func(h types.Hash) bool { return h == genHash },
-			ImportBatch: func(_ context.Context, _ p2p.NodeID, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+			ImportBatch: func(_ context.Context, _ protocol.BatchAttribution, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
 				return protocol.ReorgOutcome{}, nil
 			},
 			Clock: clk,
@@ -2346,7 +2394,7 @@ func TestDownloaderUnverifiedFakeHashFanoutProtectionAndVerifiedParallelism(t *t
 				m, err := ms.ByHash(h)
 				return err == nil && m != nil
 			},
-			ImportBatch: rm.ApplyBatch,
+			ImportBatch: rm.ApplyAttributedBatch,
 			Quarantine:  rm.Quarantine(),
 			Clock:       env.clock,
 		})
@@ -2633,14 +2681,14 @@ func TestProtocolOnFatalErrorPropagation(t *testing.T) {
 		var dropped bool
 		clk := common.NewMockClock(time.Unix(int64(protoTestGenesisTs), 0).UTC())
 		genHash := makeHash(1)
-		h2 := makeHash(uint64(200 + idx))
-		dm2 := &nom.DetailedMomentum{Momentum: &nom.Momentum{Height: 2, PreviousHash: genHash, Hash: h2}}
+		dm2 := authenticHeader(2, genHash)
+		h2 := dm2.Momentum.Hash
 
 		var dl *protocol.Downloader
 		dl = protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead: func() (types.Hash, uint64) { return genHash, 1 },
 			HasMomentum: func(h types.Hash) bool { return h == genHash },
-			ImportBatch: func(_ context.Context, _ p2p.NodeID, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+			ImportBatch: func(_ context.Context, _ protocol.BatchAttribution, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
 				return protocol.ReorgOutcome{}, targetErr
 			},
 			OnDropPeer: func(_ p2p.NodeID, _ p2p.DiscReason) {
@@ -2846,7 +2894,7 @@ func TestDownloaderOversizedNewestFirstTailTruncation(t *testing.T) {
 			m, err := ms.ByHash(h)
 			return err == nil && m != nil
 		},
-		ImportBatch: rm.ApplyBatch,
+		ImportBatch: rm.ApplyAttributedBatch,
 		Quarantine:  rm.Quarantine(),
 		Clock:       env.clock,
 	})

@@ -291,15 +291,7 @@ func (n *Node) startLocked(ctx context.Context) error {
 
 	n.hotCache = storage.NewHotStateCache(sizing.hotCacheBytes)
 
-	nomOpts := storage.DefaultVersionedOptions()
-	nomOpts.FullDelete = true
-	nomOpts.StoreForwardPatches = true
-	// Flush & fsync every canonical nom commit out of Pebble v2's 32 KiB
-	// LogWriter partial-block buffer so confirmed momentums survive SIGKILL,
-	// OOM kill, forced exit, and sudden power loss without rolling back.
-	nomOpts.SyncWrites = true
-	nomOpts.HotCache = n.hotCache
-	nomStore, err := storage.NewVersionedStore(n.nomDB.AsKVEngine(), nomOpts)
+	nomStore, err := storage.NewVersionedStore(n.nomDB.AsKVEngine(), nomVersionedOptions(n.hotCache))
 	if err != nil {
 		return fmt.Errorf("node: open nom VersionedStore: %w", err)
 	}
@@ -466,6 +458,9 @@ func (n *Node) startLocked(ctx context.Context) error {
 		Clock:        n.clock,
 		Logger:       n.logger,
 		OnFatalError: n.recordFatalError,
+		// Spill sync reorg candidates next to the chain data, not into a
+		// /tmp that may be RAM-backed. The DataPath lock makes it ours alone.
+		SpillDir: n.cfg.DataPath,
 	})
 	if err != nil {
 		if ownsNetKey {
@@ -481,7 +476,9 @@ func (n *Node) startLocked(ctx context.Context) error {
 	n.stateMu.Unlock()
 
 	// 7. RPC server (HTTP + RFC 6455 WS).
-	rpcSrv := rpc.NewServer(n.cfg.RPC.ToServerConfig(), n.buildRPCBackend())
+	rpcCfg := n.cfg.RPC.ToServerConfig()
+	rpcCfg.Logger = n.logger
+	rpcSrv := rpc.NewServer(rpcCfg, n.buildRPCBackend())
 	if err := rpcSrv.Start(ctx); err != nil {
 		return fmt.Errorf("node: start RPC server: %w", err)
 	}
@@ -676,6 +673,23 @@ func (n *Node) startSlotSchedulerLocked(ctx context.Context, ticker election.Tic
 			}
 		}
 	})
+}
+
+// nomVersionedOptions returns the VersionedOptions for the canonical nom store.
+func nomVersionedOptions(hot *storage.HotStateCache) storage.VersionedOptions {
+	opts := storage.DefaultVersionedOptions()
+	opts.FullDelete = true
+	opts.StoreForwardPatches = true
+	// Flush & fsync every canonical nom commit out of Pebble v2's 32 KiB
+	// LogWriter partial-block buffer so confirmed momentums survive SIGKILL,
+	// OOM kill, forced exit, and sudden power loss without rolling back.
+	opts.SyncWrites = true
+	opts.HotCache = hot
+	// Skip the rollback prior-value read for nom keys the protocol guarantees
+	// are new. DefaultVersionedOptions leaves this nil because the classifier
+	// is only valid for the nom key layout.
+	opts.KnownNewKey = storage.IsNomKnownNewKey
+	return opts
 }
 
 type pebbleSizing struct {
