@@ -1475,6 +1475,10 @@ func TestFetcherNotifyConcurrentInvariants(t *testing.T) {
 		},
 	})
 
+	// sawAlternates counts the calls after which the first announced hash had
+	// an alternate announcer waiting. Expiries and failed requests use the
+	// alternates up, so the table may hold none by the end of the run.
+	var sawAlternates atomic.Int64
 	var wg sync.WaitGroup
 	for p := 0; p < peers; p++ {
 		for c := 0; c < callers; c++ {
@@ -1492,6 +1496,9 @@ func TestFetcherNotifyConcurrentInvariants(t *testing.T) {
 						batch[j] = pool[rng.Intn(poolSize)]
 					}
 					f.Notify(peer, batch)
+					if _, alts, ok := f.AnnouncersForTest(batch[0]); ok && len(alts) > 0 {
+						sawAlternates.Add(1)
+					}
 					switch rng.Intn(40) {
 					case 0:
 						clockNs.Add(int64(FetcherAnnounceFetchTimeout / 2))
@@ -1550,10 +1557,11 @@ func TestFetcherNotifyConcurrentInvariants(t *testing.T) {
 	if len(counts) != len(f.announcesByPr) {
 		t.Fatalf("%d peers in the table, %d in announcesByPr", len(counts), len(f.announcesByPr))
 	}
-	if alternates == 0 {
-		t.Fatal("weak run: no hash had an alternate announcer")
+	if sawAlternates.Load() == 0 {
+		t.Fatal("weak run: no hash ever had an alternate announcer")
 	}
-	t.Logf("tracked=%d alternates=%d peers=%d requests=%d", len(f.announces), alternates, len(counts), reqCalls.Load())
+	t.Logf("tracked=%d alternates=%d (seen after %d calls) peers=%d requests=%d",
+		len(f.announces), alternates, sawAlternates.Load(), len(counts), reqCalls.Load())
 }
 
 type notifyFuncClock func() time.Time
