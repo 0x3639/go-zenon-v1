@@ -84,6 +84,12 @@ type Options struct {
 	DisableAutoSlotLoop bool
 	// SporkPollInterval overrides P2P SwitcherServer's Libp2pSpork poll cadence (default 1s).
 	SporkPollInterval time.Duration
+	// UncommittedUserBlockTTL configures AccountPool's post-DynamicPlasmaSpork
+	// stalled uncommitted user-block head TTL in momentums:
+	//   - 0 (default): uses chain.DefaultUncommittedUserBlockTTL (360 momentums).
+	//   - < 0: disables automatic TTL eviction.
+	//   - > 0: explicit momentum TTL threshold.
+	UncommittedUserBlockTTL int
 	// Version and Commit populate stats.processInfo.
 	Version string
 	Commit  string
@@ -327,7 +333,10 @@ func (n *Node) startLocked(ctx context.Context) error {
 	sporkIdx := chain.NewSporkIndex(params)
 	timeIdx := chain.NewTimestampIndex()
 	delegIdx := chain.NewDelegationIndex()
-	accountPool := chain.NewAccountPool(nomStore)
+	accountPool := chain.NewAccountPoolWithConfig(chain.AccountPoolConfig{
+		Stable:                  nomStore,
+		UncommittedUserBlockTTL: n.opts.UncommittedUserBlockTTL,
+	})
 
 	momentumPool, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
 		NomStore:        nomStore,

@@ -927,8 +927,10 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 				apBatches = append(apBatches, pruned...)
 			}
 		}
-		if expired, _ := mp.accountPool.pruneExpiredUncommittedDeferred(m.Height); len(expired) > 0 {
-			apBatches = append(apBatches, expired...)
+		if m.Height > 1 && mp.sporkIdx.IsSporkActiveAt(m.Height, types.DynamicPlasmaSpork) {
+			if expired, _ := mp.accountPool.pruneExpiredUncommittedDeferred(m.Height); len(expired) > 0 {
+				apBatches = append(apBatches, expired...)
+			}
 		}
 	}
 
@@ -1246,8 +1248,10 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 				apBatches = append(apBatches, pruned...)
 			}
 		}
-		if expired, _ := mp.accountPool.pruneExpiredUncommittedDeferred(lastH); len(expired) > 0 {
-			apBatches = append(apBatches, expired...)
+		if lastH > 1 && mp.sporkIdx.IsSporkActiveAt(lastH, types.DynamicPlasmaSpork) {
+			if expired, _ := mp.accountPool.pruneExpiredUncommittedDeferred(lastH); len(expired) > 0 {
+				apBatches = append(apBatches, expired...)
+			}
 		}
 	}
 

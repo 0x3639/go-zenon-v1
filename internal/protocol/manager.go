@@ -294,9 +294,10 @@ type ProtocolManager struct {
 
 	// rebroadcaster manages bounded, price-aware re-gossip of stuck uncommitted
 	// user blocks on canonical momentum commits (owned by tg).
-	rebroadcastWake     chan struct{}
-	rebroadcastListener *rebroadcastMomentumListener
-	rebroadcaster       *txRebroadcaster
+	rebroadcastWake        chan struct{}
+	rebroadcastListener    *rebroadcastMomentumListener
+	rebroadcastAcctWatcher *rebroadcastAccountListener
+	rebroadcaster          *txRebroadcaster
 
 	// deferredTxBytes is the TxMsg wire size currently retained by all peers'
 	// deferred admission queues (bounded by MaxDeferredTxBytes).
@@ -410,6 +411,7 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		rebroadcaster:   newTxRebroadcaster(),
 	}
 	pm.rebroadcastListener = &rebroadcastMomentumListener{pm: pm}
+	pm.rebroadcastAcctWatcher = &rebroadcastAccountListener{rb: pm.rebroadcaster}
 
 	pm.downloader = NewDownloader(DownloaderConfig{
 		CurrentHead:       pm.currentHead,
@@ -455,8 +457,20 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		Clock:        clk,
 	})
 
-	pm.mempool = NewGossipMempoolV1(ap, pm.AdmitAccountBlock, pm.BroadcastTxs)
+	pm.mempool = NewGossipMempoolV1(ap, pm.AdmitAccountBlock, pm.broadcastLocalTxs)
 	return pm, nil
+}
+
+// broadcastLocalTxs disseminates freshly admitted local RPC blocks, clearing any
+// stale per-peer KnownTxs entries first so identical signed bytes resubmitted
+// after an earlier eviction propagate immediately.
+func (pm *ProtocolManager) broadcastLocalTxs(blocks []*nom.AccountBlock) {
+	for _, blk := range blocks {
+		if blk != nil {
+			pm.ForgetKnownTx(blk.Hash)
+		}
+	}
+	pm.BroadcastTxs(blocks)
 }
 
 // Protocol returns the p2p.Protocol descriptor for "eth"/61 (Length 16).
@@ -484,6 +498,9 @@ func (pm *ProtocolManager) Start(ctx context.Context) error {
 	}
 	pm.downloader.Start(tg.Context())
 	pm.fetcher.Start(tg.Context())
+	if pm.ap != nil && pm.rebroadcastAcctWatcher != nil {
+		pm.ap.RegisterListener(pm.rebroadcastAcctWatcher)
+	}
 	if pm.mp != nil && pm.rebroadcastListener != nil {
 		pm.mp.RegisterListener(pm.rebroadcastListener)
 	}
@@ -502,6 +519,9 @@ func (pm *ProtocolManager) Stop() {
 
 	if pm.mp != nil && pm.rebroadcastListener != nil {
 		pm.mp.UnregisterListener(pm.rebroadcastListener)
+	}
+	if pm.ap != nil && pm.rebroadcastAcctWatcher != nil {
+		pm.ap.UnregisterListener(pm.rebroadcastAcctWatcher)
 	}
 
 	// Disconnect active peers outside peerSetMu.
@@ -1315,6 +1335,22 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 			}
 		}
 
+		// Cheap pre-verification price reject for gossiped user blocks on
+		// accounts with no uncommitted entries (guaranteed not to be a Case-2
+		// competing fork replacement): drops underpriced gossip spam before
+		// Ed25519/PoW/VM work using a strict lower bound on canonical BasePlasma.
+		if gossip && isDP && pF >= pow.MinResourcePrice && pW >= pow.MinResourcePrice &&
+			!types.IsEmbeddedAddress(blk.Address) && !pm.ap.HasUncommittedBlocks(blk.Address) {
+			minBase := minUserBlockBasePlasma(blk)
+			valid := pow.ValidPrice(blk.FusedPlasma, blk.Difficulty, minBase, pF, pW, true)
+			if !valid && grace.FusionPrice >= pow.MinResourcePrice && grace.WorkPrice >= pow.MinResourcePrice {
+				valid = pow.ValidPrice(blk.FusedPlasma, blk.Difficulty, minBase, grace.FusionPrice, grace.WorkPrice, true)
+			}
+			if !valid {
+				return pow.ErrBlockPriceTooSmall
+			}
+		}
+
 		vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
 		tx, err := pm.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
 			StrictPoW:            true,
@@ -1336,6 +1372,22 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 			return admit(tx, isDP, pF, pW)
 		})
 	})
+}
+
+// minUserBlockBasePlasma returns a strict, spork-independent lower bound on
+// canonical BasePlasma for a non-embedded user AccountBlock so underpriced
+// gossip spam can be rejected before running Ed25519/PoW/VM verification.
+func minUserBlockBasePlasma(blk *nom.AccountBlock) uint64 {
+	if blk == nil || blk.IsReceiveBlock() {
+		return pow.AccountBlockBasePlasma
+	}
+	if types.IsEmbeddedAddress(blk.ToAddress) {
+		return pow.EmbeddedSimplePlasma
+	}
+	if len(blk.Data) > pow.MaxDataLength {
+		return pow.AccountBlockBasePlasma
+	}
+	return pow.AccountBlockBasePlasma + uint64(len(blk.Data))*pow.ABByteDataPlasma
 }
 
 // BroadcastMomentum propagates dm across connected peers that do not yet know

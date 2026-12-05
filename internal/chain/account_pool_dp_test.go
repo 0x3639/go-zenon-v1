@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/0x3639/go-zenon-v1/internal/nom"
@@ -274,8 +275,11 @@ func TestMomentumPoolAutomaticUncommittedTTLEviction(t *testing.T) {
 	}
 	defer mp.Close()
 
-	commitEmptyMom := func(h uint64, prev types.Hash) *nom.Momentum {
+	commitMom := func(h uint64, prev types.Hash, changes *storage.Patch) *nom.Momentum {
 		t.Helper()
+		if changes == nil {
+			changes = storage.NewPatch()
+		}
 		m := &nom.Momentum{
 			Version:         1,
 			ChainIdentifier: 1,
@@ -286,15 +290,15 @@ func TestMomentumPoolAutomaticUncommittedTTLEviction(t *testing.T) {
 		m.Hash = m.ComputeHash()
 		if err := mp.AddMomentumTransaction(&MomentumTransaction{
 			Detailed: &nom.DetailedMomentum{Momentum: m},
-			Changes:  storage.NewPatch(),
+			Changes:  changes,
 		}); err != nil {
 			t.Fatalf("AddMomentumTransaction(%d): %v", h, err)
 		}
 		return m
 	}
 
-	m1 := commitEmptyMom(1, types.ZeroHash)
-	m2 := commitEmptyMom(2, m1.Hash)
+	m1 := commitMom(1, types.ZeroHash, nil)
+	m2 := commitMom(2, m1.Hash, nil)
 
 	var deletedAddrs []types.Address
 	ap.RegisterListener(&funcAccountListener{
@@ -308,6 +312,7 @@ func TestMomentumPoolAutomaticUncommittedTTLEviction(t *testing.T) {
 
 	alice := testUserAddr(211)
 	bob := testUserAddr(212)
+	carol := testUserAddr(213)
 	a1 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m1.Identifier(), 21_000, 0, 21_000, 21_000, 1)
 	a2 := makePricedSendBlock(alice, bob, 2, a1.Hash, m1.Identifier(), 21_000, 0, 21_000, 21_000, 2)
 	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: a1}, false, 1000, 1000); err != nil {
@@ -317,20 +322,538 @@ func TestMomentumPoolAutomaticUncommittedTTLEviction(t *testing.T) {
 		t.Fatalf("add a2: %v", err)
 	}
 
-	// Admitted at height 2, TTL = 4 -> survives through heights 3, 4, 5; automatically evicted at height 6!
+	// Phase 1 (pre-DynamicPlasmaSpork): automatic TTL eviction MUST be disabled
+	// even well past height 2 + ttl (heights 3..8).
 	prev := m2.Hash
-	for h := uint64(3); h <= 5; h++ {
-		m := commitEmptyMom(h, prev)
+	for h := uint64(3); h <= 8; h++ {
+		m := commitMom(h, prev, nil)
 		prev = m.Hash
-		if !ap.HasUncommittedBlock(alice, a1.Identifier()) {
-			t.Fatalf("alice evicted prematurely at height %d", h)
+		if !ap.HasUncommittedBlock(alice, a1.Identifier()) || !ap.HasUncommittedBlock(alice, a2.Identifier()) {
+			t.Fatalf("pre-DP alice evicted prematurely at height %d", h)
 		}
 	}
-	_ = commitEmptyMom(6, prev)
+	if len(deletedAddrs) != 0 {
+		t.Fatalf("pre-DP deleted events = %v, want empty", deletedAddrs)
+	}
+
+	// Phase 2 (post-DynamicPlasmaSpork via AddMomentumTransaction):
+	// Activate DynamicPlasmaSpork with EnforcementHeight=10 at height 9.
+	p9 := storage.NewPatch()
+	rawDP, err := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 10}.EncodeABI()
+	if err != nil {
+		t.Fatalf("EncodeABI DP spork: %v", err)
+	}
+	kDP := NomSporkKey(types.DynamicPlasmaSpork)
+	p9.Put(kDP[:], rawDP)
+	m9 := commitMom(9, prev, p9)
+	if !ap.HasUncommittedBlock(alice, a1.Identifier()) {
+		t.Fatal("alice evicted at height 9 before DP EnforcementHeight=10")
+	}
+
+	// Height 10: DynamicPlasmaSpork is active, and alice's headSinceHeight=2 (10-2 >= 4) -> auto-evicted!
+	m10 := commitMom(10, m9.Hash, nil)
 	if ap.HasUncommittedBlocks(alice) {
-		t.Fatal("MomentumPool commit at height 6 (2 + TTL=4) did not automatically evict stalled alice chain")
+		t.Fatal("MomentumPool commit at height 10 (DP active, headSince=2, TTL=4) did not evict stalled alice chain")
 	}
 	if len(deletedAddrs) != 2 || deletedAddrs[0] != alice || deletedAddrs[1] != alice {
 		t.Fatalf("deleted listener events = %v, want [alice, alice]", deletedAddrs)
+	}
+
+	// Phase 3 (post-DynamicPlasmaSpork via CommitCoalescedBatch):
+	// Admit carol at height 10 (headSince=10 -> expires at height 14).
+	deletedAddrs = nil
+	c1 := makePricedSendBlock(carol, bob, 1, types.ZeroHash, m10.Identifier(), 21_000, 0, 21_000, 21_000, 3)
+	c2 := makePricedSendBlock(carol, bob, 2, c1.Hash, m10.Identifier(), 21_000, 0, 21_000, 21_000, 4)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: c1}, true, 1000, 1000); err != nil {
+		t.Fatalf("add c1: %v", err)
+	}
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: c2}, true, 1000, 1000); err != nil {
+		t.Fatalf("add c2: %v", err)
+	}
+
+	// Commit heights 11..14 via CommitCoalescedBatch.
+	mp.AcquireInsert()
+	bc, err := vs.NewBatchCommitter()
+	if err != nil {
+		mp.ReleaseInsert()
+		t.Fatalf("NewBatchCommitter: %v", err)
+	}
+	var items []CoalescedMomentumItem
+	prev = m10.Hash
+	for h := uint64(11); h <= 14; h++ {
+		m := &nom.Momentum{
+			Version:         2,
+			ChainIdentifier: 1,
+			PreviousHash:    prev,
+			Height:          h,
+			TimestampUnix:   1_700_000_000 + h*10,
+			NextFusionPrice: 1000,
+			NextWorkPrice:   1000,
+		}
+		m.Hash = m.ComputeHash()
+		fp, fpErr := ensureMomentumFrontierPatch(m, storage.NewPatch())
+		if fpErr != nil {
+			bc.Abort()
+			mp.ReleaseInsert()
+			t.Fatalf("ensureMomentumFrontierPatch(%d): %v", h, fpErr)
+		}
+		if stErr := bc.Stage(h, m.Hash, fp); stErr != nil {
+			bc.Abort()
+			mp.ReleaseInsert()
+			t.Fatalf("bc.Stage(%d): %v", h, stErr)
+		}
+		items = append(items, CoalescedMomentumItem{
+			Detailed:  &nom.DetailedMomentum{Momentum: m},
+			FullPatch: fp,
+		})
+		prev = m.Hash
+	}
+	evBatch, err := mp.CommitCoalescedBatch(bc, items)
+	if err != nil {
+		mp.ReleaseInsert()
+		t.Fatalf("CommitCoalescedBatch(11..14): %v", err)
+	}
+	// Unlock-Before-Callback Law: zero AccountPool delete callbacks while L1 is held!
+	if len(deletedAddrs) != 0 {
+		mp.ReleaseInsert()
+		t.Fatalf("TTL delete callbacks fired while L1 held: %v", deletedAddrs)
+	}
+	mp.ReleaseInsert()
+
+	if ap.HasUncommittedBlocks(carol) {
+		t.Fatal("CommitCoalescedBatch(11..14) did not evict stalled carol chain at height 14")
+	}
+	evBatch.Notify()
+	if len(deletedAddrs) != 2 || deletedAddrs[0] != carol || deletedAddrs[1] != carol {
+		t.Fatalf("deferred coalesced TTL delete callbacks = %v, want [carol, carol]", deletedAddrs)
+	}
+}
+
+func TestAccountPoolCase2UnderpricedHeadReplacementDoesNotExtendTTL(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	commitEmpty := func(h uint64) {
+		t.Helper()
+		var mh types.Hash
+		mh[0] = 0x66
+		mh[31] = byte(h)
+		if err := vs.Add(h, mh, storage.NewPatch()); err != nil {
+			t.Fatalf("vs.Add(%d): %v", h, err)
+		}
+	}
+	for h := uint64(1); h <= 5; h++ {
+		commitEmpty(h)
+	}
+
+	const testTTL = 10
+	ap := NewAccountPoolWithConfig(AccountPoolConfig{
+		Stable:                  vs,
+		UncommittedUserBlockTTL: testTTL,
+	})
+
+	alice := testUserAddr(221)
+	carol := testUserAddr(222)
+	bob := testUserAddr(223)
+	ma := types.HashHeight{Hash: testHash(1), Height: 1}
+
+	// Find two blocks with identical underpriced FusedPlasma=21,000 where bSmall.Hash < bOrig.Hash.
+	bOrig := makePricedSendBlock(alice, bob, 1, types.ZeroHash, ma, 21_000, 0, 21_000, 21_000, 1)
+	var bSmall *nom.AccountBlock
+	for amt := uint64(2); amt < 500; amt++ {
+		cand := makePricedSendBlock(alice, bob, 1, types.ZeroHash, ma, 21_000, 0, 21_000, 21_000, amt)
+		if bytes.Compare(cand.Hash[:], bOrig.Hash[:]) < 0 {
+			bSmall = cand
+			break
+		}
+		if bytes.Compare(bOrig.Hash[:], cand.Hash[:]) < 0 {
+			bSmall = bOrig
+			bOrig = cand
+			break
+		}
+	}
+	if bSmall == nil {
+		t.Fatal("failed to construct smaller-hash tie-break block")
+	}
+
+	// Admit bOrig for alice and cOrig for carol at height 5 (valid at pF=1000).
+	cOrig := makePricedSendBlock(carol, bob, 1, types.ZeroHash, ma, 21_000, 0, 21_000, 21_000, 1)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: bOrig}, true, 1000, 1000); err != nil {
+		t.Fatalf("add bOrig: %v", err)
+	}
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: cOrig}, true, 1000, 1000); err != nil {
+		t.Fatalf("add cOrig: %v", err)
+	}
+
+	// Advance frontier to height 10 with pF=1200 (both 21,000-fused blocks are now underpriced).
+	for h := uint64(6); h <= 10; h++ {
+		commitEmpty(h)
+	}
+
+	// Case-2 replacement on alice with an underpriced smaller-hash block (F=21,000 < 25,200 at pF=1200):
+	// replacement succeeds via smaller-hash tie-break, but MUST NOT reset headSinceHeight (stays 5)!
+	if err := ap.AddAccountBlockTransactionWithGrace(
+		&AccountBlockTransaction{Block: bSmall},
+		true, 1200, 1000, PriceGrace{FusionPrice: 1000, WorkPrice: 1000},
+	); err != nil {
+		t.Fatalf("Case-2 smaller-hash underpriced replacement failed: %v", err)
+	}
+	if !ap.HasUncommittedBlock(alice, bSmall.Identifier()) {
+		t.Fatal("alice head was not replaced by bSmall")
+	}
+
+	// Case-2 replacement on carol with a FRONTIER-PRICE-VALID higher-priced block (F=25,200 at pF=1200):
+	// replacement MUST advance carol's headSinceHeight from 5 to 10!
+	cValid := makePricedSendBlock(carol, bob, 1, types.ZeroHash, ma, 25_200, 0, 21_000, 25_200, 2)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: cValid}, true, 1200, 1000); err != nil {
+		t.Fatalf("Case-2 frontier-valid replacement failed: %v", err)
+	}
+
+	// At height 15 (5 + TTL=10): alice MUST expire despite the underpriced replacement at height 10,
+	// whereas carol MUST survive until height 20 (10 + TTL=10)!
+	if n := ap.PruneExpiredUncommitted(15); n != 1 {
+		t.Fatalf("PruneExpiredUncommitted(15) = %d, want 1 (alice only)", n)
+	}
+	if ap.HasUncommittedBlocks(alice) {
+		t.Fatal("underpriced Case-2 smaller-hash replacement wrongly extended alice's TTL")
+	}
+	if !ap.HasUncommittedBlock(carol, cValid.Identifier()) {
+		t.Fatal("frontier-valid Case-2 replacement failed to advance carol's TTL")
+	}
+	if n := ap.PruneExpiredUncommitted(19); n != 0 {
+		t.Fatalf("PruneExpiredUncommitted(19) = %d, want 0", n)
+	}
+	if n := ap.PruneExpiredUncommitted(20); n != 1 {
+		t.Fatalf("PruneExpiredUncommitted(20) = %d, want 1 (carol)", n)
+	}
+}
+
+func TestAccountPoolReorgWindowTTLAndUserBlockCountInvariants(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	for h := uint64(1); h <= 5; h++ {
+		var mh types.Hash
+		mh[0] = 0x77
+		mh[31] = byte(h)
+		if err := vs.Add(h, mh, storage.NewPatch()); err != nil {
+			t.Fatalf("vs.Add(%d): %v", h, err)
+		}
+	}
+
+	ap := NewAccountPoolWithConfig(AccountPoolConfig{
+		Stable:                  vs,
+		UncommittedUserBlockTTL: 10,
+	})
+	alice := testUserAddr(231)
+	bob := testUserAddr(232)
+	ma := types.HashHeight{Hash: testHash(1), Height: 1}
+
+	// Embedded-only pool: HasAnyUncommitted() == true, HasAnyUncommittedUserBlocks() == false.
+	emb := makeReceiveBlock(types.PillarContract, 1, types.ZeroHash, ma, testHash(0xbb))
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: emb}, false, 1000, 1000); err != nil {
+		t.Fatalf("add emb: %v", err)
+	}
+	if !ap.HasAnyUncommitted() {
+		t.Fatal("HasAnyUncommitted = false with embedded block")
+	}
+	if ap.HasAnyUncommittedUserBlocks() {
+		t.Fatal("HasAnyUncommittedUserBlocks = true when only embedded blocks exist")
+	}
+
+	// Add user block a1 at height 5 -> headSince=5, expires at 15.
+	a1 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, ma, 21_000, 0, 21_000, 21_000, 1)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: a1}, false, 1000, 1000); err != nil {
+		t.Fatalf("add a1: %v", err)
+	}
+	if !ap.HasAnyUncommittedUserBlocks() {
+		t.Fatal("HasAnyUncommittedUserBlocks = false after user block insert")
+	}
+
+	// Failed reorg: BeginReorgWindow snapshots state, side-chain prunes alice, then EndReorgWindow(snap) restores!
+	snap := ap.BeginReorgWindow()
+	if n := ap.PruneExpiredUncommitted(15); n != 1 {
+		t.Fatalf("during reorg PruneExpiredUncommitted(15) = %d, want 1", n)
+	}
+	if ap.HasAnyUncommittedUserBlocks() {
+		t.Fatal("HasAnyUncommittedUserBlocks = true after pruning only user block during reorg")
+	}
+	ap.EndReorgWindow(snap)
+	if !ap.HasAnyUncommittedUserBlocks() || !ap.HasUncommittedBlock(alice, a1.Identifier()) {
+		t.Fatal("failed reorg EndReorgWindow(snap) did not restore user block and userBlocksAtomic")
+	}
+	if ap.earliestExpiryHeight.Load() != 15 {
+		t.Fatalf("earliestExpiryHeight after failed reorg restore = %d, want 15", ap.earliestExpiryHeight.Load())
+	}
+
+	// Winning reorg: BeginReorgWindow -> prune alice -> EndReorgWindow(nil) keeps post-reorg state!
+	_ = ap.BeginReorgWindow()
+	if n := ap.PruneExpiredUncommitted(15); n != 1 {
+		t.Fatalf("winning reorg PruneExpiredUncommitted(15) = %d, want 1", n)
+	}
+	ap.EndReorgWindow(nil)
+	if ap.HasAnyUncommittedUserBlocks() || ap.HasUncommittedBlocks(alice) {
+		t.Fatal("winning reorg EndReorgWindow(nil) did not preserve pruned state")
+	}
+	if ap.earliestExpiryHeight.Load() != 0 {
+		t.Fatalf("earliestExpiryHeight after winning reorg = %d, want 0", ap.earliestExpiryHeight.Load())
+	}
+	if !ap.HasAnyUncommitted() {
+		t.Fatal("embedded block lost across winning reorg")
+	}
+}
+
+func TestAccountPoolEarliestExpiryAndCountsRandomizedProperty(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	curHeight := uint64(1)
+	commitNext := func() {
+		t.Helper()
+		var mh types.Hash
+		mh[0] = 0x88
+		mh[24] = byte(curHeight >> 24)
+		mh[25] = byte(curHeight >> 16)
+		mh[26] = byte(curHeight >> 8)
+		mh[27] = byte(curHeight)
+		if err := vs.Add(curHeight, mh, storage.NewPatch()); err != nil {
+			t.Fatalf("vs.Add(%d): %v", curHeight, err)
+		}
+		curHeight++
+	}
+	for i := 0; i < 5; i++ {
+		commitNext()
+	}
+
+	const testTTL = 12
+	ap := NewAccountPoolWithConfig(AccountPoolConfig{
+		Stable:                  vs,
+		UncommittedUserBlockTTL: testTTL,
+	})
+
+	users := make([]types.Address, 12)
+	for i := range users {
+		users[i] = testUserAddr(byte(120 + i))
+	}
+	embAddrs := []types.Address{types.PlasmaContract, types.PillarContract}
+	recipient := testUserAddr(240)
+	ma := types.HashHeight{Hash: testHash(1), Height: 1}
+
+	rng := rand.New(rand.NewPCG(0x5a656e6f6e, 0x20261205))
+	var savedSnap *AccountPoolSnapshot
+	var seq uint64 = 1
+
+	assertInvariants := func(step int) {
+		t.Helper()
+		ap.mu.RLock()
+		var exactTotal, exactUsers int
+		var exactMinExp uint64
+		for addr, mgr := range ap.managers {
+			n := len(mgr.entries)
+			exactTotal += n
+			if !types.IsEmbeddedAddress(addr) {
+				exactUsers += n
+				if n > 0 {
+					exp := mgr.headSinceHeight + uint64(ap.uncommittedUserTTL)
+					if exactMinExp == 0 || exp < exactMinExp {
+						exactMinExp = exp
+					}
+				}
+			}
+		}
+		gotTotal := ap.totalBlocks
+		gotUsers := ap.userBlocks
+		gotTotalAtomic := int(ap.totalBlocksAtomic.Load())
+		gotUsersAtomic := int(ap.userBlocksAtomic.Load())
+		gotEarliest := ap.earliestExpiryHeight.Load()
+		ap.mu.RUnlock()
+
+		if gotTotal != exactTotal || gotTotalAtomic != exactTotal {
+			t.Fatalf("step %d: totalBlocks=%d atomic=%d, want %d", step, gotTotal, gotTotalAtomic, exactTotal)
+		}
+		if gotUsers != exactUsers || gotUsersAtomic != exactUsers {
+			t.Fatalf("step %d: userBlocks=%d atomic=%d, want %d", step, gotUsers, gotUsersAtomic, exactUsers)
+		}
+		if ap.HasAnyUncommittedUserBlocks() != (exactUsers > 0) {
+			t.Fatalf("step %d: HasAnyUncommittedUserBlocks()=%v, want %v", step, ap.HasAnyUncommittedUserBlocks(), exactUsers > 0)
+		}
+		if exactMinExp == 0 {
+			// When no user accounts exist, earliestExpiryHeight is either 0 or stale
+			// from prior deletions until next prune, NEVER blocking real expirations.
+		} else if gotEarliest == 0 || gotEarliest > exactMinExp {
+			t.Fatalf("step %d: earliestExpiryHeight=%d > exactMinExp=%d (would miss TTL expiry!)", step, gotEarliest, exactMinExp)
+		}
+	}
+
+	for step := 0; step < 600; step++ {
+		op := rng.IntN(100)
+		switch {
+		case op < 10:
+			// Advance chain height.
+			commitNext()
+		case op < 45:
+			// Append next block for a random user or embedded account.
+			var addr types.Address
+			isEmb := rng.IntN(6) == 0
+			if isEmb {
+				addr = embAddrs[rng.IntN(len(embAddrs))]
+			} else {
+				addr = users[rng.IntN(len(users))]
+			}
+			existing := ap.GetUncommittedAccountBlocksByAddress(addr)
+			var prevHash types.Hash
+			nextH := uint64(1)
+			if len(existing) > 0 {
+				last := existing[len(existing)-1]
+				prevHash = last.Hash
+				nextH = last.Height + 1
+			}
+			seq++
+			var blk *nom.AccountBlock
+			if isEmb {
+				blk = makeReceiveBlock(addr, nextH, prevHash, ma, testHash(byte(seq)))
+			} else {
+				fused := uint64(21_000 + rng.IntN(4)*5_000)
+				blk = makePricedSendBlock(addr, recipient, nextH, prevHash, ma, fused, 0, 21_000, fused, seq)
+			}
+			_ = ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: blk}, true, 1000, 1000)
+		case op < 60:
+			// Attempt a Case-2 replacement at slot 0 (either higher frontier-valid price or underpriced).
+			addr := users[rng.IntN(len(users))]
+			existing := ap.GetUncommittedAccountBlocksByAddress(addr)
+			if len(existing) > 0 {
+				seq++
+				head := existing[0]
+				fused := head.FusedPlasma
+				pF := uint64(1200)
+				if rng.IntN(2) == 0 {
+					fused += 10_000
+				}
+				repl := makePricedSendBlock(addr, recipient, head.Height, head.PreviousHash, ma, fused, 0, 21_000, fused, seq)
+				_ = ap.AddAccountBlockTransactionWithGrace(
+					&AccountBlockTransaction{Block: repl},
+					true, pF, 1000, PriceGrace{FusionPrice: 1000, WorkPrice: 1000},
+				)
+			}
+		case op < 72:
+			// Confirm head of a random account (partial confirmation advancing headSinceHeight).
+			addr := users[rng.IntN(len(users))]
+			existing := ap.GetUncommittedAccountBlocksByAddress(addr)
+			if len(existing) > 0 {
+				frontH := curHeight - 1
+				_ = ap.reconcileMomentumCommittedAt([]*nom.AccountBlock{existing[0]}, frontH)
+			}
+		case op < 84:
+			// PruneExpiredUncommitted at current height and verify exact set evicted!
+			frontH := curHeight - 1
+			var wantExpired int
+			ap.mu.RLock()
+			for addr, mgr := range ap.managers {
+				if !types.IsEmbeddedAddress(addr) && len(mgr.entries) > 0 &&
+					frontH >= mgr.headSinceHeight && frontH-mgr.headSinceHeight >= uint64(ap.uncommittedUserTTL) {
+					wantExpired += len(mgr.entries)
+				}
+			}
+			ap.mu.RUnlock()
+			gotExpired := ap.PruneExpiredUncommitted(frontH)
+			if gotExpired != wantExpired {
+				t.Fatalf("step %d: PruneExpiredUncommitted(%d) = %d, want %d", step, frontH, gotExpired, wantExpired)
+			}
+		case op < 92:
+			// Snapshot or restore.
+			if savedSnap == nil || rng.IntN(2) == 0 {
+				savedSnap = ap.SnapshotUncommitted()
+			} else {
+				ap.RestoreUncommitted(savedSnap)
+			}
+		default:
+			// Fully confirm a random user account (emptying its manager) or ForceAdd its head.
+			addr := users[rng.IntN(len(users))]
+			existing := ap.GetUncommittedAccountBlocksByAddress(addr)
+			if len(existing) > 0 {
+				if rng.IntN(2) == 0 {
+					_ = ap.reconcileMomentumCommittedAt(existing, curHeight-1)
+				} else {
+					head := existing[0].Copy()
+					head.Signature = []byte{byte(seq), 0xaa}
+					_ = ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: head})
+				}
+			}
+		}
+		assertInvariants(step)
+	}
+}
+
+func TestAccountPoolZeroAllocFastPaths(t *testing.T) {
+	ap := NewAccountPool(nil)
+	alice := testUserAddr(241)
+	missAddr := testUserAddr(242)
+	bob := testUserAddr(243)
+	ma := types.HashHeight{Hash: testHash(1), Height: 1}
+
+	a1 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, ma, 21_000, 0, 21_000, 21_000, 1)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: a1}, false, 1000, 1000); err != nil {
+		t.Fatalf("add a1: %v", err)
+	}
+	idHit := a1.Identifier()
+	idMiss := types.HashHeight{Hash: testHash(99), Height: 1}
+
+	cases := []struct {
+		name string
+		fn   func()
+	}{
+		{"PeekUncommittedUserHead/hit", func() {
+			p, ok := ap.PeekUncommittedUserHead(alice)
+			if !ok || p.Hash != a1.Hash {
+				panic("unexpected peek miss")
+			}
+		}},
+		{"PeekUncommittedUserHead/miss", func() {
+			if _, ok := ap.PeekUncommittedUserHead(missAddr); ok {
+				panic("unexpected peek hit")
+			}
+		}},
+		{"HasUncommittedBlock/hit", func() {
+			if !ap.HasUncommittedBlock(alice, idHit) {
+				panic("unexpected miss")
+			}
+		}},
+		{"HasUncommittedBlock/miss", func() {
+			if ap.HasUncommittedBlock(missAddr, idMiss) {
+				panic("unexpected hit")
+			}
+		}},
+		{"HasUncommittedBlocks/miss", func() {
+			if ap.HasUncommittedBlocks(missAddr) {
+				panic("unexpected hit")
+			}
+		}},
+		{"HasAnyUncommittedUserBlocks", func() {
+			if !ap.HasAnyUncommittedUserBlocks() {
+				panic("unexpected false")
+			}
+		}},
+	}
+
+	for _, tc := range cases {
+		allocs := testing.AllocsPerRun(200, tc.fn)
+		if allocs != 0 {
+			t.Fatalf("%s allocated %.1f allocs/op, want 0", tc.name, allocs)
+		}
 	}
 }
