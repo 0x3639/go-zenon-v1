@@ -914,8 +914,11 @@ func TestNodeDBUnspecifiedIPsUseCappedUnknownBucket(t *testing.T) {
 	}
 }
 
-// A findnode failure, ping or endpoint refresh that lands after its NodeID was
-// evicted must not recreate it as an orphan in the unknown-IP bucket.
+// A findnode failure or ping that lands after its NodeID was evicted must not
+// recreate it as an orphan in the unknown-IP bucket. (The endpoint refresh this
+// test also covered is gone: since LUP-175 a bonded peer's table refresh writes
+// nothing to the nodeDB. The bond-guarded writes that replaced it are covered by
+// TestNodeDBStaleBondWritesDoNotRecreateEvictedNode.)
 func TestNodeDBLateUpdatesDoNotRecreateEvictedNodes(t *testing.T) {
 	t.Parallel()
 	eng := storage.NewMemEngine()
@@ -946,9 +949,6 @@ func TestNodeDBLateUpdatesDoNotRecreateEvictedNodes(t *testing.T) {
 	if err := db.UpdateLastPing(x, clk.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if present, err := db.refreshNode(&p2p.Enode{ID: x, IP: ip, UDP: 1, TCP: 1}); err != nil || present {
-		t.Fatalf("refreshNode of evicted node = (%v, %v), want (false, nil)", present, err)
-	}
 	if hasEntry(db, x) || db.FindFails(x) != 0 || !db.LastPing(x).IsZero() {
 		t.Fatal("late update recreated the evicted identity")
 	}
@@ -967,12 +967,6 @@ func TestNodeDBLateUpdatesDoNotRecreateEvictedNodes(t *testing.T) {
 	clk.Advance(time.Second)
 	if err := db.UpdateLastPing(y, clk.Now()); err != nil || !db.LastPing(y).Equal(clk.Now()) {
 		t.Fatalf("UpdateLastPing on a stored node: %v (err %v)", db.LastPing(y), err)
-	}
-	if present, err := db.refreshNode(&p2p.Enode{ID: y, IP: ip, UDP: 7, TCP: 7}); err != nil || !present {
-		t.Fatalf("refreshNode of stored node = (%v, %v)", present, err)
-	}
-	if n, ok := db.Node(y); !ok || n.UDP != 7 {
-		t.Fatalf("refreshNode did not update the endpoint: %+v", n)
 	}
 	checkNodeDBInvariants(t, db, eng)
 }
