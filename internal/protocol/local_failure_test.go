@@ -26,7 +26,7 @@ import (
 // anything, and ErrCanonicalStateUncertain must stop all canonical writes.
 
 var (
-	errProtoInjectedCommit       = errors.New("test: injected NomStore batch commit failure")
+	errProtoInjectedCommit       = errors.New("test: injected batch commit failure")
 	errProtoInjectedRollbackRead = errors.New("test: injected rollback patch read failure")
 )
 
@@ -271,29 +271,33 @@ func TestReorgCanonicalStateUncertainSkipsCanonicalRestore(t *testing.T) {
 	rm := newProtoPipelineAndReorg(t, env)
 	side := buildForkChain(t, env.producer, env.params.ChainIdentifier(), env.genesis, 3, 7) // 2'..4'
 
-	// The side chain's NomStore commit (which writes the height-2 rollback
-	// patch) fails after its ChainCache batch committed, and the ChainCache
-	// then cannot pop back: the import returns ErrCanonicalStateUncertain.
-	var attemptsAtFailure atomic.Int64
-	nomEng.onCommitFailed = func() {
-		attemptsAtFailure.CompareAndSwap(0, nomEng.commitAttempts.Load()) // first failure only
-		cacheEng.failRollbackReads.Store(true)
+	// The side chain's NomStore commit succeeds, and the ChainCache engine write
+	// for it (prepared before, written after the NomStore commit; it writes the
+	// height-2 rollback patch) then fails. CommitCoalescedBatch rolls its own
+	// batch back to the fork point and the import returns
+	// ErrCanonicalStateUncertain.
+	var nomAttemptsAtFailure atomic.Int64
+	cacheEng.onCommitFailed = func() {
+		nomAttemptsAtFailure.CompareAndSwap(0, nomEng.commitAttempts.Load()) // first failure only
 	}
-	nomEng.failCommitHeight.Store(2)
+	cacheEng.failCommitHeight.Store(2)
 	origin := makeNodeID(1278)
 	_, err := rm.ApplyBatch(context.Background(), origin, side)
-	extraWrites := nomEng.commitAttempts.Load() - attemptsAtFailure.Load()
-	nomEng.failCommitHeight.Store(0)
-	cacheEng.failRollbackReads.Store(false)
+	extraWrites := nomEng.commitAttempts.Load() - nomAttemptsAtFailure.Load()
+	cacheEng.failCommitHeight.Store(0)
 
 	if !errors.Is(err, chain.ErrCanonicalStateUncertain) || !errors.Is(err, errProtoInjectedCommit) {
-		t.Fatalf("ApplyBatch err = %v, want ErrCanonicalStateUncertain from the side-chain commit", err)
+		t.Fatalf("ApplyBatch err = %v, want ErrCanonicalStateUncertain from the side-chain ChainCache write", err)
 	}
-	if attemptsAtFailure.Load() == 0 {
-		t.Fatalf("the side-chain commit was never attempted")
+	if nomAttemptsAtFailure.Load() == 0 {
+		t.Fatalf("the side-chain ChainCache write was never attempted")
 	}
-	if extraWrites != 0 {
-		t.Fatalf("%d NomStore writes after ErrCanonicalStateUncertain, want none (no canonical restore)", extraWrites)
+	// Exactly one NomStore write follows the failure: CommitCoalescedBatch
+	// rolling back the side-chain batch it had just published. Restoring the
+	// old canonical branch would add more and move the frontier off the fork
+	// point.
+	if extraWrites != 1 {
+		t.Fatalf("%d NomStore writes after the ChainCache write failed, want 1 (the rejected batch's own rollback, no canonical restore)", extraWrites)
 	}
 	if env.mp.Height() != 1 || env.mp.Hash() != env.genesis.Hash {
 		t.Fatalf("frontier = (%d,%s), want left at the fork point (1,%s)", env.mp.Height(), env.mp.Hash(), env.genesis.Hash)

@@ -342,31 +342,165 @@ func TestPipelineCanonicalStateUncertainSkipsChunkRollback(t *testing.T) {
 	chunk := []*nom.DetailedMomentum{{Momentum: m3}, {Momentum: m4}}
 	opts := pipeline.ImportOptions{NowUnix: uint64(node.clock.Now().Unix()), AtomicChunk: true}
 
-	// The height-4 NomStore commit fails after the ChainCache committed height
-	// 4, and the ChainCache then cannot pop it back: state is uncertain.
-	var attemptsAtFailure atomic.Int64
-	nomEng.onCommitFailed = func() {
-		attemptsAtFailure.CompareAndSwap(0, nomEng.commitAttempts.Load()) // first failure only
-		cacheEng.failRollbackReads.Store(true)
+	// The final flush publishes height 4 in NomStore, and the ChainCache engine
+	// write for it (prepared before, written after the NomStore commit) then
+	// fails. CommitCoalescedBatch rolls its own batch back to height 3 and
+	// reports ErrCanonicalStateUncertain.
+	var nomAttemptsAtFailure atomic.Int64
+	cacheEng.onCommitFailed = func() {
+		nomAttemptsAtFailure.CompareAndSwap(0, nomEng.commitAttempts.Load()) // first failure only
 	}
-	nomEng.failCommitHeight.Store(4)
+	cacheEng.failCommitHeight.Store(4)
 	res, err := pipe.ImportBatch(context.Background(), chunk, opts)
-	nomEng.failCommitHeight.Store(0)
+	cacheEng.failCommitHeight.Store(0)
 
-	if !errors.Is(err, chain.ErrCanonicalStateUncertain) || !errors.Is(err, errInjectedCommit) ||
-		!errors.Is(err, errInjectedRollbackRead) {
-		t.Fatalf("err = %v, want ErrCanonicalStateUncertain joining the commit and cache-undo failures", err)
+	if !errors.Is(err, chain.ErrCanonicalStateUncertain) || !errors.Is(err, errInjectedCommit) {
+		t.Fatalf("err = %v, want ErrCanonicalStateUncertain joining the ChainCache write failure", err)
 	}
-	if attemptsAtFailure.Load() == 0 {
-		t.Fatalf("the height-4 commit was never attempted")
+	if errors.Is(err, chain.ErrLocalStateFailure) {
+		t.Fatalf("err = %v: a failure after the NomStore commit reported as a clean local rejection", err)
 	}
-	if extra := nomEng.commitAttempts.Load() - attemptsAtFailure.Load(); extra != 0 {
-		t.Fatalf("%d NomStore writes after ErrCanonicalStateUncertain, want none (no chunk rollback)", extra)
+	if nomAttemptsAtFailure.Load() == 0 {
+		t.Fatalf("the height-4 ChainCache write was never attempted")
+	}
+	// Exactly one NomStore write follows the failure: CommitCoalescedBatch
+	// rolling back the height-4 batch it had just published. A chunk rollback
+	// of the boundary flush would add another and move the frontier to height 2.
+	if extra := nomEng.commitAttempts.Load() - nomAttemptsAtFailure.Load(); extra != 1 {
+		t.Fatalf("%d NomStore writes after the ChainCache write failed, want 1 (the rejected batch's own rollback, no chunk rollback)", extra)
 	}
 	if node.mp.Height() != 3 || node.mp.Hash() != m3.Hash {
 		t.Fatalf("frontier = (%d,%s), want the boundary flush left in place at (3,%s)", node.mp.Height(), node.mp.Hash(), m3.Hash)
 	}
+	if got := (types.HashHeight{Hash: node.cc.Hash(), Height: node.cc.Height()}); got != m3.Identifier() {
+		t.Fatalf("ChainCache frontier = %+v, want %+v (never ahead of NomStore)", got, m3.Identifier())
+	}
 	if res.Imported != 1 || res.FirstFailedIndex != 1 {
 		t.Fatalf("Imported=%d FirstFailedIndex=%d, want the committed height 3 reported (1, 1)", res.Imported, res.FirstFailedIndex)
+	}
+}
+
+var errInjectedCacheRead = errors.New("test: injected ChainCache snapshot read failure")
+
+// snapshotReadFaultEngine wraps a KVEngine. While failReads is set, every Get
+// and NewIter on a snapshot it handed out fails. VersionedStore serves all
+// FrontierView reads from such snapshots, so this faults ChainCache reads
+// without touching any write. It also counts batch commit attempts.
+type snapshotReadFaultEngine struct {
+	storage.KVEngine
+	failReads      atomic.Bool
+	readFaults     atomic.Int64
+	commitAttempts atomic.Int64
+}
+
+func (e *snapshotReadFaultEngine) NewSnapshot() storage.KVSnapshot {
+	return &readFaultSnapshot{KVSnapshot: e.KVEngine.NewSnapshot(), eng: e}
+}
+
+func (e *snapshotReadFaultEngine) NewBatch() storage.KVBatch {
+	return &countingBatch{KVBatch: e.KVEngine.NewBatch(), attempts: &e.commitAttempts}
+}
+
+type readFaultSnapshot struct {
+	storage.KVSnapshot
+	eng *snapshotReadFaultEngine
+}
+
+func (s *readFaultSnapshot) Get(key []byte) ([]byte, io.Closer, error) {
+	if s.eng.failReads.Load() {
+		s.eng.readFaults.Add(1)
+		return nil, nil, errInjectedCacheRead
+	}
+	return s.KVSnapshot.Get(key)
+}
+
+func (s *readFaultSnapshot) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	if s.eng.failReads.Load() {
+		s.eng.readFaults.Add(1)
+		return nil, errInjectedCacheRead
+	}
+	return s.KVSnapshot.NewIter(lower, upper)
+}
+
+type countingBatch struct {
+	storage.KVBatch
+	attempts *atomic.Int64
+}
+
+func (b *countingBatch) Commit(sync bool) error {
+	b.attempts.Add(1)
+	return b.KVBatch.Commit(sync)
+}
+
+// TestPipelineChainCachePrepareFailureIsLocalAndWritesNothing covers the
+// prepare half of the ChainCache split at the pipeline layer. Preparing the
+// cache batch (here: reading the cache's own frontier snapshot to compute an
+// account's inline prunes) fails before NomStore commits, so the flush is a
+// clean local rejection: ErrLocalStateFailure, no NomStore or ChainCache write,
+// nothing published, and the same chunk imports once the fault clears.
+func TestPipelineChainCachePrepareFailureIsLocalAndWritesNothing(t *testing.T) {
+	alice, bob := makeKey(10), makeKey(11)
+	funded := []testKey{alice, bob}
+	// Heights 2..5: user sends and receives, each acknowledging its parent
+	// momentum, so every block is a ChainCache prune target.
+	chunk := buildSyntheticChain(t, 4, funded)
+
+	nomEng := &snapshotReadFaultEngine{KVEngine: storage.NewMemEngine()}
+	cacheEng := &snapshotReadFaultEngine{KVEngine: storage.NewMemEngine()}
+	node := newTestNodeWithEngines(t, funded, nomEng, cacheEng)
+	defer node.close()
+	base := node.genesis.Identifier()
+
+	listener := &lockProbingChainListener{mp: node.mp}
+	node.mp.RegisterListener(listener)
+	pipe := newFlushFailurePipeline(t, node)
+	opts := pipeline.ImportOptions{NowUnix: uint64(node.clock.Now().Unix())}
+
+	nomAttempts0, cacheAttempts0 := nomEng.commitAttempts.Load(), cacheEng.commitAttempts.Load()
+	cacheEng.failReads.Store(true)
+	res, err := pipe.ImportBatch(context.Background(), chunk, opts)
+	cacheEng.failReads.Store(false)
+
+	if cacheEng.readFaults.Load() == 0 {
+		t.Fatalf("the ChainCache snapshot was never read (err = %v): the prepare fault did not fire", err)
+	}
+	if !errors.Is(err, chain.ErrLocalStateFailure) || !errors.Is(err, errInjectedCacheRead) {
+		t.Fatalf("err = %v, want a local failure wrapping the ChainCache prepare read fault", err)
+	}
+	if errors.Is(err, chain.ErrCanonicalStateUncertain) {
+		t.Fatalf("err = %v: a ChainCache failure before the NomStore commit reported as ErrCanonicalStateUncertain", err)
+	}
+	if n := nomEng.commitAttempts.Load() - nomAttempts0; n != 0 {
+		t.Fatalf("%d NomStore batch commits attempted for a flush rejected while preparing the ChainCache batch, want 0", n)
+	}
+	if n := cacheEng.commitAttempts.Load() - cacheAttempts0; n != 0 {
+		t.Fatalf("%d ChainCache batch commits attempted by a failed prepare, want 0", n)
+	}
+	if res.Imported != 0 || res.CoalescedCommits != 0 {
+		t.Fatalf("res = %+v, want nothing imported", res)
+	}
+	for name, got := range map[string]types.HashHeight{
+		"NomStore":        node.nomStore.Frontier(),
+		"TimestampIndex":  node.mp.TimestampIndex().Identifier(),
+		"DelegationIndex": node.mp.DelegationIndex().Identifier(),
+		"SporkIndex":      node.mp.SporkIndex().Identifier(),
+		"ChainCache":      {Hash: node.cc.Hash(), Height: node.cc.Height()},
+	} {
+		if got != base {
+			t.Fatalf("%s identifier = %+v, want the pre-chunk frontier %+v", name, got, base)
+		}
+	}
+	if leaked := listenerHeights(listener); len(leaked) != 0 {
+		t.Fatalf("InsertMomentum fired for the rejected flush: %v", leaked)
+	}
+
+	// The failed prepare released the cache: the same chunk imports cleanly.
+	res, err = pipe.ImportBatch(context.Background(), chunk, opts)
+	tip := chunk[len(chunk)-1].Momentum.Identifier()
+	if err != nil || res.Imported != len(chunk) || node.nomStore.Frontier() != tip {
+		t.Fatalf("re-import: (res=%+v, err=%v) frontier %+v, want %d imported and %+v", res, err, node.nomStore.Frontier(), len(chunk), tip)
+	}
+	if got := (types.HashHeight{Hash: node.cc.Hash(), Height: node.cc.Height()}); got != tip {
+		t.Fatalf("ChainCache frontier after re-import = %+v, want %+v", got, tip)
 	}
 }

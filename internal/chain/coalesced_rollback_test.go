@@ -17,30 +17,37 @@ import (
 )
 
 // Regression tests for #76 (LUP-140). CommitCoalescedBatch must resolve every
-// fallible DelegationIndex, TimestampIndex, and ChainCache update before
+// deterministic DelegationIndex, TimestampIndex, and ChainCache failure before
 // bc.Commit() publishes the batch. A batch rejected by any of them must never
 // write NomStore frontier metadata, publish a FrontierView, move an index
-// identifier, advance finality, or let AccountPool admission act on its
-// tentative confirmations. Only a broken invariant after bc.Commit() may expose
-// a rejected batch, and that is always reported as ErrCanonicalStateUncertain.
+// identifier, advance finality, write anything to the ChainCache store, or let
+// AccountPool admission act on its tentative confirmations. Only a failure
+// after bc.Commit() (a broken index invariant, or the ChainCache engine write)
+// may expose a rejected batch, and that is always reported as
+// ErrCanonicalStateUncertain.
 
 var (
 	errInjectedRollbackRead = errors.New("test: injected rollback patch read failure")
 	errInjectedCommit       = errors.New("test: injected NomStore batch commit failure")
+	errInjectedCacheCommit  = errors.New("test: injected ChainCache batch commit failure")
 )
 
-// coalescedFaultEngine wraps the NomStore KVEngine. It counts batch commit
-// attempts and successes, fails batch commits while failCommits is set, and
-// fails every Get of a VersionedStore rollback patch key ([PrefixRollback] ||
-// be_u64(height)) while failRollbackReads is set. Only Pop/PopTo (and
-// historical rollback-patch readers, which commits never use) read those keys.
+// coalescedFaultEngine wraps a NomStore or ChainCache KVEngine. It counts
+// batch commit attempts and successes and the DeleteRange calls staged into
+// batches (only VersionedStore.ResetAll, a full wipe, issues those), fails
+// batch commits while failCommits is set, and fails every Get of a
+// VersionedStore rollback patch key ([PrefixRollback] || be_u64(height)) while
+// failRollbackReads is set. Only Pop/PopTo (and historical rollback-patch
+// readers, which commits never use) read those keys.
 type coalescedFaultEngine struct {
 	storage.KVEngine
 	failRollbackReads atomic.Bool
 	rollbackReadHits  atomic.Int64
 	failCommits       atomic.Bool
+	commitErr         error // returned by a failed commit (default errInjectedCommit)
 	commitAttempts    atomic.Int64
 	commits           atomic.Int64
+	deleteRanges      atomic.Int64
 }
 
 func (e *coalescedFaultEngine) Get(key []byte) ([]byte, io.Closer, error) {
@@ -60,9 +67,17 @@ type coalescedFaultBatch struct {
 	eng *coalescedFaultEngine
 }
 
+func (b *coalescedFaultBatch) DeleteRange(start, end []byte) error {
+	b.eng.deleteRanges.Add(1)
+	return b.KVBatch.DeleteRange(start, end)
+}
+
 func (b *coalescedFaultBatch) Commit(sync bool) error {
 	b.eng.commitAttempts.Add(1)
 	if b.eng.failCommits.Load() {
+		if b.eng.commitErr != nil {
+			return b.eng.commitErr
+		}
 		return errInjectedCommit
 	}
 	if err := b.KVBatch.Commit(sync); err != nil {
@@ -79,7 +94,7 @@ const (
 	coalescedFaultDelegIndex
 	coalescedFaultTimeIndex
 	coalescedFaultChainCache
-	coalescedFaultNomCommit // bc.Commit() fails after the ChainCache committed
+	coalescedFaultNomCommit // bc.Commit() fails after the ChainCache batch was prepared
 )
 
 // coalescedRejectFaults are the faults that reject a batch before publication.
@@ -127,9 +142,9 @@ func (f coalescedFault) wantHookPoints() []coalescedHookPoint {
 	case coalescedFaultChainCache:
 		return []coalescedHookPoint{coalescedHookStaged, coalescedHookRejected}
 	case coalescedFaultNomCommit:
-		return []coalescedHookPoint{coalescedHookStaged, coalescedHookCacheCommitted, coalescedHookRejected}
+		return []coalescedHookPoint{coalescedHookStaged, coalescedHookCachePrepared, coalescedHookRejected}
 	}
-	return []coalescedHookPoint{coalescedHookStaged, coalescedHookCacheCommitted, coalescedHookCommitted}
+	return []coalescedHookPoint{coalescedHookStaged, coalescedHookCachePrepared, coalescedHookCommitted}
 }
 
 const (
@@ -148,6 +163,7 @@ var (
 
 type coalescedRollbackFixture struct {
 	eng      *coalescedFaultEngine
+	cacheEng *coalescedFaultEngine
 	nomStore *storage.VersionedStore
 	cc       *cache.ChainCache
 	ap       *AccountPool
@@ -201,8 +217,9 @@ func newCoalescedRollbackFixture(t *testing.T) *coalescedRollbackFixture {
 	if err != nil {
 		t.Fatalf("NewVersionedStore: %v", err)
 	}
-	cacheEng := storage.NewMemEngine()
-	t.Cleanup(func() { _ = cacheEng.Close() })
+	cacheMem := storage.NewMemEngine()
+	t.Cleanup(func() { _ = cacheMem.Close() })
+	cacheEng := &coalescedFaultEngine{KVEngine: cacheMem, commitErr: errInjectedCacheCommit}
 	cc, err := cache.NewChainCache(cacheEng)
 	if err != nil {
 		t.Fatalf("NewChainCache: %v", err)
@@ -264,6 +281,7 @@ func newCoalescedRollbackFixture(t *testing.T) *coalescedRollbackFixture {
 
 	fx := &coalescedRollbackFixture{
 		eng:          eng,
+		cacheEng:     cacheEng,
 		nomStore:     nomStore,
 		cc:           cc,
 		ap:           ap,
@@ -381,12 +399,17 @@ type coalescedAttempt struct {
 	err            error
 	commitAttempts int64 // NomStore engine batch commits attempted during the call
 	commits        int64 // NomStore engine batch commits that succeeded during the call
+
+	cacheCommitAttempts int64 // ChainCache engine batch commits attempted during the call
+	cacheCommits        int64 // ChainCache engine batch commits that succeeded during the call
+	cacheDeleteRanges   int64 // ChainCache engine DeleteRange calls (a ResetAll wipe) during the call
 }
 
 // commit runs CommitCoalescedBatch, failing the NomStore batch commit when
 // fault is coalescedFaultNomCommit, and counts NomStore engine batch commits.
 func (fx *coalescedRollbackFixture) commit(bc *storage.BatchCommitter, items []CoalescedMomentumItem, fault coalescedFault) coalescedAttempt {
 	attempts0, commits0 := fx.eng.commitAttempts.Load(), fx.eng.commits.Load()
+	cAttempts0, cCommits0, cRanges0 := fx.cacheEng.commitAttempts.Load(), fx.cacheEng.commits.Load(), fx.cacheEng.deleteRanges.Load()
 	if fault == coalescedFaultNomCommit {
 		fx.eng.failCommits.Store(true)
 		defer fx.eng.failCommits.Store(false)
@@ -397,11 +420,15 @@ func (fx *coalescedRollbackFixture) commit(bc *storage.BatchCommitter, items []C
 		err:            err,
 		commitAttempts: fx.eng.commitAttempts.Load() - attempts0,
 		commits:        fx.eng.commits.Load() - commits0,
+
+		cacheCommitAttempts: fx.cacheEng.commitAttempts.Load() - cAttempts0,
+		cacheCommits:        fx.cacheEng.commits.Load() - cCommits0,
+		cacheDeleteRanges:   fx.cacheEng.deleteRanges.Load() - cRanges0,
 	}
 }
 
-// assertCleanRejection checks the error and the absence of any NomStore write
-// for a batch rejected before publication by fault.
+// assertCleanRejection checks the error and the absence of any NomStore or
+// ChainCache write for a batch rejected before publication by fault.
 func (fx *coalescedRollbackFixture) assertCleanRejection(t *testing.T, label string, fault coalescedFault, a coalescedAttempt) {
 	t.Helper()
 	if a.err == nil {
@@ -426,6 +453,12 @@ func (fx *coalescedRollbackFixture) assertCleanRejection(t *testing.T, label str
 	if a.commitAttempts != wantAttempts || a.commits != 0 {
 		t.Fatalf("%s: NomStore engine batch commits attempted=%d succeeded=%d, want %d and 0",
 			label, a.commitAttempts, a.commits, wantAttempts)
+	}
+	// The ChainCache batch is only prepared in memory before bc.Commit(): a
+	// rejected batch must not have written, popped, or wiped the cache store.
+	if a.cacheCommitAttempts != 0 || a.cacheDeleteRanges != 0 {
+		t.Fatalf("%s: ChainCache engine batch commits attempted=%d DeleteRange=%d for a batch rejected before publication, want 0 and 0",
+			label, a.cacheCommitAttempts, a.cacheDeleteRanges)
 	}
 	fx.assertDiskFrontier(t, label, fx.base.Identifier())
 }
@@ -646,8 +679,9 @@ func assertCoalescedPoolsEqual(t *testing.T, got, want *coalescedRollbackFixture
 
 // TestCommitCoalescedBatchPostCommitPublishFailureIsFatal covers the only path
 // on which a rejected batch can have been visible: bc.Commit() succeeded and
-// publishing a staged index then fails (an invariant broken under opMu). The
-// batch is rolled back, and the result is always ErrCanonicalStateUncertain.
+// then publishing a staged index fails (an invariant broken under opMu) or the
+// prepared ChainCache batch cannot be written. The batch is rolled back, and
+// the result is always ErrCanonicalStateUncertain.
 func TestCommitCoalescedBatchPostCommitPublishFailureIsFatal(t *testing.T) {
 	for _, rollbackFails := range []bool{false, true} {
 		name := "rollback-succeeds"
@@ -706,6 +740,43 @@ func TestCommitCoalescedBatchPostCommitPublishFailureIsFatal(t *testing.T) {
 		})
 	}
 
+	// The ChainCache batch is prepared before bc.Commit() and written after
+	// it, so its engine write can only fail once the batch is published. Like a
+	// failed index publish, that rolls the batch back and is always fatal.
+	t.Run("chain-cache-write-fails", func(t *testing.T) {
+		fx := newCoalescedRollbackFixture(t)
+		bc, items := fx.buildBatch(t, coalescedFaultNone)
+
+		var points []coalescedHookPoint
+		fx.mp.coalescedHook = func(p coalescedHookPoint) { points = append(points, p) }
+		fx.cacheEng.failCommits.Store(true) // armed for the whole call
+		a := fx.commit(bc, items, coalescedFaultNone)
+		fx.cacheEng.failCommits.Store(false)
+		fx.mp.coalescedHook = nil
+
+		if !errors.Is(a.err, ErrCanonicalStateUncertain) || !errors.Is(a.err, errInjectedCacheCommit) {
+			t.Fatalf("err = %v, want ErrCanonicalStateUncertain joined with the ChainCache write failure", a.err)
+		}
+		if errors.Is(a.err, ErrLocalStateFailure) {
+			t.Fatalf("err = %v: a failure after bc.Commit() reported as a clean local rejection", a.err)
+		}
+		if a.ev != nil {
+			t.Fatalf("CommitCoalescedBatch returned events for a rejected batch: %+v", a.ev)
+		}
+		if want := coalescedFaultNone.wantHookPoints(); fmt.Sprint(points) != fmt.Sprint(want) {
+			t.Fatalf("steps reached = %v, want %v (the cache write comes after bc.Commit())", points, want)
+		}
+		if a.commits != 2 {
+			t.Fatalf("NomStore engine batch commits = %d, want 2 (the published batch and its rollback)", a.commits)
+		}
+		if a.cacheCommitAttempts != 1 || a.cacheCommits != 0 || a.cacheDeleteRanges != 0 {
+			t.Fatalf("ChainCache engine commits attempted=%d succeeded=%d DeleteRange=%d, want exactly the one failed write",
+				a.cacheCommitAttempts, a.cacheCommits, a.cacheDeleteRanges)
+		}
+		fx.assertAtBase(t, "cache-write-failed", items)
+		fx.assertDiskFrontier(t, "cache-write-failed", fx.base.Identifier())
+	})
+
 	// A rejection that finds the ChainCache unusable cannot resync it: the
 	// derived state is uncertain even though NomStore was never written.
 	t.Run("chain-cache-closed", func(t *testing.T) {
@@ -744,11 +815,11 @@ func TestCommitCoalescedBatchRejectedBatchInvisibleToConcurrentReaders(t *testin
 	fx := newCoalescedRollbackFixture(t)
 	baseHH := fx.base.Identifier()
 
-	// sporkAndCacheMayLead is set while SporkIndex and ChainCache may lead the
-	// published frontier by design (from the ChainCache commit of a batch whose
-	// bc.Commit() then fails, until its rejection is undone). Readers still
-	// require them to serve the base frontier correctly.
-	var sporkAndCacheMayLead atomic.Bool
+	// sporkMayLead is set while SporkIndex may lead the published frontier by
+	// design (from its advance for a batch whose bc.Commit() then fails, until
+	// the rejection is undone). ChainCache is only prepared in memory before
+	// bc.Commit(), so it must never lead.
+	var sporkMayLead atomic.Bool
 	var reads atomic.Int64
 	var readerErr atomic.Pointer[error]
 	fail := func(format string, args ...any) {
@@ -802,12 +873,12 @@ func TestCommitCoalescedBatchRejectedBatchInvisibleToConcurrentReaders(t *testin
 					fail("TimestampIndex identifier = %+v, want base %+v", got, baseHH)
 					return
 				}
-				lead := sporkAndCacheMayLead.Load()
+				lead := sporkMayLead.Load()
 				if got := fx.mp.SporkIndex().Identifier(); got != baseHH && !lead {
 					fail("SporkIndex identifier = %+v, want base %+v", got, baseHH)
 					return
 				}
-				if got := (types.HashHeight{Hash: fx.cc.Hash(), Height: fx.cc.Height()}); got != baseHH && !lead {
+				if got := (types.HashHeight{Hash: fx.cc.Hash(), Height: fx.cc.Height()}); got != baseHH {
 					fail("ChainCache frontier = %+v, want base %+v", got, baseHH)
 					return
 				}
@@ -859,14 +930,14 @@ func TestCommitCoalescedBatchRejectedBatchInvisibleToConcurrentReaders(t *testin
 		fx.mp.coalescedHook = func(p coalescedHookPoint) {
 			points = append(points, p)
 			gate(p)
-			if p == coalescedHookStaged && fault == coalescedFaultNomCommit {
-				// The ChainCache commit and SporkIndex advance come next.
-				sporkAndCacheMayLead.Store(true)
+			if p == coalescedHookCachePrepared && fault == coalescedFaultNomCommit {
+				// The SporkIndex advance comes next.
+				sporkMayLead.Store(true)
 			}
 		}
 		a := fx.commit(bc, items, fault)
 		fx.mp.coalescedHook = nil
-		sporkAndCacheMayLead.Store(false)
+		sporkMayLead.Store(false)
 
 		if p := readerErr.Load(); p != nil {
 			t.Fatalf("iter %d (%s): concurrent reader: %v", iter, fault, *p)

@@ -43,13 +43,15 @@ type coalescedHookPoint int
 const (
 	// coalescedHookStaged: index updates staged privately, nothing published.
 	coalescedHookStaged coalescedHookPoint = iota + 1
-	// coalescedHookCacheCommitted: ChainCache committed, NomStore untouched.
-	coalescedHookCacheCommitted
+	// coalescedHookCachePrepared: ChainCache batch prepared in memory; neither
+	// ChainCache nor NomStore has been written.
+	coalescedHookCachePrepared
 	// coalescedHookRejected: the batch is being rejected before bc.Commit();
 	// called before any cleanup.
 	coalescedHookRejected
-	// coalescedHookCommitted: bc.Commit() published the batch; staged indexes
-	// are about to be published.
+	// coalescedHookCommitted: bc.Commit() published the batch; the staged
+	// indexes are about to be published and the prepared ChainCache batch
+	// written.
 	coalescedHookCommitted
 )
 
@@ -949,27 +951,36 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 // and returns DeferredChainEvents so callers invoke Notify() outside both opMu
 // and L1 AcquireInsert() (Unlock-Before-Callback Law, spec/02 §6).
 //
-// bc.Commit() is the final canonical publication step (#76, LUP-140). Every
-// fallible derived update is resolved first, against the pinned pre-batch
-// frontier:
+// bc.Commit() is the canonical publication step (#76, LUP-140). Everything that
+// can fail for a deterministic reason is resolved before it, against the pinned
+// pre-batch frontier, without changing anything a reader can observe:
 //
-//  1. DelegationIndex and TimestampIndex updates are applied to private stages
-//     that no reader can see.
-//  2. ChainCache (a separate store) commits the batch. Its entries are
-//     height-versioned, so readers at the pre-batch frontier are unaffected.
+//  1. DelegationIndex and TimestampIndex updates are applied to private stages.
+//  2. The ChainCache batch is prepared (cache.PrepareCoalescedBatch): extracted,
+//     validated and staged in memory. Nothing is written to the cache store.
 //  3. SporkIndex advances (already validated on a probe clone), so readers
 //     never see a published frontier ahead of it (P2-01/P2-16 Case A).
 //  4. bc.Commit() writes and publishes the NomStore frontier.
 //  5. The staged DelegationIndex and TimestampIndex are published (pointer
-//     swaps that fail only if an invariant was broken under opMu).
+//     swaps that fail only if an invariant was broken under opMu), and the
+//     prepared ChainCache batch is written (only the engine write can fail).
+//
+// ChainCache is written after NomStore, never before. It retains rollback
+// patches for cache.RollbackCacheSize (100) heights while a batch may hold more
+// (the pipeline stages up to 256), so a cache that led a NomStore commit that
+// then failed, or a crash between the two writes, could not be popped back and
+// would have to be wiped and rebuilt from height 1. Written second, a crash
+// between the two leaves the cache behind NomStore, and startup backfills just
+// the missing heights (ChainCache.Init).
 //
 // If anything in steps 1–4 fails, the batch is rejected without writing
 // NomStore frontier metadata or publishing a FrontierView, so lock-free readers,
-// AccountPool admission, and the finality watermark never observe it. The cause
-// is returned wrapped in ErrLocalStateFailure. A stage that found an index out
-// of sync with the pinned frontier resyncs that index so a retry of the same
-// batch can succeed. Undoing steps 2–3 after a failed bc.Commit(), or any such
-// resync, escalates to ErrCanonicalStateUncertain only if it fails.
+// AccountPool admission, and the finality watermark never observe it, and
+// ChainCache is untouched. The cause is returned wrapped in
+// ErrLocalStateFailure. A stage that found an index out of sync with the pinned
+// frontier resyncs that index so a retry of the same batch can succeed. Undoing
+// step 3 after a failed bc.Commit(), or any such resync, escalates to
+// ErrCanonicalStateUncertain only if it fails.
 //
 // A step-5 failure happens after the batch was visible. The batch is rolled
 // back to the pre-batch frontier, and ErrCanonicalStateUncertain is always
@@ -1038,14 +1049,21 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	}
 	base := types.HashHeight{Hash: preView.Hash, Height: preView.Height}
 
-	// reject discards a batch that was never published. sporkApplied and
-	// cacheCommitted say which derived updates (steps 2–3) must be undone.
-	reject := func(cause error, sporkApplied, cacheCommitted bool) (*DeferredChainEvents, error) {
+	// cachePrep is the prepared, unwritten ChainCache batch (step 2). It holds
+	// the cache's mutation lock until it is committed or aborted.
+	var cachePrep *cache.PreparedCoalescedBatch
+
+	// reject discards a batch that was never published. sporkApplied says
+	// whether SporkIndex (step 3) must be rolled back.
+	reject := func(cause error, sporkApplied bool) (*DeferredChainEvents, error) {
 		mp.coalescedHookAt(coalescedHookRejected)
 		bc.Abort()
+		// Drop the prepared cache batch first: it wrote nothing, and a resync
+		// below may need the cache's mutation lock.
+		cachePrep.Abort()
 		var undoErr error
-		if sporkApplied || cacheCommitted {
-			undoErr = mp.undoDerivedBatchLocked(preView, sporkApplied, cacheCommitted)
+		if sporkApplied {
+			undoErr = mp.undoSporkBatchLocked(preView)
 		} else if errors.Is(cause, ErrIndexOutOfSync) {
 			undoErr = mp.resyncIndexesToViewLocked(preView)
 		}
@@ -1060,15 +1078,15 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	// Step 1: stage DelegationIndex and TimestampIndex privately on base.
 	delegStage, err := mp.delegIdx.BeginStage(base)
 	if err != nil {
-		return reject(err, false, false)
+		return reject(err, false)
 	}
 	timeStage, err := mp.timeIdx.BeginStage(base)
 	if err != nil {
-		return reject(err, false, false)
+		return reject(err, false)
 	}
 	if mp.chainCache != nil && (mp.chainCache.Height() != base.Height || mp.chainCache.Hash() != base.Hash) {
 		return reject(fmt.Errorf("%w: chain cache at (%d,%s), want base (%d,%s)", ErrIndexOutOfSync,
-			mp.chainCache.Height(), mp.chainCache.Hash(), base.Height, base.Hash), false, false)
+			mp.chainCache.Height(), mp.chainCache.Hash(), base.Height, base.Hash), false)
 	}
 
 	wantBasic := mp.hasListeners.Load()
@@ -1100,13 +1118,13 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 			delegReader = batchZnn
 		}
 		if err := delegStage.ApplyPatchWithReader(m.Height, item.FullPatch, delegReader); err != nil {
-			return reject(err, false, false)
+			return reject(err, false)
 		}
 		if batchZnn != nil && i+1 < len(items) {
 			batchZnn.recordPatch(item.FullPatch)
 		}
 		if err := timeStage.Append(m.Height, m.TimestampUnix, m.Hash); err != nil {
-			return reject(err, false, false)
+			return reject(err, false)
 		}
 		if mp.chainCache != nil {
 			cacheSteps = append(cacheSteps, cache.CoalescedCacheStep{
@@ -1128,15 +1146,17 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	}
 	mp.coalescedHookAt(coalescedHookStaged)
 
-	// Step 2: commit the derived ChainCache before NomStore.
-	cacheCommitted := false
+	// Step 2: prepare the ChainCache batch. Extraction, validation, prune
+	// computation and rollback staging all run here and write nothing, so a
+	// failure rejects the batch with the cache and NomStore both untouched.
 	if mp.chainCache != nil && len(cacheSteps) > 0 {
-		if err := mp.chainCache.AddCoalescedBatch(cacheSteps); err != nil {
-			return reject(err, false, false)
+		prep, err := mp.chainCache.PrepareCoalescedBatch(cacheSteps)
+		if err != nil {
+			return reject(err, false)
 		}
-		cacheCommitted = true
+		cachePrep = prep
 	}
-	mp.coalescedHookAt(coalescedHookCacheCommitted)
+	mp.coalescedHookAt(coalescedHookCachePrepared)
 
 	// Step 3: advance SporkIndex before bc.Commit() so concurrent lock-free
 	// readers NEVER observe a committed frontier ahead of SporkIndex (P2-01/P2-16
@@ -1145,26 +1165,35 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	for _, item := range items {
 		m := item.Detailed.Momentum
 		if err := mp.sporkIdx.ApplyPatch(m.Height, item.FullPatch); err != nil {
-			return reject(err, true, cacheCommitted)
+			return reject(err, true)
 		}
 	}
 
 	// Step 4: canonical publication.
 	if err := bc.Commit(); err != nil {
-		return reject(err, true, cacheCommitted)
+		return reject(err, true)
 	}
 	preView.Release()
 	mp.coalescedHookAt(coalescedHookCommitted)
 
-	// Step 5: publish the staged in-memory indexes.
-	if err := errors.Join(delegStage.Publish(), timeStage.Publish()); err != nil {
+	// Step 5: publish the staged in-memory indexes, then write the prepared
+	// ChainCache batch. NomStore has published the batch, so a failure of
+	// either is no longer a clean rejection.
+	postErr := errors.Join(delegStage.Publish(), timeStage.Publish())
+	if postErr == nil {
+		postErr = cachePrep.Commit()
+	}
+	if postErr != nil {
+		// Release the cache's mutation lock (a no-op once Commit ran) before
+		// the rollback resyncs the cache.
+		cachePrep.Abort()
 		rbErr := mp.rollbackCoalescedBatchLocked(base.Height)
 		mp.opMu.Unlock()
-		return nil, errors.Join(ErrCanonicalStateUncertain, err, rbErr)
+		return nil, errors.Join(ErrCanonicalStateUncertain, postErr, rbErr)
 	}
 
 	mp.advanceFinalityLocked(lastH)
-	needPrune := mp.sporkIdx.EnforcedSporksChangedBetween(curFrontier.Height, lastH, hasSporkMut) ||
+	needPrune := mp.sporkIdx.EnforcedSporksChangedBetween(base.Height, lastH, hasSporkMut) ||
 		mp.accountPoolNeedsPrune.Swap(false)
 	mp.opMu.Unlock()
 
@@ -1356,9 +1385,12 @@ func (mp *MomentumPool) rollbackNomAndIndexesLocked() error {
 }
 
 // rollbackCoalescedBatchLocked reverts a coalesced batch that bc.Commit() has
-// already published when publishing its staged indexes failed. It pops NomStore
-// back to baseHeight (the pre-batch frontier) in one PopTo and resyncs
-// SporkIndex, DelegationIndex, TimestampIndex, and ChainCache to that view.
+// already published when publishing its staged indexes or writing its prepared
+// ChainCache batch failed. It pops NomStore back to baseHeight (the pre-batch
+// frontier) in one PopTo and resyncs SporkIndex, DelegationIndex,
+// TimestampIndex, and ChainCache to that view. ChainCache is never written
+// ahead of NomStore, so it is at most at the batch tip and usually still at
+// baseHeight.
 // CommitCoalescedBatch has not advanced finality for the batch yet. If the
 // watermark is past baseHeight anyway, PopTo fails. Caller holds opMu and has
 // released any pre-commit FrontierView, and reports ErrCanonicalStateUncertain
@@ -1367,22 +1399,14 @@ func (mp *MomentumPool) rollbackCoalescedBatchLocked(baseHeight uint64) error {
 	return mp.popAndSyncLocked(baseHeight, false)
 }
 
-// undoDerivedBatchLocked reverts the derived updates CommitCoalescedBatch made
-// before a failed bc.Commit(): the ChainCache batch (when cacheCommitted) and
-// SporkIndex (when sporkApplied), back to view, the unchanged NomStore frontier.
-// Caller holds opMu.
-func (mp *MomentumPool) undoDerivedBatchLocked(view *storage.FrontierView, sporkApplied, cacheCommitted bool) error {
+// undoSporkBatchLocked reverts the SporkIndex advance CommitCoalescedBatch made
+// before a failed bc.Commit() (the only derived update applied in place before
+// publication), back to view, the unchanged NomStore frontier. Caller holds
+// opMu.
+func (mp *MomentumPool) undoSporkBatchLocked(view *storage.FrontierView) error {
 	mp.rollbackSeq.Add(1)
 	defer mp.rollbackSeq.Add(1)
-	frontier := types.HashHeight{Hash: view.Hash, Height: view.Height}
-	var cacheErr, sporkErr error
-	if cacheCommitted {
-		cacheErr = mp.resyncChainCacheLocked(frontier)
-	}
-	if sporkApplied {
-		sporkErr = mp.resyncSporkIndexLocked(view)
-	}
-	return errors.Join(cacheErr, sporkErr)
+	return mp.resyncSporkIndexLocked(view)
 }
 
 // resyncIndexesToViewLocked resyncs every derived index and the ChainCache to
