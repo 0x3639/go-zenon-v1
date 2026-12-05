@@ -1044,8 +1044,11 @@ func TestContractReceiveRollbackRefundSporkAndIssue239(t *testing.T) {
 		Version: 1, ChainIdentifier: 1, PreviousHash: m3Tx.Detailed.Momentum.Hash, Height: 4, TimestampUnix: 1_700_000_030,
 		Content: nom.NewMomentumContent([]*nom.AccountBlock{txStep5.Block}),
 	}
+	// txStep5 acknowledges m2 while the parent is m3: the delayed receive MUST be
+	// re-executed at its m2 snapshot (issue #74 / LUP-225), as every production
+	// ApplyMomentum caller wires.
 	m4Tx, err := mvm.ApplyMomentum(ms3, &nom.DetailedMomentum{Momentum: m4Cand, AccountBlocks: []*nom.AccountBlock{txStep5.Block}}, ApplyMomentumOptions{
-		BuildChangesHash: true, SkipHeaderVerify: true,
+		BuildChangesHash: true, SkipHeaderVerify: true, StoreLoader: h.mp.GetMomentumStoreAt,
 	})
 	rel3()
 	if err != nil {
@@ -1072,8 +1075,9 @@ func TestContractReceiveRollbackRefundSporkAndIssue239(t *testing.T) {
 		Version: 1, ChainIdentifier: 1, PreviousHash: m4Tx.Detailed.Momentum.Hash, Height: 5, TimestampUnix: 1_700_000_040,
 		Content: nom.NewMomentumContent([]*nom.AccountBlock{txUnk.Block}),
 	}
+	// txUnk acknowledges m2 while the parent is m4 (issue #74 / LUP-225).
 	m5Tx, err := mvm.ApplyMomentum(ms4, &nom.DetailedMomentum{Momentum: m5Cand, AccountBlocks: []*nom.AccountBlock{txUnk.Block}}, ApplyMomentumOptions{
-		BuildChangesHash: true, SkipHeaderVerify: true,
+		BuildChangesHash: true, SkipHeaderVerify: true, StoreLoader: h.mp.GetMomentumStoreAt,
 	})
 	rel4()
 	if err != nil {

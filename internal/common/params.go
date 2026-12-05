@@ -451,6 +451,20 @@ func (c ProtocolParamsConfig) Validate() error {
 	if c.RewardTickDurationInEpochs == 0 {
 		return ErrInvalidProtocolParams
 	}
+	// A non-positive post-DynamicPlasmaSpork batch size makes pillar, sentinel
+	// and stake Update() settle zero epochs per call, stalling reward
+	// settlement permanently (LUP-150).
+	if c.MaxRewardEpochsPerCall <= 0 {
+		return fmt.Errorf("%w: MaxRewardEpochsPerCall must be > 0, got %d",
+			ErrInvalidProtocolParams, c.MaxRewardEpochsPerCall)
+	}
+	// The momentum verifier converts this bound with uint64(MaxFutureTimestampSec);
+	// a negative value converts to a huge unsigned allowance (from 1<<63 for
+	// math.MinInt64 up to 1<<64-1 for -1), effectively neutralising the
+	// future-timestamp check. Zero is valid and means no future drift is tolerated.
+	if c.MaxFutureTimestampSec < 0 {
+		return fmt.Errorf("%w: MaxFutureTimestampSec %d must be >= 0", ErrInvalidProtocolParams, c.MaxFutureTimestampSec)
+	}
 	// The post-DP momentum size caps are signed ints, and each is consumed
 	// differently (LUP-149):
 	//   - MaxMomentumContentBytes is the only cap the verifier reads. It casts
@@ -514,6 +528,24 @@ func (c ProtocolParamsConfig) Validate() error {
 	}
 	if c.SentinelLockTimeSec <= 0 || c.SentinelRevokeThresholdSec <= 0 || c.SentinelRevokeThresholdSec >= c.SentinelLockTimeSec {
 		return ErrInvalidProtocolParams
+	}
+	// Bound each ZNN share before summing: the shares are uint64, so an
+	// unbounded field could wrap the sum modulo 2^64 back to exactly 100
+	// (e.g. MaxUint64 + 101 + 0 + 0). With every share <= 100 the sum is at
+	// most 400 and cannot overflow.
+	znnShares := [...]struct {
+		name string
+		pct  uint64
+	}{
+		{"PillarDelegationZnnSharePct", c.PillarDelegationZnnSharePct},
+		{"PillarProducingZnnSharePct", c.PillarProducingZnnSharePct},
+		{"SentinelZnnSharePct", c.SentinelZnnSharePct},
+		{"LiquidityZnnSharePct", c.LiquidityZnnSharePct},
+	}
+	for _, s := range znnShares {
+		if s.pct > 100 {
+			return fmt.Errorf("%w: %s = %d exceeds 100", ErrInvalidProtocolParams, s.name, s.pct)
+		}
 	}
 	if c.PillarDelegationZnnSharePct+c.PillarProducingZnnSharePct+c.SentinelZnnSharePct+c.LiquidityZnnSharePct != 100 {
 		return ErrInvalidProtocolParams

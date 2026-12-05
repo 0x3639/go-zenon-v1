@@ -223,7 +223,7 @@ func BenchmarkHotCacheVsUncachedNomWorkload(b *testing.B) {
 		}
 		if withHotAndKnownNew {
 			opts.HotCache = storage.NewHotStateCache(8 << 20)
-			opts.KnownNewKey = storage.IsNomWriteOnceKey
+			opts.KnownNewKey = storage.IsNomKnownNewKey
 		}
 		store, err := storage.NewVersionedStore(db.AsKVEngine(), opts)
 		if err != nil {

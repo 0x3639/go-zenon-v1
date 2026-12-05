@@ -25,6 +25,10 @@ var (
 //  4. Non-canonical MomentumAcknowledged is rejected with ErrABMAMissing.
 //  5. MomentumAcknowledged.Height < MinAcknowledgedHeight() (predating any
 //     spork enforced at frontier) is rejected with ErrABMAStale.
+//     5b. Every spork enforced at frontier must also be enforced in
+//     MomentumAcknowledged's own state, else ErrABMAStale. When that state
+//     cannot be read, Check fails closed with ErrHistoricalSporkStateUnavailable,
+//     a local error that is not a validation verdict.
 type AcknowledgementRequirement struct {
 	store        *MomentumStore
 	frontierHH   types.HashHeight
@@ -144,7 +148,18 @@ func (r *AcknowledgementRequirement) Check(block *nom.AccountBlock) error {
 		if err != nil {
 			return err
 		}
-		if known && !allActive {
+		// Fail closed when M's historical spork state cannot be determined
+		// (isolated synthetic overlay with no SporkIndex, storeLoader,
+		// ChainCache, or canonical store): the block must not pass, but the
+		// refusal is local (not ErrABMAStale, never a validation verdict), so
+		// peers are not penalized for this node's inability to read state.
+		// Evaluating the snapshot's own spork records instead would miss a
+		// record that landed after M with EnforcementHeight <= M.Height, the
+		// exact case Rule 5b exists to catch.
+		if !known {
+			return ErrHistoricalSporkStateUnavailable
+		}
+		if !allActive {
 			return ErrABMAStale
 		}
 	}
@@ -155,6 +170,14 @@ func (r *AcknowledgementRequirement) Check(block *nom.AccountBlock) error {
 // the input slice and evaluates Check on each block sequentially. At the first
 // block failing Check, that block AND every higher-height descendant are
 // evicted cleanly (preserving contiguous per-account chains; spec/09 §3.3).
+//
+// A block whose Check returns ErrHistoricalSporkStateUnavailable is kept, not
+// evicted: this node could not read the state needed to judge it, which says
+// nothing about the block (upstream go-zenon keeps blocks whose acknowledgement
+// cannot be checked). Scanning continues past it, so a higher block that is
+// definitely stale still evicts itself and its descendants. Check keeps failing
+// closed on the kept block, so it is neither selected nor confirmed until its
+// state is readable again.
 func (r *AcknowledgementRequirement) FilterUncommittedChain(blocks []*nom.AccountBlock) (kept []*nom.AccountBlock, evicted []*nom.AccountBlock) {
 	if len(blocks) == 0 {
 		return nil, nil
@@ -174,7 +197,13 @@ func (r *AcknowledgementRequirement) FilterUncommittedChain(blocks []*nom.Accoun
 	})
 
 	for i, blk := range sorted {
-		if blk == nil || r.Check(blk) != nil {
+		var err error
+		if blk == nil {
+			err = nom.ErrNilAccountBlock
+		} else {
+			err = r.Check(blk)
+		}
+		if err != nil && !errors.Is(err, ErrHistoricalSporkStateUnavailable) {
 			evicted = make([]*nom.AccountBlock, len(sorted)-i)
 			copy(evicted, sorted[i:])
 			break
