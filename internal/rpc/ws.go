@@ -674,11 +674,26 @@ type WSServer struct {
 
 	mu       sync.Mutex
 	listener net.Listener
+	ipLimit  *wsIPLimitListener // nil unless MaxWSConnectionsPerIP > 0
 	srv      *http.Server
 	tg       *common.TaskGroup
 	addr     string
 	conns    map[uint64]*wsConn
-	perIP    map[string]int
+	// stopDone is closed once the Stop that shut down the running server has
+	// joined every goroutine of its TaskGroup, so every concurrent Stop
+	// caller can wait for that, not only the first.
+	stopDone chan struct{}
+
+	// listenerHook, when set (tests only), wraps the raw TCP listener before
+	// the per-IP and global limits, e.g. to model distinct peer IPs over
+	// loopback.
+	listenerHook func(net.Listener) net.Listener
+	// ipLimitHook, when set (tests only), sees the per-IP listener before
+	// the server starts accepting.
+	ipLimitHook func(*wsIPLimitListener)
+	// requestReadTimeout, when set (tests only), replaces HTTPReadTimeout as
+	// the bound on reading an upgrade request.
+	requestReadTimeout time.Duration
 }
 
 // NewWSServer constructs a pure-stdlib RFC 6455 WSServer.
@@ -690,7 +705,6 @@ func NewWSServer(cfg Config, dispatcher *Dispatcher, subs *SubscriptionManager) 
 		subs:       subs,
 		lc:         newRPCLifecycle(),
 		conns:      make(map[uint64]*wsConn, 32),
-		perIP:      make(map[string]int, 32),
 	}
 }
 
@@ -732,23 +746,60 @@ func (s *WSServer) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	limited := newLimitListener(ln, s.cfg.MaxWSConnections)
+	tg := common.NewTaskGroup(ctx)
+
+	var base net.Listener = ln
+	if s.listenerHook != nil {
+		base = s.listenerHook(base)
+	}
+	// #70 / LUP-209: MaxWSConnectionsPerIP is enforced on accepted TCP
+	// connections, by one listener that also enforces MaxWSConnections, so
+	// one IP's slow or idle pre-upgrade sockets can neither exceed its own
+	// cap nor hold the global slots other IPs need, and the sockets kept
+	// open to answer refused connections count against MaxWSConnections.
+	// Zero (the default) disables it.
+	var limited net.Listener
+	var ipLimit *wsIPLimitListener
+	if s.cfg.MaxWSConnectionsPerIP > 0 {
+		ipLimit = newWSIPLimitListener(base, s.cfg.MaxWSConnections, s.cfg.MaxWSConnectionsPerIP, tg.Go)
+		if s.ipLimitHook != nil {
+			s.ipLimitHook(ipLimit)
+		}
+		limited = ipLimit
+	} else {
+		limited = newLimitListener(base, s.cfg.MaxWSConnections)
+	}
+	readTimeout := HTTPReadTimeout
+	if s.requestReadTimeout > 0 {
+		readTimeout = s.requestReadTimeout
+	}
 	srv := &http.Server{
-		Handler:           http.HandlerFunc(s.handleUpgrade),
-		BaseContext:       func(net.Listener) context.Context { return s.lc.ctx },
-		ReadHeaderTimeout: HTTPReadTimeout,
+		Handler:     http.HandlerFunc(s.handleUpgrade),
+		BaseContext: func(net.Listener) context.Context { return s.lc.ctx },
+		// #70 / LUP-209: the whole request, body included, must arrive
+		// within readTimeout, not only its headers. net/http clears this
+		// deadline when the upgrade hijacks the connection, and the
+		// WebSocket then sets its own.
+		ReadHeaderTimeout: readTimeout,
+		ReadTimeout:       readTimeout,
 		IdleTimeout:       HTTPIdleTimeout,
 		MaxHeaderBytes:    1 << 20,
 	}
+	// #70 / LUP-209: the WebSocket port serves one request per TCP
+	// connection. A request that is refused (400/403/405/429/503) or is not an
+	// upgrade closes its connection as soon as the reply is written instead of
+	// idling in keep-alive for IdleTimeout while it holds a listener slot.
+	srv.SetKeepAlivesEnabled(false)
 
-	tg := common.NewTaskGroup(ctx)
 	tg.Go(func(_ context.Context) {
 		_ = srv.Serve(limited)
 	})
 
 	s.listener = limited
+	s.ipLimit = ipLimit
 	s.srv = srv
 	s.tg = tg
+	s.stopDone = nil
 	s.addr = ln.Addr().String()
 	return nil
 }
@@ -756,7 +807,8 @@ func (s *WSServer) Start(ctx context.Context) error {
 // Stop gracefully closes the WebSocket listener, cancels active RPC handler
 // contexts, sends RFC 6455 Going Away close frames to active clients, removes
 // all subscriptions, and waits for every connection and RPC handler to exit
-// cleanly. Idempotent (P7-24).
+// cleanly. Idempotent (P7-24). Concurrent callers all return only once the
+// server's goroutines, per-IP refusals included, have exited.
 func (s *WSServer) Stop() error {
 	s.lc.beginStop()
 	err := s.stopNoWait()
@@ -768,9 +820,23 @@ func (s *WSServer) stopNoWait() error {
 	s.mu.Lock()
 	srv := s.srv
 	tg := s.tg
+	if srv == nil {
+		// Not running, or another caller is stopping it: wait for that
+		// caller to finish, if any.
+		done := s.stopDone
+		s.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return nil
+	}
+	done := make(chan struct{})
+	s.stopDone = done
+	defer close(done)
 	s.srv = nil
 	s.tg = nil
 	s.listener = nil
+	s.ipLimit = nil
 	active := make([]*wsConn, 0, len(s.conns))
 	for _, c := range s.conns {
 		active = append(active, c)
@@ -1060,15 +1126,20 @@ func (s *WSServer) isAllowedOrigin(origin string) bool {
 	return false
 }
 
-func extractRemoteIP(remoteAddr string) string {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		return remoteAddr
-	}
-	return host
-}
-
 func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
+	// #70 / LUP-209: after every reply that is not an upgrade, net/http
+	// drains up to 256 KiB of an unread request body before closing the
+	// connection, and only ReadTimeout bounds that read. Expire the read
+	// deadline instead, so a client that declares a body and never sends it
+	// gets its reply and loses the connection (after net/http's short
+	// reset-avoidance pause) without holding a MaxWSConnections or per-IP
+	// slot. A hijacked connection belongs to the WebSocket and is left alone.
+	hijacked := false
+	defer func() {
+		if !hijacked {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		}
+	}()
 	if !s.lc.tryEnter() {
 		http.Error(w, "websocket server shutting down", http.StatusServiceUnavailable)
 		return
@@ -1105,46 +1176,28 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce MaxWSConnectionsPerIP -> HTTP 429 Too Many Requests (spec/08 §3.1).
-	ip := extractRemoteIP(r.RemoteAddr)
+	// MaxWSConnectionsPerIP (spec/08 §3.1, HTTP 429) is enforced by
+	// wsIPLimitListener when the TCP connection is accepted, before any of
+	// this request was read (#70, LUP-209). This connection already holds its
+	// IP's slot, and keeps it after the hijack until the WebSocket closes.
 	s.mu.Lock()
-	tg := s.tg
-	if tg == nil {
-		s.mu.Unlock()
+	stopping := s.tg == nil
+	s.mu.Unlock()
+	if stopping {
 		http.Error(w, "websocket server shutting down", http.StatusServiceUnavailable)
 		return
-	}
-	if s.cfg.MaxWSConnectionsPerIP > 0 && s.perIP[ip] >= s.cfg.MaxWSConnectionsPerIP {
-		s.mu.Unlock()
-		http.Error(w, "too many websocket connections from this IP", http.StatusTooManyRequests)
-		return
-	}
-	connID := s.nextConnID.Add(1)
-	s.perIP[ip]++
-	s.mu.Unlock()
-
-	releaseIP := func() {
-		s.mu.Lock()
-		delete(s.conns, connID)
-		if s.perIP[ip] <= 1 {
-			delete(s.perIP, ip)
-		} else {
-			s.perIP[ip]--
-		}
-		s.mu.Unlock()
 	}
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
-		releaseIP()
 		http.Error(w, "websocket hijacking unsupported", http.StatusInternalServerError)
 		return
 	}
 	netConn, bufrw, err := hj.Hijack()
 	if err != nil {
-		releaseIP()
 		return
 	}
+	hijacked = true
 
 	acceptKey := computeWSAcceptKey(wsKey)
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
@@ -1154,20 +1207,19 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 	_ = netConn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	if _, err := bufrw.WriteString(resp); err != nil {
 		_ = netConn.Close()
-		releaseIP()
 		return
 	}
 	if err := bufrw.Flush(); err != nil {
 		_ = netConn.Close()
-		releaseIP()
 		return
 	}
 	_ = netConn.SetWriteDeadline(time.Time{})
 	_ = netConn.SetReadDeadline(time.Now().Add(s.idleReadTimeout()))
 
+	connID := s.nextConnID.Add(1)
 	wc := &wsConn{
 		id:         connID,
-		remoteIP:   ip,
+		remoteIP:   wsPeerIP(netConn.RemoteAddr()).String(),
 		conn:       netConn,
 		br:         bufrw.Reader,
 		respCh:     make(chan []byte, wsOutboundQueueCap),
@@ -1183,7 +1235,6 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 	if s.tg == nil {
 		s.mu.Unlock()
 		_ = netConn.Close()
-		releaseIP()
 		return
 	}
 	s.conns[connID] = wc
@@ -1191,17 +1242,21 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			wc.closeNow()
 			s.subs.RemoveConnection(connID)
-			releaseIP()
+			s.mu.Lock()
+			delete(s.conns, connID)
+			s.mu.Unlock()
 			s.lc.leave()
 		}()
 		s.serveConn(srvCtx, wc)
 	})
+	if !started {
+		delete(s.conns, connID)
+	}
 	s.mu.Unlock()
 	if started {
 		transferred = true
 	} else {
 		_ = netConn.Close()
-		releaseIP()
 	}
 }
 

@@ -220,6 +220,24 @@ func (b *Backend) clock() common.Clock {
 }
 
 // Config configures the HTTP and WebSocket JSON-RPC 2.0 servers (spec/08 §3.1, §4.1).
+//
+// MaxWSConnectionsPerIP bounds the TCP connections one peer IP may hold open
+// on the WebSocket port (IPv4-mapped IPv6 counts as IPv4). Every admitted
+// connection counts from Accept until it closes, whether it is still sending
+// its upgrade request or is an established WebSocket (#70, LUP-209).
+//
+// The admission decision is made when the connection is accepted, before
+// any of its request is read. A connection over the limit is never handed to
+// the HTTP server; its 429 reply is best effort. A bounded responder writes
+// the 429, reads and discards whatever request bytes the client already sent
+// (at most 64 KiB, for at most 1s, so that closing does not reset the reply
+// away), and closes the connection. Responders count against
+// MaxWSConnections, never take its last free slots, and are limited to 64 in
+// total and one per IP; when none is available the connection is closed at
+// once without a reply.
+//
+// Zero, the default (as upstream), disables the limit, since a node behind a
+// reverse proxy sees every client at the proxy's address.
 type Config struct {
 	EnableHTTP               bool
 	EnableWS                 bool
