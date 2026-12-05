@@ -704,8 +704,8 @@ type findNodeHarness struct {
 	res    chan findNodeResult
 }
 
-// newFindNodeHarness builds the harness. With bonded, the remote already has an
-// IP-bound bond, so FindNode sends FINDNODE immediately; otherwise it pings first. local
+// newFindNodeHarness builds the harness. With bonded, the remote already has a
+// port-verified bond, so FindNode sends FINDNODE immediately; otherwise it pings first. local
 // is the attached-prefix list used for the directed-broadcast check.
 func newFindNodeHarness(t *testing.T, remoteIP net.IP, bonded bool, local []netip.Prefix) *findNodeHarness {
 	t.Helper()
@@ -721,10 +721,9 @@ func newFindNodeHarness(t *testing.T, remoteIP net.IP, bonded bool, local []neti
 	key := mustKey(t)
 	remote := &p2p.Enode{ID: key.NodeID(), IP: remoteIP, UDP: fakeRemotePort, TCP: fakeRemotePort}
 	if bonded {
-		if err := d.db.UpdateNode(remote); err != nil {
-			t.Fatal(err)
-		}
-		if err := d.db.UpdateLastPongFromIP(remote.ID, remote.IP, time.Now()); err != nil {
+		// An IP-only bond no longer vouches for an endpoint (LUP-175): FindNode
+		// skips the ping only for a bond verified at the remote's exact UDP port.
+		if _, _, err := d.db.CommitBond(remote, true, time.Time{}, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
