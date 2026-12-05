@@ -415,6 +415,10 @@ type DiscoveryV4 struct {
 	stopped      bool
 
 	tg *common.TaskGroup
+
+	// testHookAfterBond, when set by tests, runs in Ping after RecordBond
+	// persisted a bond and before the peer is inserted into the table.
+	testHookAfterBond func(n *p2p.Enode)
 }
 
 type findNodeBucket struct {
@@ -445,10 +449,17 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 	if clock == nil {
 		clock = common.NewRealClock()
 	}
+	seeds := make([]*p2p.Enode, 0, len(cfg.Seeds))
+	for _, s := range cfg.Seeds {
+		if s == nil || s.ID == cfg.Key.NodeID() {
+			continue
+		}
+		seeds = append(seeds, s)
+	}
 	db := cfg.NodeDB
 	if db == nil {
 		var err error
-		db, err = NewNodeDB(nil, clock)
+		db, err = OpenNodeDBWithOptions(nil, clock, NodeDBOptions{ProtectedIDs: seedNodeIDs(seeds, cfg.Key.NodeID())})
 		if err != nil {
 			return nil, err
 		}
@@ -466,14 +477,14 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		return nil, fmt.Errorf("discv4: listening UDP %q: %w", listenAddr, err)
 	}
 
-	seedIDs := make(map[p2p.NodeID]struct{}, len(cfg.Seeds))
-	seeds := make([]*p2p.Enode, 0, len(cfg.Seeds))
-	for _, s := range cfg.Seeds {
-		if s == nil || s.ID == cfg.Key.NodeID() {
-			continue
-		}
+	seedIDs := make(map[p2p.NodeID]struct{}, len(seeds))
+	for _, s := range seeds {
 		seedIDs[s.ID] = struct{}{}
-		seeds = append(seeds, s)
+		// Configured seeds are never evicted by the nodeDB capacity bounds. A
+		// caller-supplied NodeDB must also have been opened with them in
+		// NodeDBOptions.ProtectedIDs, or its trim at open may already have
+		// evicted them; protecting them here covers later writes.
+		db.ProtectNode(s.ID)
 		_ = db.UpdateNode(s)
 	}
 
@@ -581,15 +592,46 @@ func (d *DiscoveryV4) Stop() error {
 	return nil
 }
 
-// AddNode inserts or refreshes a node in the Kademlia routing table (16/bucket).
-// When a bucket is full, unbonded candidate entries are evicted before any bonded entry.
+// seedNodeIDs returns the NodeIDs of seeds other than self, for protecting
+// them in the nodeDB before it is loaded.
+func seedNodeIDs(seeds []*p2p.Enode, self p2p.NodeID) []p2p.NodeID {
+	ids := make([]p2p.NodeID, 0, len(seeds))
+	for _, s := range seeds {
+		if s != nil && s.ID != self {
+			ids = append(ids, s.ID)
+		}
+	}
+	return ids
+}
+
+// AddNode inserts or refreshes a node in the Kademlia routing table (16/bucket)
+// and persists its endpoint in the nodeDB, admitting it under the nodeDB
+// bounds if it is new. When a bucket is full, unbonded candidate entries are
+// evicted before any bonded entry.
 func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
+	if d.addNodeToTable(n) {
+		_ = d.db.UpdateNode(n)
+	}
+}
+
+// addBondedNode inserts a peer whose bond was just verified into the table and
+// refreshes its stored endpoint only while it is still persisted, so a bond
+// evicted or expired concurrently is not recreated with only :discover.
+func (d *DiscoveryV4) addBondedNode(n *p2p.Enode) {
+	if d.addNodeToTable(n) {
+		_, _ = d.db.refreshNode(n)
+	}
+}
+
+// addNodeToTable is AddNode without any nodeDB write. It reports whether n is a
+// valid table entry (and was inserted or refreshed).
+func (d *DiscoveryV4) addNodeToTable(n *p2p.Enode) bool {
 	if n == nil || n.ID == d.selfID || n.ID.IsZero() {
-		return
+		return false
 	}
 	dist := LogDist(d.selfHash, n.ID.KeccakHash())
 	if dist <= 0 || dist >= len(d.buckets) {
-		return
+		return false
 	}
 
 	d.mu.Lock()
@@ -600,15 +642,13 @@ func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
 			b[0] = n
 			d.buckets[dist] = b
 			d.mu.Unlock()
-			_ = d.db.UpdateNode(n)
-			return
+			return true
 		}
 	}
 	if len(b) < DiscV4BucketSize {
 		d.buckets[dist] = append([]*p2p.Enode{n}, b...)
 		d.mu.Unlock()
-		_ = d.db.UpdateNode(n)
-		return
+		return true
 	}
 	snap := append([]*p2p.Enode(nil), b...)
 	d.mu.Unlock()
@@ -634,8 +674,7 @@ func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
 			b[0] = n
 			d.buckets[dist] = b
 			d.mu.Unlock()
-			_ = d.db.UpdateNode(n)
-			return
+			return true
 		}
 	}
 	if len(b) < DiscV4BucketSize {
@@ -655,7 +694,7 @@ func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
 	}
 	d.buckets[dist] = b
 	d.mu.Unlock()
-	_ = d.db.UpdateNode(n)
+	return true
 }
 
 // addCandidateNode records a third-party Enode learned via PacketNeighbors ONLY if its
@@ -880,7 +919,9 @@ func (d *DiscoveryV4) allowFindNodeReply(id p2p.NodeID, now time.Time) bool {
 }
 
 // Ping sends a Discovery v4 ping to n and awaits the matching pong within 500ms.
-// On success, records IP-bound LastPong in NodeDB and adds n to the routing table.
+// On a matching pong it records the IP-bound bond in NodeDB and adds n to the
+// routing table. A bond the nodeDB cannot record (ErrNodeDBFull or a storage
+// error) fails the ping: n is neither treated as bonded nor added.
 func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 	if n == nil || n.ID == d.selfID {
 		return errors.New("discv4: invalid ping target")
@@ -926,9 +967,14 @@ func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 		return err
 	}
 	pingSentAt := d.clock.Now()
-	if _, known := d.db.Node(n.ID); known {
-		_ = d.db.UpdateLastPing(n.ID, pingSentAt)
-	} else {
+	// Only a NodeID still persisted gets its :lastping refreshed; one that is
+	// unknown, or evicted since the Node lookup, is tracked in bounded memory
+	// until its pong, exactly like a first ping.
+	known := false
+	if _, ok := d.db.Node(n.ID); ok {
+		known, _ = d.db.touchLastPing(n.ID, pingSentAt)
+	}
+	if !known {
 		d.recordPreBondPing(n.ID, pingSentAt, 0)
 	}
 
@@ -946,10 +992,19 @@ func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 		if bondIP == nil {
 			bondIP = wantIP
 		}
+		// One atomic write admits a new NodeID under the nodeDB per-IP and
+		// global bounds together with its endpoint, ping, pong and bond IP.
+		if err := d.db.RecordBond(n, bondIP, pingSentAt, d.clock.Now()); err != nil {
+			return fmt.Errorf("discv4: recording bond with %s: %w", n.ID.ShortHex(), err)
+		}
 		d.clearPreBondPing(n.ID)
-		_ = d.db.UpdateLastPing(n.ID, pingSentAt)
-		_ = d.db.UpdateLastPongFromIP(n.ID, bondIP, d.clock.Now())
-		d.AddNode(n)
+		if hook := d.testHookAfterBond; hook != nil {
+			hook(n)
+		}
+		// RecordBond already persisted n. The table insert must not write it
+		// again: a concurrent bond may have evicted n since, and re-persisting
+		// it would evict that newer bond and leave n with only :discover.
+		d.addNodeToTable(n)
 		return nil
 	case <-timer.C:
 		return ErrDiscTimeout
@@ -964,7 +1019,7 @@ func (d *DiscoveryV4) Bond(ctx context.Context, n *p2p.Enode) error {
 		return errors.New("discv4: invalid bond target")
 	}
 	if d.db.HasBondWithIP(n.ID, n.IP, DiscV4BondExpiration) {
-		d.AddNode(n)
+		d.addBondedNode(n)
 		return nil
 	}
 	select {
@@ -1192,7 +1247,9 @@ func (d *DiscoveryV4) expireLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, _ = d.db.ExpireNodes(NodeDBExpiration, d.seedIDs)
+			if _, err := d.db.ExpireNodes(NodeDBExpiration, d.seedIDs); err != nil && d.logger != nil {
+				d.logger.Warn("discv4: expiring nodeDB", "err", err)
+			}
 		}
 	}
 }
@@ -1255,7 +1312,7 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 			}
 		} else {
 			_ = d.db.UpdateLastPing(fromID, now)
-			d.AddNode(senderNode)
+			d.addBondedNode(senderNode)
 		}
 
 	case PacketPong:
