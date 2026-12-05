@@ -529,13 +529,13 @@ func (rm *ReorgManager) applyBatchInternal(
 		// Import candidate side-chain sequentially (Stage 2/3/4 or direct),
 		// deferring InsertMomentum/OnMomentumCommitted callbacks until after L1!
 		imported, failedIdx, insNotify, importErr := rm.importContiguousLocked(ctx, sideChain, nowUnix, true)
-		if errors.Is(importErr, chain.ErrCanonicalStateUncertain) {
-			// Fail-stop (spec/02 §7): canonical state is uncertain, so perform
-			// zero further canonical writes. Do NOT restore the old canonical
-			// branch on top of possibly corrupt indexes; the caller halts the node.
-			return ReorgOutcome{}, nil, nil, importErr
-		}
 		if importErr != nil || rm.mp.Height() <= ourHeight {
+			if errors.Is(importErr, chain.ErrCanonicalStateUncertain) {
+				// Fail-stop (spec/02 §7): canonical state is uncertain, so perform
+				// zero further canonical writes. Do NOT restore the old canonical
+				// branch on top of possibly corrupt indexes; the caller halts the node.
+				return ReorgOutcome{}, nil, nil, importErr
+			}
 			if importErr == nil {
 				importErr = ErrBatchInconclusive
 			}
