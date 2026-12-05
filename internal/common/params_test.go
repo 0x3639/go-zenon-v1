@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -700,6 +701,104 @@ func TestProtocolParamsRejectsNonPositiveMomentumSizeCaps(t *testing.T) {
 					t.Fatalf("With() %s = %d, want %d", f.name, got, v)
 				}
 			})
+		}
+	}
+}
+
+// TestValidateRejectsWrappedQsrShareTotals covers LUP-145 (#13): the three
+// uint64 QSR share fields must each be bounded by 100, otherwise a sum that
+// wraps modulo 2^64 back to exactly 100 slips past the total check.
+func TestValidateRejectsWrappedQsrShareTotals(t *testing.T) {
+	t.Parallel()
+
+	const maxU64 = math.MaxUint64
+	base := AlphanetParams()
+
+	wrapped := []struct {
+		name                       string
+		sentinel, liquidity, stake uint64
+		// wantAnyField lists every field over 100. With several offenders the
+		// error may name any of them, so the test does not depend on check
+		// order; single-offender cases pin the exact field.
+		wantAnyField []string
+	}{
+		{"MaxUint64+101+0", maxU64, 101, 0, []string{"SentinelQsrSharePct", "LiquidityQsrSharePct"}},
+		{"0+MaxUint64+101", 0, maxU64, 101, []string{"LiquidityQsrSharePct", "StakeQsrSharePct"}},
+		{"101+0+MaxUint64", 101, 0, maxU64, []string{"SentinelQsrSharePct", "StakeQsrSharePct"}},
+		{"0+101+MaxUint64", 0, 101, maxU64, []string{"LiquidityQsrSharePct", "StakeQsrSharePct"}},
+		{"three-field MaxUint64+MaxUint64+102", maxU64, maxU64, 102, []string{"SentinelQsrSharePct", "LiquidityQsrSharePct", "StakeQsrSharePct"}},
+		{"three-field 2^63+(2^63-1)+101", 1 << 63, 1<<63 - 1, 101, []string{"SentinelQsrSharePct", "LiquidityQsrSharePct", "StakeQsrSharePct"}},
+		{"only sentinel over 100", maxU64 - 99, 100, 100, []string{"SentinelQsrSharePct"}},
+		{"only liquidity over 100", 100, maxU64 - 99, 100, []string{"LiquidityQsrSharePct"}},
+		{"only stake over 100", 100, 100, maxU64 - 99, []string{"StakeQsrSharePct"}},
+		{"only stake over 100 (MaxUint64)", 50, 51, maxU64, []string{"StakeQsrSharePct"}},
+	}
+	for _, tc := range wrapped {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// Guard the fixture: each case must wrap to exactly 100 so the
+			// legacy sum-only check would have accepted it.
+			if sum := tc.sentinel + tc.liquidity + tc.stake; sum != 100 {
+				t.Fatalf("fixture sum = %d, want wrapped total of 100", sum)
+			}
+			set := func(c *ProtocolParamsConfig) {
+				c.SentinelQsrSharePct = tc.sentinel
+				c.LiquidityQsrSharePct = tc.liquidity
+				c.StakeQsrSharePct = tc.stake
+			}
+
+			cfg := base.Config()
+			set(&cfg)
+			err := cfg.Validate()
+			if !errors.Is(err, ErrInvalidProtocolParams) {
+				t.Fatalf("Validate() err = %v, want ErrInvalidProtocolParams", err)
+			}
+			if !slices.ContainsFunc(tc.wantAnyField, func(f string) bool { return strings.Contains(err.Error(), f) }) {
+				t.Fatalf("Validate() err = %q, want it to name one of %v", err, tc.wantAnyField)
+			}
+			if p, err := NewProtocolParams(cfg); p != nil || !errors.Is(err, ErrInvalidProtocolParams) {
+				t.Fatalf("NewProtocolParams() = (%v, %v), want (nil, ErrInvalidProtocolParams)", p, err)
+			}
+			if p, err := base.With(set); p != nil || !errors.Is(err, ErrInvalidProtocolParams) {
+				t.Fatalf("With() = (%v, %v), want (nil, ErrInvalidProtocolParams)", p, err)
+			}
+		})
+	}
+
+	// Alphanet defaults and single-pool boundary splits must remain valid.
+	alpha := base.Config()
+	if alpha.SentinelQsrSharePct != 25 || alpha.LiquidityQsrSharePct != 25 || alpha.StakeQsrSharePct != 50 {
+		t.Fatalf("Alphanet QSR shares = %d/%d/%d, want 25/25/50",
+			alpha.SentinelQsrSharePct, alpha.LiquidityQsrSharePct, alpha.StakeQsrSharePct)
+	}
+	valid := []struct {
+		name                       string
+		sentinel, liquidity, stake uint64
+	}{
+		{"alphanet 25/25/50", 25, 25, 50},
+		{"boundary 100/0/0", 100, 0, 0},
+		{"boundary 0/100/0", 0, 100, 0},
+		{"boundary 0/0/100", 0, 0, 100},
+	}
+	for _, tc := range valid {
+		cfg := base.Config()
+		cfg.SentinelQsrSharePct = tc.sentinel
+		cfg.LiquidityQsrSharePct = tc.liquidity
+		cfg.StakeQsrSharePct = tc.stake
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("%s: Validate() err = %v, want nil", tc.name, err)
+		}
+		if _, err := NewProtocolParams(cfg); err != nil {
+			t.Fatalf("%s: NewProtocolParams() err = %v, want nil", tc.name, err)
+		}
+	}
+
+	// Non-wrapping totals keep failing the existing sum check.
+	for _, shares := range [][3]uint64{{101, 0, 0}, {100, 1, 0}, {33, 33, 33}} {
+		cfg := base.Config()
+		cfg.SentinelQsrSharePct, cfg.LiquidityQsrSharePct, cfg.StakeQsrSharePct = shares[0], shares[1], shares[2]
+		if err := cfg.Validate(); !errors.Is(err, ErrInvalidProtocolParams) {
+			t.Fatalf("shares %v: Validate() err = %v, want ErrInvalidProtocolParams", shares, err)
 		}
 	}
 }

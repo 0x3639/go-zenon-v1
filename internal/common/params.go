@@ -550,6 +550,20 @@ func (c ProtocolParamsConfig) Validate() error {
 	if c.PillarDelegationZnnSharePct+c.PillarProducingZnnSharePct+c.SentinelZnnSharePct+c.LiquidityZnnSharePct != 100 {
 		return ErrInvalidProtocolParams
 	}
+	// Bound each QSR share before summing: the fields are uint64, so an
+	// unchecked sum can wrap modulo 2^64 back to exactly 100 (LUP-145).
+	for _, share := range [...]struct {
+		name string
+		pct  uint64
+	}{
+		{"SentinelQsrSharePct", c.SentinelQsrSharePct},
+		{"LiquidityQsrSharePct", c.LiquidityQsrSharePct},
+		{"StakeQsrSharePct", c.StakeQsrSharePct},
+	} {
+		if share.pct > 100 {
+			return fmt.Errorf("%w: %s %d exceeds 100", ErrInvalidProtocolParams, share.name, share.pct)
+		}
+	}
 	if c.SentinelQsrSharePct+c.LiquidityQsrSharePct+c.StakeQsrSharePct != 100 {
 		return ErrInvalidProtocolParams
 	}
