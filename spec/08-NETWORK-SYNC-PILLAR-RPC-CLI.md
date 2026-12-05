@@ -88,7 +88,7 @@ This document specifies Layers 2, 7, 8, and 9 (`internal/p2p`, `internal/protoco
 | Method | Positional Params | Caps & Rules | Response Schema |
 |---|---|---|---|
 | `ledger.string` | `[]` | — | `"LedgerApi"` |
-| `ledger.publishRawTransaction` | `[block: AccountBlock]` | Non-null, `!IsEmbeddedAddress`, known ZTS, `<=77` digits, `<=10,000` depth | `null` |
+| `ledger.publishRawTransaction` | `[block: AccountBlock]` | Non-null, `!IsEmbeddedAddress`, known ZTS, `<=77` digits, `<=10,000` depth, `<=10,000` blocks per tree (root + all `descendantBlocks`; else `-32602`) | `null` |
 | `ledger.getUnconfirmedBlocksByAddress` | `[address, pageIndex, pageSize]` | `pageSize <= 1024`; ascending | `{"list":[AccountBlock,...],"count":int,"more":false}` |
 | `ledger.getFrontierAccountBlock` | `[address]` | Includes uncommitted | `AccountBlock \| null` |
 | `ledger.getAccountBlockByHash` | `[blockHash]` | Committed only | `AccountBlock \| null` |
