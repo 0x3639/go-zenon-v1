@@ -3,6 +3,7 @@ package common
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -469,5 +470,144 @@ func TestProtocolParamsMaxRewardEpochsPerCallValidation(t *testing.T) {
 	}
 	if got := base.Config().MaxRewardEpochsPerCall; got != 50 {
 		t.Fatalf("rejected overrides mutated base params: MaxRewardEpochsPerCall = %d", got)
+	}
+}
+
+// znnShareFields lists the ZNN reward share fields in the order Validate
+// bounds them, so the first oversized field is the one the error names.
+var znnShareFields = [4]string{
+	"PillarDelegationZnnSharePct",
+	"PillarProducingZnnSharePct",
+	"SentinelZnnSharePct",
+	"LiquidityZnnSharePct",
+}
+
+func setZnnShares(s [4]uint64) func(*ProtocolParamsConfig) {
+	return func(c *ProtocolParamsConfig) {
+		c.PillarDelegationZnnSharePct = s[0]
+		c.PillarProducingZnnSharePct = s[1]
+		c.SentinelZnnSharePct = s[2]
+		c.LiquidityZnnSharePct = s[3]
+	}
+}
+
+// TestValidateRejectsWrappedZnnShareTotals covers LUP-144 (#12): the four ZNN
+// reward shares are uint64, so without per-field bounds a combination such as
+// MaxUint64 + 101 + 0 + 0 wraps modulo 2^64 to exactly 100 and passes the
+// sum check.
+func TestValidateRejectsWrappedZnnShareTotals(t *testing.T) {
+	t.Parallel()
+
+	base := AlphanetParams()
+	baseCfg := base.Config()
+	alphanet := [4]uint64{
+		baseCfg.PillarDelegationZnnSharePct,
+		baseCfg.PillarProducingZnnSharePct,
+		baseCfg.SentinelZnnSharePct,
+		baseCfg.LiquidityZnnSharePct,
+	}
+	if alphanet != [4]uint64{24, 50, 13, 13} {
+		t.Fatalf("Alphanet ZNN shares = %v, want [24 50 13 13]", alphanet)
+	}
+	if err := baseCfg.Validate(); err != nil {
+		t.Fatalf("Alphanet defaults rejected: %v", err)
+	}
+
+	valid := []struct {
+		name   string
+		shares [4]uint64
+	}{
+		{"alphanet 24/50/13/13", [4]uint64{24, 50, 13, 13}},
+		{"boundary 100/0/0/0", [4]uint64{100, 0, 0, 0}},
+		{"boundary 0/100/0/0", [4]uint64{0, 100, 0, 0}},
+		{"boundary 0/0/100/0", [4]uint64{0, 0, 100, 0}},
+		{"boundary 0/0/0/100", [4]uint64{0, 0, 0, 100}},
+		{"even 25/25/25/25", [4]uint64{25, 25, 25, 25}},
+	}
+	for _, tc := range valid {
+		cfg := base.Config()
+		setZnnShares(tc.shares)(&cfg)
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%s: Validate() = %v, want nil", tc.name, err)
+		}
+		if _, err := NewProtocolParams(cfg); err != nil {
+			t.Errorf("%s: NewProtocolParams() = %v, want nil", tc.name, err)
+		}
+		if _, err := base.With(setZnnShares(tc.shares)); err != nil {
+			t.Errorf("%s: With() = %v, want nil", tc.name, err)
+		}
+	}
+
+	const maxU64 = uint64(math.MaxUint64)
+	type invalidCase struct {
+		name      string
+		shares    [4]uint64
+		wantField string
+	}
+	invalid := []invalidCase{
+		{"MaxUint64+101+0+0", [4]uint64{maxU64, 101, 0, 0}, znnShareFields[0]},
+		{"101+MaxUint64+0+0", [4]uint64{101, maxU64, 0, 0}, znnShareFields[0]},
+		{"0+0+101+MaxUint64", [4]uint64{0, 0, 101, maxU64}, znnShareFields[2]},
+		{"four-field 2^62 wrap", [4]uint64{1 << 62, 1 << 62, 1 << 62, 1<<62 + 100}, znnShareFields[0]},
+		{"four-field MaxUint64 wrap", [4]uint64{maxU64, maxU64, maxU64, 103}, znnShareFields[0]},
+	}
+	// Each field on its own exceeds 100 while the other three stay within
+	// bounds and the total still wraps to exactly 100.
+	for i, field := range znnShareFields {
+		var s [4]uint64
+		s[i] = maxU64
+		s[(i+1)%4] = 100
+		s[(i+2)%4] = 1
+		invalid = append(invalid, invalidCase{fmt.Sprintf("only %s = MaxUint64", field), s, field})
+
+		var spread [4]uint64
+		for j := range spread {
+			spread[j] = 100
+		}
+		spread[i] = maxU64 - 199
+		invalid = append(invalid, invalidCase{fmt.Sprintf("only %s = MaxUint64-199", field), spread, field})
+	}
+
+	for _, tc := range invalid {
+		// Guard the vectors themselves: each must wrap to exactly 100 and have
+		// at least one field above 100, otherwise it does not exercise LUP-144.
+		if sum := tc.shares[0] + tc.shares[1] + tc.shares[2] + tc.shares[3]; sum != 100 {
+			t.Fatalf("%s: test vector sums (mod 2^64) to %d, want 100", tc.name, sum)
+		}
+		oversized := false
+		for _, v := range tc.shares {
+			oversized = oversized || v > 100
+		}
+		if !oversized {
+			t.Fatalf("%s: test vector has no field above 100", tc.name)
+		}
+
+		cfg := base.Config()
+		setZnnShares(tc.shares)(&cfg)
+		check := func(path string, err error) {
+			t.Helper()
+			if !errors.Is(err, ErrInvalidProtocolParams) {
+				t.Errorf("%s: %s err = %v, want ErrInvalidProtocolParams", tc.name, path, err)
+				return
+			}
+			if !strings.Contains(err.Error(), tc.wantField) {
+				t.Errorf("%s: %s err = %q, want it to name %s", tc.name, path, err, tc.wantField)
+			}
+		}
+		check("Validate()", cfg.Validate())
+		_, err := NewProtocolParams(cfg)
+		check("NewProtocolParams()", err)
+		_, err = base.With(setZnnShares(tc.shares))
+		check("With()", err)
+
+		// A rejected override must not leak into the source params: every
+		// field, including all four ZNN shares, must still match the
+		// snapshot taken before any With() call.
+		if got := base.Config(); got != baseCfg {
+			t.Fatalf("%s: rejected With() mutated base params: ZNN shares = [%d %d %d %d], want %v",
+				tc.name,
+				got.PillarDelegationZnnSharePct, got.PillarProducingZnnSharePct,
+				got.SentinelZnnSharePct, got.LiquidityZnnSharePct, alphanet)
+		}
 	}
 }
