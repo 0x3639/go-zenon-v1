@@ -622,7 +622,8 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager, opt
 
 	// 2. ledger.publishRawTransaction([block: AccountBlock]) -> null
 	//    Enforces: non-null, !IsEmbeddedAddress, empty DescendantBlocks,
-	//    user block type, known ZTS, matching chain id, <=77 digits, <=10,000 depth.
+	//    user block type, known ZTS, matching chain id, <=77 digits, <=10,000 depth,
+	//    <=10,000 blocks in the descendant tree (root included).
 	d.RegisterMethod("ledger.publishRawTransaction", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 0, 1)
 		if err != nil {
@@ -1410,7 +1411,8 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager, opt
 				return nil, err
 			}
 		default:
-			return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("the subscription %s does not exist/is not available", stream)}
+			// LUP-199: bound the echoed client-supplied stream name.
+			return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("the subscription %s does not exist/is not available", truncateForEcho(stream, maxEchoBytes))}
 		}
 		return subs.Subscribe(wc.id, stream, addr, wc.enqueueSub)
 	})

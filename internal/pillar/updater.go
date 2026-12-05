@@ -56,7 +56,7 @@ type AutoReceiverConfig struct {
 	AccountPool  *chain.AccountPool
 	Supervisor   *supervisor.Supervisor
 	EpochStats   engine.EpochStatsProvider
-	StoreLoader  verifier.MomentumStoreLoader
+	StoreLoader  verifier.MomentumStoreLoader // optional; defaults to MomentumPool.GetMomentumStoreAt (#74)
 	// OnGenerated is optionally called outside all internal locks whenever a new
 	// ContractReceive block is inserted into AccountPool.
 	OnGenerated func(block *nom.AccountBlock)
@@ -96,7 +96,7 @@ func NewAutoReceiver(cfg AutoReceiverConfig) (*AutoReceiver, error) {
 		ap:          cfg.AccountPool,
 		sup:         cfg.Supervisor,
 		epochStats:  cfg.EpochStats,
-		storeLoader: cfg.StoreLoader,
+		storeLoader: historicalStoreLoader(cfg.MomentumPool, cfg.StoreLoader),
 		onGenerated: cfg.OnGenerated,
 	}, nil
 }
@@ -336,7 +336,7 @@ type ContractUpdaterConfig struct {
 	Supervisor   *supervisor.Supervisor
 	CoinbaseKey  *wallet.KeyPair
 	Params       *common.ProtocolParams
-	StoreLoader  verifier.MomentumStoreLoader
+	StoreLoader  verifier.MomentumStoreLoader // optional; defaults to MomentumPool.GetMomentumStoreAt (#74)
 	// OnGenerated is optionally called outside all locks when an Update() send
 	// block is inserted into or replaces an underpriced block in AccountPool.
 	OnGenerated func(block *nom.AccountBlock)
@@ -391,7 +391,7 @@ func NewContractUpdater(cfg ContractUpdaterConfig) (*ContractUpdater, error) {
 		sup:         cfg.Supervisor,
 		coinbase:    cfg.CoinbaseKey,
 		params:      params,
-		storeLoader: cfg.StoreLoader,
+		storeLoader: historicalStoreLoader(cfg.MomentumPool, cfg.StoreLoader),
 		onGenerated: cfg.OnGenerated,
 	}, nil
 }

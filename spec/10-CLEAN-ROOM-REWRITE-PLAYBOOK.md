@@ -175,7 +175,7 @@ flowchart TD
 *Goal: Full production validator daemon (`znnd`), `libznn`, 100% RPC compatibility, and verified 5×–10× mainnet sync.*
 
 - **`WP-7.1` (`internal/pillar`)**:
-  - Implement slot supervisor (`EndTime - 250ms` deadline, `StartTime + 3s` broadcast lateness gate), `ContentSelector` (atomic contract batches, max-heap K-way user merge with larger-hash tie-break, `skippedAddresses` contiguity), round-robin auto-receive generator, and Dynamic Plasma auto-updater (`2x` fusion headroom + underpriced replacement).
+  - Implement slot supervisor (`EndTime - 250ms` deadline, `StartTime + 3s` commit lateness cutoff: late builds are dropped uncommitted, committed momentums are always broadcast), `ContentSelector` (atomic contract batches, max-heap K-way user merge with larger-hash tie-break, `skippedAddresses` contiguity), round-robin auto-receive generator, and Dynamic Plasma auto-updater (`2x` fusion headroom + underpriced replacement).
 - **`WP-7.2` (`internal/rpc`)**:
   - Implement HTTP (`35997`, `256` concurrency cap, `5 MiB` body, vhosts, CORS, gzip) & WebSocket (`35998`, `15 MiB` frame, `64` subs/conn, `4096` global) JSON-RPC 2.0 server (`1000` batch cap, `25 MB` batch response cap) and all 15 namespaces / 78 methods (`spec/08` §3, matching every PascalCase/camelCase/`null`/`omitempty` rule).
 - **`WP-7.3` (`internal/node`, `cmd/{znnd,devnet-keygen,libznn}` & Final Verification)**:

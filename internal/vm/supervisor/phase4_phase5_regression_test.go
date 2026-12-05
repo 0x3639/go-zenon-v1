@@ -969,8 +969,10 @@ func TestP5_08_P5_09_LiquidityFundAndBurnZnnInVMStep5(t *testing.T) {
 			Version: 1, ChainIdentifier: 1, PreviousHash: prevMom.Hash, Height: prevMom.Height + 1, TimestampUnix: ts,
 			Content: nom.NewMomentumContent([]*nom.AccountBlock{crTx.Block}),
 		}
+		// Receives #2..#4 acknowledge m3 while the parent has advanced: delayed
+		// receives MUST re-execute at their m3 snapshot (issue #74 / LUP-225).
 		nextTx, err := mvm.ApplyMomentum(msCur, &nom.DetailedMomentum{Momentum: cand, AccountBlocks: []*nom.AccountBlock{crTx.Block}}, ApplyMomentumOptions{
-			NowUnix: ts + 5, BuildChangesHash: true,
+			NowUnix: ts + 5, BuildChangesHash: true, StoreLoader: h.mp.GetMomentumStoreAt,
 		})
 		relCur()
 		if err != nil {
