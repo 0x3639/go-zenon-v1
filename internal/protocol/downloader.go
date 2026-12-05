@@ -905,13 +905,27 @@ func (d *Downloader) deferredFetchesLocked(scanLimit int) map[types.Hash]struct{
 // an in-process caller handing over a cyclic graph would make that walk
 // unbounded.
 func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMomentum) int {
+	added, _ := d.DeliverBlocksClaimed(peerID, blocks)
+	return added
+}
+
+// DeliverBlocksClaimed is DeliverBlocks, and also reports which momentums of
+// blocks belong to the active sync session. claimed holds the hash of every
+// one the session has queued, cached, staged or handed to its importer,
+// whether or not this reply added it to the cache; it is nil when there is
+// none or no session runs.
+//
+// The session imports its claimed momentums itself, so the caller must keep
+// them from any other importer (ProtocolManager keeps them from the Fetcher).
+// A momentum imported behind the session's back turns the batch that carries
+// it into one that no longer extends the frontier.
+func (d *Downloader) DeliverBlocksClaimed(peerID p2p.NodeID, blocks []*nom.DetailedMomentum) (added int, claimed map[types.Hash]struct{}) {
 	d.mu.Lock()
 	if !d.syncing {
 		d.mu.Unlock()
-		return 0
+		return 0, nil
 	}
 	now := d.clock.Now()
-	added := 0
 
 	// Empty BlocksMsg reply: pop peer's oldest in-flight request immediately.
 	if len(blocks) == 0 {
@@ -943,7 +957,7 @@ func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMome
 		}
 		d.mu.Unlock()
 		d.signalDeliver()
-		return 0
+		return 0, nil
 	}
 
 	// Build fast lookup of hashes returned in this BlocksMsg to match FIFO request & detect partial tail.
@@ -955,8 +969,19 @@ func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMome
 		h := dm.Momentum.Hash
 		queuedHeight, wanted := d.hashQueueSet[h]
 		if !wanted {
+			if _, importing := d.inFlightImportSet[h]; !importing {
+				continue
+			}
+			if claimed == nil {
+				claimed = make(map[types.Hash]struct{}, len(blocks))
+			}
+			claimed[h] = struct{}{}
 			continue
 		}
+		if claimed == nil {
+			claimed = make(map[types.Hash]struct{}, len(blocks))
+		}
+		claimed[h] = struct{}{}
 		deliveredSet[h] = struct{}{}
 
 		if _, exists := d.blockCache[h]; exists {
@@ -1063,7 +1088,7 @@ func (d *Downloader) DeliverBlocks(peerID p2p.NodeID, blocks []*nom.DetailedMome
 	d.mu.Unlock()
 
 	d.signalDeliver()
-	return added
+	return added, claimed
 }
 
 // SelectSyncPeer selects the highest-TD eligible peer (skipping quarantined
@@ -1392,6 +1417,20 @@ func (d *Downloader) closeStage(stage *reorgStage) {
 	if err := stage.reset(); err != nil && d.cfg.Logger != nil {
 		d.cfg.Logger.Warn("could not remove reorg stage file", "err", err.Error())
 	}
+}
+
+// allCanonical reports whether every hash is canonical locally. It is false
+// when hashes is empty or the Downloader has no HasMomentum to ask.
+func (d *Downloader) allCanonical(hashes []types.Hash) bool {
+	if d.cfg.HasMomentum == nil || len(hashes) == 0 {
+		return false
+	}
+	for _, h := range hashes {
+		if !d.cfg.HasMomentum(h) {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *Downloader) clearSessionQueuesLocked() {
@@ -1801,6 +1840,16 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 						// state is intact: end the session without dropping or
 						// marking the origin peer.
 						return false, errors.Join(ErrSyncLocalImportFailure, res.err)
+					}
+					// Every momentum of the batch became canonical while the
+					// session held it: the Fetcher imported the same momentums
+					// from gossip or an announcement (it admits children of
+					// the head while the node syncs). The origin served
+					// canonical momentums, so the batch says nothing against
+					// it. End the session without disconnecting or backing
+					// it off; the next session resumes from the new head.
+					if errors.Is(res.err, ErrBatchInconclusive) && d.allCanonical(res.hashes) {
+						return false, res.err
 					}
 					if d.cfg.CurrentHead != nil {
 						_, curH = d.cfg.CurrentHead()
