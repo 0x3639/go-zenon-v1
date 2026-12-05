@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/bits"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"sync"
@@ -367,6 +368,22 @@ type pongReply struct {
 	fromIP net.IP
 }
 
+// neighborsReply carries a decoded PacketNeighbors together with the canonical UDP source
+// IP it arrived from. Pending replies are keyed by NodeID only, so the FindNode matcher
+// needs the source to reject datagrams that did not come from the queried endpoint
+// (LUP-172).
+type neighborsReply struct {
+	pkt    neighborsPacket
+	fromIP net.IP
+}
+
+// packetWriter sends one discovery datagram. *net.UDPConn implements it; tests substitute
+// a capturing writer so FindNode can be driven against non-loopback endpoints without
+// emitting real traffic.
+type packetWriter interface {
+	WriteToUDP(b []byte, addr *net.UDPAddr) (int, error)
+}
+
 // DiscoveryV4 implements Legacy DevP2P UDP peer discovery (spec/08 §1.2).
 type DiscoveryV4 struct {
 	key              *p2p.PrivateKey
@@ -374,6 +391,7 @@ type DiscoveryV4 struct {
 	selfHash         [32]byte
 	selfTCP          uint16
 	conn             *net.UDPConn
+	out              packetWriter
 	db               *NodeDB
 	clock            common.Clock
 	logger           common.Logger
@@ -383,6 +401,10 @@ type DiscoveryV4 struct {
 	bondSem          chan struct{}
 	findNodeCooldown time.Duration
 	findNodeBurst    int
+	// localPrefixes returns this host's attached IPv4 interface prefixes for the relay
+	// directed-broadcast check (cached; see ifacePrefixCache). Tests may replace it before
+	// Start.
+	localPrefixes func() []netip.Prefix
 
 	mu           sync.Mutex
 	buckets      [257][]*p2p.Enode
@@ -473,6 +495,7 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		selfHash:         cfg.Key.NodeID().KeccakHash(),
 		selfTCP:          cfg.TCPPort,
 		conn:             conn,
+		out:              conn,
 		db:               db,
 		clock:            clock,
 		logger:           cfg.Logger,
@@ -482,6 +505,7 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		bondSem:          make(chan struct{}, DiscV4MaxBondingPingPongs),
 		findNodeCooldown: fnCooldown,
 		findNodeBurst:    fnBurst,
+		localPrefixes:    newIfacePrefixCache(clock.Now).get,
 		preBondPings:     make(map[p2p.NodeID]time.Time),
 		lastFindNode:     make(map[p2p.NodeID]findNodeBucket),
 	}
@@ -636,12 +660,13 @@ func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
 
 // addCandidateNode records a third-party Enode learned via PacketNeighbors ONLY if its
 // Kademlia bucket has free space, appending at the tail without evicting any existing
-// entry or writing unverified rumors into persistent NodeDB.
-func (d *DiscoveryV4) addCandidateNode(n *p2p.Enode) {
+// entry or writing unverified rumors into persistent NodeDB. sender is the IP of the
+// discovery peer that relayed n; records failing checkRelayNode are dropped.
+func (d *DiscoveryV4) addCandidateNode(sender net.IP, n *p2p.Enode) {
 	if n == nil || n.ID == d.selfID || n.ID.IsZero() {
 		return
 	}
-	if len(n.IP) == 0 || n.IP.IsUnspecified() || n.UDP == 0 {
+	if checkRelayNode(sender, n, d.localIPv4Prefixes()) != nil {
 		return
 	}
 	dist := LogDist(d.selfHash, n.ID.KeccakHash())
@@ -708,7 +733,7 @@ func (d *DiscoveryV4) sendPacket(to *net.UDPAddr, ptype byte, rlpPayload []byte)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	_, err = d.conn.WriteToUDP(pkt, to)
+	_, err = d.out.WriteToUDP(pkt, to)
 	return mac, err
 }
 
@@ -897,7 +922,7 @@ func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 	})
 	defer d.cancelPending(pr)
 
-	if _, err := d.conn.WriteToUDP(pkt, n.UDPAddr()); err != nil {
+	if _, err := d.out.WriteToUDP(pkt, n.UDPAddr()); err != nil {
 		return err
 	}
 	pingSentAt := d.clock.Now()
@@ -953,6 +978,11 @@ func (d *DiscoveryV4) Bond(ctx context.Context, n *p2p.Enode) error {
 
 // FindNode queries n for nodes closest to target, bonding first if needed.
 // Records findnode failures and evicts from NodeDB at >= 5 consecutive failures.
+//
+// Only NEIGHBORS datagrams from n's IP are matched. Collection ends once
+// DiscV4BucketSize records have been received (accepted or filtered), when n sends an
+// empty NEIGHBORS, or after DiscV4RespTimeout; relayed records are filtered by
+// checkRelayNode with n as the sender.
 func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.NodeID) ([]*p2p.Enode, error) {
 	if n == nil || n.ID == d.selfID {
 		return nil, errors.New("discv4: invalid bond target")
@@ -968,16 +998,29 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		Expiration: exp,
 	})
 
+	// Replies must come from the endpoint we query. Interface prefixes are fetched here,
+	// outside the matcher, because dispatchReply runs matchers under d.mu.
+	wantIP := canonicalNodeIP(n.IP)
+	localPrefixes := d.localIPv4Prefixes()
+
 	var (
 		colMu     sync.Mutex
 		collected []*p2p.Enode
 		seen      = make(map[p2p.NodeID]struct{})
+		nreceived int
 		gotReply  = make(chan struct{}, 1)
 		replied   bool
 	)
 	pr := d.registerPending(n.ID, PacketNeighbors, func(v any) bool {
-		nb, ok := v.(neighborsPacket)
+		rep, ok := v.(neighborsReply)
 		if !ok {
+			return false
+		}
+		// LUP-172: pending replies are keyed by NodeID, so check the canonical UDP source
+		// against the queried IP before touching any state, as geth's UDPv4 reply matcher
+		// does. A datagram from any other source must not mark the request answered,
+		// suppress the fresh-bond retry, contribute records, or complete the matcher.
+		if len(wantIP) == 0 || !wantIP.Equal(rep.fromIP) {
 			return false
 		}
 		select {
@@ -985,9 +1028,19 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		default:
 		}
 		colMu.Lock()
+		defer colMu.Unlock()
 		replied = true
-		for _, node := range nb.Nodes {
-			if node.ID == d.selfID {
+		// Count every record the peer sent, accepted or not (geth's nreceived). A reply of
+		// up to DiscV4BucketSize records is split into datagrams of at most
+		// DiscV4MaxNeighbors that may arrive in any order, so neither a short datagram nor
+		// one whose records were all filtered out marks the end of the reply.
+		nreceived += len(rep.pkt.Nodes)
+		for _, node := range rep.pkt.Nodes {
+			if node == nil || node.ID == d.selfID {
+				continue
+			}
+			// LUP-172: drop relays the queried peer may not name (rep.fromIP == wantIP).
+			if checkRelayNode(wantIP, node, localPrefixes) != nil {
 				continue
 			}
 			if _, dup := seen[node.ID]; !dup {
@@ -995,11 +1048,9 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 				collected = append(collected, node)
 			}
 		}
-		done := len(collected) >= DiscV4BucketSize ||
-			len(nb.Nodes) == 0 ||
-			(len(collected) == 0 && len(nb.Nodes) < DiscV4MaxNeighbors)
-		colMu.Unlock()
-		return done
+		// An empty datagram is the explicit "my table is empty" answer (see the
+		// PacketFindNode handler); otherwise wait for a full bucket or the timeout.
+		return nreceived >= DiscV4BucketSize || len(rep.pkt.Nodes) == 0
 	})
 	defer d.cancelPending(pr)
 
@@ -1050,7 +1101,7 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		return nil, ErrDiscTimeout
 	}
 	for _, node := range out {
-		d.addCandidateNode(node)
+		d.addCandidateNode(wantIP, node)
 	}
 	return out, nil
 }
@@ -1254,6 +1305,9 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 		if err != nil || d.isExpired(req.Expiration) {
 			return
 		}
-		d.dispatchReply(fromID, PacketNeighbors, req)
+		d.dispatchReply(fromID, PacketNeighbors, neighborsReply{
+			pkt:    req,
+			fromIP: canonicalNodeIP(fromAddr.IP),
+		})
 	}
 }
