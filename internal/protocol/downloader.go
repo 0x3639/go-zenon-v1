@@ -1623,12 +1623,34 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 	// deferredUntil holds back chunk submission while a candidate is inside its
 	// local deferred-import cooldown (*ImportDeferredError.RetryAfter).
 	var deferredUntil time.Time
+	// lastDeferred is the momentum the most recent import deferral named (the
+	// zero hash if the importer named none). It bounds the retry: a deferred
+	// momentum is retried once, and deferring it again ends the session. It is
+	// forgotten once a chunk imports without deferring, so the next deferral,
+	// of any momentum, gets its own retry.
+	var (
+		lastDeferred    types.Hash
+		hasLastDeferred bool
+	)
 
 	// handleImportDeferred keeps the session alive across a local, transient
 	// *ImportDeferredError (LUP-193): the committed prefix was already credited,
 	// the uncommitted suffix and every chunk queued behind it are re-queued as
 	// cached blocks (no peer re-fetch), and submission pauses until RetryAfter
 	// elapses. The session origin is neither dropped nor marked unproductive.
+	//
+	// The retry is bounded. It reports false, leaving the caller to end the
+	// session with the deferral error and no penalty for any peer, when:
+	//   - the same momentum was deferred by the previous deferral too, with no
+	//     chunk imported cleanly in between. A deferral that outlives its own
+	//     RetryAfter is not transient for this session, and retaining its
+	//     suffix again would hold the session, and its paused stall clock,
+	//     forever;
+	//   - the session origin has disconnected. Its chain is the one that
+	//     deferred, so the session is not kept waiting on a peer that is gone.
+	// Either way syncLoop is free to select a peer again, possibly one whose
+	// chain imports. It also reports false, with the same outcome, while a
+	// reorg candidate prefix is staged (see below).
 	handleImportDeferred := func(res asyncImportResult, de *ImportDeferredError) bool {
 		idx := -1
 		if len(res.hashes) > 0 {
@@ -1639,6 +1661,24 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 		if idx < 0 {
 			return false
 		}
+		repeated := hasLastDeferred && de.MomentumHash == lastDeferred
+		d.mu.Lock()
+		originGone := d.originDisconnected
+		d.mu.Unlock()
+		if repeated || originGone {
+			if d.cfg.Logger != nil {
+				d.cfg.Logger.Info("sync import deferred; ending session without penalizing any peer",
+					"peer", origin.ID().ShortHex(),
+					"hash", de.MomentumHash.String(),
+					"imported", res.outcome.Imported,
+					"repeated", repeated,
+					"originGone", originGone,
+				)
+			}
+			return false
+		}
+		lastDeferred, hasLastDeferred = de.MomentumHash, true
+
 		if stage.len() > 0 {
 			// A reorg candidate prefix is staged behind the submitted chunks
 			// (LUP-185). Its blocks are in neither the window nor a chunk, so
@@ -1711,6 +1751,11 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 						return len(c.hashes) > 0 && c.hashes[0] == res.hashes[0]
 					})
 				}
+				if res.err == nil {
+					// A chunk imported without deferring: the session is past
+					// the momentum it last deferred on.
+					hasLastDeferred = false
+				}
 				if res.err != nil {
 					if errors.Is(res.err, chain.ErrCanonicalStateUncertain) || errors.Is(res.err, chain.ErrUnknownActiveSpork) {
 						if d.cfg.OnFatalError != nil {
@@ -1719,7 +1764,10 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 						return false, res.err
 					}
 					// Local transient deferral: keep the session and the honest
-					// origin, retain the uncommitted suffix, and wait RetryAfter.
+					// origin, retain the uncommitted suffix, and wait RetryAfter,
+					// at most once per deferred momentum. A repeated deferral, or
+					// one that arrives after the origin left, falls through and
+					// ends the session below without penalizing anyone.
 					if deferred != nil && handleImportDeferred(res, deferred) {
 						return false, nil
 					}
@@ -1820,7 +1868,8 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 			// Local Stage-2/3/4 import is actively processing downloaded chunks,
 			// or is waiting out a local deferred-import cooldown: pause the peer
 			// stall clock so local work never triggers ErrSyncStalled or
-			// penalizes an honest origin peer.
+			// penalizes an honest origin peer. The cooldown pause is bounded:
+			// handleImportDeferred grants one RetryAfter per deferred momentum.
 			d.sessionProgress = now
 		}
 		if !importDeferred && !deferredUntil.IsZero() {

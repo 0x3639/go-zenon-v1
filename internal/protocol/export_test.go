@@ -34,3 +34,19 @@ func BlockCacheBytesForTest(d *Downloader) int64 {
 	defer d.mu.Unlock()
 	return d.blockCacheBytes
 }
+
+// CachedBlockCount reports how many downloaded momentums the active sync
+// session holds in its block cache.
+func (d *Downloader) CachedBlockCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.blockCache)
+}
+
+// CacheAccountingErr reports a mismatch between the block cache byte total and
+// the bytes charged for the momentums it holds, or nil when they agree.
+func (d *Downloader) CacheAccountingErr() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return lup189CacheAccountingErrLocked(d)
+}
