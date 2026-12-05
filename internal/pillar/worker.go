@@ -83,7 +83,7 @@ type WorkerConfig struct {
 	ProducerKey    *wallet.KeyPair
 	Params         *common.ProtocolParams
 	EpochStats     engine.EpochStatsProvider
-	StoreLoader    verifier.MomentumStoreLoader
+	StoreLoader    verifier.MomentumStoreLoader // optional; defaults to MomentumPool.GetMomentumStoreAt (#74)
 	SealVerifier   engine.SealVerifier
 	Broadcaster    MomentumBroadcaster
 	TxBroadcaster  TxBroadcaster
@@ -147,6 +147,21 @@ type PillarWorker struct {
 	slotCh chan SlotEvent
 }
 
+// historicalStoreLoader returns explicit when set, otherwise mp's canonical
+// historical MomentumStore loader (nil only when mp is nil). Delayed embedded
+// ContractReceives execute at their MomentumAcknowledged snapshot, mirroring
+// go-zenon's Supervisor.newEmbeddedBlockContext, and the VM fails closed when
+// that snapshot cannot be loaded (issue #74 / LUP-225).
+func historicalStoreLoader(mp *chain.MomentumPool, explicit verifier.MomentumStoreLoader) verifier.MomentumStoreLoader {
+	if explicit != nil {
+		return explicit
+	}
+	if mp == nil {
+		return nil
+	}
+	return mp.GetMomentumStoreAt
+}
+
 // NewPillarWorker constructs a PillarWorker from cfg.
 func NewPillarWorker(cfg WorkerConfig) (*PillarWorker, error) {
 	if cfg.MomentumPool == nil {
@@ -167,6 +182,11 @@ func NewPillarWorker(cfg WorkerConfig) (*PillarWorker, error) {
 	if sup == nil && cfg.MomentumVM != nil {
 		sup = cfg.MomentumVM.Supervisor()
 	}
+
+	// Delayed embedded receives (and chained auto-receives) MUST execute against
+	// their acknowledged momentum snapshot, as go-zenon does; the VM fails closed
+	// without a loader, so production always wires the pool's historical loader.
+	cfg.StoreLoader = historicalStoreLoader(cfg.MomentumPool, cfg.StoreLoader)
 
 	params := cfg.Params
 	if params == nil {

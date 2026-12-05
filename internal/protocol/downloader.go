@@ -13,6 +13,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
 // Downloader timing, windowing, and cache constants (spec/08 §2.2, OWNERSHIP.tsv).
@@ -1134,7 +1135,17 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 						}
 						return false, res.err
 					}
-					if IsImportDeferred(res.err) || errors.Is(res.err, context.Canceled) || errors.Is(res.err, context.DeadlineExceeded) {
+					// Local, non-peer failures end the session WITHOUT disconnecting or
+					// backing off the origin: the batch was never judged invalid, so
+					// a later session simply retries it. This covers deferred far
+					// embedded receives, cancellation, and vmerr.ErrVerifierInternal
+					// (e.g. this node cannot load the historical MomentumStore a
+					// delayed embedded receive is anchored at, or a local DB/VM
+					// fault). ReorgManager never quarantines on these either
+					// (isValidationRejection); dropping here would evict honest
+					// peers one by one (issue #74 / LUP-225).
+					if IsImportDeferred(res.err) || errors.Is(res.err, vmerr.ErrVerifierInternal) ||
+						errors.Is(res.err, context.Canceled) || errors.Is(res.err, context.DeadlineExceeded) {
 						return false, res.err
 					}
 					if d.cfg.CurrentHead != nil {
