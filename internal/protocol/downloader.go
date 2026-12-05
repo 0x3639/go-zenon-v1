@@ -61,6 +61,10 @@ var (
 	ErrSyncStalled        = errors.New("protocol: sync session stalled")
 	ErrSyncOriginRejected = errors.New("protocol: sync session origin peer rejected")
 	ErrSyncCancelled      = errors.New("protocol: sync cancelled")
+	// ErrSyncLocalImportFailure ends a sync session whose import failed on a
+	// local index, cache, or storage error (chain.ErrLocalStateFailure). The
+	// origin peer is not penalized; a later session retries.
+	ErrSyncLocalImportFailure = errors.New("protocol: sync session aborted by local import failure")
 )
 
 // SyncPeer is the minimal peer abstraction consumed by Downloader.
@@ -443,6 +447,71 @@ func (d *Downloader) insertOrderedHashLocked(h types.Hash, height uint64) bool {
 	}
 	d.blockOrder = slices.Insert(d.blockOrder, idx, item)
 	return true
+}
+
+// requeueDeferredLocked hands momentums that the session importer accepted but
+// did not commit (the suffix of a chunk that returned *ImportDeferredError,
+// plus every chunk queued behind it) back to the session window as cached,
+// queued blocks. They are therefore neither re-fetched from peers nor lost, and
+// import again in height order once the deferral expires (LUP-193).
+//
+// blocks must be in ascending height order. Each one re-enters the block cache
+// under the admission rule of a delivery (reserveCacheLocked, LUP-185): blocks
+// cached above it are evicted to make room, and the next block to import is
+// always admitted. A retained block that still does not fit stays queued
+// without its body and is fetched again once it can fit, so retention never
+// takes the cache past BlockCacheLimit or BlockCacheMaxBytes.
+func (d *Downloader) requeueDeferredLocked(blocks []readyBlock) {
+	for _, rb := range blocks {
+		h := rb.hash
+		delete(d.inFlightImportSet, h)
+		if _, queued := d.hashQueueSet[h]; !queued {
+			if !d.insertOrderedHashLocked(h, rb.height) {
+				continue
+			}
+			d.hashQueueSet[h] = rb.height
+		}
+		delete(d.pendingBlocks, h)
+		delete(d.softRetryExclude, h)
+		delete(d.retryOnOrigin, h)
+		if _, cached := d.blockCache[h]; cached || rb.dm == nil {
+			continue
+		}
+		headOfLine := d.blockOrder[0].hash == h
+		if !d.reserveCacheLocked(rb.height, rb.bytes, headOfLine) {
+			d.uncachedSize[h] = rb.bytes
+			continue
+		}
+		d.cacheBlockLocked(h, cachedBlock{dm: rb.dm, height: rb.height, origin: rb.origin, bytes: rb.bytes})
+	}
+}
+
+// pruneCanonicalHeadLocked drops leading queued momentums that became canonical
+// through another import path (e.g. gossip via the Fetcher) while the session
+// waited out an import deferral, so the retained window resumes at the first
+// momentum still missing locally.
+func (d *Downloader) pruneCanonicalHeadLocked() {
+	if d.cfg.HasMomentum == nil {
+		return
+	}
+	n := 0
+	for n < len(d.blockOrder) && d.cfg.HasMomentum(d.blockOrder[n].hash) {
+		h := d.blockOrder[n].hash
+		d.uncacheBlockLocked(h)
+		delete(d.hashQueueSet, h)
+		delete(d.pendingBlocks, h)
+		delete(d.softRetryExclude, h)
+		delete(d.retryOnOrigin, h)
+		delete(d.uncachedSize, h)
+		n++
+	}
+	if n == 0 {
+		return
+	}
+	d.blockOrder = d.blockOrder[n:]
+	if len(d.blockOrder) == 0 {
+		d.blockOrder = nil
+	}
 }
 
 // DeliverHashes accepts a BlockHashesMsg (0x14) reply from peerID for the
@@ -1322,7 +1391,7 @@ func (d *Downloader) takeReadyPrefixLocked(limit int) []readyBlock {
 	for _, qh := range d.blockOrder[:readyCount] {
 		h := qh.hash
 		cb := d.blockCache[h]
-		ready = append(ready, readyBlock{hash: h, height: qh.height, dm: cb.dm, bytes: cb.bytes})
+		ready = append(ready, readyBlock{hash: h, height: qh.height, dm: cb.dm, origin: cb.origin, bytes: cb.bytes})
 		d.uncacheBlockLocked(h)
 		delete(d.hashQueueSet, h)
 		delete(d.pendingBlocks, h)
@@ -1586,6 +1655,116 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
+	// submitted tracks, in submission order, every chunk handed to the session
+	// importer whose result has not been drained yet, so an import deferral can
+	// retain the uncommitted momentums instead of re-fetching them.
+	type submittedChunk struct {
+		hashes []types.Hash
+		blocks []readyBlock
+	}
+	var submitted []submittedChunk
+	// deferredUntil holds back chunk submission while a candidate is inside its
+	// local deferred-import cooldown (*ImportDeferredError.RetryAfter).
+	var deferredUntil time.Time
+	// lastDeferred is the momentum the most recent import deferral named (the
+	// zero hash if the importer named none). It bounds the retry: a deferred
+	// momentum is retried once, and deferring it again ends the session. It is
+	// forgotten once a chunk imports without deferring, so the next deferral,
+	// of any momentum, gets its own retry.
+	var (
+		lastDeferred    types.Hash
+		hasLastDeferred bool
+	)
+
+	// handleImportDeferred keeps the session alive across a local, transient
+	// *ImportDeferredError (LUP-193): the committed prefix was already credited,
+	// the uncommitted suffix and every chunk queued behind it are re-queued as
+	// cached blocks (no peer re-fetch), and submission pauses until RetryAfter
+	// elapses. The session origin is neither dropped nor marked unproductive.
+	//
+	// The retry is bounded. It reports false, leaving the caller to end the
+	// session with the deferral error and no penalty for any peer, when:
+	//   - the same momentum was deferred by the previous deferral too, with no
+	//     chunk imported cleanly in between. A deferral that outlives its own
+	//     RetryAfter is not transient for this session, and retaining its
+	//     suffix again would hold the session, and its paused stall clock,
+	//     forever;
+	//   - the session origin has disconnected. Its chain is the one that
+	//     deferred, so the session is not kept waiting on a peer that is gone.
+	// Either way syncLoop is free to select a peer again, possibly one whose
+	// chain imports. It also reports false, with the same outcome, while a
+	// reorg candidate prefix is staged (see below).
+	handleImportDeferred := func(res asyncImportResult, de *ImportDeferredError) bool {
+		idx := -1
+		if len(res.hashes) > 0 {
+			idx = slices.IndexFunc(submitted, func(c submittedChunk) bool {
+				return len(c.hashes) > 0 && c.hashes[0] == res.hashes[0]
+			})
+		}
+		if idx < 0 {
+			return false
+		}
+		repeated := hasLastDeferred && de.MomentumHash == lastDeferred
+		d.mu.Lock()
+		originGone := d.originDisconnected
+		d.mu.Unlock()
+		if repeated || originGone {
+			if d.cfg.Logger != nil {
+				d.cfg.Logger.Info("sync import deferred; ending session without penalizing any peer",
+					"peer", origin.ID().ShortHex(),
+					"hash", de.MomentumHash.String(),
+					"imported", res.outcome.Imported,
+					"repeated", repeated,
+					"originGone", originGone,
+				)
+			}
+			return false
+		}
+		lastDeferred, hasLastDeferred = de.MomentumHash, true
+
+		if stage.len() > 0 {
+			// A reorg candidate prefix is staged behind the submitted chunks
+			// (LUP-185). Its blocks are in neither the window nor a chunk, so
+			// the window cannot be put back in order around them: end the
+			// session with the deferral error instead of retaining.
+			return false
+		}
+		// The importer stops at its first error, so nothing queued behind the
+		// deferred chunk was imported: retain all of it, in order.
+		var retained []readyBlock
+		for i, c := range submitted {
+			blocks := c.blocks
+			if i == idx {
+				blocks = blocks[min(max(res.outcome.Imported, 0), len(blocks)):]
+			}
+			retained = append(retained, blocks...)
+		}
+		imp.stop()
+		submitted = nil
+		inFlightChunks = 0
+
+		now := d.clock.Now()
+		d.mu.Lock()
+		// The committed prefix already left inFlightImportSet with res.hashes;
+		// requeueDeferredLocked releases every retained hash.
+		d.requeueDeferredLocked(retained)
+		deferredUntil = now.Add(max(de.RetryAfter, 0))
+		d.sessionProgress = now
+		d.mu.Unlock()
+
+		imp = d.startSessionImporter(ctx, origin.ID())
+		if d.cfg.Logger != nil {
+			d.cfg.Logger.Info("sync import deferred; retaining uncommitted momentums",
+				"peer", origin.ID().ShortHex(),
+				"hash", de.MomentumHash.String(),
+				"imported", res.outcome.Imported,
+				"retained", len(retained),
+				"retryAfter", de.RetryAfter.String(),
+			)
+		}
+		return true
+	}
+
 	drainImportResults := func() (rewound bool, retErr error) {
 		if imp == nil {
 			return false, nil
@@ -1609,12 +1788,31 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 				if res.outcome.Imported > 0 {
 					d.MarkCanonicalProgress(res.outcome.NewHeight)
 				}
+				var deferred *ImportDeferredError
+				if !errors.As(res.err, &deferred) && len(res.hashes) > 0 {
+					submitted = slices.DeleteFunc(submitted, func(c submittedChunk) bool {
+						return len(c.hashes) > 0 && c.hashes[0] == res.hashes[0]
+					})
+				}
+				if res.err == nil {
+					// A chunk imported without deferring: the session is past
+					// the momentum it last deferred on.
+					hasLastDeferred = false
+				}
 				if res.err != nil {
 					if errors.Is(res.err, chain.ErrCanonicalStateUncertain) || errors.Is(res.err, chain.ErrUnknownActiveSpork) {
 						if d.cfg.OnFatalError != nil {
 							d.cfg.OnFatalError(res.err)
 						}
 						return false, res.err
+					}
+					// Local transient deferral: keep the session and the honest
+					// origin, retain the uncommitted suffix, and wait RetryAfter,
+					// at most once per deferred momentum. A repeated deferral, or
+					// one that arrives after the origin left, falls through and
+					// ends the session below without penalizing anyone.
+					if deferred != nil && handleImportDeferred(res, deferred) {
+						return false, nil
 					}
 					// Local, non-peer failures end the session WITHOUT disconnecting or
 					// backing off the origin: the batch was never judged invalid, so
@@ -1637,6 +1835,12 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 					if errors.Is(res.err, chain.ErrHistoricalSporkStateUnavailable) {
 						return false, res.err
 					}
+					if errors.Is(res.err, chain.ErrLocalStateFailure) {
+						// The batch was rejected for a local reason and canonical
+						// state is intact: end the session without dropping or
+						// marking the origin peer.
+						return false, errors.Join(ErrSyncLocalImportFailure, res.err)
+					}
 					// Every momentum of the batch became canonical while the
 					// session held it: the Fetcher imported the same momentums
 					// from gossip or an announcement (it admits children of
@@ -1654,6 +1858,8 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 						backedUpForReorg = true
 						imp.stop()
 						inFlightChunks = 0
+						submitted = nil
+						deferredUntil = time.Time{}
 						d.closeStage(stage)
 						rewind := uint64(2)
 						if curH > MaxSideChainRollback {
@@ -1716,11 +1922,20 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 			d.mu.Unlock()
 			return ErrSyncStalled
 		}
-		if inFlightChunks > 0 {
-			// Local Stage-2/3/4 import is actively processing downloaded chunks:
-			// pause the peer stall clock so local CPU/disk work never triggers
-			// ErrSyncStalled or penalizes an honest origin peer.
+		importDeferred := now.Before(deferredUntil)
+		if inFlightChunks > 0 || importDeferred {
+			// Local Stage-2/3/4 import is actively processing downloaded chunks,
+			// or is waiting out a local deferred-import cooldown: pause the peer
+			// stall clock so local work never triggers ErrSyncStalled or
+			// penalizes an honest origin peer. The cooldown pause is bounded:
+			// handleImportDeferred grants one RetryAfter per deferred momentum.
 			d.sessionProgress = now
+		}
+		if !importDeferred && !deferredUntil.IsZero() {
+			// Deferral expired: resume at the first retained momentum that is
+			// still missing locally.
+			deferredUntil = time.Time{}
+			d.pruneCanonicalHeadLocked()
 		}
 		if now.Sub(d.sessionProgress) >= StallTimeout {
 			// P6-11: Do not apply a 60s backoff when only 1 peer is available
@@ -1855,11 +2070,13 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 
 		// 6. Extract contiguous ready blocks in strict height order (up to MaxBlockProcess = 256)
 		//    and hand off to async Stage-2 -> Stage-3/4 importer (P6-08).
+		//    Held back while an import deferral is pending (retained blocks stay
+		//    cached and are never re-fetched).
 		var (
 			ready        []readyBlock
 			moreExpected bool
 		)
-		canSubmit := imp != nil && len(imp.readyCh) < cap(imp.readyCh) && (d.originVerified || inFlightChunks == 0)
+		canSubmit := imp != nil && !importDeferred && len(imp.readyCh) < cap(imp.readyCh) && (d.originVerified || inFlightChunks == 0)
 		if canSubmit {
 			ready = d.takeReadyPrefixLocked(MaxBlockProcess - stage.len())
 			moreExpected = len(d.blockOrder) > 0 || len(d.headerQueue) > 0 || d.nextHeaderH <= targetH
@@ -1967,6 +2184,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 			select {
 			case imp.readyCh <- chunk:
 				inFlightChunks++
+				submitted = append(submitted, submittedChunk{hashes: chunk.hashes, blocks: batch})
 				// Immediately loop back so Stage-1 keeps fetching while Stage-2/3/4 run!
 				continue
 			case <-ctx.Done():

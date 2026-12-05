@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
@@ -29,7 +30,8 @@ type readyBlock struct {
 	// height is the height the session origin's header chain queued hash at.
 	height uint64
 	dm     *nom.DetailedMomentum
-	bytes  int64 // block cache size estimate
+	origin p2p.NodeID // peer that delivered the block
+	bytes  int64      // block cache size estimate
 }
 
 type stagedBlock struct {

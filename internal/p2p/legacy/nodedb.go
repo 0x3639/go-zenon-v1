@@ -71,6 +71,8 @@ var (
 	nodeDBLastPingSuffix = []byte(":lastping")
 	nodeDBLastPongSuffix = []byte(":lastpong")
 	nodeDBBondIPSuffix   = []byte(":bondip")
+	nodeDBBondPortSuffix = []byte(":bondport")
+	nodeDBPeerTCPSuffix  = []byte(":peertcp")
 	nodeDBFindFailSuffix = []byte(":findfail")
 )
 
@@ -185,11 +187,31 @@ func nodeDBOlder(a, b *nodeDBEntry) bool {
 // /16, IPv6 /48), counting the newcomer, so a flood from one network evicts
 // itself before peers elsewhere. Protected seeds are never evicted. Every
 // eviction commits in the same atomic batch as the write that caused it.
+//
+// A port-verified bond (LUP-175) is the tuple written atomically by CommitBond:
+// the ":discover" record plus ":lastpong", ":bondip" and ":bondport", the exact
+// UDP endpoint a Pong came back from. BondedNode reports a live bond only while
+// the stored record still names that endpoint. Records written by older
+// versions have no ":bondport"; they load unchanged but count as unbonded until
+// a fresh Ping->Pong, so no endpoint inherits a bond it never proved. NodeDB
+// also keeps an in-memory bond generation per ID, bumped by every bond change,
+// so callers can detect that a bond they read has since been replaced.
+//
+// Every write that can persist a NodeID, the bond writes included, goes through
+// writeLocked, so no identity bypasses the bounds or the index, and every
+// removal goes through dropLocked or deleteIDsLocked, so a bond generation
+// never outlives its identity.
 type NodeDB struct {
 	mu     sync.RWMutex
 	engine storage.KVEngine
 	clock  common.Clock
 	closed bool
+
+	lastGen uint64 // last bond generation handed out (monotonic, never reused)
+	// bondGens is the bond generation per NodeID; absent = 0 (no bond change
+	// since open). It only holds NodeIDs present in entries, so it is bounded
+	// by maxNodes.
+	bondGens map[p2p.NodeID]uint64
 
 	maxNodes      int
 	maxNodesPerIP int
@@ -244,6 +266,7 @@ func OpenNodeDBWithOptions(engine storage.KVEngine, clock common.Clock, opts Nod
 		clock:         clock,
 		maxNodes:      limits.MaxNodes,
 		maxNodesPerIP: limits.MaxNodesPerIP,
+		bondGens:      make(map[p2p.NodeID]uint64),
 		entries:       make(map[p2p.NodeID]*nodeDBEntry),
 		byIP:          make(map[string]map[p2p.NodeID]*nodeDBEntry),
 		byGroup:       make(map[string]map[p2p.NodeID]*nodeDBEntry),
@@ -497,6 +520,17 @@ func (db *NodeDB) unlinkLocked(e *nodeDBEntry) {
 	}
 }
 
+// dropLocked removes e, whose "n:<id>:*" keys were just deleted, from the index
+// and forgets its bond generation. Capacity evictions and deletions go through
+// it (expiry and the trim at open through deleteIDsLocked), so bondGens holds
+// only indexed NodeIDs and cannot grow with identity churn (LUP-175). A later
+// bond with the same NodeID gets a fresh generation from lastGen, never an old
+// one, so a generation read before the removal can not match again.
+func (db *NodeDB) dropLocked(e *nodeDBEntry) {
+	db.unlinkLocked(e)
+	delete(db.bondGens, e.id)
+}
+
 func nodeDBContains(list []*nodeDBEntry, e *nodeDBEntry) bool {
 	for _, x := range list {
 		if x == e {
@@ -681,7 +715,7 @@ func (db *NodeDB) writeLocked(id p2p.NodeID, touch bool, mutate func(e *nodeDBEn
 	}
 
 	for _, v := range victims {
-		db.unlinkLocked(v)
+		db.dropLocked(v)
 	}
 	db.deletesSinceCompact += len(victims)
 	if cur != nil {
@@ -776,6 +810,10 @@ func (db *NodeDB) Node(id p2p.NodeID) (*p2p.Enode, bool) {
 	if db.closed {
 		return nil, false
 	}
+	return db.nodeLocked(id)
+}
+
+func (db *NodeDB) nodeLocked(id p2p.NodeID) (*p2p.Enode, bool) {
 	val, closer, err := db.engine.Get(makeNodeKey(id, nodeDBDiscoverRoot))
 	if err != nil {
 		return nil, false
@@ -814,7 +852,11 @@ func (db *NodeDB) ProtectNode(id p2p.NodeID) {
 	}
 }
 
-// UpdateNode persists or updates n in the nodeDB.
+// UpdateNode persists or updates n in the nodeDB unconditionally, admitting a
+// new NodeID under the per-IP and global limits. If n names a different
+// endpoint than a port-verified bond, that bond stops counting (see
+// BondedNode). Discovery uses UpdateNodeIfUnbonded so that an unverified record
+// never displaces a bonded one.
 func (db *NodeDB) UpdateNode(n *p2p.Enode) error {
 	if n == nil {
 		return errors.New("legacy nodedb: nil node")
@@ -824,31 +866,13 @@ func (db *NodeDB) UpdateNode(n *p2p.Enode) error {
 	if db.closed {
 		return storage.ErrClosed
 	}
-	return db.writeLocked(n.ID, true, func(e *nodeDBEntry) {
-		e.hasDiscover = true
-		e.nodeIP = canonicalNodeIP(n.IP)
-	}, func(b storage.KVBatch) error {
-		return b.Set(makeNodeKey(n.ID, nodeDBDiscoverRoot), encodeEnodeRLP(n))
-	})
+	return db.setDiscoverLocked(n)
 }
 
-// refreshNode updates the stored endpoint of n only while n.ID is still
-// persisted, and reports whether it was. Unlike UpdateNode it never admits a
-// new NodeID, so a refresh that runs after n.ID was evicted or expired cannot
-// recreate it with only :discover and evict another identity in its place.
-func (db *NodeDB) refreshNode(n *p2p.Enode) (bool, error) {
-	if n == nil {
-		return false, errors.New("legacy nodedb: nil node")
-	}
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if db.closed {
-		return false, storage.ErrClosed
-	}
-	if db.entries[n.ID] == nil {
-		return false, nil
-	}
-	return true, db.writeLocked(n.ID, true, func(e *nodeDBEntry) {
+// setDiscoverLocked writes n as the ":discover" record of n.ID through
+// writeLocked, so a new NodeID is admitted under the limits.
+func (db *NodeDB) setDiscoverLocked(n *p2p.Enode) error {
+	return db.writeLocked(n.ID, true, func(e *nodeDBEntry) {
 		e.hasDiscover = true
 		e.nodeIP = canonicalNodeIP(n.IP)
 	}, func(b storage.KVBatch) error {
@@ -860,6 +884,11 @@ func (db *NodeDB) refreshNode(n *p2p.Enode) (bool, error) {
 // endpoint (:discover), :lastping, :lastpong, the bonding IP (:bondip, when
 // bondIP is non-nil) and a reset :findfail counter. A new NodeID is admitted
 // under the per-IP and global limits in the same batch.
+//
+// Like UpdateLastPongFromIP it proves no UDP port, so it clears any ":bondport"
+// and bumps the bond generation: the result is the IP-only bond that builds
+// before LUP-175 wrote, which BondedNode does not treat as port-verified.
+// Discovery records Pongs with CommitBond.
 func (db *NodeDB) RecordBond(n *p2p.Enode, bondIP net.IP, pingAt, pongAt time.Time) error {
 	if n == nil {
 		return errors.New("legacy nodedb: nil node")
@@ -872,7 +901,7 @@ func (db *NodeDB) RecordBond(n *p2p.Enode, bondIP net.IP, pingAt, pongAt time.Ti
 	if db.closed {
 		return storage.ErrClosed
 	}
-	return db.writeLocked(n.ID, true, func(e *nodeDBEntry) {
+	if err := db.writeLocked(n.ID, true, func(e *nodeDBEntry) {
 		e.hasDiscover = true
 		e.nodeIP = canonicalNodeIP(n.IP)
 		e.lastPing = pingSec
@@ -894,10 +923,16 @@ func (db *NodeDB) RecordBond(n *p2p.Enode, bondIP net.IP, pingAt, pongAt time.Ti
 			return err
 		}
 		if cip != nil {
-			return b.Set(makeNodeKey(n.ID, nodeDBBondIPSuffix), cip)
+			if err := b.Set(makeNodeKey(n.ID, nodeDBBondIPSuffix), cip); err != nil {
+				return err
+			}
 		}
-		return nil
-	})
+		return b.Delete(makeNodeKey(n.ID, nodeDBBondPortSuffix))
+	}); err != nil {
+		return err
+	}
+	db.bumpGenLocked(n.ID)
+	return nil
 }
 
 // DeleteNode deletes all nodeDB records associated with id.
@@ -941,7 +976,7 @@ func (db *NodeDB) deleteNodeLocked(id p2p.NodeID) error {
 		}
 	}
 	if e := db.entries[id]; e != nil {
-		db.unlinkLocked(e)
+		db.dropLocked(e)
 		db.deletesSinceCompact++
 	}
 	return nil
@@ -949,9 +984,10 @@ func (db *NodeDB) deleteNodeLocked(id p2p.NodeID) error {
 
 // deleteIDsLocked deletes every key of ids in atomic batches of at most
 // nodeDBDeleteBatchSize NodeIDs, unlinking each batch's entries from the index
-// (when still linked) once it commits. It returns how many NodeIDs were
-// deleted before any error; each batch removes whole identities, so a failure
-// part-way never leaves a partial one. The caller accounts the deletions.
+// (when still linked) and forgetting their bond generations once it commits.
+// It returns how many NodeIDs were deleted before any error; each batch removes
+// whole identities, so a failure part-way never leaves a partial one. The
+// caller accounts the deletions.
 func (db *NodeDB) deleteIDsLocked(ids []p2p.NodeID) (int, error) {
 	deleted := 0
 	for len(ids) > 0 {
@@ -963,6 +999,7 @@ func (db *NodeDB) deleteIDsLocked(ids []p2p.NodeID) (int, error) {
 			if e := db.entries[id]; e != nil {
 				db.unlinkLocked(e)
 			}
+			delete(db.bondGens, id)
 		}
 		deleted += len(chunk)
 		ids = ids[len(chunk):]
@@ -1040,12 +1077,17 @@ func (db *NodeDB) LastPong(id p2p.NodeID) time.Time {
 }
 
 // UpdateLastPong stores the last pong timestamp for id and resets findnode failure count.
+// Like UpdateLastPongFromIP it records no UDP port; see CommitBond.
 func (db *NodeDB) UpdateLastPong(id p2p.NodeID, t time.Time) error {
 	return db.UpdateLastPongFromIP(id, nil, t)
 }
 
 // UpdateLastPongFromIP stores the last pong timestamp, resets findnode failure count,
 // and records the UDP sender IP that completed the bond (when ip is non-nil).
+//
+// It proves no UDP port, so it clears any ":bondport": the result is an IP-only
+// bond (HasBondWithIP) that BondedNode does not treat as port-verified. Discovery
+// records Pongs with CommitBond.
 func (db *NodeDB) UpdateLastPongFromIP(id p2p.NodeID, ip net.IP, t time.Time) error {
 	cip := canonicalNodeIP(ip)
 	sec := t.UTC().Unix()
@@ -1054,7 +1096,7 @@ func (db *NodeDB) UpdateLastPongFromIP(id p2p.NodeID, ip net.IP, t time.Time) er
 	if db.closed {
 		return storage.ErrClosed
 	}
-	return db.writeLocked(id, true, func(e *nodeDBEntry) {
+	if err := db.writeLocked(id, true, func(e *nodeDBEntry) {
 		e.lastPong = sec
 		if cip != nil {
 			e.bondIP = cip
@@ -1067,10 +1109,265 @@ func (db *NodeDB) UpdateLastPongFromIP(id p2p.NodeID, ip net.IP, t time.Time) er
 			return err
 		}
 		if cip != nil {
-			return b.Set(makeNodeKey(id, nodeDBBondIPSuffix), cip)
+			if err := b.Set(makeNodeKey(id, nodeDBBondIPSuffix), cip); err != nil {
+				return err
+			}
+		}
+		return b.Delete(makeNodeKey(id, nodeDBBondPortSuffix))
+	}); err != nil {
+		return err
+	}
+	db.bumpGenLocked(id)
+	return nil
+}
+
+// bumpGenLocked gives id a fresh bond generation. It must only be called after
+// a successful writeLocked for id, which guarantees id is indexed.
+func (db *NodeDB) bumpGenLocked(id p2p.NodeID) uint64 {
+	db.lastGen++
+	db.bondGens[id] = db.lastGen
+	return db.lastGen
+}
+
+// fetchPortLocked returns the port stored under key, or 0 if absent or invalid.
+func (db *NodeDB) fetchPortLocked(key []byte) uint16 {
+	v := db.fetchInt64Locked(key)
+	if v <= 0 || v > 0xffff {
+		return 0
+	}
+	return uint16(v)
+}
+
+// bondEndpointLocked returns the UDP endpoint and time of id's last recorded
+// Pong. port is 0 for IP-only bonds, including every bond written before
+// ":bondport" existed.
+func (db *NodeDB) bondEndpointLocked(id p2p.NodeID) (ip net.IP, port uint16, lastPong time.Time) {
+	if sec := db.fetchInt64Locked(makeNodeKey(id, nodeDBLastPongSuffix)); sec > 0 {
+		lastPong = time.Unix(sec, 0).UTC()
+	}
+	if val, closer, err := db.engine.Get(makeNodeKey(id, nodeDBBondIPSuffix)); err == nil {
+		ip = canonicalNodeIP(val)
+		_ = closer.Close()
+	}
+	return ip, db.fetchPortLocked(makeNodeKey(id, nodeDBBondPortSuffix)), lastPong
+}
+
+// sameIP reports whether a and b are the same valid IP, in any encoding.
+func sameIP(a, b net.IP) bool {
+	ca := canonicalNodeIP(a)
+	return ca != nil && ca.Equal(canonicalNodeIP(b))
+}
+
+// endpointIs reports whether n is the UDP endpoint (ip, port).
+func endpointIs(n *p2p.Enode, ip net.IP, port uint16) bool {
+	return port != 0 && n.UDP == port && sameIP(n.IP, ip)
+}
+
+// bondedLocked returns id's stored record if it is still the exact (IP, UDP)
+// endpoint of a port-verified Pong received within maxAge.
+func (db *NodeDB) bondedLocked(id p2p.NodeID, maxAge time.Duration) (*p2p.Enode, bool) {
+	rec, ok := db.nodeLocked(id)
+	if !ok {
+		return nil, false
+	}
+	ip, port, lastPong := db.bondEndpointLocked(id)
+	if lastPong.IsZero() || !endpointIs(rec, ip, port) {
+		return nil, false
+	}
+	if age := db.clock.Now().Sub(lastPong); age < 0 || age >= maxAge {
+		return nil, false
+	}
+	return rec, true
+}
+
+// bondIsLocked reports whether gen is id's current bond generation and the
+// stored record and bond still name the endpoint (ip, port).
+func (db *NodeDB) bondIsLocked(id p2p.NodeID, ip net.IP, port uint16, gen uint64) bool {
+	if db.bondGens[id] != gen {
+		return false
+	}
+	rec, ok := db.nodeLocked(id)
+	if !ok || !endpointIs(rec, ip, port) {
+		return false
+	}
+	bip, bport, _ := db.bondEndpointLocked(id)
+	return bport == port && sameIP(bip, ip)
+}
+
+// BondedNode returns id's stored record and bond generation when the record is
+// the exact (IP, UDP) endpoint of a port-verified Pong received within maxAge.
+// That record is the only endpoint a cached bond vouches for.
+func (db *NodeDB) BondedNode(id p2p.NodeID, maxAge time.Duration) (*p2p.Enode, uint64, bool) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed {
+		return nil, 0, false
+	}
+	rec, ok := db.bondedLocked(id, maxAge)
+	if !ok {
+		return nil, 0, false
+	}
+	return rec, db.bondGens[id], true
+}
+
+// HasBondWithEndpoint reports whether id holds a port-verified bond, received
+// within maxAge, at exactly the UDP endpoint (ip, port).
+func (db *NodeDB) HasBondWithEndpoint(id p2p.NodeID, ip net.IP, port uint16, maxAge time.Duration) bool {
+	rec, _, ok := db.BondedNode(id, maxAge)
+	return ok && endpointIs(rec, ip, port)
+}
+
+// BondCurrent reports whether gen is still id's bond generation and the stored
+// record and bond still name the endpoint (ip, port), i.e. whether a bond read
+// earlier through BondedNode has not been replaced or evicted since.
+func (db *NodeDB) BondCurrent(id p2p.NodeID, ip net.IP, port uint16, gen uint64) bool {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return !db.closed && db.bondIsLocked(id, ip, port, gen)
+}
+
+// PeerTCP returns the TCP port id last confirmed in its own signed PING, or 0.
+func (db *NodeDB) PeerTCP(id p2p.NodeID) uint16 {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed {
+		return 0
+	}
+	return db.fetchPortLocked(makeNodeKey(id, nodeDBPeerTCPSuffix))
+}
+
+// CommitBond records a completed Ping->Pong with n's UDP endpoint. In one batch
+// it stores the record, the Ping time (unless pingAt is zero), the Pong time,
+// the bonded IP and UDP port, and a zero findnode failure count; it then bumps
+// id's bond generation. It returns the stored record and new generation.
+//
+// The batch goes through writeLocked: a new NodeID is admitted under the per-IP
+// and global limits, any identity it displaces is deleted in the same batch,
+// and ErrNodeDBFull (or a storage error) records nothing and leaves an existing
+// bond and its generation untouched.
+//
+// The UDP endpoint is what the Pong proved. The TCP port is not proven by a
+// Pong, so it is taken from n only when tcpConfirmed (n.TCP comes from the
+// peer's own signed PING) or when no peer-confirmed TCP port is stored yet.
+// Otherwise the peer-confirmed port is kept, so a third party's record cannot
+// redirect TCP dials. A zero TCP port falls back to the UDP port.
+func (db *NodeDB) CommitBond(n *p2p.Enode, tcpConfirmed bool, pingAt, pongAt time.Time) (*p2p.Enode, uint64, error) {
+	var ip net.IP
+	if n != nil {
+		ip = canonicalNodeIP(n.IP)
+	}
+	if ip == nil || n.UDP == 0 {
+		return nil, 0, errors.New("legacy nodedb: invalid bond endpoint")
+	}
+	id := n.ID
+	pongSec := pongAt.UTC().Unix()
+	var pingSec int64 // <= 0: no Ping time to record
+	if !pingAt.IsZero() {
+		pingSec = pingAt.UTC().Unix()
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return nil, 0, storage.ErrClosed
+	}
+	tcp := n.TCP
+	if tcp == 0 {
+		tcp = n.UDP
+	}
+	if !tcpConfirmed {
+		if peerTCP := db.fetchPortLocked(makeNodeKey(id, nodeDBPeerTCPSuffix)); peerTCP != 0 {
+			tcp = peerTCP
+		}
+	}
+	rec := &p2p.Enode{ID: id, IP: ip, UDP: n.UDP, TCP: tcp}
+
+	if err := db.writeLocked(id, true, func(e *nodeDBEntry) {
+		e.hasDiscover = true
+		e.nodeIP = ip
+		e.bondIP = ip
+		e.lastPong = pongSec
+		if pingSec > 0 {
+			e.lastPing = pingSec
+		}
+	}, func(b storage.KVBatch) error {
+		if err := b.Set(makeNodeKey(id, nodeDBDiscoverRoot), encodeEnodeRLP(rec)); err != nil {
+			return err
+		}
+		if pingSec > 0 {
+			if err := setInt64(b, makeNodeKey(id, nodeDBLastPingSuffix), pingSec); err != nil {
+				return err
+			}
+		}
+		if err := setInt64(b, makeNodeKey(id, nodeDBLastPongSuffix), pongSec); err != nil {
+			return err
+		}
+		if err := setInt64(b, makeNodeKey(id, nodeDBFindFailSuffix), 0); err != nil {
+			return err
+		}
+		if err := b.Set(makeNodeKey(id, nodeDBBondIPSuffix), ip); err != nil {
+			return err
+		}
+		if err := setInt64(b, makeNodeKey(id, nodeDBBondPortSuffix), int64(n.UDP)); err != nil {
+			return err
+		}
+		if tcpConfirmed {
+			return setInt64(b, makeNodeKey(id, nodeDBPeerTCPSuffix), int64(tcp))
 		}
 		return nil
+	}); err != nil {
+		return nil, 0, err
+	}
+	return rec, db.bumpGenLocked(id), nil
+}
+
+// ConfirmPeerTCP records tcp as id's peer-confirmed TCP port, seen in a signed
+// PING from the bonded endpoint (ip, port). It does nothing unless that bond,
+// at generation gen, is still current and its record already carries tcp. It
+// therefore never admits a NodeID: one evicted or expired since the bond was
+// read has no current bond, and is not recreated as an orphan ":peertcp".
+func (db *NodeDB) ConfirmPeerTCP(id p2p.NodeID, ip net.IP, port uint16, gen uint64, tcp uint16) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return storage.ErrClosed
+	}
+	if tcp == 0 || db.entries[id] == nil || !db.bondIsLocked(id, ip, port, gen) {
+		return nil
+	}
+	if rec, ok := db.nodeLocked(id); !ok || rec.TCP != tcp {
+		return nil
+	}
+	key := makeNodeKey(id, nodeDBPeerTCPSuffix)
+	if db.fetchPortLocked(key) == tcp {
+		return nil
+	}
+	// Not activity of its own: the PING that carried tcp already refreshed
+	// id's :lastping.
+	return db.writeLocked(id, false, func(*nodeDBEntry) {}, func(b storage.KVBatch) error {
+		return setInt64(b, key, int64(tcp))
 	})
+}
+
+// UpdateNodeIfUnbonded stores n unless n.ID holds a live port-verified bond
+// (see BondedNode); the check and the write happen under one lock. It reports
+// whether n was stored. A bonded record changes only through CommitBond. Like
+// UpdateNode it admits a new NodeID under the per-IP and global limits.
+func (db *NodeDB) UpdateNodeIfUnbonded(n *p2p.Enode, maxAge time.Duration) (bool, error) {
+	if n == nil {
+		return false, errors.New("legacy nodedb: nil node")
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return false, storage.ErrClosed
+	}
+	if _, bonded := db.bondedLocked(n.ID, maxAge); bonded {
+		return false, nil
+	}
+	if err := db.setDiscoverLocked(n); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // BondedIP returns the canonical IP recorded when id last completed a Pong bond (nil if absent).
@@ -1100,6 +1397,10 @@ func (db *NodeDB) HasBond(id p2p.NodeID, maxAge time.Duration) bool {
 }
 
 // HasBondWithIP reports whether id completed a ping->pong bond from ip within maxAge.
+// It does not check the UDP port: it also holds for a bond verified at another
+// port of ip and for an IP-only bond written before ":bondport" existed.
+// Discovery uses BondedNode and HasBondWithEndpoint to trust an endpoint, and
+// HasBondWithIP only to decide whether a changed port is worth revalidating.
 func (db *NodeDB) HasBondWithIP(id p2p.NodeID, ip net.IP, maxAge time.Duration) bool {
 	wantIP := canonicalNodeIP(ip)
 	if wantIP == nil {
@@ -1148,23 +1449,48 @@ func (db *NodeDB) RecordFindFail(id p2p.NodeID) (evicted bool, err error) {
 	if db.closed {
 		return false, storage.ErrClosed
 	}
+	evicted, _, err = db.recordFindFailLocked(id)
+	return evicted, err
+}
+
+// RecordFindFailIfCurrent is RecordFindFail for a FINDNODE sent to the bonded
+// endpoint (ip, port) at bond generation gen. Under one lock it charges the
+// failure only if that is still id's stored, bonded endpoint and generation, so
+// a timeout from before a port migration, re-bond or eviction can never count
+// against, or evict, the newer endpoint. charged reports whether a failure was
+// recorded.
+func (db *NodeDB) RecordFindFailIfCurrent(id p2p.NodeID, ip net.IP, port uint16, gen uint64) (evicted, charged bool, err error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return false, false, storage.ErrClosed
+	}
+	if !db.bondIsLocked(id, ip, port, gen) {
+		return false, false, nil
+	}
+	return db.recordFindFailLocked(id)
+}
+
+// recordFindFailLocked charges one findnode failure to id if it is persisted,
+// deleting id at NodeDBMaxFails. charged reports whether it was.
+func (db *NodeDB) recordFindFailLocked(id p2p.NodeID) (evicted, charged bool, err error) {
 	if db.entries[id] == nil {
-		return false, nil
+		return false, false, nil
 	}
 	fails := int(db.fetchInt64Locked(makeNodeKey(id, nodeDBFindFailSuffix))) + 1
 	if fails >= NodeDBMaxFails {
 		if err := db.deleteNodeLocked(id); err != nil {
-			return false, err
+			return false, false, err
 		}
-		return true, nil
+		return true, true, nil
 	}
 	// A failure is not activity: it must not refresh id's eviction order.
 	if err := db.writeLocked(id, false, func(*nodeDBEntry) {}, func(b storage.KVBatch) error {
 		return setInt64(b, makeNodeKey(id, nodeDBFindFailSuffix), int64(fails))
 	}); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return false, nil
+	return false, true, nil
 }
 
 // ExpireNodes removes any node whose last pong (or unbonded orphan last ping) is
