@@ -1598,9 +1598,12 @@ func TestLibp2pMaintainRetriesDelayedHintDespiteInboundOccupancy(t *testing.T) {
 		DialHints:         []string{fmt.Sprintf("/ip4/127.0.0.1/tcp/%s/p2p/%s", delayedPort, pidDelayed)},
 		MinConnectedPeers: 2,
 		MaxPeers:          10,
-		DialLoopInterval:  25 * time.Millisecond,
 		DisableDHT:        true,
 		Clock:             clk,
+		// maintainPeersOnce is driven by hand below. A running loop would also dial
+		// the fillers from the peerstore while they connect, and the two crossing
+		// eth streams could leave a filler outbound or disconnected.
+		DialLoopInterval: time.Hour,
 	})
 
 	// 1. The startup dial fails and puts the hint into dial backoff.
@@ -1632,6 +1635,7 @@ func TestLibp2pMaintainRetriesDelayedHintDespiteInboundOccupancy(t *testing.T) {
 	_ = holder.Close()
 	startTestServer(ctx, t, ServerConfig{Key: keyDelayed, Name: "delayed", ListenAddr: delayedListen, DisableDHT: true})
 	clk.Advance(10 * time.Second) // past RandomDialBackoff(1) <= 6.5s
+	srvB.maintainPeersOnce(ctx)
 
 	waitUntilWithin(t, "maintain loop to dial the delayed cutover peer", 5*time.Second, func() bool {
 		for _, pi := range srvB.Peers() {
