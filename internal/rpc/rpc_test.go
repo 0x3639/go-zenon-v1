@@ -2833,7 +2833,12 @@ func TestWSSlowReadersDoNotStarveGlobalCallSlots(t *testing.T) {
 	for i := range slow {
 		slow[i] = dialWSGlobalGate(t, srv)
 		if tc, ok := slow[i].conn.(*net.TCPConn); ok {
-			_ = tc.SetReadBuffer(4096) // keep kernel buffering (and test memory) small
+			// Keep kernel buffering (and test memory) small while staying at
+			// or above Linux loopback's MSS (64 KiB): a 4 KiB SO_RCVBUF on
+			// Linux triggers Silly Window Syndrome / 40 ms delayed-ACK stalls
+			// while draining 16 KiB replies from an auto-tuned loopback send
+			// buffer, causing the resume check below to exceed its deadline.
+			_ = tc.SetReadBuffer(64 * 1024)
 		}
 		writers.Add(1)
 		go func(c *testWSClient, method string) {
