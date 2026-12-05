@@ -920,12 +920,15 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 	var apBatches []accountDeletionBatch
 	if mp.accountPool != nil {
 		if len(tx.Detailed.AccountBlocks) > 0 {
-			apBatches = mp.accountPool.reconcileMomentumCommitted(tx.Detailed.AccountBlocks)
+			apBatches = mp.accountPool.reconcileMomentumCommittedAt(tx.Detailed.AccountBlocks, m.Height)
 		}
 		if needPrune || mp.accountPool.consumeForceAddDirty() {
 			if pruned := mp.pruneStaleAccountPoolAfterCommit(m.Height); len(pruned) > 0 {
 				apBatches = append(apBatches, pruned...)
 			}
+		}
+		if expired, _ := mp.accountPool.pruneExpiredUncommittedDeferred(m.Height); len(expired) > 0 {
+			apBatches = append(apBatches, expired...)
 		}
 	}
 
@@ -1236,12 +1239,15 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	var apBatches []accountDeletionBatch
 	if mp.accountPool != nil {
 		if len(allBlocks) > 0 {
-			apBatches = mp.accountPool.reconcileMomentumCommitted(allBlocks)
+			apBatches = mp.accountPool.reconcileMomentumCommittedAt(allBlocks, lastH)
 		}
 		if needPrune || mp.accountPool.consumeForceAddDirty() {
 			if pruned := mp.pruneStaleAccountPoolAfterCommit(lastH); len(pruned) > 0 {
 				apBatches = append(apBatches, pruned...)
 			}
+		}
+		if expired, _ := mp.accountPool.pruneExpiredUncommittedDeferred(lastH); len(expired) > 0 {
+			apBatches = append(apBatches, expired...)
 		}
 	}
 

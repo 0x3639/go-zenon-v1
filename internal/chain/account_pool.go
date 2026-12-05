@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -42,6 +43,12 @@ const (
 	// re-runs a build step whose verdict was invalidated by an overlapping
 	// momentum reorg window before giving up with ErrAccountPoolReorgInProgress.
 	MaxAdmissionReorgAttempts = 4
+
+	// DefaultUncommittedUserBlockTTL is the default number of canonical momentums
+	// a non-embedded account's uncommitted head may remain unconfirmed without
+	// advancing before AccountPool evicts that account's stalled uncommitted chain
+	// (360 momentums = 1 hour at 10s/momentum, matching FinalityRollbackWindow).
+	DefaultUncommittedUserBlockTTL uint64 = 360
 )
 
 // MaxAdmissionReorgWait is the default single end-to-end budget one admission
@@ -89,6 +96,28 @@ type AdmissionTicket struct {
 // AdmitFunc inserts a validated transaction under the ticket of the enclosing
 // AdmitAccountBlockTransaction attempt.
 type AdmitFunc func(tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error
+
+// PriceGrace configures an optional secondary (parent-momentum) Dynamic Plasma
+// price floor accepted on Case-1 fast-forward append when a user block arrives
+// over P2P gossip across a rising-price momentum boundary. Competing fork
+// replacement (Case 2) ALWAYS evaluates priority against the primary frontier
+// (pF, pW).
+type PriceGrace struct {
+	FusionPrice uint64
+	WorkPrice   uint64
+}
+
+// AdmitWithGraceFunc inserts a validated transaction under the ticket of the
+// enclosing AdmitAccountBlockTransactionWithGrace attempt with an optional
+// parent-momentum PriceGrace.
+type AdmitWithGraceFunc func(tx *AccountBlockTransaction, isDP bool, pF, pW uint64, grace PriceGrace) error
+
+// UncommittedBlockMeta pairs a deep copy of an uncommitted AccountBlock with
+// the committed momentum height at which it was admitted to AccountPool.
+type UncommittedBlockMeta struct {
+	Block            *nom.AccountBlock
+	AdmittedAtHeight uint64
+}
 
 // AdmissionWaitPolicy bounds how one admission waits out momentum reorg
 // windows (LUP-196). The zero value waits up to MaxAdmissionReorgWait.
@@ -160,28 +189,32 @@ type StableStateProvider interface {
 }
 
 type uncommittedEntry struct {
-	block       *nom.AccountBlock
-	storedPatch *storage.Patch // includes SetFrontier keys for descendants (in order) + block
+	block            *nom.AccountBlock
+	storedPatch      *storage.Patch // includes SetFrontier keys for descendants (in order) + block
+	admittedAtHeight uint64         // committed momentum height when inserted into AccountPool
 }
 
 func (e uncommittedEntry) clone() uncommittedEntry {
 	return uncommittedEntry{
-		block:       e.block.Copy(),
-		storedPatch: e.storedPatch.Clone(),
+		block:            e.block.Copy(),
+		storedPatch:      e.storedPatch.Clone(),
+		admittedAtHeight: e.admittedAtHeight,
 	}
 }
 
 type accountManager struct {
-	addr      types.Address
-	entries   []uncommittedEntry // strictly ascending contiguous uncommitted entries
-	orderElem *list.Element      // element in AccountPool.evictOrder (nil for embedded addresses)
+	addr            types.Address
+	entries         []uncommittedEntry // strictly ascending contiguous uncommitted entries
+	orderElem       *list.Element      // element in AccountPool.evictOrder (nil for embedded addresses)
+	headSinceHeight uint64             // committed momentum height when entries[0] became head (or was replaced)
 }
 
 // AccountPoolSnapshot holds a deep-copied snapshot of uncommitted account state
 // captured by SnapshotUncommitted and restored bit-for-bit by RestoreUncommitted.
 type AccountPoolSnapshot struct {
-	full     bool
-	accounts map[types.Address][]uncommittedEntry
+	full      bool
+	accounts  map[types.Address][]uncommittedEntry
+	headSince map[types.Address]uint64
 	// order lists every snapshotted address of a full snapshot in the pool's
 	// FIFO eviction order (oldest first; embedded addresses, which are never
 	// evicted, last), so a full restore preserves which account is evicted
@@ -233,14 +266,17 @@ func (l *addrLRU) len() int {
 	return l.ll.Len()
 }
 
-// AccountPoolConfig configures per-account and global uncommitted caps on AccountPool.
-// Zero or negative caps default to MaxUncommittedBlocksPerAccount (500),
-// DefaultMaxUncommittedAccounts (16,384), and DefaultMaxUncommittedBlocksTotal (65,536).
+// AccountPoolConfig configures per-account and global uncommitted caps and TTL
+// on AccountPool. Zero caps default to MaxUncommittedBlocksPerAccount (500),
+// DefaultMaxUncommittedAccounts (16,384), DefaultMaxUncommittedBlocksTotal
+// (65,536), and DefaultUncommittedUserBlockTTL (360 momentums). Setting
+// UncommittedUserBlockTTL < 0 disables momentum-based TTL eviction.
 type AccountPoolConfig struct {
 	Stable                    StableStateProvider
 	MaxUncommittedPerAccount  int
 	MaxUncommittedAccounts    int
 	MaxUncommittedBlocksTotal int
+	UncommittedUserBlockTTL   int
 }
 
 type cachedViewRelease struct {
@@ -276,6 +312,7 @@ type AccountPool struct {
 	maxUncommitted            int
 	maxUncommittedAccounts    int
 	maxUncommittedBlocksTotal int
+	uncommittedUserTTL        uint64
 
 	cachedRel  atomic.Pointer[cachedViewRelease]
 	momHelpers atomic.Pointer[accountPoolMomentumHelpers]
@@ -283,6 +320,15 @@ type AccountPool struct {
 	// It is set when blocks enter without the admission recency check (force-add,
 	// snapshot restore) and when a prune keeps a block it could not judge.
 	forceAddDirty atomic.Bool
+
+	// earliestExpiryHeight is a conservative lower bound on the earliest
+	// canonical momentum height at which any tracked non-embedded account's
+	// uncommitted head can expire under uncommittedUserTTL (0 when none or TTL
+	// disabled). Checked lock-free on every momentum commit.
+	earliestExpiryHeight atomic.Uint64
+	// totalBlocksAtomic mirrors totalBlocks under mu so fast-path empty-pool
+	// checks (e.g. MomentumPool listeners during bulk sync) stay lock-free.
+	totalBlocksAtomic atomic.Int64
 
 	// fence is the seqlock-style reorg admission fence. A new immutable
 	// state is published ONLY under mu (write lock) by BeginReorgWindow,
@@ -357,11 +403,18 @@ func NewAccountPoolWithConfig(cfg AccountPoolConfig) *AccountPool {
 	if maxTotal <= 0 {
 		maxTotal = DefaultMaxUncommittedBlocksTotal
 	}
+	ttl := DefaultUncommittedUserBlockTTL
+	if cfg.UncommittedUserBlockTTL < 0 {
+		ttl = 0
+	} else if cfg.UncommittedUserBlockTTL > 0 {
+		ttl = uint64(cfg.UncommittedUserBlockTTL)
+	}
 	return &AccountPool{
 		stable:                    cfg.Stable,
 		maxUncommitted:            perAcct,
 		maxUncommittedAccounts:    maxAccts,
 		maxUncommittedBlocksTotal: maxTotal,
+		uncommittedUserTTL:        ttl,
 		managers:                  make(map[types.Address]*accountManager),
 		evictOrder:                list.New(),
 		oversizedReported:         newAddrLRU(OversizedReportedLRUCap),
@@ -433,6 +486,62 @@ func (ap *AccountPool) UncommittedBlockCount() int {
 	return ap.totalBlocks
 }
 
+// HasAnyUncommitted reports lock-free whether AccountPool currently holds at
+// least one uncommitted block across any account.
+func (ap *AccountPool) HasAnyUncommitted() bool {
+	if ap == nil {
+		return false
+	}
+	return ap.totalBlocksAtomic.Load() > 0
+}
+
+func (ap *AccountPool) addTotalBlocksLocked(delta int) {
+	ap.totalBlocks += delta
+	ap.totalBlocksAtomic.Store(int64(ap.totalBlocks))
+}
+
+func (ap *AccountPool) setTotalBlocksLocked(n int) {
+	ap.totalBlocks = n
+	ap.totalBlocksAtomic.Store(int64(n))
+}
+
+func (ap *AccountPool) noteHeadSinceLocked(addr types.Address, headSince uint64) {
+	if types.IsEmbeddedAddress(addr) || ap.uncommittedUserTTL == 0 || headSince == 0 {
+		return
+	}
+	if headSince > math.MaxUint64-ap.uncommittedUserTTL {
+		return
+	}
+	exp := headSince + ap.uncommittedUserTTL
+	cur := ap.earliestExpiryHeight.Load()
+	if cur == 0 || exp < cur {
+		ap.earliestExpiryHeight.Store(exp)
+	}
+}
+
+func (ap *AccountPool) recomputeEarliestExpiryLocked() {
+	if ap.uncommittedUserTTL == 0 || ap.evictOrder.Len() == 0 {
+		ap.earliestExpiryHeight.Store(0)
+		return
+	}
+	var earliest uint64
+	for e := ap.evictOrder.Front(); e != nil; e = e.Next() {
+		addr := e.Value.(types.Address)
+		mgr := ap.managers[addr]
+		if mgr == nil || len(mgr.entries) == 0 || mgr.headSinceHeight == 0 {
+			continue
+		}
+		if mgr.headSinceHeight > math.MaxUint64-ap.uncommittedUserTTL {
+			continue
+		}
+		exp := mgr.headSinceHeight + ap.uncommittedUserTTL
+		if earliest == 0 || exp < earliest {
+			earliest = exp
+		}
+	}
+	ap.earliestExpiryHeight.Store(earliest)
+}
+
 func (ap *AccountPool) attachManagerLocked(addr types.Address) *accountManager {
 	mgr := &accountManager{addr: addr}
 	if !types.IsEmbeddedAddress(addr) {
@@ -444,7 +553,7 @@ func (ap *AccountPool) attachManagerLocked(addr types.Address) *accountManager {
 
 func (ap *AccountPool) removeManagerLocked(addr types.Address, mgr *accountManager) {
 	if mgr != nil {
-		ap.totalBlocks -= len(mgr.entries)
+		ap.addTotalBlocksLocked(-len(mgr.entries))
 		if mgr.orderElem != nil {
 			ap.evictOrder.Remove(mgr.orderElem)
 			mgr.orderElem = nil
@@ -453,6 +562,9 @@ func (ap *AccountPool) removeManagerLocked(addr types.Address, mgr *accountManag
 		mgr.entries = nil
 	}
 	delete(ap.managers, addr)
+	if ap.evictOrder.Len() == 0 {
+		ap.earliestExpiryHeight.Store(0)
+	}
 }
 
 // evictForUserAdmissionLocked ensures admitting 1 block for non-embedded
@@ -516,6 +628,31 @@ func (ap *AccountPool) HasUncommittedBlocks(addr types.Address) bool {
 	return ok && len(mgr.entries) > 0
 }
 
+// HasUncommittedBlock reports whether (addr, hh) is currently present as an
+// uncommitted entry in AccountPool without mutating ap.managers or allocating.
+func (ap *AccountPool) HasUncommittedBlock(addr types.Address, hh types.HashHeight) bool {
+	if hh.Height == 0 || hh.Hash == types.ZeroHash {
+		return false
+	}
+	ap.mu.RLock()
+	mgr, ok := ap.managers[addr]
+	if !ok || len(mgr.entries) == 0 {
+		ap.mu.RUnlock()
+		return false
+	}
+	for _, e := range mgr.entries {
+		if e.block.Height == hh.Height && e.block.Hash == hh.Hash {
+			ap.mu.RUnlock()
+			return true
+		}
+		if e.block.Height > hh.Height {
+			break
+		}
+	}
+	ap.mu.RUnlock()
+	return false
+}
+
 // GetUncommittedAccountBlocksByAddress returns deep copies of all uncommitted
 // blocks for addr in ascending height order without mutating ap.managers.
 func (ap *AccountPool) GetUncommittedAccountBlocksByAddress(addr types.Address) []*nom.AccountBlock {
@@ -532,6 +669,35 @@ func (ap *AccountPool) GetUncommittedAccountBlocksByAddress(addr types.Address) 
 	return out
 }
 
+// SnapshotUncommittedUserBlocks returns deep copies of up to maxBlocks
+// uncommitted blocks for non-embedded addr in ascending height order paired
+// with their admission momentum height. Returns nil on miss or embedded addr
+// without mutating ap.managers.
+func (ap *AccountPool) SnapshotUncommittedUserBlocks(addr types.Address, maxBlocks int) []UncommittedBlockMeta {
+	if types.IsEmbeddedAddress(addr) || maxBlocks <= 0 {
+		return nil
+	}
+	ap.mu.RLock()
+	mgr, ok := ap.managers[addr]
+	if !ok || len(mgr.entries) == 0 {
+		ap.mu.RUnlock()
+		return nil
+	}
+	n := len(mgr.entries)
+	if n > maxBlocks {
+		n = maxBlocks
+	}
+	out := make([]UncommittedBlockMeta, n)
+	for i := 0; i < n; i++ {
+		out[i] = UncommittedBlockMeta{
+			Block:            mgr.entries[i].block.Copy(),
+			AdmittedAtHeight: mgr.entries[i].admittedAtHeight,
+		}
+	}
+	ap.mu.RUnlock()
+	return out
+}
+
 // GetAllUncommittedAddresses returns all addresses currently holding
 // uncommitted blocks, sorted deterministically in ascending byte order.
 func (ap *AccountPool) GetAllUncommittedAddresses() []types.Address {
@@ -543,6 +709,27 @@ func (ap *AccountPool) GetAllUncommittedAddresses() []types.Address {
 	out := make([]types.Address, 0, len(ap.managers))
 	for addr, mgr := range ap.managers {
 		if len(mgr.entries) > 0 {
+			out = append(out, addr)
+		}
+	}
+	slices.SortFunc(out, func(a, b types.Address) int {
+		return a.Cmp(b)
+	})
+	return out
+}
+
+// GetAllUncommittedUserAddresses returns all non-embedded addresses currently
+// holding uncommitted blocks, sorted deterministically in ascending byte order.
+func (ap *AccountPool) GetAllUncommittedUserAddresses() []types.Address {
+	ap.mu.RLock()
+	defer ap.mu.RUnlock()
+	if ap.evictOrder.Len() == 0 {
+		return nil
+	}
+	out := make([]types.Address, 0, ap.evictOrder.Len())
+	for e := ap.evictOrder.Front(); e != nil; e = e.Next() {
+		addr := e.Value.(types.Address)
+		if mgr := ap.managers[addr]; mgr != nil && len(mgr.entries) > 0 {
 			out = append(out, addr)
 		}
 	}
@@ -925,7 +1112,14 @@ func compareUncommittedPriority(incoming, existing *nom.AccountBlock, isDP bool,
 // AddAccountBlockTransactionWithTicket) so validation reads that overlap a
 // reorg window are never admitted (LUP-196).
 func (ap *AccountPool) AddAccountBlockTransaction(tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error {
-	return ap.addAccountBlockTransaction(nil, tx, isDP, pF, pW)
+	return ap.addAccountBlockTransaction(nil, tx, isDP, pF, pW, PriceGrace{})
+}
+
+// AddAccountBlockTransactionWithGrace is AddAccountBlockTransaction with an
+// optional secondary parent-momentum PriceGrace checked ONLY on Case-1
+// fast-forward append. Case-2 fork priority still uses exact frontier (pF, pW).
+func (ap *AccountPool) AddAccountBlockTransactionWithGrace(tx *AccountBlockTransaction, isDP bool, pF, pW uint64, grace PriceGrace) error {
+	return ap.addAccountBlockTransaction(nil, tx, isDP, pF, pW, grace)
 }
 
 // AddAccountBlockTransactionWithTicket is AddAccountBlockTransaction fenced by
@@ -934,10 +1128,16 @@ func (ap *AccountPool) AddAccountBlockTransaction(tx *AccountBlockTransaction, i
 // block validated against transient reorg state is never admitted and an
 // admitted block is always captured by the next reorg snapshot (LUP-196).
 func (ap *AccountPool) AddAccountBlockTransactionWithTicket(ticket AdmissionTicket, tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error {
-	return ap.addAccountBlockTransaction(&ticket, tx, isDP, pF, pW)
+	return ap.addAccountBlockTransaction(&ticket, tx, isDP, pF, pW, PriceGrace{})
 }
 
-func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error {
+// AddAccountBlockTransactionWithTicketAndGrace is AddAccountBlockTransactionWithTicket
+// with an optional secondary parent-momentum PriceGrace on Case-1 fast-forward append.
+func (ap *AccountPool) AddAccountBlockTransactionWithTicketAndGrace(ticket AdmissionTicket, tx *AccountBlockTransaction, isDP bool, pF, pW uint64, grace PriceGrace) error {
+	return ap.addAccountBlockTransaction(&ticket, tx, isDP, pF, pW, grace)
+}
+
+func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *AccountBlockTransaction, isDP bool, pF, pW uint64, grace PriceGrace) error {
 	if tx == nil || tx.Block == nil {
 		return ErrNilAccountTransaction
 	}
@@ -964,6 +1164,10 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 		return err
 	}
 	view := ap.acquireRawStableView()
+	var admittedAt uint64
+	if view != nil {
+		admittedAt = view.Height
+	}
 	committedHH, err := readCommittedFrontier(addr, view)
 	if err != nil {
 		if view != nil {
@@ -1017,7 +1221,10 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 	mgr := ap.managers[addr]
 	// Prune any stale prefix or unlinked entries superseded by committedHH.
 	if mgr != nil {
-		ap.pruneConfirmedPrefixLocked(addr, mgr, committedHH, &deleted)
+		if ap.pruneConfirmedPrefixLocked(addr, mgr, committedHH, &deleted) && admittedAt > 0 {
+			mgr.headSinceHeight = admittedAt
+			ap.noteHeadSinceLocked(addr, admittedAt)
+		}
 		if len(mgr.entries) == 0 {
 			ap.removeManagerLocked(addr, mgr)
 			mgr = nil
@@ -1033,7 +1240,11 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 	if prevID == curFrontier {
 		if !types.IsEmbeddedAddress(addr) {
 			if isDP && pF >= pow.MinResourcePrice && pW >= pow.MinResourcePrice && incoming.BasePlasma > 0 {
-				if !pow.ValidPrice(incoming.FusedPlasma, incoming.Difficulty, incoming.BasePlasma, pF, pW, true) {
+				valid := pow.ValidPrice(incoming.FusedPlasma, incoming.Difficulty, incoming.BasePlasma, pF, pW, true)
+				if !valid && grace.FusionPrice >= pow.MinResourcePrice && grace.WorkPrice >= pow.MinResourcePrice {
+					valid = pow.ValidPrice(incoming.FusedPlasma, incoming.Difficulty, incoming.BasePlasma, grace.FusionPrice, grace.WorkPrice, true)
+				}
+				if !valid {
 					ap.mu.Unlock()
 					ap.notifyEvents(addr, deleted, nil)
 					return pow.ErrBlockPriceTooSmall
@@ -1053,12 +1264,15 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 		}
 		if mgr == nil {
 			mgr = ap.attachManagerLocked(addr)
+			mgr.headSinceHeight = admittedAt
+			ap.noteHeadSinceLocked(addr, admittedAt)
 		}
 		mgr.entries = append(mgr.entries, uncommittedEntry{
-			block:       incoming,
-			storedPatch: storedPatch,
+			block:            incoming,
+			storedPatch:      storedPatch,
+			admittedAtHeight: admittedAt,
 		})
-		ap.totalBlocks++
+		ap.addTotalBlocksLocked(1)
 		inserted = append(inserted, incoming.Copy())
 		ap.mu.Unlock()
 		ap.notifyDeletionBatches(evictedBatches)
@@ -1135,10 +1349,15 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 	}
 	clear(mgr.entries[replaceIdx:])
 	mgr.entries = append(mgr.entries[:replaceIdx], uncommittedEntry{
-		block:       incoming,
-		storedPatch: storedPatch,
+		block:            incoming,
+		storedPatch:      storedPatch,
+		admittedAtHeight: admittedAt,
 	})
-	ap.totalBlocks += 1 - poppedCount
+	if replaceIdx == 0 {
+		mgr.headSinceHeight = admittedAt
+		ap.noteHeadSinceLocked(addr, admittedAt)
+	}
+	ap.addTotalBlocksLocked(1 - poppedCount)
 	inserted = append(inserted, incoming.Copy())
 
 	ap.mu.Unlock()
@@ -1183,8 +1402,14 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 		return err
 	}
 	view := ap.acquireRawStableView()
+	var admittedAt uint64
+	if view != nil {
+		admittedAt = view.Height
+	}
 	committedHH, err := readCommittedFrontier(addr, view)
-	view.Release()
+	if view != nil {
+		view.Release()
+	}
 	if err != nil {
 		ap.mu.Unlock()
 		return err
@@ -1197,7 +1422,10 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 
 	mgr := ap.managers[addr]
 	if mgr != nil {
-		ap.pruneConfirmedPrefixLocked(addr, mgr, committedHH, &deleted)
+		if ap.pruneConfirmedPrefixLocked(addr, mgr, committedHH, &deleted) && admittedAt > 0 {
+			mgr.headSinceHeight = admittedAt
+			ap.noteHeadSinceLocked(addr, admittedAt)
+		}
 		if len(mgr.entries) == 0 {
 			ap.removeManagerLocked(addr, mgr)
 			mgr = nil
@@ -1213,12 +1441,15 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 	if prevID == curFrontier {
 		if mgr == nil {
 			mgr = ap.attachManagerLocked(addr)
+			mgr.headSinceHeight = admittedAt
+			ap.noteHeadSinceLocked(addr, admittedAt)
 		}
 		mgr.entries = append(mgr.entries, uncommittedEntry{
-			block:       incoming,
-			storedPatch: storedPatch,
+			block:            incoming,
+			storedPatch:      storedPatch,
+			admittedAtHeight: admittedAt,
 		})
-		ap.totalBlocks++
+		ap.addTotalBlocksLocked(1)
 		ap.forceAddDirty.Store(true)
 		inserted = append(inserted, incoming.Copy())
 		ap.mu.Unlock()
@@ -1265,16 +1496,21 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 			copy(tail, mgr.entries[replaceIdx+1:])
 		}
 
+		keptAdmitted := existing.admittedAtHeight
+		if keptAdmitted == 0 {
+			keptAdmitted = admittedAt
+		}
 		poppedCount := len(mgr.entries) - replaceIdx
 		for i := len(mgr.entries) - 1; i >= replaceIdx; i-- {
 			deleted = append(deleted, mgr.entries[i].block.Copy())
 		}
 		clear(mgr.entries[replaceIdx:])
 		mgr.entries = append(mgr.entries[:replaceIdx], uncommittedEntry{
-			block:       incoming,
-			storedPatch: storedPatch,
+			block:            incoming,
+			storedPatch:      storedPatch,
+			admittedAtHeight: keptAdmitted,
 		})
-		ap.totalBlocks += 1 - poppedCount
+		ap.addTotalBlocksLocked(1 - poppedCount)
 		ap.forceAddDirty.Store(true)
 		inserted = append(inserted, incoming.Copy())
 
@@ -1289,7 +1525,7 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 				break
 			}
 			mgr.entries = append(mgr.entries, te)
-			ap.totalBlocks++
+			ap.addTotalBlocksLocked(1)
 			inserted = append(inserted, te.block.Copy())
 		}
 
@@ -1305,10 +1541,15 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 	}
 	clear(mgr.entries[replaceIdx:])
 	mgr.entries = append(mgr.entries[:replaceIdx], uncommittedEntry{
-		block:       incoming,
-		storedPatch: storedPatch,
+		block:            incoming,
+		storedPatch:      storedPatch,
+		admittedAtHeight: admittedAt,
 	})
-	ap.totalBlocks += 1 - poppedCount
+	if replaceIdx == 0 {
+		mgr.headSinceHeight = admittedAt
+		ap.noteHeadSinceLocked(addr, admittedAt)
+	}
+	ap.addTotalBlocksLocked(1 - poppedCount)
 	ap.forceAddDirty.Store(true)
 	inserted = append(inserted, incoming.Copy())
 
@@ -1329,8 +1570,9 @@ func (ap *AccountPool) SnapshotUncommitted(addrs ...types.Address) *AccountPoolS
 	}
 
 	snap := &AccountPoolSnapshot{
-		full:     false,
-		accounts: make(map[types.Address][]uncommittedEntry, len(addrs)),
+		full:      false,
+		accounts:  make(map[types.Address][]uncommittedEntry, len(addrs)),
+		headSince: make(map[types.Address]uint64, len(addrs)),
 	}
 	for _, addr := range addrs {
 		mgr, ok := ap.managers[addr]
@@ -1343,6 +1585,7 @@ func (ap *AccountPool) SnapshotUncommitted(addrs ...types.Address) *AccountPoolS
 			cp[i] = e.clone()
 		}
 		snap.accounts[addr] = cp
+		snap.headSince[addr] = mgr.headSinceHeight
 	}
 	return snap
 }
@@ -1352,9 +1595,10 @@ func (ap *AccountPool) SnapshotUncommitted(addrs ...types.Address) *AccountPoolS
 // MUST hold ap.mu.
 func (ap *AccountPool) snapshotUncommittedLocked() *AccountPoolSnapshot {
 	snap := &AccountPoolSnapshot{
-		full:     true,
-		accounts: make(map[types.Address][]uncommittedEntry, len(ap.managers)),
-		order:    make([]types.Address, 0, len(ap.managers)),
+		full:      true,
+		accounts:  make(map[types.Address][]uncommittedEntry, len(ap.managers)),
+		headSince: make(map[types.Address]uint64, len(ap.managers)),
+		order:     make([]types.Address, 0, len(ap.managers)),
 	}
 	capture := func(addr types.Address, mgr *accountManager) {
 		cp := make([]uncommittedEntry, len(mgr.entries))
@@ -1362,6 +1606,7 @@ func (ap *AccountPool) snapshotUncommittedLocked() *AccountPoolSnapshot {
 			cp[i] = e.clone()
 		}
 		snap.accounts[addr] = cp
+		snap.headSince[addr] = mgr.headSinceHeight
 		snap.order = append(snap.order, addr)
 	}
 	// Evictable (non-embedded) managers, oldest first.
@@ -1726,6 +1971,31 @@ func (ap *AccountPool) AdmitAccountBlockTransactionWith(ctx context.Context, pol
 	if enc, ok := ctx.Value(enclosingAdmissionKey{}).(*enclosingAdmission); ok && enc.ap == ap {
 		return build(enc.admit)
 	}
+	return ap.admitAccountBlockTransactionWithGrace(ctx, policy, func(admit AdmitWithGraceFunc) error {
+		return build(func(tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error {
+			return admit(tx, isDP, pF, pW, PriceGrace{})
+		})
+	})
+}
+
+// AdmitAccountBlockTransactionWithGrace runs build under a fresh AdmissionTicket
+// and lets it insert its validated transaction with an optional parent-momentum
+// PriceGrace (checked ONLY on Case-1 fast-forward append). Used by P2P TxMsg
+// gossip admission to eliminate the single-momentum rising-price boundary drop
+// race while keeping the LUP-196 momentum reorg fence intact.
+func (ap *AccountPool) AdmitAccountBlockTransactionWithGrace(ctx context.Context, policy AdmissionWaitPolicy, build func(admit AdmitWithGraceFunc) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if enc, ok := ctx.Value(enclosingAdmissionKey{}).(*enclosingAdmission); ok && enc.ap == ap {
+		return build(func(tx *AccountBlockTransaction, isDP bool, pF, pW uint64, _ PriceGrace) error {
+			return enc.admit(tx, isDP, pF, pW)
+		})
+	}
+	return ap.admitAccountBlockTransactionWithGrace(ctx, policy, build)
+}
+
+func (ap *AccountPool) admitAccountBlockTransactionWithGrace(ctx context.Context, policy AdmissionWaitPolicy, build func(admit AdmitWithGraceFunc) error) error {
 	budget := newAdmissionWaitBudget(policy)
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -1739,13 +2009,13 @@ func (ap *AccountPool) AdmitAccountBlockTransactionWith(ctx context.Context, pol
 			admitMu  sync.Mutex
 			inserted bool
 		)
-		buildErr := build(func(tx *AccountBlockTransaction, isDP bool, pF, pW uint64) error {
+		buildErr := build(func(tx *AccountBlockTransaction, isDP bool, pF, pW uint64, grace PriceGrace) error {
 			admitMu.Lock()
 			defer admitMu.Unlock()
 			if inserted {
 				return ErrBlockAlreadyInPool
 			}
-			if addErr := ap.addAccountBlockTransaction(&ticket, tx, isDP, pF, pW); addErr != nil {
+			if addErr := ap.addAccountBlockTransaction(&ticket, tx, isDP, pF, pW, grace); addErr != nil {
 				return addErr
 			}
 			inserted = true
@@ -1786,7 +2056,7 @@ func (ap *AccountPool) restoreUncommittedLocked(snap *AccountPoolSnapshot) {
 		}
 		ap.managers = make(map[types.Address]*accountManager, len(snap.accounts))
 		ap.evictOrder.Init()
-		ap.totalBlocks = 0
+		ap.setTotalBlocksLocked(0)
 		// Re-attach in recorded FIFO order so eviction order is preserved.
 		for _, addr := range order {
 			entries := snap.accounts[addr]
@@ -1802,8 +2072,14 @@ func (ap *AccountPool) restoreUncommittedLocked(snap *AccountPoolSnapshot) {
 			}
 			mgr := ap.attachManagerLocked(addr)
 			mgr.entries = cp
-			ap.totalBlocks += len(cp)
+			hs := snap.headSince[addr]
+			if hs == 0 && len(cp) > 0 {
+				hs = cp[0].admittedAtHeight
+			}
+			mgr.headSinceHeight = hs
+			ap.addTotalBlocksLocked(len(cp))
 		}
+		ap.recomputeEarliestExpiryLocked()
 		if ap.totalBlocks > 0 {
 			ap.forceAddDirty.Store(true)
 		}
@@ -1829,15 +2105,22 @@ func (ap *AccountPool) restoreUncommittedLocked(snap *AccountPoolSnapshot) {
 		for i, e := range entries {
 			cp[i] = e.clone()
 		}
+		hs := snap.headSince[addr]
+		if hs == 0 && len(cp) > 0 {
+			hs = cp[0].admittedAtHeight
+		}
 		if mgr, ok := ap.managers[addr]; ok {
-			ap.totalBlocks += len(cp) - len(mgr.entries)
+			ap.addTotalBlocksLocked(len(cp) - len(mgr.entries))
 			mgr.entries = cp
+			mgr.headSinceHeight = hs
 		} else {
 			mgr := ap.attachManagerLocked(addr)
 			mgr.entries = cp
-			ap.totalBlocks += len(cp)
+			mgr.headSinceHeight = hs
+			ap.addTotalBlocksLocked(len(cp))
 		}
 	}
+	ap.recomputeEarliestExpiryLocked()
 	if ap.totalBlocks > 0 {
 		ap.forceAddDirty.Store(true)
 	}
@@ -1922,7 +2205,7 @@ func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequire
 		if len(kept) == 0 {
 			ap.removeManagerLocked(addr, mgr)
 		} else {
-			ap.totalBlocks -= len(mgr.entries) - len(kept)
+			ap.addTotalBlocksLocked(-(len(mgr.entries) - len(kept)))
 			clear(mgr.entries[len(kept):])
 			mgr.entries = mgr.entries[:len(kept)]
 		}
@@ -1930,6 +2213,93 @@ func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequire
 	if rearm {
 		ap.forceAddDirty.Store(true)
 	}
+	ap.mu.Unlock()
+	return batches, totalEvicted
+}
+
+// PruneExpiredUncommitted evicts non-embedded user accounts whose uncommitted
+// head has remained unconfirmed without advancing for at least the configured
+// UncommittedUserBlockTTL momentums at currentHeight, emitting DeleteAccountBlock
+// notifications strictly outside AccountPool locks (spec/02 §6).
+func (ap *AccountPool) PruneExpiredUncommitted(currentHeight uint64) int {
+	batches, totalEvicted := ap.pruneExpiredUncommittedDeferred(currentHeight)
+	ap.notifyDeletionBatches(batches)
+	return totalEvicted
+}
+
+// PruneExpiredUncommittedDeferred evicts stalled non-embedded user accounts
+// like PruneExpiredUncommitted without invoking listeners, returning the count
+// of evicted blocks and a non-nil notify callback to invoke after releasing L1.
+func (ap *AccountPool) PruneExpiredUncommittedDeferred(currentHeight uint64) (evicted int, notify func()) {
+	batches, evicted := ap.pruneExpiredUncommittedDeferred(currentHeight)
+	if len(batches) == 0 {
+		return evicted, func() {}
+	}
+	return evicted, func() { ap.notifyDeletionBatches(batches) }
+}
+
+// pruneExpiredUncommittedDeferred runs a lock-free fast-path check against
+// earliestExpiryHeight so 99.9%+ of momentum commits acquire zero locks and
+// allocate nothing. When currentHeight >= earliestExpiryHeight, it scans
+// non-embedded user managers in evictOrder under ap.mu, evicts any whose
+// uncommitted head has not advanced for >= uncommittedUserTTL momentums, and
+// tightens earliestExpiryHeight to the next remaining expiry.
+func (ap *AccountPool) pruneExpiredUncommittedDeferred(currentHeight uint64) ([]accountDeletionBatch, int) {
+	if ap.uncommittedUserTTL == 0 || currentHeight == 0 {
+		return nil, 0
+	}
+	earliest := ap.earliestExpiryHeight.Load()
+	if earliest == 0 || currentHeight < earliest {
+		return nil, 0
+	}
+
+	var batches []accountDeletionBatch
+	totalEvicted := 0
+
+	ap.mu.Lock()
+	if ap.evictOrder.Len() == 0 {
+		ap.earliestExpiryHeight.Store(0)
+		ap.mu.Unlock()
+		return nil, 0
+	}
+
+	var expiredAddrs []types.Address
+	var nextEarliest uint64
+	for e := ap.evictOrder.Front(); e != nil; e = e.Next() {
+		addr := e.Value.(types.Address)
+		mgr := ap.managers[addr]
+		if mgr == nil || len(mgr.entries) == 0 || mgr.headSinceHeight == 0 {
+			continue
+		}
+		if currentHeight > mgr.headSinceHeight && currentHeight-mgr.headSinceHeight >= ap.uncommittedUserTTL {
+			expiredAddrs = append(expiredAddrs, addr)
+			continue
+		}
+		if mgr.headSinceHeight <= math.MaxUint64-ap.uncommittedUserTTL {
+			exp := mgr.headSinceHeight + ap.uncommittedUserTTL
+			if nextEarliest == 0 || exp < nextEarliest {
+				nextEarliest = exp
+			}
+		}
+	}
+
+	for _, addr := range expiredAddrs {
+		mgr := ap.managers[addr]
+		if mgr == nil || len(mgr.entries) == 0 {
+			continue
+		}
+		del := make([]*nom.AccountBlock, 0, len(mgr.entries))
+		for i := len(mgr.entries) - 1; i >= 0; i-- {
+			del = append(del, mgr.entries[i].block.Copy())
+		}
+		batches = append(batches, accountDeletionBatch{
+			addr:    addr,
+			deleted: del,
+		})
+		totalEvicted += len(del)
+		ap.removeManagerLocked(addr, mgr)
+	}
+	ap.earliestExpiryHeight.Store(nextEarliest)
 	ap.mu.Unlock()
 	return batches, totalEvicted
 }
@@ -1954,6 +2324,10 @@ func (ap *AccountPool) OnMomentumCommitted(committed []*nom.AccountBlock) {
 // such as MomentumPool can release their own locks before dispatching callbacks
 // (spec/02 §6 Unlock-Before-Callback Law).
 func (ap *AccountPool) reconcileMomentumCommitted(committed []*nom.AccountBlock) []accountDeletionBatch {
+	return ap.reconcileMomentumCommittedAt(committed, 0)
+}
+
+func (ap *AccountPool) reconcileMomentumCommittedAt(committed []*nom.AccountBlock, committedHeight uint64) []accountDeletionBatch {
 	if len(committed) == 0 {
 		return nil
 	}
@@ -1964,6 +2338,12 @@ func (ap *AccountPool) reconcileMomentumCommitted(committed []*nom.AccountBlock)
 	if len(ap.managers) == 0 {
 		ap.mu.Unlock()
 		return nil
+	}
+	if committedHeight == 0 {
+		if view := ap.acquireRawStableView(); view != nil {
+			committedHeight = view.Height
+			view.Release()
+		}
 	}
 
 	// Track highest committed (Hash, Height) ONLY for addresses present in ap.managers.
@@ -1988,7 +2368,10 @@ func (ap *AccountPool) reconcileMomentumCommitted(committed []*nom.AccountBlock)
 			continue
 		}
 		var del []*nom.AccountBlock
-		ap.pruneConfirmedPrefixLocked(addr, mgr, confirmedHH, &del)
+		if ap.pruneConfirmedPrefixLocked(addr, mgr, confirmedHH, &del) && committedHeight > 0 {
+			mgr.headSinceHeight = committedHeight
+			ap.noteHeadSinceLocked(addr, committedHeight)
+		}
 		if len(mgr.entries) == 0 {
 			ap.removeManagerLocked(addr, mgr)
 		}
@@ -2010,11 +2393,12 @@ func (ap *AccountPool) notifyDeletionBatches(batches []accountDeletionBatch) {
 // verifies that the first surviving uncommitted block still links cleanly to
 // confirmedHH (catching competing-fork reorgs, height-0 rollbacks, and
 // descendant-height overlaps), clearing evicted slice slots for GC and keeping
-// ap.totalBlocks strictly synchronized.
-func (ap *AccountPool) pruneConfirmedPrefixLocked(_ types.Address, mgr *accountManager, confirmedHH types.HashHeight, deleted *[]*nom.AccountBlock) {
+// ap.totalBlocks strictly synchronized. Reports true when at least one prefix
+// entry was confirmed and at least one surviving uncommitted entry remains.
+func (ap *AccountPool) pruneConfirmedPrefixLocked(_ types.Address, mgr *accountManager, confirmedHH types.HashHeight, deleted *[]*nom.AccountBlock) bool {
 	oldLen := len(mgr.entries)
 	if oldLen == 0 {
-		return
+		return false
 	}
 	keepStart := 0
 	for keepStart < len(mgr.entries) && mgr.entries[keepStart].block.Height <= confirmedHH.Height {
@@ -2023,10 +2407,10 @@ func (ap *AccountPool) pruneConfirmedPrefixLocked(_ types.Address, mgr *accountM
 	}
 	remaining := mgr.entries[keepStart:]
 	if len(remaining) == 0 {
-		ap.totalBlocks -= oldLen
+		ap.addTotalBlocksLocked(-oldLen)
 		clear(mgr.entries)
 		mgr.entries = nil
-		return
+		return false
 	}
 	// Unconditionally verify the first surviving uncommitted block links to confirmedHH.
 	prevHash, prevHeight, startHeight, err := blockLinkInfo(remaining[0].block)
@@ -2034,19 +2418,20 @@ func (ap *AccountPool) pruneConfirmedPrefixLocked(_ types.Address, mgr *accountM
 		for _, e := range remaining {
 			*deleted = append(*deleted, e.block.Copy())
 		}
-		ap.totalBlocks -= oldLen
+		ap.addTotalBlocksLocked(-oldLen)
 		clear(mgr.entries)
 		mgr.entries = nil
-		return
+		return false
 	}
 	if keepStart == 0 {
-		return
+		return false
 	}
-	ap.totalBlocks -= keepStart
+	ap.addTotalBlocksLocked(-keepStart)
 	trimmed := make([]uncommittedEntry, len(remaining))
 	copy(trimmed, remaining)
 	clear(mgr.entries)
 	mgr.entries = trimmed
+	return true
 }
 
 func applyPatchToOverlay(ov *storage.FlatOverlay, p *storage.Patch) {
