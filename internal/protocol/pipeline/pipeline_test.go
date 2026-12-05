@@ -1113,12 +1113,14 @@ var (
 )
 
 // commitFaultEngine wraps a KVEngine so that, once armed, the next
-// KVBatch.Commit fails with err without writing anything.
+// KVBatch.Commit fails with err without writing anything. It counts the
+// commits that succeeded.
 type commitFaultEngine struct {
 	storage.KVEngine
 	err      error
 	failNext atomic.Bool
 	fired    atomic.Int32
+	commits  atomic.Int32
 }
 
 func (e *commitFaultEngine) NewBatch() storage.KVBatch {
@@ -1135,7 +1137,11 @@ func (b *commitFaultBatch) Commit(sync bool) error {
 		b.eng.fired.Add(1)
 		return b.eng.err
 	}
-	return b.KVBatch.Commit(sync)
+	if err := b.KVBatch.Commit(sync); err != nil {
+		return err
+	}
+	b.eng.commits.Add(1)
+	return nil
 }
 
 // TestPipelineFailedSporkBoundaryFlushKeepsOriginalError (LUP-141): in
@@ -1145,23 +1151,39 @@ func (b *commitFaultBatch) Commit(sync bool) error {
 // same stage again it would get a closed-committer ErrHeightMismatch and
 // return that instead, hiding the real failure, including
 // ErrCanonicalStateUncertain after NomStore has already committed.
+//
+// The two cases also pin where each engine write sits in CommitCoalescedBatch
+// (#76, LUP-140). The ChainCache batch is prepared before NomStore commits and
+// written after it. A NomStore commit failure is therefore a clean local
+// rejection that never touched the ChainCache store, and a ChainCache engine
+// write failure can only happen once the batch is published: fail-stop, with
+// CommitCoalescedBatch rolling its own batch back.
 func TestPipelineFailedSporkBoundaryFlushKeepsOriginalError(t *testing.T) {
 	cases := []struct {
-		name       string
-		failNom    bool // fault NomStore's commit; otherwise ChainCache's
-		want       []error
-		wantHeight uint64 // NomStore frontier height after the failed import
+		name    string
+		failNom bool // fault NomStore's commit; otherwise ChainCache's
+		want    []error
+		wantNot []error
+		// NomStore and ChainCache batch commits that succeed during the
+		// failed import, and the NomStore frontier height it leaves.
+		wantNomCommits   int32
+		wantCacheCommits int32
+		wantHeight       uint64
 	}{
 		{
 			name:       "NomStore commit fails",
 			failNom:    true,
-			want:       []error{errInjectedNomCommit},
+			want:       []error{errInjectedNomCommit, chain.ErrLocalStateFailure},
+			wantNot:    []error{chain.ErrCanonicalStateUncertain},
 			wantHeight: 2,
 		},
 		{
-			name:       "ChainCache fails after NomStore commit",
-			want:       []error{chain.ErrCanonicalStateUncertain, errInjectedCacheCommit},
-			wantHeight: 3,
+			name:    "ChainCache fails after NomStore commit",
+			want:    []error{chain.ErrCanonicalStateUncertain, errInjectedCacheCommit},
+			wantNot: []error{chain.ErrLocalStateFailure},
+			// Height 3 is published, then rolled back when the cache write fails.
+			wantNomCommits: 2,
+			wantHeight:     2,
 		},
 	}
 	for _, tc := range cases {
@@ -1196,6 +1218,7 @@ func TestPipelineFailedSporkBoundaryFlushKeepsOriginalError(t *testing.T) {
 			if tc.failNom {
 				faulty = nomEng
 			}
+			nomCommits0, cacheCommits0 := nomEng.commits.Load(), cacheEng.commits.Load()
 			faulty.failNext.Store(true)
 			res, err := pipe.ImportBatch(context.Background(), chunk, opts)
 			if n := faulty.fired.Load(); n != 1 {
@@ -1205,6 +1228,20 @@ func TestPipelineFailedSporkBoundaryFlushKeepsOriginalError(t *testing.T) {
 				if !errors.Is(err, want) {
 					t.Fatalf("ImportBatch err = %v, want it to wrap %v", err, want)
 				}
+			}
+			for _, wantNot := range tc.wantNot {
+				if errors.Is(err, wantNot) {
+					t.Fatalf("ImportBatch err = %v, must not wrap %v", err, wantNot)
+				}
+			}
+			if n := nomEng.commits.Load() - nomCommits0; n != tc.wantNomCommits {
+				t.Fatalf("NomStore batch commits during the failed import = %d, want %d", n, tc.wantNomCommits)
+			}
+			if n := cacheEng.commits.Load() - cacheCommits0; n != tc.wantCacheCommits {
+				t.Fatalf("ChainCache batch commits during the failed import = %d, want %d", n, tc.wantCacheCommits)
+			}
+			if got := (types.HashHeight{Hash: node.cc.Hash(), Height: node.cc.Height()}); got != m2.Identifier() {
+				t.Fatalf("ChainCache frontier = %+v, want %+v (never ahead of NomStore)", got, m2.Identifier())
 			}
 			if errors.Is(err, storage.ErrHeightMismatch) || errors.Is(err, storage.ErrClosed) {
 				t.Fatalf("ImportBatch err = %v: original flush error was replaced by a retry of the consumed committer", err)
