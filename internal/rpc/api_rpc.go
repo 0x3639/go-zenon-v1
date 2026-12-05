@@ -27,10 +27,10 @@ func AllNamespaces() []string {
 	}
 }
 
-func registerAllAPIs(d *Dispatcher, b *Backend, subs *SubscriptionManager, enabled map[string]bool) {
+func registerAllAPIs(d *Dispatcher, b *Backend, subs *SubscriptionManager, enabled map[string]bool, ledgerOpts ledgerAPIOptions) {
 	registerRPCAPI(d)
 	if enabled["ledger"] {
-		registerLedgerAPI(d, b, subs)
+		registerLedgerAPI(d, b, subs, ledgerOpts)
 	}
 	if enabled["stats"] {
 		registerStatsAPI(d, b)
