@@ -27,6 +27,16 @@ const (
 	peerWriteQueueSize            = 64
 	peerReadQueueSize             = 64
 	discWriteTimeout              = 200 * time.Millisecond
+
+	// legacyReadReservation is the budget readLoop reserves before reading each
+	// RLPx frame: the largest payload RLPxConn.ReadMsg can return.
+	legacyReadReservation = uint64(p2p.MaxMsgSize)
+	// peerReadQueueBytes caps the decoded subprotocol payload bytes one legacy
+	// peer may hold: messages queued for ReadMsg plus the frame being read
+	// (LUP-171). It must be at least legacyReadReservation so that a single
+	// max-size message is always admitted when the queue is empty. With 2x, one
+	// max-size message can sit in the queue while the next one is read.
+	peerReadQueueBytes = 2 * legacyReadReservation
 )
 
 // MaxLegacyInbound returns the maximum number of inbound peers permitted while
@@ -960,9 +970,13 @@ type legacyPeer struct {
 	caps       []p2p.Cap
 	protocols  []p2p.Protocol
 
-	tg         *common.TaskGroup
-	writeCh    chan p2p.Msg
-	readCh     chan p2p.Msg
+	tg      *common.TaskGroup
+	writeCh chan p2p.Msg
+	readCh  chan p2p.Msg
+	// readBudget bounds the payload bytes in readCh plus the frame readLoop is
+	// reading. readLoop acquires before every socket read, and ReadMsg and
+	// drainReadQueue release each message's payload length when they dequeue it.
+	readBudget *readByteBudget
 	discOnce   sync.Once
 	discReason atomic.Uint32
 }
@@ -991,6 +1005,7 @@ func newLegacyPeer(
 		tg:         common.NewTaskGroup(parent),
 		writeCh:    make(chan p2p.Msg, peerWriteQueueSize),
 		readCh:     make(chan p2p.Msg, peerReadQueueSize),
+		readBudget: newReadByteBudget(peerReadQueueBytes),
 	}
 	p.discReason.Store(uint32(p2p.DiscRequested))
 	return p
@@ -1038,9 +1053,23 @@ func (p *legacyPeer) WriteMsg(msg p2p.Msg) error {
 func (p *legacyPeer) ReadMsg() (p2p.Msg, error) {
 	select {
 	case msg := <-p.readCh:
+		p.readBudget.release(uint64(len(msg.Payload)))
 		return msg, nil
 	case <-p.tg.Context().Done():
 		return p2p.Msg{}, p2p.ErrServerStopped
+	}
+}
+
+// drainReadQueue discards every message still queued in readCh and refunds its
+// bytes, so a closed peer holds no payloads and its budget returns to zero.
+func (p *legacyPeer) drainReadQueue() {
+	for {
+		select {
+		case msg := <-p.readCh:
+			p.readBudget.release(uint64(len(msg.Payload)))
+		default:
+			return
+		}
 	}
 }
 
@@ -1070,15 +1099,49 @@ func (p *legacyPeer) run() {
 	<-p.tg.Context().Done()
 	_ = p.rc.Close()
 	p.tg.Stop()
+	// Every readLoop and protocol goroutine has exited; drop what is still queued.
+	p.drainReadQueue()
 }
 
+// readLoop reads RLPx frames and queues subprotocol messages for ReadMsg.
+//
+// Before each socket read it reserves legacyReadReservation bytes from
+// readBudget. When consumers fall behind and the queue is too full to take
+// another max-size frame, readLoop stops reading and TCP flow control pushes
+// back on the remote sender (LUP-171), as upstream's unbuffered handoff does.
+// After the read, readLoop keeps only the payload length of a queued message
+// and refunds the rest. ReadMsg refunds the payload length on dequeue.
 func (p *legacyPeer) readLoop(ctx context.Context) {
+	// held is the part of readBudget this loop owns and must refund on exit.
+	var held uint64
+	defer func() { p.readBudget.release(held) }()
+
 	for {
+		if err := p.readBudget.acquire(ctx, legacyReadReservation); err != nil {
+			return
+		}
+		held = legacyReadReservation
+
 		msg, err := p.rc.ReadMsg()
 		if err != nil {
 			p.Disconnect(p2p.DiscNetworkError)
 			return
 		}
+		size := uint64(len(msg.Payload))
+		if size > held {
+			// Unreachable: RLPxConn.ReadMsg rejects payloads above p2p.MaxMsgSize.
+			p.Disconnect(p2p.DiscProtocolError)
+			return
+		}
+		// Only subprotocol messages are queued. Control messages are handled
+		// inline, so their whole reservation is refunded now.
+		var keep uint64
+		if msg.Code >= p2p.BaseProtocolLength {
+			keep = size
+		}
+		p.readBudget.release(held - keep)
+		held = keep
+
 		switch msg.Code {
 		case p2p.DiscMsgCode:
 			reason, _ := p2p.DecodeDiscReason(msg.Payload)
@@ -1103,6 +1166,8 @@ func (p *legacyPeer) readLoop(ctx context.Context) {
 			}
 			select {
 			case p.readCh <- msg:
+				// The queued message's bytes now belong to ReadMsg or drainReadQueue.
+				held = 0
 			case <-ctx.Done():
 				return
 			}
