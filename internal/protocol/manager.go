@@ -236,6 +236,9 @@ type ManagerConfig struct {
 	Logger             common.Logger
 	OnMomentumImported func(m *nom.Momentum)
 	OnFatalError       func(error)
+	// SpillDir is where the Downloader spills a staged reorg candidate
+	// (DownloaderConfig.SpillDir). "" uses os.TempDir().
+	SpillDir string
 }
 
 type peerBudgetEntry struct {
@@ -385,6 +388,7 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		OnFatalError:      cfg.OnFatalError,
 		Clock:             clk,
 		Logger:            cfg.Logger,
+		SpillDir:          cfg.SpillDir,
 	})
 
 	pm.fetcher = NewFetcher(FetcherConfig{
