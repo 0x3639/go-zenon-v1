@@ -90,18 +90,32 @@ type VersionedOptions struct {
 	// mutations matching KnownNewKey (when not already staged in BatchCommitter),
 	// Add and BatchCommitter.Stage record rollback Delete(k) directly without
 	// probing HotStateCache or the backing KVEngine snapshot.
-	// Default: IsNomWriteOnceKey (via DefaultVersionedOptions).
+	//
+	// The predicate must never match a key that can be overwritten: Pop would
+	// then delete the key instead of restoring its prior value. A classifier is
+	// therefore only valid for the key layout it was written for; the nom store
+	// sets IsNomKnownNewKey explicitly.
+	//
+	// Add calls it while holding commitMu (BatchCommitter.Stage does not), so
+	// it must be a pure predicate: it must not call SetFinalizedHeight or any
+	// mutating method on the same VersionedStore, since commitMu is not
+	// reentrant.
+	// Default: nil (via DefaultVersionedOptions), so every Put reads the prior
+	// value and the rollback patch is exact for any key layout.
 	KnownNewKey func(logicalKey []byte) bool
 }
 
-// DefaultVersionedOptions returns the standard options for nom VersionedStore
-// (native physical deletes enabled, forward patches persisted, unlimited
-// history, write-once nom key rollback fast path enabled).
+// DefaultVersionedOptions returns the standard VersionedStore options (native
+// physical deletes enabled, forward patches persisted, unlimited history).
+//
+// KnownNewKey stays nil: a layout-specific classifier would silently drop the
+// prior value of any key it misclassifies (for example a 33-byte key starting
+// with 0x05 in a non-nom store). The nom store opts in with
+// KnownNewKey = IsNomKnownNewKey.
 func DefaultVersionedOptions() VersionedOptions {
 	return VersionedOptions{
 		FullDelete:          true,
 		StoreForwardPatches: true,
-		KnownNewKey:         IsNomWriteOnceKey,
 	}
 }
 
@@ -543,8 +557,9 @@ func (it *frontierIterator) Close() error {
 // FrontierView snapshots over a KVEngine.
 //
 // Concurrency model (OWNERSHIP.tsv):
-//   - Mutations (Add, Pop, PopTo, BatchCommitter.Commit, Prune*, Close)
-//     serialize on commitMu (lock rank L5).
+//   - Mutations (Add, Pop, PopTo, BatchCommitter.Commit, Prune*, ResetAll,
+//     Close) and FinalityWatermark advancement (SetFinalizedHeight) serialize
+//     on commitMu (lock rank L5).
 //   - Readers call AcquireView() completely lock-free using atomic.Pointer and
 //     per-P cache-line-padded acquire slots + striped refcounts (zero mutexes,
 //     zero shared cache-line bouncing).
@@ -574,7 +589,7 @@ type VersionedStore struct {
 	curPhase        atomic.Uint64 // 0 or 1; flipped only under commitMu (or Close)
 	closedFlag      atomic.Bool
 	mutationSeq     atomic.Uint64 // even when quiescent, odd while updating HotCache + FrontierView
-	finalizedHeight atomic.Uint64
+	finalizedHeight atomic.Uint64 // stored only under commitMu; lock-free loads
 	_               [24]byte
 
 	// Intrusive lock-free Treiber stack of retired views whose refcount reached 0
@@ -592,7 +607,26 @@ type VersionedStore struct {
 
 	// Per-P cache-line-padded two-phase reader acquire-section counters.
 	slots [viewStripeCount]viewAcquireSlot
+
+	// finalityTestHook is a test-only seam and is always nil in production.
+	// In-package tests set it before sharing the store; SetFinalizedHeight
+	// calls it at each finalityStage so tests can order a finality advance
+	// against a concurrent commit without sleeping. Kept last so it does not
+	// shift the padded hot fields above.
+	finalityTestHook func(stage finalityStage, height uint64)
 }
+
+// finalityStage identifies where SetFinalizedHeight calls finalityTestHook.
+type finalityStage uint8
+
+const (
+	// finalityStageLocking: past the lock-free no-op fast path, immediately
+	// before commitMu.Lock.
+	finalityStageLocking finalityStage = iota + 1
+	// finalityStageDecided: holding commitMu, after the advance was applied
+	// or ignored.
+	finalityStageDecided
+)
 
 // NewVersionedStore opens or initializes a VersionedStore over engine.
 // If frontier metadata already exists in engine, the committed height and hash
@@ -722,20 +756,62 @@ func (s *VersionedStore) Height() uint64 {
 
 // SetFinalizedHeight advances the monotonic FinalityWatermark (spec/02 §5.3
 // Seam 4). Pop and PopTo refuse to roll back below this height with
-// ErrBelowFinalizedHeight.
+// ErrBelowFinalizedHeight, and ResetAll refuses while it is non-zero.
+//
+// The watermark moves to height iff FinalizedHeight() < height <= Height(),
+// evaluated atomically under commitMu; every other call is a no-op that keeps
+// the current watermark (spec model Law 19, vs_set_finalized). Together with
+// Pop/PopTo/ResetAll never moving the frontier below the watermark, this keeps
+// FinalizedHeight() <= Height() for as long as the store is open, so a
+// finalized height always names a committed momentum (HashAtHeight succeeds
+// for it).
+//
+// Advancement serializes on commitMu (LUP-210, #83). Pop, PopTo and ResetAll
+// check the watermark and commit their batch inside one commitMu critical
+// section, so an advance can never land between that check and that commit.
+// It is ordered either before the rollback, which is then refused if it would
+// cross the new watermark, or after the rollback has committed, in which case
+// it is checked against the rolled-back height. A finality notification
+// computed from a frontier that a rollback has since removed is therefore
+// ignored: if PopTo(95) wins commitMu at height 100 with the watermark at 90,
+// a waiting SetFinalizedHeight(98) leaves the watermark at 90 instead of
+// finalizing a height that no longer exists.
+//
+// Lock order (OWNERSHIP.tsv): this takes only commitMu (rank L5), so callers
+// may hold locks ordered before it, such as chainInsertMu (L1) or
+// MomentumPool.opMu. commitMu is not reentrant and is not the leaf: mutations
+// take HotStateCache shard locks (rank L6, the leaf) while holding it, and Add
+// also calls the configurable VersionedOptions.KnownNewKey while holding it.
+// Code that runs under commitMu, KnownNewKey predicates included, must not
+// call SetFinalizedHeight or any mutating method on the same store.
 func (s *VersionedStore) SetFinalizedHeight(height uint64) {
-	for {
-		cur := s.finalizedHeight.Load()
-		if height <= cur {
-			return
-		}
-		if s.finalizedHeight.CompareAndSwap(cur, height) {
-			return
-		}
+	// Lock-free no-op fast path: the watermark only ever grows, so a height at
+	// or below an observed value can never become an advance. Duplicate and
+	// stale finality notifications therefore never wait behind a commit.
+	if height <= s.finalizedHeight.Load() {
+		return
 	}
+	hook := s.finalityTestHook
+	if hook != nil {
+		hook(finalityStageLocking, height)
+	}
+	s.commitMu.Lock()
+	// All writers of finalizedHeight and s.height hold commitMu, so this check
+	// and store are atomic with respect to every rollback and commit.
+	if height > s.finalizedHeight.Load() && height <= s.height {
+		s.finalizedHeight.Store(height)
+	}
+	if hook != nil {
+		hook(finalityStageDecided, height)
+	}
+	s.commitMu.Unlock()
 }
 
-// FinalizedHeight returns the current FinalityWatermark height.
+// FinalizedHeight returns the current FinalityWatermark height via a lock-free
+// atomic load. The value is monotonic, but outside commitMu it is only a
+// snapshot: Pop, PopTo and ResetAll re-check it under commitMu before mutating.
+// It is not loaded atomically with Height(), so a lock-free caller comparing
+// the two must allow for a concurrent commit between the loads.
 func (s *VersionedStore) FinalizedHeight() uint64 {
 	return s.finalizedHeight.Load()
 }
@@ -1294,6 +1370,9 @@ func (s *VersionedStore) readHeightHashMetaLocked(height uint64) (types.Hash, er
 	return types.BytesToHash(hCopy)
 }
 
+// popToLocked must be called with commitMu held. SetFinalizedHeight also takes
+// commitMu, so the watermark checked here cannot advance before the rollback
+// batch below commits (LUP-210).
 func (s *VersionedStore) popToLocked(targetHeight uint64) error {
 	if targetHeight < s.finalizedHeight.Load() {
 		return ErrBelowFinalizedHeight
@@ -1834,6 +1913,64 @@ func (bc *BatchCommitter) Len() int {
 // CurrentHeight returns the latest staged height (or startHeight if empty).
 func (bc *BatchCommitter) CurrentHeight() uint64 {
 	return bc.curHeight
+}
+
+// IsClosed reports whether bc can no longer be staged into or committed: it
+// is nil, or Commit or Abort has already run and released the anchored
+// snapshot.
+func (bc *BatchCommitter) IsClosed() bool {
+	return bc == nil || bc.done
+}
+
+// Base returns the (Hash, Height) of the committed frontier bc was anchored on
+// by NewBatchCommitter, i.e. the parent of the first staged height. The anchor
+// is fixed for bc's lifetime, so it is still the original anchor (not the new
+// frontier) after Commit or Abort. A nil bc returns types.ZeroHashHeight.
+func (bc *BatchCommitter) Base() types.HashHeight {
+	if bc == nil {
+		return types.ZeroHashHeight
+	}
+	return types.HashHeight{Hash: bc.startHash, Height: bc.startHeight}
+}
+
+// StagedIdentifiers returns the (Hash, Height) of every staged height in
+// staging order, i.e. exactly the per-height hash metadata Commit would write.
+// The slice is freshly allocated on each call, so callers may mutate it
+// without affecting bc. It returns nil when nothing is staged, when bc is nil,
+// or when bc is closed (Commit and Abort discard the staged heights).
+func (bc *BatchCommitter) StagedIdentifiers() []types.HashHeight {
+	if bc == nil || bc.done || len(bc.heights) == 0 {
+		return nil
+	}
+	ids := make([]types.HashHeight, len(bc.heights))
+	for i := range bc.heights {
+		ids[i] = types.HashHeight{Hash: bc.heights[i].hash, Height: bc.heights[i].height}
+	}
+	return ids
+}
+
+// AnchoredOn reports whether bc is open and was anchored on exactly the
+// committed frontier publication that view captures: the same VersionedStore,
+// the same commit epoch (mutationSeq), and the same (Hash, Height). This is
+// the precondition Commit itself enforces against the live store, so a caller
+// holding a freshly acquired view (store.AcquireView()) can check it before
+// doing any work that depends on Commit succeeding.
+//
+// Matching (Hash, Height) alone is not enough. A committer created on a
+// different store at the same (Hash, Height) would commit to that other store,
+// and a Pop followed by re-adding the identical momentum restores (Hash,
+// Height) while bumping the epoch, so Commit would reject the committer. Every
+// frontier publication on a store bumps its epoch, so a fresh view has the
+// same epoch as bc's base only when nothing has been published since bc was
+// anchored. A nil view, a nil bc, or a closed bc never matches.
+func (bc *BatchCommitter) AnchoredOn(view *FrontierView) bool {
+	if bc == nil || bc.done || view == nil {
+		return false
+	}
+	return view.store == bc.store &&
+		view.epoch == bc.startSeq &&
+		view.Height == bc.startHeight &&
+		view.Hash == bc.startHash
 }
 
 // BaseView returns the immutable MVCC FrontierView snapshot anchored when this

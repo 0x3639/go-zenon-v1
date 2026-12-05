@@ -14,10 +14,11 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 )
 
-// LUP-168 / #33: a full Kademlia bucket of bonded peers must keep a live
-// least-recently-seen entry. A newcomer waits in a bounded replacement list
-// while the tail is pinged off the UDP read loop, and a replacement takes a
-// slot only if the tail's ping goes unanswered.
+// LUP-168 / #33: a full Kademlia bucket of peers this node verified must keep
+// a live least-recently-seen entry. A newcomer waits in a bounded replacement
+// list while the tail is pinged off the UDP read loop, and a replacement takes
+// a slot only if the tail's ping goes unanswered. Only a relayed rumour, which
+// this node never verified, is given up without a probe.
 
 const bucketTestDist = 256
 
@@ -54,16 +55,17 @@ func newBucketTestDiscWithClock(t *testing.T, clock common.Clock) *DiscoveryV4 {
 	return d
 }
 
-// seedBond records a valid IP-bound bond for en in d's NodeDB, as a completed
-// ping->pong would, so AddNode callers' bonded precondition holds.
-func seedBond(t *testing.T, d *DiscoveryV4, en *p2p.Enode) {
+// seedBond records a port-verified bond with en's UDP endpoint in d's NodeDB,
+// exactly as a completed Ping->Pong does (CommitBond), and returns its
+// generation. AddNode then treats en as a verified, bonded node.
+func seedBond(t *testing.T, d *DiscoveryV4, en *p2p.Enode) uint64 {
 	t.Helper()
-	if err := d.db.UpdateNode(en); err != nil {
-		t.Fatalf("UpdateNode: %v", err)
+	now := d.clock.Now()
+	_, gen, err := d.db.CommitBond(en, false, now, now)
+	if err != nil {
+		t.Fatalf("CommitBond: %v", err)
 	}
-	if err := d.db.UpdateLastPongFromIP(en.ID, en.IP, d.clock.Now()); err != nil {
-		t.Fatalf("UpdateLastPongFromIP: %v", err)
-	}
+	return gen
 }
 
 // bondedSynthetic returns a bonded, never-contacted node at dist from d.
@@ -108,8 +110,8 @@ func snapshotBucket(d *DiscoveryV4, dist int) bucketState {
 	return s
 }
 
-// tableEntry returns a copy of the bucket entry for id, or nil.
-func tableEntry(d *DiscoveryV4, dist int, id p2p.NodeID) *p2p.Enode {
+// bucketEntry returns a copy of the bucket entry for id, or nil.
+func bucketEntry(d *DiscoveryV4, dist int, id p2p.NodeID) *p2p.Enode {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, n := range d.buckets[dist] {
@@ -254,8 +256,8 @@ func TestDiscoveryV4FullBucketKeepsLiveBondedTail(t *testing.T) {
 
 	d := newBucketTestDisc(t)
 	results := make(chan probeResult, 64)
-	d.tailProbe = func(pctx context.Context, n *p2p.Enode) error {
-		err := d.pingLiveness(pctx, n)
+	d.tailProbe = func(pctx context.Context, n *p2p.Enode, since uint64) error {
+		err := d.pingLiveness(pctx, n, since)
 		results <- probeResult{id: n.ID, err: err}
 		return err
 	}
@@ -335,14 +337,14 @@ func TestDiscoveryV4FullBucketEvictsDeadTailAfterFailedProbe(t *testing.T) {
 	started := make(chan p2p.NodeID, 8)
 	release := make(chan struct{})
 	results := make(chan probeResult, 8)
-	d.tailProbe = func(pctx context.Context, n *p2p.Enode) error {
+	d.tailProbe = func(pctx context.Context, n *p2p.Enode, since uint64) error {
 		started <- n.ID
 		select {
 		case <-release:
 		case <-pctx.Done():
 			return pctx.Err()
 		}
-		err := d.pingLiveness(pctx, n)
+		err := d.pingLiveness(pctx, n, since)
 		results <- probeResult{id: n.ID, err: err}
 		return err
 	}
@@ -465,22 +467,22 @@ func TestDiscoveryV4TailProbeLocalErrorKeepsIncumbent(t *testing.T) {
 		// tailIP is the incumbent tail's endpoint IP.
 		tailIP net.IP
 		// probe returns the probe outcome for the tail.
-		probe func(d *DiscoveryV4) func(context.Context, *p2p.Enode) error
+		probe func(d *DiscoveryV4) func(context.Context, *p2p.Enode, uint64) error
 	}{
 		{
 			// d listens on IPv4 only, so writing the real ping to an IPv6
 			// endpoint fails in the local socket layer.
 			name:   "real-udp-write-error",
 			tailIP: net.ParseIP("2001:db8::1"),
-			probe: func(d *DiscoveryV4) func(context.Context, *p2p.Enode) error {
+			probe: func(d *DiscoveryV4) func(context.Context, *p2p.Enode, uint64) error {
 				return d.pingLiveness
 			},
 		},
 		{
 			name:   "local-signing-error",
 			tailIP: net.IPv4(198, 51, 101, 99),
-			probe: func(*DiscoveryV4) func(context.Context, *p2p.Enode) error {
-				return func(context.Context, *p2p.Enode) error {
+			probe: func(*DiscoveryV4) func(context.Context, *p2p.Enode, uint64) error {
+				return func(context.Context, *p2p.Enode, uint64) error {
 					return errors.New("discv4: signing ping: key unavailable")
 				}
 			},
@@ -494,8 +496,8 @@ func TestDiscoveryV4TailProbeLocalErrorKeepsIncumbent(t *testing.T) {
 			d := newBucketTestDisc(t)
 			results := make(chan probeResult, 4)
 			probe := tc.probe(d)
-			d.tailProbe = func(pctx context.Context, n *p2p.Enode) error {
-				err := probe(pctx, n)
+			d.tailProbe = func(pctx context.Context, n *p2p.Enode, since uint64) error {
+				err := probe(pctx, n, since)
 				results <- probeResult{id: n.ID, err: err}
 				return err
 			}
@@ -546,173 +548,211 @@ func TestDiscoveryV4TailProbeLocalErrorKeepsIncumbent(t *testing.T) {
 }
 
 // Codex #2: a successful tail probe moves the table's current entry for the
-// tail to the front and records only the pong time. A newer endpoint learned
-// while the probe was in flight must survive, in the table and in NodeDB.
+// tail to the front. A newer endpoint bonded around the probe must survive, in
+// the table and in NodeDB: the probe's pong came from the older endpoint, so
+// it neither moves the bond back there nor overwrites the newer bond's pong
+// time.
 func TestDiscoveryV4TailProbeSuccessKeepsNewerEndpoint(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	clock := common.NewMockClock(time.Now())
-	d := newBucketTestDiscWithClock(t, clock)
-	started := make(chan p2p.NodeID, 4)
-	release := make(chan struct{})
-	results := make(chan probeResult, 4)
-	d.tailProbe = func(pctx context.Context, n *p2p.Enode) error {
-		started <- n.ID
-		select {
-		case <-release:
-		case <-pctx.Done():
-			return pctx.Err()
-		}
-		err := d.pingLiveness(pctx, n)
-		results <- probeResult{id: n.ID, err: err}
-		return err
-	}
-	done := probeDoneSignal(d)
-	if err := d.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	live := startLiveNode(t, ctx, d, bucketTestDist)
-	stale := live.SelfEnode()
-	if err := d.Ping(ctx, stale); err != nil {
-		t.Fatalf("Ping live tail: %v", err)
-	}
-	fillers := fillBonded(t, d, bucketTestDist, DiscV4BucketSize-1, 102)
-
-	newcomer := bondedSynthetic(t, d, bucketTestDist, net.IPv4(203, 0, 113, 8))
-	addNodeMustNotBlock(t, d, newcomer)
-	select {
-	case id := <-started:
-		if id != stale.ID {
-			t.Fatalf("probed %s, want the live tail %s", id.ShortHex(), stale.ID.ShortHex())
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no tail probe started")
-	}
-
-	// While the probe is in flight the tail advertises a newer TCP port (as
-	// an inbound ping would), then falls back to the tail position.
-	newer := copyEnode(stale)
-	newer.TCP = stale.TCP + 1
-	if newer.TCP == 0 {
-		newer.TCP = 1
-	}
-	d.AddNode(newer)
-	for _, en := range fillers {
-		d.AddNode(en)
-	}
-	s := snapshotBucket(d, bucketTestDist)
-	if s.entries[len(s.entries)-1] != stale.ID {
-		t.Fatal("setup: refreshed tail not back at the tail")
-	}
-	if got := tableEntry(d, bucketTestDist, stale.ID); got.TCP != newer.TCP {
-		t.Fatalf("setup: table TCP %d, want newer %d", got.TCP, newer.TCP)
-	}
-
-	pongAt := clock.Advance(10 * time.Second)
-	close(release)
-	select {
-	case r := <-results:
-		if r.err != nil {
-			t.Fatalf("probe of live tail failed: %v", r.err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("tail probe did not finish")
-	}
-	s = waitProbeDone(t, d, done, bucketTestDist)
-
-	if s.entries[0] != stale.ID {
-		t.Fatalf("answered tail not rotated to the front (head %s)", s.entries[0].ShortHex())
-	}
-	got := tableEntry(d, bucketTestDist, stale.ID)
-	if got.TCP != newer.TCP || got.UDP != newer.UDP || !got.IP.Equal(newer.IP) {
-		t.Fatalf("table entry = %s:%d/%d, want newer endpoint %s:%d/%d", got.IP, got.UDP, got.TCP, newer.IP, newer.UDP, newer.TCP)
-	}
-	stored, ok := d.db.Node(stale.ID)
-	if !ok || stored.TCP != newer.TCP {
-		t.Fatalf("NodeDB endpoint TCP = %v, want newer %d", stored, newer.TCP)
-	}
-	if lp := d.db.LastPong(stale.ID); !lp.Equal(pongAt.Truncate(time.Second)) {
-		t.Fatalf("LastPong = %v, want the probe's pong time %v", lp, pongAt.Truncate(time.Second))
-	}
-	if !d.db.HasBondWithIP(stale.ID, stale.IP, DiscV4BondExpiration) {
-		t.Fatal("bond for the answering IP lost")
-	}
-	if len(s.entries) != DiscV4BucketSize || containsID(s.entries, newcomer.ID) || !containsID(s.replacements, newcomer.ID) {
-		t.Fatal("live tail probe changed bucket membership")
-	}
-}
-
-// RefreshBondPong never moves a bond to another IP: a pong from the old IP of
-// a node whose bond is now for a new IP leaves that bond alone.
-func TestDiscoveryV4TailPongRefreshKeepsNewerBondIP(t *testing.T) {
 	t.Parallel()
-	clock := common.NewMockClock(time.Unix(1_700_000_000, 0))
-	db, err := NewNodeDB(nil, clock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	id := mustKey(t).NodeID()
-	oldIP, newIP := net.IPv4(192, 0, 2, 1), net.IPv4(192, 0, 2, 2)
-	bondAt := clock.Now()
-	if err := db.UpdateLastPongFromIP(id, newIP, bondAt); err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		name string
+		// bondBeforeProbe commits the newer bond before the probe is
+		// reserved, with its table refresh still to come (the window inside
+		// ping between CommitBond and the table insert). The probe then
+		// starts from the newer bond's generation, and only the replaced
+		// table entry tells it that its pong is the older news. Otherwise the
+		// bond is committed while the probe is in flight, after the generation
+		// the probe started from.
+		bondBeforeProbe bool
+	}{
+		{name: "bonded-during-the-probe"},
+		{name: "bonded-before-the-probe-table-refreshed-during-it", bondBeforeProbe: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-	clock.Advance(time.Minute)
-	if ok, err := db.RefreshBondPong(id, oldIP, clock.Now()); err != nil || ok {
-		t.Fatalf("RefreshBondPong(old IP) = %v, %v; want not recorded", ok, err)
-	}
-	if !db.BondedIP(id).Equal(newIP) || !db.LastPong(id).Equal(bondAt) {
-		t.Fatal("pong from the old IP changed the newer bond")
-	}
+			clock := common.NewMockClock(time.Unix(1_700_000_000, 0))
+			d := newBucketTestDiscWithClock(t, clock)
+			started := make(chan p2p.NodeID, 4)
+			release := make(chan struct{})
+			results := make(chan probeResult, 4)
+			d.tailProbe = func(pctx context.Context, n *p2p.Enode, since uint64) error {
+				started <- n.ID
+				select {
+				case <-release:
+				case <-pctx.Done():
+					return pctx.Err()
+				}
+				err := d.pingLiveness(pctx, n, since)
+				results <- probeResult{id: n.ID, err: err}
+				return err
+			}
+			done := probeDoneSignal(d)
+			if err := d.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
 
-	if ok, err := db.RefreshBondPong(id, newIP, clock.Now()); err != nil || !ok {
-		t.Fatalf("RefreshBondPong(bond IP) = %v, %v; want recorded", ok, err)
-	}
-	if !db.LastPong(id).Equal(clock.Now()) || !db.HasBondWithIP(id, newIP, DiscV4BondExpiration) {
-		t.Fatal("pong from the bond IP not recorded")
-	}
+			live := startPongPeer(t, d, bucketTestDist)
+			stale := live.en
+			if err := d.Ping(ctx, stale); err != nil {
+				t.Fatalf("Ping live tail: %v", err)
+			}
+			fillers := fillBonded(t, d, bucketTestDist, DiscV4BucketSize-1, 102)
 
-	other := mustKey(t).NodeID()
-	if ok, err := db.RefreshBondPong(other, oldIP, clock.Now()); err != nil || !ok {
-		t.Fatalf("RefreshBondPong(no bond yet) = %v, %v; want recorded", ok, err)
-	}
-	if !db.HasBondWithIP(other, oldIP, DiscV4BondExpiration) {
-		t.Fatal("first pong did not record the bond IP")
+			// The peer bonds from another UDP port (a port migration,
+			// committed as a completed Ping->Pong commits it).
+			newer := copyEnode(stale)
+			newer.UDP, newer.TCP = stale.UDP+1, stale.TCP+7
+			if newer.UDP == 0 {
+				newer.UDP = 1024
+			}
+			var (
+				bondAt      time.Time
+				storedNewer *p2p.Enode
+				newerGen    uint64
+			)
+			commitNewer := func() {
+				t.Helper()
+				bondAt = clock.Advance(5 * time.Second)
+				var err error
+				if storedNewer, newerGen, err = d.db.CommitBond(newer, true, bondAt, bondAt); err != nil {
+					t.Fatalf("CommitBond newer endpoint: %v", err)
+				}
+			}
+			if tc.bondBeforeProbe {
+				commitNewer()
+			}
+
+			newcomer := bondedSynthetic(t, d, bucketTestDist, net.IPv4(203, 0, 113, 8))
+			addNodeMustNotBlock(t, d, newcomer)
+			select {
+			case id := <-started:
+				if id != stale.ID {
+					t.Fatalf("probed %s, want the live tail %s", id.ShortHex(), stale.ID.ShortHex())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no tail probe started")
+			}
+			if got := bucketEntry(d, bucketTestDist, stale.ID); got.UDP != stale.UDP {
+				t.Fatalf("setup: probe started on table UDP %d, want the older %d", got.UDP, stale.UDP)
+			}
+
+			// While the probe is in flight the newer bond reaches the table,
+			// and its entry falls back to the tail position.
+			if !tc.bondBeforeProbe {
+				commitNewer()
+			}
+			if !d.refreshBonded(storedNewer, newerGen) {
+				t.Fatal("setup: newer bond not applied to the table")
+			}
+			for _, en := range fillers {
+				d.AddNode(en)
+			}
+			s := snapshotBucket(d, bucketTestDist)
+			if s.entries[len(s.entries)-1] != stale.ID {
+				t.Fatal("setup: refreshed tail not back at the tail")
+			}
+			if got := bucketEntry(d, bucketTestDist, stale.ID); got.UDP != newer.UDP {
+				t.Fatalf("setup: table UDP %d, want newer %d", got.UDP, newer.UDP)
+			}
+
+			pongAt := clock.Advance(10 * time.Second)
+			close(release)
+			select {
+			case r := <-results:
+				if r.err != nil {
+					t.Fatalf("probe of live tail failed: %v", r.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("tail probe did not finish")
+			}
+			s = waitProbeDone(t, d, done, bucketTestDist)
+
+			if live.pings.Load() != 2 {
+				t.Fatalf("older endpoint received %d PINGs, want 2 (its bond and the probe)", live.pings.Load())
+			}
+			if s.entries[0] != stale.ID {
+				t.Fatalf("answered tail not rotated to the front (head %s)", s.entries[0].ShortHex())
+			}
+			got := bucketEntry(d, bucketTestDist, stale.ID)
+			if got.TCP != newer.TCP || got.UDP != newer.UDP || !got.IP.Equal(newer.IP) {
+				t.Fatalf("table entry = %s:%d/%d, want newer endpoint %s:%d/%d", got.IP, got.UDP, got.TCP, newer.IP, newer.UDP, newer.TCP)
+			}
+			stored, gen, ok := d.db.BondedNode(stale.ID, DiscV4BondExpiration)
+			if !ok || stored.UDP != newer.UDP || stored.TCP != newer.TCP {
+				t.Fatalf("NodeDB bonded record = %v (ok=%v), want the newer endpoint :%d/%d", stored, ok, newer.UDP, newer.TCP)
+			}
+			if gen != newerGen {
+				t.Fatalf("bond generation = %d, want the newer bond's %d: the older endpoint's pong replaced it", gen, newerGen)
+			}
+			if d.db.HasBondWithEndpoint(stale.ID, stale.IP, stale.UDP, DiscV4BondExpiration) {
+				t.Fatal("the probe's pong moved the bond back to the older endpoint")
+			}
+			if lp := d.db.LastPong(stale.ID); !lp.Equal(bondAt) || lp.Equal(pongAt) {
+				t.Fatalf("LastPong = %v, want the newer bond's pong time %v", lp, bondAt)
+			}
+			if len(s.entries) != DiscV4BucketSize || containsID(s.entries, newcomer.ID) || !containsID(s.replacements, newcomer.ID) {
+				t.Fatal("live tail probe changed bucket membership")
+			}
+		})
 	}
 }
 
 // Codex #3: the replacement's bond is checked without d.mu, and the result is
 // applied to its current record matched by NodeID. A refresh during the check
 // must neither strand the bucket with a free slot and a queued bonded
-// replacement, nor promote a record whose IP was not checked.
+// replacement, nor promote a record whose endpoint was not checked.
 func TestDiscoveryV4DeadTailPromotesRefreshedReplacementByID(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name string
-		// refresh returns the replacement's record re-added during its bond
-		// check; bondIt seeds a bond for that record first.
-		refresh func(r *p2p.Enode) *p2p.Enode
-		bondIt  bool
+		// refresh returns the replacement's record as re-added during its
+		// bond check, after putting NodeDB in the state that makes AddNode
+		// queue exactly that record.
+		refresh func(t *testing.T, d *DiscoveryV4, r *p2p.Enode) *p2p.Enode
 		// promoted says whether the refreshed record should enter the bucket.
 		promoted bool
 	}{
 		{
-			name:     "same-ip-new-tcp",
-			refresh:  func(r *p2p.Enode) *p2p.Enode { c := copyEnode(r); c.TCP = 40404; return c },
+			// The peer confirms another TCP port: the same UDP endpoint in a
+			// new record, promoted on the strength of the first check.
+			name: "same-endpoint-new-tcp",
+			refresh: func(t *testing.T, d *DiscoveryV4, r *p2p.Enode) *p2p.Enode {
+				c := copyEnode(r)
+				c.TCP = 40404
+				if _, _, err := d.db.CommitBond(c, true, d.clock.Now(), d.clock.Now()); err != nil {
+					t.Fatalf("CommitBond: %v", err)
+				}
+				return c
+			},
 			promoted: true,
 		},
 		{
-			name:     "new-bonded-ip",
-			refresh:  func(r *p2p.Enode) *p2p.Enode { c := copyEnode(r); c.IP = net.IPv4(203, 0, 113, 77); return c },
-			bondIt:   true,
+			// The peer re-bonded from another UDP endpoint: that endpoint
+			// needs its own check.
+			name: "new-bonded-endpoint",
+			refresh: func(t *testing.T, d *DiscoveryV4, r *p2p.Enode) *p2p.Enode {
+				c := copyEnode(r)
+				c.IP, c.UDP = net.IPv4(203, 0, 113, 77), 30304
+				seedBond(t, d, c)
+				return c
+			},
 			promoted: true,
 		},
 		{
-			name:     "new-unbonded-ip",
-			refresh:  func(r *p2p.Enode) *p2p.Enode { c := copyEnode(r); c.IP = net.IPv4(203, 0, 113, 78); return c },
+			// The bond is gone and the record names an endpoint that never
+			// answered: it must not be promoted on the old endpoint's check.
+			name: "new-unbonded-endpoint",
+			refresh: func(t *testing.T, d *DiscoveryV4, r *p2p.Enode) *p2p.Enode {
+				if err := d.db.DeleteNode(r.ID); err != nil {
+					t.Fatalf("DeleteNode: %v", err)
+				}
+				c := copyEnode(r)
+				c.IP = net.IPv4(203, 0, 113, 78)
+				return c
+			},
 			promoted: false,
 		},
 	} {
@@ -723,7 +763,7 @@ func TestDiscoveryV4DeadTailPromotesRefreshedReplacementByID(t *testing.T) {
 
 			d := newBucketTestDisc(t)
 			releaseProbe := make(chan struct{})
-			d.tailProbe = func(pctx context.Context, n *p2p.Enode) error {
+			d.tailProbe = func(pctx context.Context, n *p2p.Enode, since uint64) error {
 				select {
 				case <-releaseProbe:
 					return ErrPongTimeout
@@ -765,13 +805,17 @@ func TestDiscoveryV4DeadTailPromotesRefreshedReplacementByID(t *testing.T) {
 				t.Fatal("dead tail evicted before a replacement was verified")
 			}
 
-			refreshed := tc.refresh(repl)
-			if tc.bondIt {
-				seedBond(t, d, refreshed)
-			}
+			refreshed := tc.refresh(t, d, repl)
 			d.AddNode(refreshed) // bucket full: refreshes the queued record
 			if s := snapshotBucket(d, bucketTestDist); len(s.replacements) != 1 || s.replacements[0] != repl.ID {
 				t.Fatal("refresh did not update the queued replacement in place")
+			}
+			d.mu.Lock()
+			queued := copyEnode(d.replacements[bucketTestDist][0])
+			d.mu.Unlock()
+			if queued.TCP != refreshed.TCP || queued.UDP != refreshed.UDP || !queued.IP.Equal(refreshed.IP) {
+				t.Fatalf("queued replacement = %s:%d/%d, want the refreshed record %s:%d/%d",
+					queued.IP, queued.UDP, queued.TCP, refreshed.IP, refreshed.UDP, refreshed.TCP)
 			}
 			close(resume)
 
@@ -783,7 +827,7 @@ func TestDiscoveryV4DeadTailPromotesRefreshedReplacementByID(t *testing.T) {
 			}
 			if !tc.promoted {
 				if containsID(s.entries, repl.ID) || len(s.replacements) != 0 {
-					t.Fatal("replacement without a bond for its current IP was promoted or kept")
+					t.Fatal("replacement without a bond for its current endpoint was promoted or kept")
 				}
 				if len(s.entries) != DiscV4BucketSize-1 {
 					t.Fatalf("bucket len=%d, want the dead tail's slot free", len(s.entries))
@@ -794,19 +838,19 @@ func TestDiscoveryV4DeadTailPromotesRefreshedReplacementByID(t *testing.T) {
 				t.Fatalf("bucket len=%d head=%s replacements=%d, want full with the replacement at head",
 					len(s.entries), s.entries[0].ShortHex(), len(s.replacements))
 			}
-			got := tableEntry(d, bucketTestDist, repl.ID)
-			if got.TCP != refreshed.TCP || !got.IP.Equal(refreshed.IP) {
-				t.Fatalf("promoted %s:%d, want the refreshed record %s:%d", got.IP, got.TCP, refreshed.IP, refreshed.TCP)
+			got := bucketEntry(d, bucketTestDist, repl.ID)
+			if got.TCP != refreshed.TCP || got.UDP != refreshed.UDP || !got.IP.Equal(refreshed.IP) {
+				t.Fatalf("promoted %s:%d/%d, want the refreshed record %s:%d/%d", got.IP, got.UDP, got.TCP, refreshed.IP, refreshed.UDP, refreshed.TCP)
 			}
-			if !refreshed.IP.Equal(repl.IP) {
-				// A new IP must have had its own bond check.
+			if !sameUDPEndpoint(refreshed, repl) {
+				// A new endpoint must have had its own bond check.
 				select {
 				case c := <-checked:
-					if !c.IP.Equal(refreshed.IP) {
-						t.Fatalf("re-check used IP %s, want %s", c.IP, refreshed.IP)
+					if !sameUDPEndpoint(c, refreshed) {
+						t.Fatalf("re-check used endpoint %s:%d, want %s:%d", c.IP, c.UDP, refreshed.IP, refreshed.UDP)
 					}
 				default:
-					t.Fatal("refreshed IP promoted without a bond check")
+					t.Fatal("refreshed endpoint promoted without a bond check")
 				}
 			}
 		})
@@ -822,7 +866,7 @@ func TestDiscoveryV4DeadTailPromotesOnlyBondedReplacement(t *testing.T) {
 
 	d := newBucketTestDisc(t)
 	releaseProbe := make(chan struct{})
-	d.tailProbe = func(pctx context.Context, n *p2p.Enode) error {
+	d.tailProbe = func(pctx context.Context, n *p2p.Enode, since uint64) error {
 		select {
 		case <-releaseProbe:
 			return ErrPongTimeout
@@ -890,9 +934,13 @@ func TestDiscoveryV4FullBucketReplacementBurstKeepsOlderReplacements(t *testing.
 			d.AddNode(en)
 			sybils = append(sybils, en.ID)
 		}
-		// A queued node that re-arrives keeps its place.
+		// A queued node that re-arrives keeps its place, with its record as
+		// NodeDB now holds it (here a newly confirmed TCP port).
 		again := copyEnode(honest[3])
 		again.TCP = 40001
+		if _, _, err := d.db.CommitBond(again, true, d.clock.Now(), d.clock.Now()); err != nil {
+			t.Fatalf("CommitBond: %v", err)
+		}
 		d.AddNode(again)
 
 		s := snapshotBucket(d, bucketTestDist)
@@ -923,7 +971,7 @@ func TestDiscoveryV4FullBucketReplacementBurstKeepsOlderReplacements(t *testing.
 		d := newBucketTestDisc(t)
 		started := make(chan p2p.NodeID, 4)
 		releaseProbe := make(chan struct{})
-		d.tailProbe = func(pctx context.Context, n *p2p.Enode) error {
+		d.tailProbe = func(pctx context.Context, n *p2p.Enode, since uint64) error {
 			started <- n.ID
 			select {
 			case <-releaseProbe:
@@ -1001,7 +1049,7 @@ func TestDiscoveryV4TailRefreshedDuringProbeIsNotEvicted(t *testing.T) {
 	d := newBucketTestDisc(t)
 	started := make(chan p2p.NodeID, 4)
 	release := make(chan struct{})
-	d.tailProbe = func(pctx context.Context, n *p2p.Enode) error {
+	d.tailProbe = func(pctx context.Context, n *p2p.Enode, since uint64) error {
 		started <- n.ID
 		select {
 		case <-release:
@@ -1061,14 +1109,14 @@ func TestDiscoveryV4InboundPingAtFullBucketDoesNotBlockReadLoop(t *testing.T) {
 	started := make(chan p2p.NodeID, 8)
 	release := make(chan struct{})
 	results := make(chan probeResult, 8)
-	d.tailProbe = func(pctx context.Context, n *p2p.Enode) error {
+	d.tailProbe = func(pctx context.Context, n *p2p.Enode, since uint64) error {
 		started <- n.ID
 		select {
 		case <-release:
 		case <-pctx.Done():
 			return pctx.Err()
 		}
-		err := d.pingLiveness(pctx, n)
+		err := d.pingLiveness(pctx, n, since)
 		results <- probeResult{id: n.ID, err: err}
 		return err
 	}
@@ -1185,7 +1233,7 @@ func TestDiscoveryV4CachedBondDoesNotRotateDeadTail(t *testing.T) {
 
 	d := newBucketTestDisc(t)
 	var probes atomic.Int32
-	d.tailProbe = func(context.Context, *p2p.Enode) error {
+	d.tailProbe = func(context.Context, *p2p.Enode, uint64) error {
 		probes.Add(1)
 		return nil
 	}
@@ -1246,13 +1294,14 @@ func TestDiscoveryV4CachedBondDoesNotRotateDeadTail(t *testing.T) {
 
 // Codex #5: a neighbor rumor never takes a slot ahead of a queued bonded
 // replacement or duplicates its ID, and the table's entries never leak out
-// through addCandidateNode's input or Closest's result.
+// through addCandidateNode's input or Closest's result. The same precedence
+// holds for a bonded node's stored record appended as a verified candidate.
 func TestDiscoveryV4BucketCandidatePrecedenceAndPrivateCopies(t *testing.T) {
 	t.Parallel()
 	d := newBucketTestDisc(t)
-	fillBonded(t, d, bucketTestDist, DiscV4BucketSize-1, 110)
+	fillBonded(t, d, bucketTestDist, DiscV4BucketSize-2, 110)
 
-	// Force a queued replacement next to a free slot (a state the table
+	// Force a queued replacement next to free slots (a state the table
 	// itself avoids) to check precedence directly.
 	queued := bondedSynthetic(t, d, bucketTestDist, net.IPv4(203, 0, 113, 12))
 	d.mu.Lock()
@@ -1261,25 +1310,37 @@ func TestDiscoveryV4BucketCandidatePrecedenceAndPrivateCopies(t *testing.T) {
 
 	rumorKey := grindKeyAtDist(t, d.selfHash, bucketTestDist)
 	rumor := &p2p.Enode{ID: rumorKey.NodeID(), IP: net.IPv4(192, 0, 2, 200), UDP: 30303, TCP: 30303}
-	d.addCandidateNode(rumor)
-	d.addCandidateNode(copyEnode(queued))
+	verified := bondedSynthetic(t, d, bucketTestDist, net.IPv4(203, 0, 113, 13))
+	d.addCandidateNode(rumourSender, rumor)
+	d.addCandidateNode(rumourSender, copyEnode(queued))
+	d.appendCandidate(verified, false)
+	d.appendCandidate(queued, false)
 	s := snapshotBucket(d, bucketTestDist)
-	if len(s.entries) != DiscV4BucketSize-1 || containsID(s.entries, rumor.ID) || containsID(s.entries, queued.ID) {
-		t.Fatal("rumor took a slot ahead of a queued bonded replacement")
+	if len(s.entries) != DiscV4BucketSize-2 || containsID(s.entries, rumor.ID) || containsID(s.entries, queued.ID) || containsID(s.entries, verified.ID) {
+		t.Fatal("candidate took a slot ahead of a queued bonded replacement")
 	}
 
 	d.mu.Lock()
 	d.replacements[bucketTestDist] = nil
 	d.mu.Unlock()
-	d.addCandidateNode(rumor)
-	if s := snapshotBucket(d, bucketTestDist); len(s.entries) != DiscV4BucketSize || s.entries[len(s.entries)-1] != rumor.ID {
+	d.addCandidateNode(rumourSender, rumor)
+	if s := snapshotBucket(d, bucketTestDist); len(s.entries) != DiscV4BucketSize-1 || s.entries[len(s.entries)-1] != rumor.ID {
 		t.Fatal("rumor not appended to a free slot")
+	}
+	// A bonded node's stored record is appended the same way, but it is an
+	// endpoint this node verified, not a rumour.
+	d.appendCandidate(verified, false)
+	if s := snapshotBucket(d, bucketTestDist); len(s.entries) != DiscV4BucketSize || s.entries[len(s.entries)-1] != verified.ID {
+		t.Fatal("verified candidate not appended to a free slot")
+	}
+	if !isRumour(d, bucketTestDist, rumor.ID) || isRumour(d, bucketTestDist, verified.ID) || rumourCount(d) != 1 {
+		t.Fatal("only the relayed record must be tracked as a never-verified rumour")
 	}
 
 	// Mutating the caller's input or Closest's result leaves the table alone.
 	before := make(map[p2p.NodeID]p2p.Enode)
 	for _, id := range snapshotBucket(d, bucketTestDist).entries {
-		before[id] = *tableEntry(d, bucketTestDist, id)
+		before[id] = *bucketEntry(d, bucketTestDist, id)
 	}
 	rumor.IP[len(rumor.IP)-1] = 201
 	rumor.TCP = 1
@@ -1293,7 +1354,7 @@ func TestDiscoveryV4BucketCandidatePrecedenceAndPrivateCopies(t *testing.T) {
 		n.UDP = 2
 	}
 	for id, want := range before {
-		got := tableEntry(d, bucketTestDist, id)
+		got := bucketEntry(d, bucketTestDist, id)
 		if !got.IP.Equal(want.IP) || got.TCP != want.TCP || got.UDP != want.UDP {
 			t.Fatalf("table entry %s changed through a caller's pointer: %s:%d/%d, want %s:%d/%d",
 				id.ShortHex(), got.IP, got.UDP, got.TCP, want.IP, want.UDP, want.TCP)
@@ -1326,7 +1387,7 @@ func TestDiscoveryV4TailProbeBoundedConcurrencyAndCleanShutdown(t *testing.T) {
 			d.tailProbeSem = make(chan struct{}, tc.permits)
 			var inflight, maxInflight, calls atomic.Int32
 			started := make(chan p2p.NodeID, 64)
-			d.tailProbe = func(pctx context.Context, n *p2p.Enode) error {
+			d.tailProbe = func(pctx context.Context, n *p2p.Enode, since uint64) error {
 				cur := inflight.Add(1)
 				for {
 					m := maxInflight.Load()
@@ -1472,7 +1533,7 @@ func stopRacingAddNodeRound(t *testing.T, round int) {
 	d := newBucketTestDisc(t)
 	var probesStarted, probesFinished atomic.Int32
 	errLocal := errors.New("discv4: local send failure")
-	d.tailProbe = func(context.Context, *p2p.Enode) error {
+	d.tailProbe = func(context.Context, *p2p.Enode, uint64) error {
 		probesStarted.Add(1)
 		defer probesFinished.Add(1)
 		return errLocal
@@ -1545,54 +1606,4 @@ func stopRacingAddNodeRound(t *testing.T, round int) {
 	checkQuiescent("right after Stop")
 	wg.Wait()
 	checkQuiescent("after all AddNode calls")
-}
-
-// Existing policy is kept: an unbonded entry in a full bucket is still evicted
-// for a bonded newcomer at once, without a probe.
-func TestDiscoveryV4FullBucketEvictsUnbondedEntryWithoutProbe(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	d := newBucketTestDisc(t)
-	var calls atomic.Int32
-	d.tailProbe = func(context.Context, *p2p.Enode) error {
-		calls.Add(1)
-		return nil
-	}
-	if err := d.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	var unbonded p2p.NodeID
-	var bonded []p2p.NodeID
-	for i := 0; i < DiscV4BucketSize; i++ {
-		if i == DiscV4BucketSize/2 {
-			k := grindKeyAtDist(t, d.selfHash, bucketTestDist)
-			d.AddNode(&p2p.Enode{ID: k.NodeID(), IP: net.IPv4(192, 0, 2, 99), UDP: 30303, TCP: 30303})
-			unbonded = k.NodeID()
-			continue
-		}
-		en := bondedSynthetic(t, d, bucketTestDist, net.IPv4(198, 51, 100, byte(i+1)))
-		d.AddNode(en)
-		bonded = append(bonded, en.ID)
-	}
-	newcomer := bondedSynthetic(t, d, bucketTestDist, net.IPv4(203, 0, 113, 1))
-	addNodeMustNotBlock(t, d, newcomer)
-
-	s := snapshotBucket(d, bucketTestDist)
-	if s.replacing || calls.Load() != 0 {
-		t.Fatal("unbonded victim available, yet a tail probe was started")
-	}
-	if containsID(s.entries, unbonded) || len(s.entries) == 0 || s.entries[0] != newcomer.ID {
-		t.Fatal("unbonded entry not replaced by the bonded newcomer at head")
-	}
-	for _, id := range bonded {
-		if !containsID(s.entries, id) {
-			t.Fatalf("bonded entry %s evicted", id.ShortHex())
-		}
-	}
-	if len(s.replacements) != 0 {
-		t.Fatal("admitted newcomer left in replacement list")
-	}
 }
