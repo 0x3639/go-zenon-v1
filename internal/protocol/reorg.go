@@ -514,15 +514,61 @@ func (rm *ReorgManager) applyBatchInternal(
 		if err != nil {
 			return ReorgOutcome{}, nil, nil, err
 		}
+
+		// LUP-196: open the AccountPool reorg admission fence atomically with
+		// the AccountPool snapshot. Until endWindow, no external admission
+		// (RPC/P2P/AutoReceiver/ContractUpdater) can insert, and none whose
+		// validation reads overlap this window can insert afterwards, so the
+		// restore below never silently discards a block that reported success
+		// and nothing is ever admitted against transient side-chain state.
+		// Lock order: L1 (held) -> AccountPool.mu; admitters park on the fence
+		// holding no locks, and this window never waits on them.
 		var apSnap *chain.AccountPoolSnapshot
-		if rm.ap != nil {
-			apSnap = rm.ap.SnapshotUncommitted()
+		windowOpen := false
+		// endWindow lifts the fence once canonical state is settled (side
+		// chain won, or canonical chain + AccountPool restored). windowOpen
+		// is cleared only AFTER EndReorgWindow returns, so a panic inside the
+		// AccountPool restore still poisons the fence below.
+		endWindow := func(restore *chain.AccountPoolSnapshot) {
+			if windowOpen {
+				rm.ap.EndReorgWindow(restore)
+				windowOpen = false
+			}
 		}
+		// failWindow leaves the window WITHOUT reopening admission: canonical
+		// state could not be restored, so the fence is poisoned and every
+		// parked or later admission fails with fatalErr instead of being
+		// validated against / inserted on top of a partially restored chain.
+		failWindow := func(fatalErr error) {
+			if windowOpen {
+				windowOpen = false
+				rm.ap.FailReorgWindow(fatalErr)
+			}
+		}
+		if rm.ap != nil {
+			apSnap = rm.ap.BeginReorgWindow()
+			windowOpen = true
+		}
+		// Safety net: runs BEFORE the deferred ReleaseInsert (LIFO), so the
+		// window is always strictly nested in L1. A panic inside the window
+		// (after the canonical chain may already be rolled back) poisons the
+		// fence and re-panics; an early error return before any rollback
+		// simply closes it (nothing was mutated).
+		defer func() {
+			if r := recover(); r != nil {
+				failWindow(fmt.Errorf("%w: panic inside momentum reorg window: %v", chain.ErrCanonicalStateUncertain, r))
+				panic(r)
+			}
+			endWindow(nil)
+		}()
 
 		// Roll back canonical chain to forkHH.Height (deferring DeleteMomentum
 		// notifications until AFTER L1 is released and the side-chain wins).
 		delEv, err := rm.mp.RollbackToDeferred(forkHH.Height)
 		if err != nil {
+			if errors.Is(err, chain.ErrCanonicalStateUncertain) {
+				failWindow(err)
+			}
 			return ReorgOutcome{}, nil, nil, err
 		}
 
@@ -534,6 +580,10 @@ func (rm *ReorgManager) applyBatchInternal(
 				// Fail-stop (spec/02 §7): canonical state is uncertain, so perform
 				// zero further canonical writes. Do NOT restore the old canonical
 				// branch on top of possibly corrupt indexes; the caller halts the node.
+				// Poison the admission fence rather than letting the deferred
+				// endWindow reopen it: nothing may be admitted on top of
+				// uncertain state (LUP-196).
+				failWindow(importErr)
 				return ReorgOutcome{}, nil, nil, importErr
 			}
 			if importErr == nil {
@@ -542,13 +592,24 @@ func (rm *ReorgManager) applyBatchInternal(
 
 			// Restore canonical chain AND AccountPool bit-for-bit, discarding all
 			// tentative delEv / insNotify callbacks so failed reorgs emit zero events!
-			if restoreErr := rm.restoreCanonicalLocked(forkHH.Height, canonicalSnap, apSnap, nowUnix); restoreErr != nil {
-				return ReorgOutcome{}, nil, nil, errors.Join(chain.ErrCanonicalStateUncertain, restoreErr, importErr)
+			// The AccountPool restore and fence close are one critical section
+			// (EndReorgWindow), taken before classifyImportError so quarantine
+			// bookkeeping never runs with admitters parked on the fence. If the
+			// canonical restore fails the chain is partially restored: poison
+			// the fence (never reopen admission) and fail-stop upstream.
+			if restoreErr := rm.restoreCanonicalLocked(forkHH.Height, canonicalSnap, nowUnix); restoreErr != nil {
+				fatalErr := errors.Join(chain.ErrCanonicalStateUncertain, restoreErr, importErr)
+				failWindow(fatalErr)
+				return ReorgOutcome{}, nil, nil, fatalErr
 			}
+			endWindow(apSnap)
 			return ReorgOutcome{}, nil, nil, rm.classifyImportError(originPeer, sideChain, failedIdx, ourHeight, importErr)
 		}
 
-		// Side-chain succeeded and strictly surpassed old frontier height!
+		// Side-chain succeeded and strictly surpassed old frontier height: the
+		// new canonical state is final, so lift the admission fence.
+		endWindow(nil)
+
 		// Capture AcknowledgementRequirement under L1 so AccountPool pruning
 		// (which fires AccountPool listeners) runs strictly after L1 release.
 		var pruneReq *chain.AcknowledgementRequirement
@@ -735,10 +796,12 @@ func (rm *ReorgManager) snapshotCanonicalRangeLocked(fromHeight, toHeight uint64
 	return snaps, nil
 }
 
+// restoreCanonicalLocked re-commits the snapshotted canonical range on top of
+// forkHeight. The AccountPool snapshot is restored by the caller through
+// AccountPool.EndReorgWindow so restore + fence close are atomic (LUP-196).
 func (rm *ReorgManager) restoreCanonicalLocked(
 	forkHeight uint64,
 	snaps []canonicalMomentumSnap,
-	apSnap *chain.AccountPoolSnapshot,
 	nowUnix uint64,
 ) error {
 	// Use deferred rollback/add so speculative rollback + canonical restore
@@ -773,9 +836,6 @@ func (rm *ReorgManager) restoreCanonicalLocked(
 		if _, err := rm.mp.AddMomentumTransactionDeferred(tx); err != nil {
 			return fmt.Errorf("re-commit canonical height %d: %w", sc.detailed.Momentum.Height, err)
 		}
-	}
-	if rm.ap != nil && apSnap != nil {
-		rm.ap.RestoreUncommitted(apSnap)
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,8 +73,8 @@ func newTestNode(t testing.TB, funded []testKey) *testNode {
 }
 
 // newTestNodeWithEngines is newTestNode over caller-supplied NomStore and
-// ChainCache engines (for example fault-injecting wrappers). The node owns
-// and closes both engines.
+// ChainCache engines (for example fault-injecting wrappers). The node takes
+// ownership of both engines and closes them in close().
 func newTestNodeWithEngines(t testing.TB, funded []testKey, nomEng, cacheEng storage.KVEngine) *testNode {
 	t.Helper()
 
@@ -989,70 +990,12 @@ func TestPipelineAtomicChunkRollsBackAcrossSporkBoundary(t *testing.T) {
 	node := newTestNode(t, nil)
 	defer node.close()
 
-	// Seed an IMPLEMENTED spork (HtlcSpork) activating at height 3 so
-	// height 3 triggers sporkBoundaryAt(height=3 -> enforcementHeight=3) flush!
-	var sporkKey [1 + types.AddressSize + 2 + types.HashSize]byte
-	sporkKey[0] = chain.PrefixMomentumAccountStore
-	copy(sporkKey[1:], types.SporkContract[:])
-	sporkKey[1+types.AddressSize] = chain.PrefixAccountContractStorage
-	sporkKey[1+types.AddressSize+1] = 0x01
-	copy(sporkKey[1+types.AddressSize+2:], types.HtlcSpork[:])
-
-	sporkRec := chain.SporkRecord{
-		ID:                types.HtlcSpork,
-		Name:              "Htlc",
-		Description:       "implemented-spork-boundary-test",
-		Activated:         true,
-		EnforcementHeight: 3,
-	}
-	sporkVal, err := sporkRec.EncodeABI()
-	if err != nil {
-		t.Fatalf("spork EncodeABI: %v", err)
-	}
-	p2 := storage.NewPatch()
-	p2.Put(sporkKey[:], sporkVal)
-	m2 := &nom.Momentum{
-		Version:         1,
-		ChainIdentifier: node.params.ChainIdentifier(),
-		Height:          2,
-		PreviousHash:    node.genesis.Hash,
-		TimestampUnix:   node.genesis.TimestampUnix + 10,
-		ChangesHash:     p2.PatchHash(),
-		PublicKey:       append([]byte(nil), node.producer.pub...),
-	}
-	m2.Hash = m2.ComputeHash()
-	m2.Signature = ed25519.Sign(node.producer.priv, m2.Hash[:])
-	if err := node.mp.AddMomentumTransaction(&chain.MomentumTransaction{
-		Detailed: &nom.DetailedMomentum{Momentum: m2},
-		Changes:  p2,
-	}); err != nil {
-		t.Fatalf("seed height 2 spork: %v", err)
-	}
+	m2 := seedImplementedSporkAt3(t, node)
 
 	// Build height 3 (valid — hits enforcementHeight == 3 sporkBoundaryAt flush!)
 	// followed by height 4 (corrupted ChangesHash — fails AFTER the spork flush!).
-	m3 := &nom.Momentum{
-		Version:         1,
-		ChainIdentifier: node.params.ChainIdentifier(),
-		Height:          3,
-		PreviousHash:    m2.Hash,
-		TimestampUnix:   m2.TimestampUnix + 10,
-		ChangesHash:     storage.NewPatch().PatchHash(),
-		PublicKey:       append([]byte(nil), node.producer.pub...),
-	}
-	m3.Hash = m3.ComputeHash()
-	m3.Signature = ed25519.Sign(node.producer.priv, m3.Hash[:])
-	m4Bad := &nom.Momentum{
-		Version:         1,
-		ChainIdentifier: node.params.ChainIdentifier(),
-		Height:          4,
-		PreviousHash:    m3.Hash,
-		TimestampUnix:   m3.TimestampUnix + 10,
-		ChangesHash:     types.Hash{0xde, 0xad, 0xbe, 0xef},
-		PublicKey:       append([]byte(nil), node.producer.pub...),
-	}
-	m4Bad.Hash = m4Bad.ComputeHash()
-	m4Bad.Signature = ed25519.Sign(node.producer.priv, m4Bad.Hash[:])
+	m3 := node.signedMomentum(3, m2, storage.NewPatch().PatchHash())
+	m4Bad := node.signedMomentum(4, m3, types.Hash{0xde, 0xad, 0xbe, 0xef})
 	chunk := []*nom.DetailedMomentum{
 		{Momentum: m3},
 		{Momentum: m4Bad},
@@ -1097,6 +1040,237 @@ func TestPipelineAtomicChunkRollsBackAcrossSporkBoundary(t *testing.T) {
 	defer listener.mu.Unlock()
 	if len(listener.inserted) != 0 || onCommittedCount != 0 {
 		t.Fatalf("AtomicChunk leaked callbacks on rollback: listener=%v onCommitted=%d", listener.inserted, onCommittedCount)
+	}
+}
+
+// signedMomentum returns a producer-signed momentum at height on top of prev
+// with the given ChangesHash.
+func (n *testNode) signedMomentum(height uint64, prev *nom.Momentum, changesHash types.Hash) *nom.Momentum {
+	m := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: n.params.ChainIdentifier(),
+		Height:          height,
+		PreviousHash:    prev.Hash,
+		TimestampUnix:   prev.TimestampUnix + 10,
+		ChangesHash:     changesHash,
+		PublicKey:       append([]byte(nil), n.producer.pub...),
+	}
+	m.Hash = m.ComputeHash()
+	m.Signature = ed25519.Sign(n.producer.priv, m.Hash[:])
+	return m
+}
+
+// seedImplementedSporkAt3 commits height 2 activating the IMPLEMENTED
+// HtlcSpork with enforcement height 3 and returns that momentum. A pipeline
+// chunk starting at height 3 then hits a sporkBoundaryAt flush right after
+// staging height 3 (enforcementHeight == 3).
+func seedImplementedSporkAt3(t testing.TB, node *testNode) *nom.Momentum {
+	t.Helper()
+	var sporkKey [1 + types.AddressSize + 2 + types.HashSize]byte
+	sporkKey[0] = chain.PrefixMomentumAccountStore
+	copy(sporkKey[1:], types.SporkContract[:])
+	sporkKey[1+types.AddressSize] = chain.PrefixAccountContractStorage
+	sporkKey[1+types.AddressSize+1] = 0x01
+	copy(sporkKey[1+types.AddressSize+2:], types.HtlcSpork[:])
+
+	sporkRec := chain.SporkRecord{
+		ID:                types.HtlcSpork,
+		Name:              "Htlc",
+		Description:       "implemented-spork-boundary-test",
+		Activated:         true,
+		EnforcementHeight: 3,
+	}
+	sporkVal, err := sporkRec.EncodeABI()
+	if err != nil {
+		t.Fatalf("spork EncodeABI: %v", err)
+	}
+	p2 := storage.NewPatch()
+	p2.Put(sporkKey[:], sporkVal)
+	m2 := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: node.params.ChainIdentifier(),
+		Height:          2,
+		PreviousHash:    node.genesis.Hash,
+		TimestampUnix:   node.genesis.TimestampUnix + 10,
+		ChangesHash:     p2.PatchHash(),
+		PublicKey:       append([]byte(nil), node.producer.pub...),
+	}
+	m2.Hash = m2.ComputeHash()
+	m2.Signature = ed25519.Sign(node.producer.priv, m2.Hash[:])
+	if err := node.mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2},
+		Changes:  p2,
+	}); err != nil {
+		t.Fatalf("seed height 2 spork: %v", err)
+	}
+
+	return m2
+}
+
+var (
+	errInjectedNomCommit   = errors.New("test: injected NomStore batch commit failure")
+	errInjectedCacheCommit = errors.New("test: injected ChainCache batch commit failure")
+)
+
+// commitFaultEngine wraps a KVEngine so that, once armed, the next
+// KVBatch.Commit fails with err without writing anything. It counts the
+// commits that succeeded.
+type commitFaultEngine struct {
+	storage.KVEngine
+	err      error
+	failNext atomic.Bool
+	fired    atomic.Int32
+	commits  atomic.Int32
+}
+
+func (e *commitFaultEngine) NewBatch() storage.KVBatch {
+	return &commitFaultBatch{KVBatch: e.KVEngine.NewBatch(), eng: e}
+}
+
+type commitFaultBatch struct {
+	storage.KVBatch
+	eng *commitFaultEngine
+}
+
+func (b *commitFaultBatch) Commit(sync bool) error {
+	if b.eng.failNext.CompareAndSwap(true, false) {
+		b.eng.fired.Add(1)
+		return b.eng.err
+	}
+	if err := b.KVBatch.Commit(sync); err != nil {
+		return err
+	}
+	b.eng.commits.Add(1)
+	return nil
+}
+
+// TestPipelineFailedSporkBoundaryFlushKeepsOriginalError (LUP-141): in
+// non-atomic mode, when CommitCoalescedBatch fails at a mid-chunk
+// spork-boundary flush, ImportBatch must return that error. CommitCoalescedBatch
+// consumes the committer on every return, so if handleChunkErr flushed the
+// same stage again it would get a closed-committer ErrHeightMismatch and
+// return that instead, hiding the real failure, including
+// ErrCanonicalStateUncertain after NomStore has already committed.
+//
+// The two cases also pin where each engine write sits in CommitCoalescedBatch
+// (#76, LUP-140). The ChainCache batch is prepared before NomStore commits and
+// written after it. A NomStore commit failure is therefore a clean local
+// rejection that never touched the ChainCache store, and a ChainCache engine
+// write failure can only happen once the batch is published: fail-stop, with
+// CommitCoalescedBatch rolling its own batch back.
+func TestPipelineFailedSporkBoundaryFlushKeepsOriginalError(t *testing.T) {
+	cases := []struct {
+		name    string
+		failNom bool // fault NomStore's commit; otherwise ChainCache's
+		want    []error
+		wantNot []error
+		// NomStore and ChainCache batch commits that succeed during the
+		// failed import, and the NomStore frontier height it leaves.
+		wantNomCommits   int32
+		wantCacheCommits int32
+		wantHeight       uint64
+	}{
+		{
+			name:       "NomStore commit fails",
+			failNom:    true,
+			want:       []error{errInjectedNomCommit, chain.ErrLocalStateFailure},
+			wantNot:    []error{chain.ErrCanonicalStateUncertain},
+			wantHeight: 2,
+		},
+		{
+			name:    "ChainCache fails after NomStore commit",
+			want:    []error{chain.ErrCanonicalStateUncertain, errInjectedCacheCommit},
+			wantNot: []error{chain.ErrLocalStateFailure},
+			// Height 3 is published, then rolled back when the cache write fails.
+			wantNomCommits: 2,
+			wantHeight:     2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			nomEng := &commitFaultEngine{KVEngine: storage.NewMemEngine(), err: errInjectedNomCommit}
+			cacheEng := &commitFaultEngine{KVEngine: storage.NewMemEngine(), err: errInjectedCacheCommit}
+			node := newTestNodeWithEngines(t, nil, nomEng, cacheEng)
+			defer node.close()
+
+			m2 := seedImplementedSporkAt3(t, node)
+			empty := storage.NewPatch().PatchHash()
+			m3 := node.signedMomentum(3, m2, empty)
+			m4 := node.signedMomentum(4, m3, empty)
+			chunk := []*nom.DetailedMomentum{{Momentum: m3}, {Momentum: m4}}
+
+			pipe, err := pipeline.New(pipeline.Config{
+				MomentumPool:     node.mp,
+				NomStore:         node.nomStore,
+				MomentumVM:       node.mvm,
+				Params:           node.params,
+				Clock:            node.clock,
+				MaxBatchSize:     8,
+				PreverifyWorkers: 2,
+				PrefetchWorkers:  4,
+			})
+			if err != nil {
+				t.Fatalf("pipeline.New: %v", err)
+			}
+			opts := pipeline.ImportOptions{NowUnix: uint64(node.clock.Now().Unix())}
+
+			faulty := cacheEng
+			if tc.failNom {
+				faulty = nomEng
+			}
+			nomCommits0, cacheCommits0 := nomEng.commits.Load(), cacheEng.commits.Load()
+			faulty.failNext.Store(true)
+			res, err := pipe.ImportBatch(context.Background(), chunk, opts)
+			if n := faulty.fired.Load(); n != 1 {
+				t.Fatalf("injected commit fault fired %d times, want 1 (err = %v)", n, err)
+			}
+			for _, want := range tc.want {
+				if !errors.Is(err, want) {
+					t.Fatalf("ImportBatch err = %v, want it to wrap %v", err, want)
+				}
+			}
+			for _, wantNot := range tc.wantNot {
+				if errors.Is(err, wantNot) {
+					t.Fatalf("ImportBatch err = %v, must not wrap %v", err, wantNot)
+				}
+			}
+			if n := nomEng.commits.Load() - nomCommits0; n != tc.wantNomCommits {
+				t.Fatalf("NomStore batch commits during the failed import = %d, want %d", n, tc.wantNomCommits)
+			}
+			if n := cacheEng.commits.Load() - cacheCommits0; n != tc.wantCacheCommits {
+				t.Fatalf("ChainCache batch commits during the failed import = %d, want %d", n, tc.wantCacheCommits)
+			}
+			if got := (types.HashHeight{Hash: node.cc.Hash(), Height: node.cc.Height()}); got != m2.Identifier() {
+				t.Fatalf("ChainCache frontier = %+v, want %+v (never ahead of NomStore)", got, m2.Identifier())
+			}
+			if errors.Is(err, storage.ErrHeightMismatch) || errors.Is(err, storage.ErrClosed) {
+				t.Fatalf("ImportBatch err = %v: original flush error was replaced by a retry of the consumed committer", err)
+			}
+			// FirstFailedIndex 0 shows the spork-boundary flush after m3 failed,
+			// not the final flush (which leaves it at -1).
+			if res.FirstFailedIndex != 0 || res.Imported != 0 || res.CoalescedCommits != 0 {
+				t.Fatalf("ImportBatch res = %+v, want FirstFailedIndex 0, Imported 0, CoalescedCommits 0", res)
+			}
+			if h := node.nomStore.Frontier().Height; h != tc.wantHeight {
+				t.Fatalf("NomStore frontier height = %d, want %d", h, tc.wantHeight)
+			}
+			if !tc.failNom {
+				return
+			}
+
+			// Nothing from the failed flush lingers: the same chunk imports
+			// cleanly once the fault is spent, flushing at the boundary again.
+			res, err = pipe.ImportBatch(context.Background(), chunk, opts)
+			if err != nil {
+				t.Fatalf("retry ImportBatch: %v", err)
+			}
+			if res.Imported != 2 || res.CoalescedCommits != 2 {
+				t.Fatalf("retry res = %+v, want Imported 2 over 2 coalesced commits", res)
+			}
+			if got := node.nomStore.Frontier(); got != m4.Identifier() {
+				t.Fatalf("frontier after retry = %+v, want %+v", got, m4.Identifier())
+			}
+		})
 	}
 }
 

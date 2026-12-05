@@ -835,6 +835,11 @@ func TestAll12EmbeddedNamespacesAndJSONQuirks(t *testing.T) {
 	pehRaw, _ := pillar.ABI().PackVariable("pillarEpochHistory", uint8(10), uint8(20), int32(55), int32(60), common.FromUint64(1_000_000))
 	pehk := pillar.PillarEpochHistoryKey(7, "Alpha")
 	p.Put(contractStorageKey(types.PillarContract, pehk), pehRaw)
+	// getPillarEpochHistory walks epochs down from lastEpochUpdate (go-zenon
+	// parity, LUP-191); without it the method returns count 0 and an empty list.
+	leRaw, _ := abi_common.CommonABI().PackVariable("lastEpochUpdate", int64(8))
+	lek := abi_common.LastEpochUpdateKey()
+	p.Put(contractStorageKey(types.PillarContract, lek[:]), leRaw)
 
 	lpeHash := makeHash(500)
 	lpeRaw, _ := pillar.ABI().PackVariable("LegacyPillarEntry", uint8(3))
@@ -1009,7 +1014,15 @@ func TestAll12EmbeddedNamespacesAndJSONQuirks(t *testing.T) {
 	if res, err := callRPC(t, d, "embedded.pillar.getDelegatedPillar", []any{backer.addr.String()}); err != nil || !strings.Contains(string(res), `"Alpha"`) {
 		t.Fatalf("pillar.getDelegatedPillar = (%s, %v)", res, err)
 	}
-	if res, err := callRPC(t, d, "embedded.pillar.getPillarEpochHistory", []any{"Alpha", 0, 10}); err != nil || !strings.Contains(string(res), `"producedBlockNum":55`) {
+	// count = lastEpochUpdate+1 = 9; one entry per epoch 8..0, newest first;
+	// epochs without a record for Alpha are zero-filled (go-zenon parity).
+	if res, err := callRPC(t, d, "embedded.pillar.getPillarEpochHistory", []any{"Alpha", 0, 10}); err != nil ||
+		!strings.HasPrefix(string(res), `{"count":9,"list":[`+
+			`{"name":"Alpha","epoch":8,"giveBlockRewardPercentage":0,"giveDelegateRewardPercentage":0,"producedBlockNum":0,"expectedBlockNum":0,"weight":"0"},`+
+			`{"name":"Alpha","epoch":7,"giveBlockRewardPercentage":10,"giveDelegateRewardPercentage":20,"producedBlockNum":55,"expectedBlockNum":60,"weight":"1000000"},`+
+			`{"name":"Alpha","epoch":6,`) ||
+		strings.Count(string(res), `"name":"Alpha"`) != 9 ||
+		!strings.HasSuffix(string(res), `{"name":"Alpha","epoch":0,"giveBlockRewardPercentage":0,"giveDelegateRewardPercentage":0,"producedBlockNum":0,"expectedBlockNum":0,"weight":"0"}]}`) {
 		t.Fatalf("pillar.getPillarEpochHistory = (%s, %v)", res, err)
 	}
 	if res, err := callRPC(t, d, "embedded.pillar.getPillarsHistoryByEpoch", []any{7, 0, 10}); err != nil || !strings.Contains(string(res), `"Alpha"`) {
@@ -1126,6 +1139,44 @@ func TestAll12EmbeddedNamespacesAndJSONQuirks(t *testing.T) {
 	}
 	if res, err := callRPC(t, d, "embedded.accelerator.getPillarVotes", []any{"Alpha", []string{projID.String(), makeHash(9999).String()}}); err != nil || !strings.Contains(string(res), ",null]") {
 		t.Fatalf("accelerator.getPillarVotes = (%s, %v), want [vote, null]", res, err)
+	}
+	// Hash-list boundaries and errors through the bounded decoder (LUP-203, #66).
+	pillarVoteHashes := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = makeHash(uint64(20_000 + i)).String()
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name string
+		arg  any
+		want string
+	}{
+		{"null", json.RawMessage(`null`), `[]`},
+		{"empty", json.RawMessage(`[]`), `[]`},
+		{"one unknown", pillarVoteHashes(1), `[null]`},
+		{"null entry is ZeroHash", json.RawMessage(`[null]`), `[null]`},
+		{"1024 unknown", pillarVoteHashes(rpc.MaxPillarVoteHashes), "[" + strings.TrimSuffix(strings.Repeat("null,", rpc.MaxPillarVoteHashes), ",") + "]"},
+	} {
+		if res, err := callRPC(t, d, "embedded.accelerator.getPillarVotes", []any{"Alpha", tc.arg}); err != nil || string(res) != tc.want {
+			t.Fatalf("accelerator.getPillarVotes(%s) = (%.80s, %v), want %.80s", tc.name, res, err, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		arg  any
+		code int
+		msg  string
+	}{
+		{"1025 hashes", pillarVoteHashes(rpc.MaxPillarVoteHashes + 1), rpc.ErrCodeDefault, "hashes count 1025 exceeds max 1024"},
+		{"invalid hash", []any{projID.String(), nil, "zz"}, rpc.ErrCodeInvalidParams, "invalid argument 1: invalid hash at index 2: " + types.ErrInvalidHashHex.Error()},
+		{"number entry", []any{nil, 7}, rpc.ErrCodeInvalidParams, "invalid argument 1: cannot unmarshal number into expected type"},
+		{"non-array", projID.String(), rpc.ErrCodeInvalidParams, "invalid argument 1: cannot unmarshal string into expected type"},
+	} {
+		if _, err := callRPC(t, d, "embedded.accelerator.getPillarVotes", []any{"Alpha", tc.arg}); err == nil || err.Code != tc.code || err.Message != tc.msg {
+			t.Fatalf("accelerator.getPillarVotes(%s) error = %v, want (%d, %q)", tc.name, err, tc.code, tc.msg)
+		}
 	}
 
 	// --- Verify embedded.htlc (2) & embedded.ptlc (2) ---

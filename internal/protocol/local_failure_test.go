@@ -305,4 +305,13 @@ func TestReorgCanonicalStateUncertainSkipsCanonicalRestore(t *testing.T) {
 	if _, rejected := protocol.IsSideChainRejected(err); rejected || rm.Quarantine().IsQuarantined(origin) {
 		t.Fatalf("ApplyBatch err = %v: uncertain local state blamed on the origin", err)
 	}
+	// The AccountPool reorg admission fence (LUP-196) is poisoned, not
+	// reopened: nothing may be admitted on top of uncertain state.
+	halted := env.ap.AdmissionHaltedError()
+	if !errors.Is(halted, chain.ErrAccountPoolAdmissionHalted) || !errors.Is(halted, chain.ErrCanonicalStateUncertain) {
+		t.Fatalf("AdmissionHaltedError = %v after the fail-stop, want ErrAccountPoolAdmissionHalted + ErrCanonicalStateUncertain", halted)
+	}
+	if env.ap.ReorgWindowOpen() {
+		t.Fatalf("reorg window still open after the fail-stop")
+	}
 }

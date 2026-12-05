@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -484,28 +483,11 @@ func registerEmbeddedAcceleratorAPI(d *Dispatcher, b *Backend) {
 		if len(name) > MaxPillarNameLen {
 			return nil, &RPCError{Code: ErrCodeDefault, Message: "pillar name exceeds 40 bytes"}
 		}
-		rawHashes, err := decodeArg[[]json.RawMessage](params, 1)
+		// Bounded walk: never materialises more than MaxPillarVoteHashes
+		// entries (LUP-203, #66).
+		hashes, err := decodeHashListArg(params, 1, MaxPillarVoteHashes)
 		if err != nil {
 			return nil, err
-		}
-		if len(rawHashes) > MaxPillarVoteHashes {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: fmt.Sprintf("hashes count %d exceeds max %d", len(rawHashes), MaxPillarVoteHashes)}
-		}
-		hashes := make([]types.Hash, len(rawHashes))
-		for i, rh := range rawHashes {
-			if isJSONNull(rh) {
-				hashes[i] = types.ZeroHash
-				continue
-			}
-			var hs string
-			if err := json.Unmarshal(rh, &hs); err != nil {
-				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 1: %s", sanitizeJSONErr(err))}
-			}
-			h, err := types.HexToHash(hs)
-			if err != nil {
-				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 1: invalid hash at index %d: %v", i, err)}
-			}
-			hashes[i] = h
 		}
 		ms, rel, err := requireMomentumStore(b)
 		if err != nil {
@@ -948,7 +930,13 @@ func toRPCUnwrapRequest(u *bridge.UnwrapTokenRequest) rpcUnwrapTokenRequest {
 	}
 }
 
-func listAllBridgeNetworks(vctx abi_common.VmContext) ([]rpcNetworkInfo, error) {
+// listAllBridgeNetworks lists every [0x05] network. ctx is polled before
+// the iterator is opened (so a cancelled request fails even with no network
+// stored), before every entry and once the walk has finished (LUP-194).
+func listAllBridgeNetworks(ctx context.Context, vctx abi_common.VmContext) ([]rpcNetworkInfo, error) {
+	if err := listCtxErr(ctx); err != nil {
+		return nil, err
+	}
 	it, err := vctx.NewStorageIter([]byte{bridge.PrefixNetworkInfo})
 	if err != nil {
 		return nil, err
@@ -957,6 +945,9 @@ func listAllBridgeNetworks(vctx abi_common.VmContext) ([]rpcNetworkInfo, error) 
 
 	var all []rpcNetworkInfo
 	for it.First(); it.Valid(); it.Next() {
+		if err := listCtxErr(ctx); err != nil {
+			return nil, err
+		}
 		sub := it.Key()
 		if len(sub) < 9 || sub[0] != bridge.PrefixNetworkInfo {
 			continue
@@ -970,62 +961,9 @@ func listAllBridgeNetworks(vctx abi_common.VmContext) ([]rpcNetworkInfo, error) 
 	if err := it.Error(); err != nil {
 		return nil, err
 	}
-	return all, nil
-}
-
-func listAllUnwrapRequests(vctx abi_common.VmContext) ([]rpcUnwrapTokenRequest, error) {
-	it, err := vctx.NewStorageIter([]byte{bridge.PrefixUnwrapRequest})
-	if err != nil {
+	if err := listCtxErr(ctx); err != nil {
 		return nil, err
 	}
-	defer it.Close()
-
-	var all []rpcUnwrapTokenRequest
-	for it.First(); it.Valid(); it.Next() {
-		sub := it.Key()
-		if len(sub) < 1+types.HashSize+4 || sub[0] != bridge.PrefixUnwrapRequest {
-			continue
-		}
-		val := it.Value()
-		if len(val) == 0 {
-			continue
-		}
-		var txHash types.Hash
-		copy(txHash[:], sub[1:1+types.HashSize])
-		logIdx := binary.BigEndian.Uint32(sub[1+types.HashSize : 1+types.HashSize+4])
-		req := &bridge.UnwrapTokenRequest{
-			TransactionHash: txHash,
-			LogIndex:        logIdx,
-		}
-		if err := bridge.ABI().UnpackVariable(req, "unwrapRequest", val); err == nil {
-			all = append(all, toRPCUnwrapRequest(req))
-		}
-	}
-	if err := it.Error(); err != nil {
-		return nil, err
-	}
-	// Newest registration height first.
-	slices.SortFunc(all, func(a, b rpcUnwrapTokenRequest) int {
-		if a.RegistrationMomentumHeight > b.RegistrationMomentumHeight {
-			return -1
-		}
-		if a.RegistrationMomentumHeight < b.RegistrationMomentumHeight {
-			return 1
-		}
-		if a.TransactionHash != b.TransactionHash {
-			if a.TransactionHash < b.TransactionHash {
-				return -1
-			}
-			return 1
-		}
-		if a.LogIndex < b.LogIndex {
-			return -1
-		}
-		if a.LogIndex > b.LogIndex {
-			return 1
-		}
-		return 0
-	})
 	return all, nil
 }
 
@@ -1144,7 +1082,7 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 	})
 
 	// 6. embedded.bridge.getAllNetworks([pIdx, pSize<=1024])
-	d.RegisterMethod("embedded.bridge.getAllNetworks", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("embedded.bridge.getAllNetworks", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 2, 2)
 		if err != nil {
 			return nil, err
@@ -1162,7 +1100,7 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		all, err := listAllBridgeNetworks(vctx)
+		all, err := listAllBridgeNetworks(ctx, vctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1200,7 +1138,9 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 	})
 
 	// 8. embedded.bridge.getAllWrapTokenRequests([pIdx, pSize])
-	d.RegisterMethod("embedded.bridge.getAllWrapTokenRequests", func(_ context.Context, raw json.RawMessage) (any, error) {
+	//    LUP-194: storage key order is the response order, so only the page is
+	//    ABI-decoded; the rest of the prefix is counted by key.
+	d.RegisterMethod("embedded.bridge.getAllWrapTokenRequests", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 2, 2)
 		if err != nil {
 			return nil, err
@@ -1218,20 +1158,18 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		reqs, err := bridge.ListWrapTokenRequests(vctx)
+		page, count, err := scanWrapRequestPage(ctx, vctx, nil, nil, pIdx, pSize)
 		if err != nil {
 			return nil, err
 		}
-		all := make([]rpcWrapTokenRequest, 0, len(reqs))
-		for _, r := range reqs {
-			all = append(all, toRPCWrapRequest(r))
-		}
-		page, _ := paginateSlice(all, pIdx, pSize)
-		return rpcWrapTokenRequestList{Count: len(all), List: page}, nil
+		return rpcWrapTokenRequestList{Count: count, List: page}, nil
 	})
 
 	// 9. embedded.bridge.getAllWrapTokenRequestsByToAddress([toAddr, pIdx, pSize])
-	d.RegisterMethod("embedded.bridge.getAllWrapTokenRequestsByToAddress", func(_ context.Context, raw json.RawMessage) (any, error) {
+	//    Exact (case-sensitive) toAddress match; "" matches only requests whose
+	//    stored toAddress is "". LUP-194: streamed in storage order, keeping only
+	//    the page; values not containing a non-empty toAddress skip decoding.
+	d.RegisterMethod("embedded.bridge.getAllWrapTokenRequestsByToAddress", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -1253,22 +1191,23 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		reqs, err := bridge.ListWrapTokenRequests(vctx)
+		var candidate func([]byte) bool
+		if toAddr != "" {
+			candidate = containsBytes([]byte(toAddr))
+		}
+		match := func(r *bridge.WrapTokenRequest) bool {
+			return r.ToAddress == toAddr
+		}
+		page, count, err := scanWrapRequestPage(ctx, vctx, candidate, match, pIdx, pSize)
 		if err != nil {
 			return nil, err
 		}
-		var filtered []rpcWrapTokenRequest
-		for _, r := range reqs {
-			if r.ToAddress == toAddr {
-				filtered = append(filtered, toRPCWrapRequest(r))
-			}
-		}
-		page, _ := paginateSlice(filtered, pIdx, pSize)
-		return rpcWrapTokenRequestList{Count: len(filtered), List: page}, nil
+		return rpcWrapTokenRequestList{Count: count, List: page}, nil
 	})
 
 	// 10. embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId([toAddr, class, chainId, pIdx, pSize])
-	d.RegisterMethod("embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId", func(_ context.Context, raw json.RawMessage) (any, error) {
+	//    Same toAddress semantics as #9 plus exact networkClass/chainId match.
+	d.RegisterMethod("embedded.bridge.getAllWrapTokenRequestsByToAddressNetworkClassAndChainId", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 5, 5)
 		if err != nil {
 			return nil, err
@@ -1298,22 +1237,25 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		reqs, err := bridge.ListWrapTokenRequests(vctx)
+		var candidate func([]byte) bool
+		if toAddr != "" {
+			candidate = containsBytes([]byte(toAddr))
+		}
+		match := func(r *bridge.WrapTokenRequest) bool {
+			return r.ToAddress == toAddr && r.NetworkClass == netClass && r.ChainId == chainID
+		}
+		page, count, err := scanWrapRequestPage(ctx, vctx, candidate, match, pIdx, pSize)
 		if err != nil {
 			return nil, err
 		}
-		var filtered []rpcWrapTokenRequest
-		for _, r := range reqs {
-			if r.ToAddress == toAddr && r.NetworkClass == netClass && r.ChainId == chainID {
-				filtered = append(filtered, toRPCWrapRequest(r))
-			}
-		}
-		page, _ := paginateSlice(filtered, pIdx, pSize)
-		return rpcWrapTokenRequestList{Count: len(filtered), List: page}, nil
+		return rpcWrapTokenRequestList{Count: count, List: page}, nil
 	})
 
 	// 11. embedded.bridge.getAllUnsignedWrapTokenRequests([pIdx, pSize]) -> OLDEST-FIRST (spec/08 §3.2)!
-	d.RegisterMethod("embedded.bridge.getAllUnsignedWrapTokenRequests", func(_ context.Context, raw json.RawMessage) (any, error) {
+	//     LUP-194: every request is decoded (the signature is only known after
+	//     decoding) but at most max(4096, pSize) are retained at once, whatever
+	//     pIdx is (selectSortedPage).
+	d.RegisterMethod("embedded.bridge.getAllUnsignedWrapTokenRequests", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 2, 2)
 		if err != nil {
 			return nil, err
@@ -1331,34 +1273,13 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		reqs, err := bridge.ListWrapTokenRequests(vctx)
+		// Mandatory spec/08 §3.2 order: OLDEST-FIRST (ascending CreationMomentumHeight,
+		// then ascending id) — see compareUnsignedWrapEntries.
+		page, count, err := scanUnsignedWrapRequestPage(ctx, vctx, pIdx, pSize)
 		if err != nil {
 			return nil, err
 		}
-		var unsigned []rpcWrapTokenRequest
-		for _, r := range reqs {
-			if r.Signature == "" {
-				unsigned = append(unsigned, toRPCWrapRequest(r))
-			}
-		}
-		// Mandatory spec/08 §3.2 order: OLDEST-FIRST (ascending CreationMomentumHeight)!
-		slices.SortFunc(unsigned, func(a, b rpcWrapTokenRequest) int {
-			if a.CreationMomentumHeight < b.CreationMomentumHeight {
-				return -1
-			}
-			if a.CreationMomentumHeight > b.CreationMomentumHeight {
-				return 1
-			}
-			if a.ID < b.ID {
-				return -1
-			}
-			if a.ID > b.ID {
-				return 1
-			}
-			return 0
-		})
-		page, _ := paginateSlice(unsigned, pIdx, pSize)
-		return rpcWrapTokenRequestList{Count: len(unsigned), List: page}, nil
+		return rpcWrapTokenRequestList{Count: count, List: page}, nil
 	})
 
 	// 12. embedded.bridge.getUnwrapTokenRequestByHashAndLog([txHash, logIdx])
@@ -1395,7 +1316,11 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 	})
 
 	// 13. embedded.bridge.getAllUnwrapTokenRequests([pIdx, pSize])
-	d.RegisterMethod("embedded.bridge.getAllUnwrapTokenRequests", func(_ context.Context, raw json.RawMessage) (any, error) {
+	//     Newest registration height first, then ascending txHash, then logIndex.
+	//     LUP-194: every entry is decoded (height lives in the value) but at
+	//     most max(4096, pSize) are retained at once, whatever pIdx is
+	//     (selectSortedPage).
+	d.RegisterMethod("embedded.bridge.getAllUnwrapTokenRequests", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 2, 2)
 		if err != nil {
 			return nil, err
@@ -1413,17 +1338,17 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		all, err := listAllUnwrapRequests(vctx)
+		page, count, err := scanUnwrapRequestPage(ctx, vctx, nil, nil, pIdx, pSize)
 		if err != nil {
 			return nil, err
 		}
-		page, _ := paginateSlice(all, pIdx, pSize)
-		return rpcUnwrapTokenRequestList{Count: len(all), List: page}, nil
+		return rpcUnwrapTokenRequestList{Count: count, List: page}, nil
 	})
 
 	// 14. embedded.bridge.getAllUnwrapTokenRequestsByToAddress([toAddr, pIdx, pSize])
 	//     P7-32: non-address string ("", "nonsense") returns empty list {"count":0,"list":[]}.
-	d.RegisterMethod("embedded.bridge.getAllUnwrapTokenRequestsByToAddress", func(_ context.Context, raw json.RawMessage) (any, error) {
+	//     LUP-194: values not containing the 20 address bytes skip decoding.
+	d.RegisterMethod("embedded.bridge.getAllUnwrapTokenRequestsByToAddress", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -1452,19 +1377,15 @@ func registerEmbeddedBridgeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		all, err := listAllUnwrapRequests(vctx)
+		target := toAddr.String()
+		match := func(r *bridge.UnwrapTokenRequest) bool {
+			return r.ToAddress.String() == target
+		}
+		page, count, err := scanUnwrapRequestPage(ctx, vctx, containsBytes(toAddr[:]), match, pIdx, pSize)
 		if err != nil {
 			return nil, err
 		}
-		target := toAddr.String()
-		var filtered []rpcUnwrapTokenRequest
-		for _, r := range all {
-			if r.ToAddress == target {
-				filtered = append(filtered, r)
-			}
-		}
-		page, _ := paginateSlice(filtered, pIdx, pSize)
-		return rpcUnwrapTokenRequestList{Count: len(filtered), List: page}, nil
+		return rpcUnwrapTokenRequestList{Count: count, List: page}, nil
 	})
 
 	// 15. embedded.bridge.getFeeTokenPair([zts]) -> {"tokenStandard","accumulatedFee"}
@@ -1656,7 +1577,7 @@ func registerEmbeddedLiquidityAPI(d *Dispatcher, b *Backend) {
 	})
 
 	// 5. embedded.liquidity.getFrontierRewardByPage([addr, pIdx, pSize<=1024])
-	d.RegisterMethod("embedded.liquidity.getFrontierRewardByPage", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("embedded.liquidity.getFrontierRewardByPage", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -1669,7 +1590,7 @@ func registerEmbeddedLiquidityAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		return queryRewardHistoryByPage(b, types.LiquidityContract, addr, pIdx, pSize)
+		return queryRewardHistoryByPage(ctx, b, types.LiquidityContract, addr, pIdx, pSize)
 	})
 
 	// 6. embedded.liquidity.getTimeChallengesInfo([]) -> {"count", "list"} with PascalCase items!
