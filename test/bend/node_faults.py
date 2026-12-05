@@ -321,10 +321,17 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
                     "\tif block.MomentumAcknowledged.Height < r.minAckHeight {",
                     "\tif false && block.MomentumAcknowledged.Height < r.minAckHeight {",
                 ),
+                # Rule 5b (historical enforced-spork set) rejects every ack the
+                # Rule 5 height check rejects once M's spork state is resolved,
+                # so both stale verdicts must be disabled for a stale ack to pass.
+                (
+                    "\t\tif !allActive {",
+                    "\t\tif false && !allActive {",
+                ),
             ),
             go_pkg="./test/bend/...",
             test_regex="^TestBendPoolRecency$",
-            description="Disable Issue #227 ErrABMAStale check in AcknowledgementRequirement.Check allowing acks predating enforced sporks",
+            description="Disable both Issue #227 ErrABMAStale checks (Rule 5 height, Rule 5b historical spork set) in AcknowledgementRequirement.Check allowing acks predating enforced sporks",
         ),
         NodeFault(
             name="sequencer-pop-skips-two",

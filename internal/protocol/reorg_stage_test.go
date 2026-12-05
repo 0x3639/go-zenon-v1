@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -193,5 +194,39 @@ func TestDownloaderStartRemovesStaleStageFiles(t *testing.T) {
 	d.Stop()
 	if got, want := dirNames(t, dir), []string{"keep.rlp", "zenon-reorg-stage-1.txt"}; !slices.Equal(got, want) {
 		t.Fatalf("SpillDir holds %v after Start, want %v", got, want)
+	}
+}
+
+// LUP-189 lets a block's size estimate saturate at math.MaxInt64. Such a block
+// must spill: memBytes + MaxInt64 must not wrap into keeping it in RAM.
+func TestReorgStageSpillsSaturatedSizeBlock(t *testing.T) {
+	s := newReorgStage(t.TempDir())
+	blocks := stageTestBlocks(t, 3, 100, 1*mib)
+	blocks[1].bytes = math.MaxInt64
+	for i, rb := range blocks {
+		if err := s.add(rb); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+	if got, want := s.memBytes, 2*mib; got != want {
+		t.Fatalf("stage holds %d bytes in RAM, want %d (blocks 0 and 2)", got, want)
+	}
+	if s.blocks[0].dm == nil || s.blocks[1].dm != nil || s.blocks[2].dm == nil {
+		t.Fatal("expected only the saturated block spilled")
+	}
+	got, err := s.take()
+	if err != nil {
+		t.Fatalf("take: %v", err)
+	}
+	if len(got) != len(blocks) {
+		t.Fatalf("take returned %d blocks, want %d", len(got), len(blocks))
+	}
+	for i, rb := range got {
+		if rb.hash != blocks[i].hash || rb.dm == nil || rb.dm.Momentum.Hash != blocks[i].hash {
+			t.Fatalf("block %d did not read back in order", i)
+		}
+	}
+	if err := s.reset(); err != nil {
+		t.Fatalf("reset: %v", err)
 	}
 }

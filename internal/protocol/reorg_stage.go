@@ -66,7 +66,9 @@ func (s *reorgStage) len() int { return len(s.blocks) }
 // add appends rb to the stage. It spills rb to the stage file when keeping it
 // in RAM would exceed memCap.
 func (s *reorgStage) add(rb readyBlock) error {
-	if s.memBytes+rb.bytes <= s.memCap {
+	// rb.bytes <= memCap-memBytes cannot wrap when the estimate saturates at
+	// math.MaxInt64 (LUP-189); memBytes never exceeds memCap.
+	if rb.bytes <= s.memCap-s.memBytes {
 		s.blocks = append(s.blocks, stagedBlock{readyBlock: rb})
 		s.memBytes += rb.bytes
 		return nil

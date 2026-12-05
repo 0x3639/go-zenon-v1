@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -524,13 +525,13 @@ func TestBlockCacheBytesExactAcrossInsertEvictPopReset(t *testing.T) {
 		for _, size := range []int64{3 * mib, 512, 7*mib + 3} {
 			before := c.d.blockCacheBytes
 			old := c.d.blockCache[h].bytes
-			c.d.cacheInsertLocked(h, cachedBlock{dm: cacheTestBlock(t, h, qh, size), height: qh, bytes: size})
+			c.d.cacheBlockLocked(h, cachedBlock{dm: cacheTestBlock(t, h, qh, size), height: qh, bytes: size})
 			if got, want := c.d.blockCacheBytes, before-old+size; got != want {
 				c.d.mu.Unlock()
 				t.Fatalf("overwrite: blockCacheBytes = %d, want %d", got, want)
 			}
 		}
-		c.d.cacheRemoveLocked(h)
+		c.d.uncacheBlockLocked(h)
 	}
 	c.d.mu.Unlock()
 	c.check()
@@ -911,5 +912,53 @@ func TestBlockSchedulerStopsHeadOfLineScanAtBoundary(t *testing.T) {
 	got := c.schedule(origin)
 	if len(got) == 0 || got[0] != HeadOfLinePrioritySlots {
 		t.Fatalf("after the cache drained, requested %v; want a request starting at position %d", got, HeadOfLinePrioritySlots)
+	}
+}
+
+// LUP-189 lets a block's size estimate saturate at math.MaxInt64. The LUP-185
+// admission and deferral checks must then refuse or defer the block: a
+// near-max sum must never wrap negative and pass for room.
+func TestBlockCacheSaturatedSizeCannotWrapAdmissionOrDeferral(t *testing.T) {
+	c := newCacheHarness(t, 10)
+	saturated := map[types.Hash]bool{c.hashes[0]: true, c.hashes[3]: true}
+	c.d.mu.Lock()
+	c.d.blockBytes = func(dm *nom.DetailedMomentum) int64 {
+		if saturated[dm.Momentum.Hash] {
+			return math.MaxInt64
+		}
+		return estimateDetailedMomentumBytes(dm)
+	}
+	c.d.mu.Unlock()
+
+	c.deliver(1, 1*mib)
+	c.deliver(5, 1*mib)
+
+	// Position 3 is not next in line and 1 MiB stays cached below it, so no
+	// eviction can make room: 1 MiB + MaxInt64 must not wrap into an admission
+	// that evicts position 5.
+	c.deliver(3, 1*mib)
+	wantPositions(t, "cached after saturated refusal", c.cachedPositions(), []int{1, 5})
+	if got := c.cacheBytes(); got != 2*mib {
+		t.Fatalf("blockCacheBytes = %d, want %d", got, 2*mib)
+	}
+	wantPositions(t, "deferred", c.deferredPositions(), []int{3})
+
+	// The next block to import is admitted alone whatever its size.
+	c.deliver(0, 1*mib)
+	wantPositions(t, "cached", c.cachedPositions(), []int{0})
+	if got := c.cacheBytes(); got != math.MaxInt64 {
+		t.Fatalf("blockCacheBytes = %d, want saturation at math.MaxInt64", got)
+	}
+
+	// Nothing fits beside it: MaxInt64 + 1 MiB must not wrap either check.
+	c.deliver(1, 1*mib)
+	wantPositions(t, "cached beside saturated head", c.cachedPositions(), []int{0})
+	wantPositions(t, "deferred behind saturated head", c.deferredPositions(), []int{1, 3, 5})
+
+	if popped := c.pop(MaxBlockProcess); !slices.Equal(popped, c.hashes[:1]) {
+		t.Fatalf("popped %d hashes, want only position 0", len(popped))
+	}
+	if got := c.cacheBytes(); got != 0 {
+		t.Fatalf("blockCacheBytes after pop = %d, want 0", got)
 	}
 }
