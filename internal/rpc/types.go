@@ -547,6 +547,183 @@ func decodeHashArg(params []json.RawMessage, idx int) (types.Hash, error) {
 	return h, nil
 }
 
+// maxQuotedHashLen is the longest JSON string token, quotes included, that
+// can still decode to a hash. types.HexToHash accepts exactly 2*types.HashSize
+// ASCII hex digits, with no 0x prefix. In a JSON string each such digit is
+// spelled either as itself (1 byte) or as a \u00XX escape (6 bytes), and every
+// other source unit (a two-byte escape such as \n, a surrogate pair, a
+// non-ASCII or invalid UTF-8 byte) decodes to non-hex bytes. So a token that
+// decodes to a hash is at most 64*6 bytes plus its 2 quotes, 386, and any
+// longer token is an invalid hash whatever it contains.
+const maxQuotedHashLen = 2*types.HashSize*len(`\u0030`) + 2
+
+// jsonSpace is the whitespace set of RFC 8259 section 2.
+const jsonSpace = " \t\r\n"
+
+// decodeHashListArg decodes params[idx] as a JSON array of at most maxCount hex
+// hash strings, where a JSON null entry decodes to types.ZeroHash. An absent or
+// null argument yields a nil slice; [] yields an empty non-nil slice. maxCount
+// must not be negative: there is no unbounded mode, and a negative cap is a
+// caller bug reported as -32603.
+//
+// Memory is O(maxCount) at any argument size, and nothing in it scales with
+// the argument's length, its element count, or the size or nesting of any one
+// element (LUP-203, #66). The decodeArg[[]json.RawMessage] call this replaces
+// allocated one RawMessage per element before checking the cap, which came to
+// 976 MiB for a 15 MiB `[0,0,...]` WebSocket frame. Here:
+//   - json.Valid checks syntax without decoding anything;
+//   - a non-array is classified from its first byte, so a 15 MiB string is
+//     never unescaped just to report a type mismatch;
+//   - scanValidJSONArray counts every element and keeps sub-slice spans of
+//     the first maxCount in one pass with O(1) scanner state (no per-element
+//     depth stack), so the over-cap error still reports the exact total;
+//   - a non-string entry is classified from its first byte, and a string entry
+//     longer than maxQuotedHashLen is rejected before json.Unmarshal, so only
+//     entries of at most 386 bytes are ever unescaped.
+//
+// Error codes, messages and precedence match v1's earlier decodeArg path
+// exactly (FuzzDecodeHashListArgMatchesLegacy holds that):
+//  1. malformed JSON or trailing tokens: -32602 "invalid argument <idx>: invalid JSON syntax";
+//  2. a non-array value: -32602 "invalid argument <idx>: cannot unmarshal <kind> into expected type";
+//  3. more than maxCount entries: -32000 "hashes count <n> exceeds max <maxCount>";
+//  4. the first bad entry, in array order: a non-string entry gives
+//     -32602 "invalid argument <idx>: cannot unmarshal <kind> into expected type",
+//     and a string that is not a hash gives
+//     -32602 "invalid argument <idx>: invalid hash at index <i>: <err>".
+//
+// Mixed-error precedence is a deliberate local compatibility choice, not
+// upstream's. go-zenon's RPC layer decodes the whole []types.Hash (via
+// UnmarshalText) before GetPillarVotes runs, so there an invalid entry anywhere
+// outranks both the pillar-name check and the list-size check. v1 has always
+// checked the pillar name, then the count (3), then the entries (4), and this
+// function keeps that order: a request with 1,025 entries whose first entry is
+// bad gets the count error here and a hash error upstream. The order only
+// matters for requests with more than one error.
+func decodeHashListArg(params []json.RawMessage, idx, maxCount int) ([]types.Hash, error) {
+	if maxCount < 0 {
+		return nil, &RPCError{Code: ErrCodeInternalError, Message: fmt.Sprintf("hash list cap %d is negative", maxCount)}
+	}
+	if idx < 0 || idx >= len(params) || isJSONNull(params[idx]) {
+		return nil, nil
+	}
+	raw := params[idx]
+	argErr := func(msg string) error {
+		return &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument %d: %s", idx, msg)}
+	}
+
+	// encoding/json validates the whole value before decoding any of it, so a
+	// syntax error anywhere, including trailing tokens, outranks every other
+	// error. json.Valid runs that same validator without building any values.
+	if !json.Valid(raw) {
+		return nil, argErr("invalid JSON syntax")
+	}
+	// raw is valid and not null, so it has a first non-space byte.
+	if lead := bytes.TrimLeft(raw, jsonSpace)[0]; lead != '[' {
+		return nil, argErr(jsonTypeMismatch(lead))
+	}
+
+	// An array of n elements needs at least 2n+1 bytes, so this capacity is
+	// never outgrown and the scan below never reallocates spans.
+	spans, count := scanValidJSONArray(raw, make([][]byte, 0, min(maxCount, len(raw)/2)), maxCount)
+	if count > maxCount {
+		return nil, &RPCError{Code: ErrCodeDefault, Message: fmt.Sprintf("hashes count %d exceeds max %d", count, maxCount)}
+	}
+
+	hashes := make([]types.Hash, len(spans))
+	for i, elem := range spans {
+		switch elem[0] {
+		case 'n':
+			continue // null: hashes[i] is already types.ZeroHash
+		case '"':
+		default:
+			return nil, argErr(jsonTypeMismatch(elem[0]))
+		}
+		if len(elem) > maxQuotedHashLen {
+			return nil, argErr(fmt.Sprintf("invalid hash at index %d: %v", i, types.ErrInvalidHashHex))
+		}
+		var s string
+		if err := json.Unmarshal(elem, &s); err != nil {
+			// Unreachable: json.Valid has already accepted this string token.
+			return nil, argErr(sanitizeJSONErr(err))
+		}
+		h, err := types.HexToHash(s)
+		if err != nil {
+			return nil, argErr(fmt.Sprintf("invalid hash at index %d: %v", i, err))
+		}
+		hashes[i] = h
+	}
+	return hashes, nil
+}
+
+// jsonTypeMismatch returns the sanitizeJSONErr text for decoding the JSON
+// value whose first byte is lead into a Go string or slice, naming the value
+// kind as encoding/json's UnmarshalTypeError.Value does. lead must start a
+// valid non-null JSON value of the wrong kind.
+func jsonTypeMismatch(lead byte) string {
+	kind := "number" // '-' or a digit
+	switch lead {
+	case '"':
+		kind = "string"
+	case '[':
+		kind = "array"
+	case '{':
+		kind = "object"
+	case 't', 'f':
+		kind = "bool"
+	}
+	return "cannot unmarshal " + kind + " into expected type"
+}
+
+// scanValidJSONArray walks raw, a JSON array that json.Valid has accepted, in
+// one linear pass. It returns the number of top-level elements and appends the
+// first limit of them to spans as whitespace-trimmed sub-slices of raw (no
+// copies); later elements are counted but not kept. Because raw is known to be
+// valid, an integer depth and a string flag are all the state the scan needs,
+// so it allocates nothing beyond spans whatever the element shapes or nesting.
+func scanValidJSONArray(raw []byte, spans [][]byte, limit int) ([][]byte, int) {
+	depth, count, start := 0, 0, -1 // start: offset of the open element, or -1
+	inString, escaped := false, false
+	for i, c := range raw {
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			continue
+		}
+		// Between elements, the next non-space byte at depth 1 starts an
+		// element, unless it is the ']' of an empty array.
+		if depth == 1 && start < 0 && c != ']' {
+			start, count = i, count+1
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '[', '{':
+			depth++
+		case ']', '}':
+			depth--
+		}
+		// A depth-1 comma or the outer ']' (back at depth 0) ends the open
+		// element.
+		if start >= 0 && (depth == 0 || depth == 1 && c == ',') {
+			if len(spans) < limit {
+				spans = append(spans, bytes.TrimRight(raw[start:i], jsonSpace))
+			}
+			start = -1
+		}
+	}
+	return spans, count
+}
+
 func decodeZTSArg(params []json.RawMessage, idx int) (types.ZenonTokenStandard, error) {
 	if idx < 0 || idx >= len(params) || isJSONNull(params[idx]) {
 		return types.ZeroTokenStandard, nil
