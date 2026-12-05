@@ -1666,7 +1666,7 @@ type DelegationStage struct {
 // BeginStage opens a private stage on top of base. It fails with
 // ErrIndexOutOfSync unless idx currently reflects exactly base (Height, Hash).
 // The stage is a deep copy of idx's mutable state (O(pillars + backers +
-// undoWindow)), taken once per coalesced batch.
+// retained undo entries)), taken once per coalesced batch.
 func (idx *DelegationIndex) BeginStage(base types.HashHeight) (*DelegationStage, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
@@ -1682,7 +1682,10 @@ func (idx *DelegationIndex) BeginStage(base types.HashHeight) (*DelegationStage,
 }
 
 // cloneRLocked returns a deep copy of idx sharing no mutable state with idx.
-// Immutable values (snapshots, undo entry slices, pillar records) are shared.
+// Immutable values (snapshots, pillar records) are shared. Undo blocks are
+// copied entry by entry: scopeRetainedHistoryLocked rewrites and compacts a
+// block's changes in place, so a clone sharing those backing arrays would see
+// (and, once published, install) half-rewritten undo records.
 // Caller holds idx.mu (read or write).
 func (idx *DelegationIndex) cloneRLocked() *DelegationIndex {
 	c := &DelegationIndex{
@@ -1697,7 +1700,7 @@ func (idx *DelegationIndex) cloneRLocked() *DelegationIndex {
 		backerToPillar: make(map[types.Address]string, len(idx.backerToPillar)),
 		pillarBackers:  make(map[string]map[types.Address]struct{}, len(idx.pillarBackers)),
 		znnBalances:    make(map[types.Address]common.Uint256, len(idx.znnBalances)),
-		history:        slices.Clone(idx.history),
+		history:        make([]delegationUndoBlock, len(idx.history)),
 		recentHashes:   slices.Clone(idx.recentHashes),
 		snapshots:      make(map[uint64]*delegationSnapshot, len(idx.snapshots)),
 	}
@@ -1723,6 +1726,9 @@ func (idx *DelegationIndex) cloneRLocked() *DelegationIndex {
 	}
 	for k, v := range idx.snapshots {
 		c.snapshots[k] = v
+	}
+	for i, blk := range idx.history {
+		c.history[i] = delegationUndoBlock{height: blk.height, changes: slices.Clone(blk.changes)}
 	}
 	c.snap.Store(idx.snap.Load())
 	return c
