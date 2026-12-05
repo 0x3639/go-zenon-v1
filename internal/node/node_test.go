@@ -2,6 +2,7 @@ package node
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -26,6 +27,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/switcher"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/rpc"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/storage/pebble"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -1463,6 +1465,121 @@ func TestConfigPreservesExplicitEmptyHTTPVirtualHosts(t *testing.T) {
 	srvCfg := cloned.RPC.ToServerConfig()
 	if srvCfg.HTTPVirtualHosts == nil || len(srvCfg.HTTPVirtualHosts) != 0 {
 		t.Fatalf("ToServerConfig HTTPVirtualHosts = %#v, want non-nil empty []string{}", srvCfg.HTTPVirtualHosts)
+	}
+}
+
+// TestConfigMaxConcurrentWSRequestsPlumbing verifies the LUP-205 config
+// plumbing: RPC.MaxConcurrentWSRequests defaults to 256, a positive
+// config.json value (any key casing) reaches rpc.Config, and a missing or
+// non-positive value falls back to the default.
+func TestConfigMaxConcurrentWSRequestsPlumbing(t *testing.T) {
+	if rpc.DefaultMaxConcurrentWSRequests != 256 {
+		t.Fatalf("rpc.DefaultMaxConcurrentWSRequests = %d, want 256", rpc.DefaultMaxConcurrentWSRequests)
+	}
+	def := DefaultConfig()
+	if def.RPC.MaxConcurrentWSRequests != rpc.DefaultMaxConcurrentWSRequests {
+		t.Fatalf("DefaultConfig().RPC.MaxConcurrentWSRequests = %d, want %d",
+			def.RPC.MaxConcurrentWSRequests, rpc.DefaultMaxConcurrentWSRequests)
+	}
+	if got := def.RPC.ToServerConfig().MaxConcurrentWSRequests; got != rpc.DefaultMaxConcurrentWSRequests {
+		t.Fatalf("DefaultConfig().RPC.ToServerConfig().MaxConcurrentWSRequests = %d, want %d",
+			got, rpc.DefaultMaxConcurrentWSRequests)
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{`{"RPC":{"MaxConcurrentWSRequests":128}}`, 128},
+		{`{"rpc":{"maxconcurrentwsrequests":512}}`, 512},
+		{`{"RPC":{"MaxConcurrentWSRequests":0}}`, rpc.DefaultMaxConcurrentWSRequests},
+		{`{"RPC":{"MaxConcurrentWSRequests":-5}}`, rpc.DefaultMaxConcurrentWSRequests},
+		{`{"RPC":{"EnableWS":true}}`, rpc.DefaultMaxConcurrentWSRequests},
+	} {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, DefaultConfigFilename)
+		if err := os.WriteFile(cfgPath, []byte(tc.raw), 0o600); err != nil {
+			t.Fatalf("write config %s: %v", tc.raw, err)
+		}
+		cfg, err := LoadConfig(cfgPath, dir)
+		if err != nil {
+			t.Fatalf("LoadConfig(%s): %v", tc.raw, err)
+		}
+		if got := cfg.Clone().RPC.ToServerConfig().MaxConcurrentWSRequests; got != tc.want {
+			t.Fatalf("config %s -> rpc.Config.MaxConcurrentWSRequests = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+}
+
+// lockedLogBuffer is a concurrency-safe io.Writer for a node's LogWriter.
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestNodeRPCLogsRecoveredHandlerPanics verifies the node hands its logger to
+// the RPC server: a panicking RPC handler is answered with -32000 "method
+// handler crashed" and reported in the node log with its method and stack.
+func TestNodeRPCLogsRecoveredHandlerPanics(t *testing.T) {
+	dir := t.TempDir()
+	genCfg, err := BuildTestGenesis(321, 1_700_000_000,
+		[]*wallet.KeyPair{NewDeterministicKeyPair(0x01)}, NewDeterministicKeyPair(0x55), nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+	emptyPS := ""
+	cfg := DefaultConfig()
+	cfg.DataPath = dir
+	cfg.WalletPath = filepath.Join(dir, "wallet")
+	cfg.LogLevel = "error"
+	cfg.RPC.EnableHTTP = false
+	cfg.RPC.EnableWS = false
+	cfg.Net.PeerstoreDir = &emptyPS
+
+	var logs lockedLogBuffer
+	n, err := New(cfg, Options{
+		GenesisConfig:       genCfg,
+		SharedCacheBytes:    4 << 20,
+		PebbleMemTableBytes: 2 << 20,
+		DisableP2P:          true,
+		DisableDiscovery:    true,
+		DisableAutoSlotLoop: true,
+		LogWriter:           &logs,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := n.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = n.Stop() }()
+
+	disp := n.RPC().Dispatcher()
+	disp.RegisterMethod("test.panic", func(context.Context, json.RawMessage) (any, error) {
+		panic("handler panic")
+	})
+	raw, hasResp := disp.HandlePayload(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"test.panic"}`))
+	if want := `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"method handler crashed"}}`; !hasResp || string(raw) != want {
+		t.Fatalf("panic reply = (%s, %v), want %s", raw, hasResp, want)
+	}
+	// Error records are flushed before the logging call returns.
+	out := logs.String()
+	for _, want := range []string{`level=error`, `msg="RPC method crashed"`, `method=test.panic`, `panic="handler panic"`, `stack="goroutine `, `TestNodeRPCLogsRecoveredHandlerPanics`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("node log misses %q after a handler panic:\n%s", want, out)
+		}
 	}
 }
 
