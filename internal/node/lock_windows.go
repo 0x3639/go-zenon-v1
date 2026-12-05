@@ -83,6 +83,14 @@ type fileAttributeTagInfo struct {
 	ReparseTag     uint32
 }
 
+// tagInfoQuery reads FILE_ATTRIBUTE_TAG_INFO from an open handle. Outside
+// tests it is always getFileAttributeTagInfo; tests pass a stand-in for a file
+// system that does not implement the information class.
+type tagInfoQuery func(syscall.Handle) (fileAttributeTagInfo, error)
+
+// getFileAttributeTagInfo calls GetFileInformationByHandleEx with
+// FileAttributeTagInfo. Not every file system implements that class, so call it
+// through lockFileAttributes, which asks only when the file is a reparse point.
 func getFileAttributeTagInfo(h syscall.Handle) (fileAttributeTagInfo, error) {
 	var info fileAttributeTagInfo
 	r1, _, e1 := syscall.SyscallN(procGetFileInformationByHandleEx.Addr(), uintptr(h),
@@ -90,6 +98,36 @@ func getFileAttributeTagInfo(h syscall.Handle) (fileAttributeTagInfo, error) {
 	if r1 == 0 {
 		return info, winErrno(e1)
 	}
+	return info, nil
+}
+
+// lockFileAttributes returns the attributes of the open file and, only when it
+// is a reparse point, its reparse tag.
+//
+// The attributes come from GetFileInformationByHandle, which every file system
+// answers. FileAttributeTagInfo is queried only for a file flagged
+// FILE_ATTRIBUTE_REPARSE_POINT, as os.Stat does: FAT volumes do not implement
+// that information class and fail it with ERROR_INVALID_PARAMETER, so an
+// unconditional query would stop every start on a FAT-formatted DataPath. A
+// file that is not a reparse point cannot be a symbolic link or junction, so
+// skipping the query loses nothing.
+//
+// If the tag of a reparse point cannot be read, the error is returned and the
+// caller refuses the file, because it cannot be shown not to be a link.
+func lockFileAttributes(h syscall.Handle, queryTag tagInfoQuery) (fileAttributeTagInfo, error) {
+	var d syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &d); err != nil {
+		return fileAttributeTagInfo{}, fmt.Errorf("GetFileInformationByHandle: %w", err)
+	}
+	info := fileAttributeTagInfo{FileAttributes: d.FileAttributes}
+	if d.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+		return info, nil
+	}
+	tag, err := queryTag(h)
+	if err != nil {
+		return info, fmt.Errorf("GetFileInformationByHandleEx(FileAttributeTagInfo): %w", err)
+	}
+	info.ReparseTag = tag.ReparseTag
 	return info, nil
 }
 
@@ -135,6 +173,12 @@ type dirLock struct {
 // acquireDirLock creates dir if needed, opens <dir>/.lock without write or
 // delete sharing, and takes an exclusive non-blocking LockFileEx lock on it.
 func acquireDirLock(dir string) (*dirLock, error) {
+	return acquireDirLockWith(dir, getFileAttributeTagInfo)
+}
+
+// acquireDirLockWith is acquireDirLock with the reparse tag query supplied by
+// the caller.
+func acquireDirLockWith(dir string, queryTag tagInfoQuery) (*dirLock, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("%w: empty data path", ErrInvalidConfig)
 	}
@@ -155,7 +199,7 @@ func acquireDirLock(dir string) (*dirLock, error) {
 		return nil, fmt.Errorf("node: open lock file %q: %w", lockPath, err)
 	}
 
-	info, err := getFileAttributeTagInfo(h)
+	info, err := lockFileAttributes(h, queryTag)
 	if err != nil {
 		_ = syscall.CloseHandle(h)
 		return nil, fmt.Errorf("node: query lock file %q: %w", lockPath, err)

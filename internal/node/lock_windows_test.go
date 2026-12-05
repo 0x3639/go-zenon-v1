@@ -10,6 +10,36 @@ import (
 	"testing"
 )
 
+const (
+	ioReparseTagSymlink    = 0xA000000C // IO_REPARSE_TAG_SYMLINK
+	ioReparseTagMountPoint = 0xA0000003 // IO_REPARSE_TAG_MOUNT_POINT (junction)
+	ioReparseTagCloud      = 0x9000001A // IO_REPARSE_TAG_CLOUD (OneDrive placeholder)
+
+	errorInvalidParameter syscall.Errno = 87 // ERROR_INVALID_PARAMETER
+)
+
+// noTagInfoVolume stands in for the FileAttributeTagInfo query on a file system
+// that does not implement it. Like FAT, it fails every query with
+// ERROR_INVALID_PARAMETER. It counts the queries it receives.
+type noTagInfoVolume struct{ queries int }
+
+func (v *noTagInfoVolume) query(syscall.Handle) (fileAttributeTagInfo, error) {
+	v.queries++
+	return fileAttributeTagInfo{}, errorInvalidParameter
+}
+
+// symlinkOrSkip creates a symbolic link, and skips the test when the account
+// is not allowed to create one.
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if errors.Is(err, syscall.ERROR_PRIVILEGE_NOT_HELD) {
+			t.Skipf("creating symbolic links needs Developer Mode or SeCreateSymbolicLinkPrivilege: %v", err)
+		}
+		t.Fatalf("Symlink: %v", err)
+	}
+}
+
 // TestDirLockExcludesPreviousReleaseMarkerHolder covers a running node from
 // the release before LUP-161. Its Windows lock was an O_EXCL marker: it created
 // .lock with os.OpenFile(O_CREATE|O_EXCL|O_RDWR), kept that handle open (read
@@ -101,12 +131,7 @@ func TestDirLockRefusesSymlinkedLockFile(t *testing.T) {
 		}
 	}()
 
-	if err := os.Symlink(filepath.Join(targetDir, LockFilename), filepath.Join(dir, LockFilename)); err != nil {
-		if errors.Is(err, syscall.ERROR_PRIVILEGE_NOT_HELD) {
-			t.Skipf("creating symbolic links needs Developer Mode or SeCreateSymbolicLinkPrivilege: %v", err)
-		}
-		t.Fatalf("Symlink: %v", err)
-	}
+	symlinkOrSkip(t, filepath.Join(targetDir, LockFilename), filepath.Join(dir, LockFilename))
 
 	l, err := acquireDirLock(dir)
 	if err == nil {
@@ -129,12 +154,168 @@ func TestDirLockRefusesSymlinkedLockFile(t *testing.T) {
 	}
 }
 
+// TestDirLockAcquiresWithoutFileAttributeTagInfo covers a DataPath on a FAT
+// volume, where GetFileInformationByHandleEx(FileAttributeTagInfo) fails with
+// ERROR_INVALID_PARAMETER. A .lock that is not a reparse point must be locked
+// without that query; asking unconditionally failed every start there.
+func TestDirLockAcquiresWithoutFileAttributeTagInfo(t *testing.T) {
+	dir := t.TempDir()
+	fat := &noTagInfoVolume{}
+
+	// First start: .lock is created.
+	l, err := acquireDirLockWith(dir, fat.query)
+	if err != nil {
+		t.Fatalf("acquire on a volume without FileAttributeTagInfo: %v", err)
+	}
+	if l2, err := acquireDirLockWith(dir, fat.query); !errors.Is(err, ErrDataDirLocked) {
+		if l2 != nil {
+			_ = l2.Release()
+		}
+		_ = l.Release()
+		t.Fatalf("second acquire while held = %v, want ErrDataDirLocked", err)
+	}
+	if err := l.Release(); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	// Later start: the .lock left on disk is reused.
+	l, err = acquireDirLockWith(dir, fat.query)
+	if err != nil {
+		t.Fatalf("reacquire over the existing .lock on a volume without FileAttributeTagInfo: %v", err)
+	}
+	if err := l.Release(); err != nil {
+		t.Fatalf("Release reacquired lock: %v", err)
+	}
+
+	if fat.queries != 0 {
+		t.Fatalf("FileAttributeTagInfo was queried %d times for a .lock that is not a reparse point, want 0", fat.queries)
+	}
+}
+
+// TestDirLockRefusesReparsePointWithUnreadableTag checks that only a file that
+// is not a reparse point skips the tag query. A .lock that is a reparse point
+// whose tag cannot be read is refused, without following or keeping it open.
+func TestDirLockRefusesReparsePointWithUnreadableTag(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, LockFilename)
+	target := filepath.Join(t.TempDir(), LockFilename)
+	symlinkOrSkip(t, target, link)
+
+	vol := &noTagInfoVolume{}
+	l, err := acquireDirLockWith(dir, vol.query)
+	if err == nil {
+		_ = l.Release()
+		t.Fatal("acquired the DataPath lock on a reparse point whose tag could not be read")
+	}
+	if errors.Is(err, ErrDataDirLocked) || !errors.Is(err, errorInvalidParameter) {
+		t.Fatalf("acquire on a reparse point with an unreadable tag = %v, want the tag query's error", err)
+	}
+	if vol.queries != 1 {
+		t.Fatalf("FileAttributeTagInfo was queried %d times for a reparse point, want 1", vol.queries)
+	}
+
+	// The link itself was opened, so its missing target was not created.
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat symlink target after a refused acquire = %v, want not exist", err)
+	}
+	// The open denies delete sharing, so a handle left open would fail this.
+	if err := os.Remove(link); err != nil {
+		t.Fatalf("remove the symlinked .lock after a refused acquire: %v", err)
+	}
+}
+
+// TestDirLockFileAttributes checks what lockFileAttributes reports for a
+// regular file, a directory and a symbolic link, and that it issues the tag
+// query only for the reparse point.
+func TestDirLockFileAttributes(t *testing.T) {
+	const reparseOrDirectory = syscall.FILE_ATTRIBUTE_REPARSE_POINT | syscall.FILE_ATTRIBUTE_DIRECTORY
+
+	t.Run("regular file", func(t *testing.T) {
+		h, err := openLockFile(filepath.Join(t.TempDir(), LockFilename))
+		if err != nil {
+			t.Fatalf("openLockFile: %v", err)
+		}
+		t.Cleanup(func() { _ = syscall.CloseHandle(h) })
+
+		vol := &noTagInfoVolume{}
+		info, err := lockFileAttributes(h, vol.query)
+		if err != nil {
+			t.Fatalf("lockFileAttributes: %v", err)
+		}
+		if vol.queries != 0 {
+			t.Errorf("FileAttributeTagInfo was queried %d times, want 0", vol.queries)
+		}
+		if info.FileAttributes&reparseOrDirectory != 0 || info.ReparseTag != 0 {
+			t.Errorf("info = %+v, want neither a directory nor a reparse point", info)
+		}
+		if !isPlainLockFile(info) {
+			t.Errorf("isPlainLockFile(%+v) = false, want true", info)
+		}
+	})
+
+	// A directory cannot be opened by openLockFile, which does not pass
+	// FILE_FLAG_BACKUP_SEMANTICS. Open one directly to check that its
+	// attribute is still reported when the tag query is skipped.
+	t.Run("directory", func(t *testing.T) {
+		p, err := syscall.UTF16PtrFromString(t.TempDir())
+		if err != nil {
+			t.Fatalf("UTF16PtrFromString: %v", err)
+		}
+		h, err := syscall.CreateFile(p, 0,
+			syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+			nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_BACKUP_SEMANTICS, 0)
+		if err != nil {
+			t.Fatalf("open directory: %v", err)
+		}
+		t.Cleanup(func() { _ = syscall.CloseHandle(h) })
+
+		vol := &noTagInfoVolume{}
+		info, err := lockFileAttributes(h, vol.query)
+		if err != nil {
+			t.Fatalf("lockFileAttributes: %v", err)
+		}
+		if vol.queries != 0 {
+			t.Errorf("FileAttributeTagInfo was queried %d times, want 0", vol.queries)
+		}
+		if info.FileAttributes&reparseOrDirectory != syscall.FILE_ATTRIBUTE_DIRECTORY {
+			t.Errorf("info = %+v, want a directory that is not a reparse point", info)
+		}
+		if isPlainLockFile(info) {
+			t.Errorf("isPlainLockFile(%+v) = true, want false", info)
+		}
+	})
+
+	t.Run("symbolic link", func(t *testing.T) {
+		dir := t.TempDir()
+		link := filepath.Join(dir, LockFilename)
+		symlinkOrSkip(t, filepath.Join(dir, "target"), link)
+		h, err := openLockFile(link)
+		if err != nil {
+			t.Fatalf("openLockFile: %v", err)
+		}
+		t.Cleanup(func() { _ = syscall.CloseHandle(h) })
+
+		queries := 0
+		info, err := lockFileAttributes(h, func(h syscall.Handle) (fileAttributeTagInfo, error) {
+			queries++
+			return getFileAttributeTagInfo(h)
+		})
+		if err != nil {
+			t.Fatalf("lockFileAttributes: %v", err)
+		}
+		if queries != 1 {
+			t.Errorf("FileAttributeTagInfo was queried %d times, want 1", queries)
+		}
+		if info.FileAttributes&reparseOrDirectory != syscall.FILE_ATTRIBUTE_REPARSE_POINT || info.ReparseTag != ioReparseTagSymlink {
+			t.Errorf("info = %+v, want a reparse point with tag 0x%x", info, uint32(ioReparseTagSymlink))
+		}
+		if isPlainLockFile(info) {
+			t.Errorf("isPlainLockFile(%+v) = true, want false", info)
+		}
+	})
+}
+
 func TestDirLockIsPlainLockFile(t *testing.T) {
-	const (
-		ioReparseTagSymlink    = 0xA000000C // IO_REPARSE_TAG_SYMLINK
-		ioReparseTagMountPoint = 0xA0000003 // IO_REPARSE_TAG_MOUNT_POINT (junction)
-		ioReparseTagCloud      = 0x9000001A // IO_REPARSE_TAG_CLOUD (OneDrive placeholder)
-	)
 	for _, tc := range []struct {
 		name string
 		info fileAttributeTagInfo
