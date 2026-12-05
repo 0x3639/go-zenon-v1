@@ -925,28 +925,55 @@ func DecodeAccountBlockRLP(b []byte) (*AccountBlock, error) {
 	return blk, nil
 }
 
+// decodeAccountBlockRLPStream decodes one AccountBlock tree from the front of b
+// and returns the bytes that follow it.
+//
+// DescendantBlocks are decoded lazily, one child at a time in depth-first wire
+// order, the way go-zenon's reflect RLP decoder fills the slice (LUP-166, #32).
+// Each ancestor whose descendant list is not finished keeps one descFrame
+// holding the unsplit remainder of that list. A child is split off only when
+// it is about to be decoded and is appended to its parent only after all 22 of
+// its own fields have decoded. So:
+//   - pending traversal state is bounded by tree depth, not by sibling
+//     count: the stack holds at most one descFrame per unfinished level (at
+//     most MaxDescendantDepth frames), and each frame's rest aliases b;
+//   - a sibling that has not been reached yet costs no allocation: no slice
+//     entry, frame or block exists for a child before it is decoded, so a
+//     list of N malformed children (e.g. N bytes of 0xc0) fails on the first
+//     one after the same allocation as a list of one;
+//   - allocation is made only for blocks that decode: the AccountBlock, its
+//     slot in the parent's DescendantBlocks, and copies of its Data,
+//     PublicKey and Signature. The copied bytes come from disjoint regions
+//     of b, so together they never exceed len(b), and each decoded block's
+//     own fields take more than 200 bytes of b, so the block count is
+//     bounded by the input size too;
+//   - the accept set and every decoded value equal the earlier eager
+//     decoder's. Only which error is reported can differ when an input has
+//     several defects: a framing error in a later sibling is now found after
+//     the parent's trailing fields and the earlier siblings, not before them.
 func decodeAccountBlockRLPStream(b []byte) (*AccountBlock, []byte, error) {
 	rootContent, topRest, err := rlp.SplitList(b)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	type decTask struct {
-		content  []byte
-		depth    int
-		parent   *AccountBlock
-		childIdx int
+	type descFrame struct {
+		blk   *AccountBlock // parent whose DescendantBlocks are being filled
+		rest  []byte        // undecoded remainder of blk's DescendantBlocks payload
+		depth int           // blk's depth (root = 0)
 	}
 
-	var root *AccountBlock
-	stack := []decTask{{content: rootContent, depth: 0}}
+	var (
+		root    *AccountBlock
+		stack   []descFrame
+		content = rootContent // payload of the block decoded next
+		depth   = 0           // its depth
+		parent  *AccountBlock // its parent; nil for the root
+	)
 
-	for len(stack) > 0 {
-		task := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-
+	for {
 		blk := &AccountBlock{}
-		rem := task.content
+		rem := content
 		var raw []byte
 
 		if blk.Version, rem, err = rlp.DecodeUint64(rem); err != nil {
@@ -1010,22 +1037,16 @@ func decodeAccountBlockRLPStream(b []byte) (*AccountBlock, []byte, error) {
 			return nil, nil, err
 		}
 		rem = remAfterDesc
-		var childContents [][]byte
-		for len(descList) > 0 {
-			if task.depth >= MaxDescendantDepth {
-				return nil, nil, ErrMaxDescendantDepth
-			}
-			childContent, nextDesc, err := rlp.SplitList(descList)
-			if err != nil {
-				return nil, nil, err
-			}
-			childContents = append(childContents, childContent)
-			descList = nextDesc
+		if len(descList) > 0 && depth >= MaxDescendantDepth {
+			return nil, nil, ErrMaxDescendantDepth
 		}
 
 		if raw, rem, err = rlp.SplitString(rem); err != nil {
 			return nil, nil, err
 		}
+		// Data, PublicKey and Signature are copied so the block does not pin
+		// b. Each copy is exactly as long as the field's bytes in b, so the
+		// copies are bounded by the input size, not by any declared count.
 		blk.Data = cloneRLPBytes(raw)
 		if blk.FusedPlasma, rem, err = rlp.DecodeUint64(rem); err != nil {
 			return nil, nil, err
@@ -1060,23 +1081,29 @@ func decodeAccountBlockRLPStream(b []byte) (*AccountBlock, []byte, error) {
 			return nil, nil, ErrInvalidAccountBlockRLP
 		}
 
-		if len(childContents) > 0 {
-			blk.DescendantBlocks = make([]*AccountBlock, len(childContents))
-			for i := len(childContents) - 1; i >= 0; i-- {
-				stack = append(stack, decTask{
-					content:  childContents[i],
-					depth:    task.depth + 1,
-					parent:   blk,
-					childIdx: i,
-				})
-			}
-		}
-
-		if task.parent == nil {
+		if parent == nil {
 			root = blk
 		} else {
-			task.parent.DescendantBlocks[task.childIdx] = blk
+			parent.DescendantBlocks = append(parent.DescendantBlocks, blk)
 		}
+		if len(descList) > 0 {
+			stack = append(stack, descFrame{blk: blk, rest: descList, depth: depth})
+		}
+
+		// Move to the next undecoded child of the deepest unfinished ancestor.
+		for len(stack) > 0 && len(stack[len(stack)-1].rest) == 0 {
+			stack = stack[:len(stack)-1]
+		}
+		if len(stack) == 0 {
+			break
+		}
+		top := &stack[len(stack)-1]
+		childContent, nextDesc, err := rlp.SplitList(top.rest)
+		if err != nil {
+			return nil, nil, err
+		}
+		top.rest = nextDesc
+		content, depth, parent = childContent, top.depth+1, top.blk
 	}
 
 	return root, topRest, nil
