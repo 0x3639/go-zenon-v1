@@ -930,23 +930,25 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if err != nil {
 			return p2p.DiscProtocolError
 		}
-		// Momentums the Fetcher requested for an announcement go to the
-		// Fetcher one by one, however many the reply carries; only the rest
-		// reach the downloader (upstream handler.go BlocksMsg, LUP-186). A
-		// requested momentum the Fetcher may not admit while syncing is
-		// passed on to the downloader, which may be fetching it too.
-		requested, rest := pm.fetcher.Filter(pp.ID(), items)
+		// The Downloader is offered every reply first and keeps the momentums
+		// of its sync session, whichever peer sent them. Of the others, those
+		// the Fetcher is fetching for an announcement go to it one by one,
+		// however many the reply carries (upstream handler.go BlocksMsg,
+		// LUP-186).
+		//
+		// The order matters. Offered a reply first, the Fetcher took every
+		// momentum whose hash any peer had announced, so a peer announcing
+		// the hashes a syncing node was about to download had the sync
+		// origin's replies imported by the Fetcher instead: the session's
+		// requests timed out, and its retried batch, canonical by then, got
+		// the honest origin dropped.
+		delivered, claimed := pm.downloader.DeliverBlocksClaimed(pp.ID(), items)
+		requested, rest := pm.fetcher.Filter(pp.ID(), items, claimed)
 		for _, dm := range requested {
 			pp.queue.MarkKnownBlock(dm.Momentum.Hash)
 			pp.SetHead(dm.Momentum.Hash, dm.Momentum.Height)
-			if _, err := pm.fetcher.EnqueueRequested(pp.ID(), dm); errors.Is(err, ErrFetcherNotSynced) {
-				rest = append(rest, dm)
-			}
+			_, _ = pm.fetcher.EnqueueRequested(pp.ID(), dm)
 		}
-		if len(items) > 0 && len(rest) == 0 {
-			return nil
-		}
-		delivered := pm.downloader.DeliverBlocks(pp.ID(), rest)
 		if delivered == 0 && len(rest) > 0 {
 			// Skip expensive per-block Fetcher fallback on stale multi-block sync replies while actively syncing.
 			if len(rest) == 1 || pm.downloader.SyncInfo().State == SyncStateSyncDone {

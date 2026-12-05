@@ -210,7 +210,8 @@ type FetcherConfig struct {
 //     transport to accept the request and FetcherAnnounceFetchTimeout to
 //     answer it, plus at most FetcherMaxPartialResends follow-up requests,
 //     each sent only after it answered part of the previous one.
-//   - Replies are routed through Filter, so every momentum the Fetcher
+//   - Replies are routed through Filter once the Downloader took the
+//     momentums of its sync session, so every other momentum the Fetcher
 //     requested reaches it individually, whatever the size of the reply.
 //   - All background goroutines are owned by a common.TaskGroup: the import
 //     loop and FetcherMaxConcurrentSends request senders.
@@ -707,7 +708,14 @@ func (f *Fetcher) undoNotifyLocked(peerID p2p.NodeID, created, joined []sendItem
 // upstream fetcher's Filter. Momentums whose hash the Fetcher is fetching for
 // an announcement are returned in requested, in ascending height order, to be
 // handed to EnqueueRequested one by one. All others are returned in rest, in
-// reply order, for the Downloader.
+// reply order.
+//
+// claimed holds the hashes of the reply that the Downloader's sync session
+// keeps (Downloader.DeliverBlocksClaimed). The session imports those itself,
+// so they are returned in neither requested nor rest, and a claimed hash the
+// Fetcher was fetching stops being tracked. The Downloader must be offered a
+// reply before Filter is: a reply the Fetcher took first would leave the
+// session's request for the same momentums unanswered (LUP-186).
 //
 // A reply that answers part of a fetcher request to origin but stops before
 // its last hashes, as one capped by MaxBlocksResponse or the 2 MiB
@@ -715,7 +723,7 @@ func (f *Fetcher) undoNotifyLocked(peerID p2p.NodeID, created, joined []sendItem
 // from origin again (at most FetcherMaxPartialResends times per hash) rather
 // than counted against origin. Hashes the reply skipped before that point
 // stay in flight until they time out.
-func (f *Fetcher) Filter(origin p2p.NodeID, blocks []*nom.DetailedMomentum) (requested, rest []*nom.DetailedMomentum) {
+func (f *Fetcher) Filter(origin p2p.NodeID, blocks []*nom.DetailedMomentum, claimed map[types.Hash]struct{}) (requested, rest []*nom.DetailedMomentum) {
 	if len(blocks) == 0 {
 		return nil, blocks
 	}
@@ -723,7 +731,7 @@ func (f *Fetcher) Filter(origin p2p.NodeID, blocks []*nom.DetailedMomentum) (req
 	scheduled := false
 
 	f.mu.Lock()
-	if len(f.announces) == 0 {
+	if len(f.announces) == 0 && len(claimed) == 0 {
 		f.mu.Unlock()
 		return nil, blocks
 	}
@@ -738,9 +746,12 @@ func (f *Fetcher) Filter(origin p2p.NodeID, blocks []*nom.DetailedMomentum) (req
 			continue
 		}
 		h := dm.Momentum.Hash
+		_, taken := claimed[h]
 		ent, ok := f.announces[h]
 		if !ok {
-			rest = append(rest, dm)
+			if !taken {
+				rest = append(rest, dm)
+			}
 			continue
 		}
 		if got == nil {
@@ -751,16 +762,19 @@ func (f *Fetcher) Filter(origin p2p.NodeID, blocks []*nom.DetailedMomentum) (req
 			continue
 		}
 		got[h] = struct{}{}
-		requested = append(requested, dm)
-		if ent.state != fetchInFlight || ent.req == nil || ent.req.peer != origin {
+		if ent.state == fetchInFlight && ent.req != nil && ent.req.peer == origin {
+			if last, seen := lastIdx[ent.req]; !seen {
+				answered = append(answered, ent.req)
+				lastIdx[ent.req] = ent.reqIdx
+			} else if ent.reqIdx > last {
+				lastIdx[ent.req] = ent.reqIdx
+			}
+		}
+		if taken {
+			f.forgetLocked(h, ent)
 			continue
 		}
-		if last, seen := lastIdx[ent.req]; !seen {
-			answered = append(answered, ent.req)
-			lastIdx[ent.req] = ent.reqIdx
-		} else if ent.reqIdx > last {
-			lastIdx[ent.req] = ent.reqIdx
-		}
+		requested = append(requested, dm)
 	}
 	for _, req := range answered {
 		for _, h := range req.hashes[lastIdx[req]+1:] {

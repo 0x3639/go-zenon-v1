@@ -870,7 +870,7 @@ func expectMomentums(t *testing.T, what string, got, want []*nom.DetailedMomentu
 // to be requested and admitted.
 func filterAndEnqueue(t *testing.T, f *protocol.Fetcher, origin p2p.NodeID, reply []*nom.DetailedMomentum) {
 	t.Helper()
-	requested, rest := f.Filter(origin, reply)
+	requested, rest := f.Filter(origin, reply, nil)
 	if len(rest) != 0 || len(requested) != len(reply) {
 		t.Fatalf("Filter(%s) = requested %s, rest %s; want all %d requested",
 			peerLabel(origin), momentumLabels(requested), momentumLabels(rest), len(reply))
@@ -904,7 +904,7 @@ func TestFetcherFilterRoutesRequestedBlocksIndividually(t *testing.T) {
 	expectFetchCalls(t, rec, fetchCall{honest, hs[:2]})
 
 	// The reply carries both, out of order, next to one nobody asked for.
-	requested, rest := f.Filter(honest, []*nom.DetailedMomentum{dms[1], dms[3], dms[0]})
+	requested, rest := f.Filter(honest, []*nom.DetailedMomentum{dms[1], dms[3], dms[0]}, nil)
 	expectMomentums(t, "requested", requested, dms[:2])
 	expectMomentums(t, "rest", rest, dms[3:])
 	for _, dm := range requested {
@@ -929,7 +929,7 @@ func TestFetcherFilterRoutesRequestedBlocksIndividually(t *testing.T) {
 		t.Fatalf("EnqueueRequested(unconnected) = (%v, %v), want ErrFetcherNotSynced", ok, err)
 	}
 	// A reply with nothing the Fetcher requested passes through untouched.
-	requested, rest = f.Filter(honest, dms[2:])
+	requested, rest = f.Filter(honest, dms[2:], nil)
 	expectMomentums(t, "requested", requested, nil)
 	expectMomentums(t, "rest", rest, dms[2:])
 }
