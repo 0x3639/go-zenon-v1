@@ -451,6 +451,20 @@ func (c ProtocolParamsConfig) Validate() error {
 	if c.RewardTickDurationInEpochs == 0 {
 		return ErrInvalidProtocolParams
 	}
+	// A non-positive post-DynamicPlasmaSpork batch size makes pillar, sentinel
+	// and stake Update() settle zero epochs per call, stalling reward
+	// settlement permanently (LUP-150).
+	if c.MaxRewardEpochsPerCall <= 0 {
+		return fmt.Errorf("%w: MaxRewardEpochsPerCall must be > 0, got %d",
+			ErrInvalidProtocolParams, c.MaxRewardEpochsPerCall)
+	}
+	// The momentum verifier converts this bound with uint64(MaxFutureTimestampSec);
+	// a negative value converts to a huge unsigned allowance (from 1<<63 for
+	// math.MinInt64 up to 1<<64-1 for -1), effectively neutralising the
+	// future-timestamp check. Zero is valid and means no future drift is tolerated.
+	if c.MaxFutureTimestampSec < 0 {
+		return fmt.Errorf("%w: MaxFutureTimestampSec %d must be >= 0", ErrInvalidProtocolParams, c.MaxFutureTimestampSec)
+	}
 	if c.PoWDifficultyPerPlasma == 0 || c.AccountBlockBasePlasma == 0 || c.PlasmaPerFusionUnit == 0 {
 		return ErrInvalidProtocolParams
 	}

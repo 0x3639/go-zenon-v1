@@ -909,44 +909,88 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 // opMu, reconciles AccountPool outside opMu (respecting OWNERSHIP.tsv lock rank),
 // and returns DeferredChainEvents so callers invoke Notify() outside both opMu
 // and L1 AcquireInsert() (Unlock-Before-Callback Law, spec/02 §6).
+//
+// What is verified (LUP-141), before any index is touched or bc is committed:
+//   - bc is anchored on the pool's own NomStore at its current frontier
+//     publication (bc.AnchoredOn of a freshly acquired view: same store, same
+//     commit epoch, same (height, hash)), so a committer from another store, or
+//     one that predates a Pop and re-add of the same momentum, is rejected
+//     before spork validation or SporkIndex mutation;
+//   - bc's staged (height, hash) sequence equals
+//     items[i].Detailed.Momentum.Identifier() for every i, and items is a
+//     contiguous chain extending that frontier.
+//
+// Mismatches return a wrapped storage.ErrHeightMismatch. Only identifiers and
+// the anchor are compared, not patch contents: the caller must stage into bc
+// exactly the VM-produced FullPatch it passes as items[i].FullPatch, since
+// NomStore commits bc's staged patches while the indexes and ChainCache are
+// fed items[i].FullPatch.
+//
+// Ownership: CommitCoalescedBatch consumes a non-nil bc on every return. bc is
+// either committed or aborted, and its anchored snapshot is released, so the
+// caller must not reuse or retry it. Releasing bc is not the same as a
+// durable NomStore commit. If an error is returned before bc.Commit() or by
+// bc.Commit() itself, NomStore is unchanged (the error wraps
+// ErrCanonicalStateUncertain only if reverting SporkIndex also failed). If
+// bc.Commit() succeeded and a later DelegationIndex, TimestampIndex or
+// ChainCache update fails, the error wraps ErrCanonicalStateUncertain: the
+// batch is durable in NomStore but those indexes may lag behind it. Rolling
+// that case back is tracked separately in #76.
 func (mp *MomentumPool) CommitCoalescedBatch(
 	bc *storage.BatchCommitter,
 	items []CoalescedMomentumItem,
 ) (*DeferredChainEvents, error) {
 	if len(items) == 0 {
+		if bc == nil || bc.IsClosed() {
+			return nil, nil
+		}
+		staged := bc.Len()
+		bc.Abort()
+		if staged != 0 {
+			return nil, fmt.Errorf("%w: coalesced batch has no items but %d staged heights", storage.ErrHeightMismatch, staged)
+		}
 		return nil, nil
 	}
 	if bc == nil {
 		return nil, ErrNilMomentumTransaction
 	}
-	if bc.Len() != len(items) {
-		return nil, fmt.Errorf("%w: coalesced batch length %d != staged %d", storage.ErrHeightMismatch, len(items), bc.Len())
-	}
-	for i, item := range items {
-		if item.Detailed == nil || item.Detailed.Momentum == nil {
-			return nil, ErrNilMomentumTransaction
-		}
-		m := item.Detailed.Momentum
-		if m.Height == 0 {
-			return nil, ErrInvalidHeight
-		}
-		if i > 0 {
-			prev := items[i-1].Detailed.Momentum
-			if m.Height != prev.Height+1 || m.PreviousHash != prev.Hash {
-				return nil, fmt.Errorf("%w: coalesced item %d does not extend %d", storage.ErrHeightMismatch, i, i-1)
-			}
-		}
+	if err := verifyCoalescedItemsMatchStaged(bc, items); err != nil {
+		bc.Abort()
+		return nil, err
 	}
 
 	mp.opMu.Lock()
 	if mp.closed.Load() {
+		bc.Abort()
 		mp.opMu.Unlock()
 		return nil, ErrMomentumPoolClosed
 	}
 
-	curFrontier := mp.nomStore.Frontier()
+	preView := mp.nomStore.AcquireView()
+	if preView == nil {
+		bc.Abort()
+		mp.opMu.Unlock()
+		return nil, ErrMomentumPoolClosed
+	}
+
+	// bc must be anchored on this exact NomStore publication, not merely on an
+	// equal (height, hash): a committer from another VersionedStore would
+	// commit there while the indexes below advance, and a same-store Pop plus
+	// re-add of the identical momentum leaves (height, hash) equal but makes
+	// bc.Commit() fail only after SporkIndex.ApplyPatch has run (LUP-141).
+	if !bc.AnchoredOn(preView) {
+		base := bc.Base()
+		bc.Abort()
+		preView.Release()
+		mp.opMu.Unlock()
+		return nil, fmt.Errorf("%w: coalesced batch committer anchored at (%d,%s) is not anchored on the current NomStore frontier (%d,%s) (other store, or the frontier was republished since)",
+			storage.ErrHeightMismatch, base.Height, base.Hash, preView.Height, preView.Hash)
+	}
+	curFrontier := types.HashHeight{Hash: preView.Hash, Height: preView.Height}
 	first := items[0].Detailed.Momentum
 	if first.Height != curFrontier.Height+1 || first.PreviousHash != curFrontier.Hash {
+		bc.Abort()
+		preView.Release()
 		mp.opMu.Unlock()
 		return nil, fmt.Errorf("%w: coalesced batch starts at (%d,%s), frontier (%d,%s)",
 			storage.ErrHeightMismatch, first.Height, first.PreviousHash, curFrontier.Height, curFrontier.Hash)
@@ -958,15 +1002,9 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	hasSporkMut, err := mp.validateBatchSporksBeforeCommitLocked(items)
 	if err != nil {
 		bc.Abort()
+		preView.Release()
 		mp.opMu.Unlock()
 		return nil, err
-	}
-
-	preView := mp.nomStore.AcquireView()
-	if preView == nil {
-		bc.Abort()
-		mp.opMu.Unlock()
-		return nil, ErrMomentumPoolClosed
 	}
 
 	// P2-01/P2-16 Case A: advance SporkIndex BEFORE bc.Commit() publishes the
@@ -1093,6 +1131,42 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		insertedDetailed: insertedDetailed,
 		apBatches:        apBatches,
 	}, nil
+}
+
+// verifyCoalescedItemsMatchStaged checks that items is a well-formed,
+// contiguous momentum sequence and that it is exactly the (height, hash)
+// sequence staged in bc, so NomStore and the indexes are fed the same chain.
+// It only reads bc and items; anchoring bc on the live frontier is checked
+// separately under opMu.
+func verifyCoalescedItemsMatchStaged(bc *storage.BatchCommitter, items []CoalescedMomentumItem) error {
+	if bc.IsClosed() {
+		return fmt.Errorf("%w: coalesced batch committer is already committed or aborted: %w",
+			storage.ErrHeightMismatch, storage.ErrClosed)
+	}
+	staged := bc.StagedIdentifiers()
+	if len(staged) != len(items) {
+		return fmt.Errorf("%w: coalesced batch length %d != staged %d", storage.ErrHeightMismatch, len(items), len(staged))
+	}
+	for i, item := range items {
+		if item.Detailed == nil || item.Detailed.Momentum == nil {
+			return ErrNilMomentumTransaction
+		}
+		m := item.Detailed.Momentum
+		if m.Height == 0 {
+			return ErrInvalidHeight
+		}
+		if i > 0 {
+			prev := items[i-1].Detailed.Momentum
+			if m.Height != prev.Height+1 || m.PreviousHash != prev.Hash {
+				return fmt.Errorf("%w: coalesced item %d does not extend %d", storage.ErrHeightMismatch, i, i-1)
+			}
+		}
+		if id := m.Identifier(); id != staged[i] {
+			return fmt.Errorf("%w: coalesced item %d is (%d,%s) but batch committer staged (%d,%s)",
+				storage.ErrHeightMismatch, i, id.Height, id.Hash, staged[i].Height, staged[i].Hash)
+		}
+	}
+	return nil
 }
 
 func patchHasSporkKey(p *storage.Patch) bool {
