@@ -173,7 +173,7 @@ func (sm *SubscriptionManager) Subscribe(connID uint64, stream string, addr type
 	switch stream {
 	case SubStreamMomentums, SubStreamAllAccountBlocks, SubStreamAccountBlocksByAddr, SubStreamUnreceivedBlocksAddr:
 	default:
-		return "", &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("unknown subscription stream %q", stream)}
+		return "", &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("unknown subscription stream %q", truncateForEcho(stream, maxEchoBytes))}
 	}
 	id, err := generateSubID()
 	if err != nil {
