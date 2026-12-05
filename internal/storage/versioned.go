@@ -1845,6 +1845,64 @@ func (bc *BatchCommitter) CurrentHeight() uint64 {
 	return bc.curHeight
 }
 
+// IsClosed reports whether bc can no longer be staged into or committed: it
+// is nil, or Commit or Abort has already run and released the anchored
+// snapshot.
+func (bc *BatchCommitter) IsClosed() bool {
+	return bc == nil || bc.done
+}
+
+// Base returns the (Hash, Height) of the committed frontier bc was anchored on
+// by NewBatchCommitter, i.e. the parent of the first staged height. The anchor
+// is fixed for bc's lifetime, so it is still the original anchor (not the new
+// frontier) after Commit or Abort. A nil bc returns types.ZeroHashHeight.
+func (bc *BatchCommitter) Base() types.HashHeight {
+	if bc == nil {
+		return types.ZeroHashHeight
+	}
+	return types.HashHeight{Hash: bc.startHash, Height: bc.startHeight}
+}
+
+// StagedIdentifiers returns the (Hash, Height) of every staged height in
+// staging order, i.e. exactly the per-height hash metadata Commit would write.
+// The slice is freshly allocated on each call, so callers may mutate it
+// without affecting bc. It returns nil when nothing is staged, when bc is nil,
+// or when bc is closed (Commit and Abort discard the staged heights).
+func (bc *BatchCommitter) StagedIdentifiers() []types.HashHeight {
+	if bc == nil || bc.done || len(bc.heights) == 0 {
+		return nil
+	}
+	ids := make([]types.HashHeight, len(bc.heights))
+	for i := range bc.heights {
+		ids[i] = types.HashHeight{Hash: bc.heights[i].hash, Height: bc.heights[i].height}
+	}
+	return ids
+}
+
+// AnchoredOn reports whether bc is open and was anchored on exactly the
+// committed frontier publication that view captures: the same VersionedStore,
+// the same commit epoch (mutationSeq), and the same (Hash, Height). This is
+// the precondition Commit itself enforces against the live store, so a caller
+// holding a freshly acquired view (store.AcquireView()) can check it before
+// doing any work that depends on Commit succeeding.
+//
+// Matching (Hash, Height) alone is not enough. A committer created on a
+// different store at the same (Hash, Height) would commit to that other store,
+// and a Pop followed by re-adding the identical momentum restores (Hash,
+// Height) while bumping the epoch, so Commit would reject the committer. Every
+// frontier publication on a store bumps its epoch, so a fresh view has the
+// same epoch as bc's base only when nothing has been published since bc was
+// anchored. A nil view, a nil bc, or a closed bc never matches.
+func (bc *BatchCommitter) AnchoredOn(view *FrontierView) bool {
+	if bc == nil || bc.done || view == nil {
+		return false
+	}
+	return view.store == bc.store &&
+		view.epoch == bc.startSeq &&
+		view.Height == bc.startHeight &&
+		view.Hash == bc.startHash
+}
+
 // BaseView returns the immutable MVCC FrontierView snapshot anchored when this
 // BatchCommitter was created (nil after Commit/Abort). Callers MUST NOT call
 // Release on the returned view (owned by BatchCommitter).

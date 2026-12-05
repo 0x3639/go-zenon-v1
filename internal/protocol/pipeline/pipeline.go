@@ -1416,6 +1416,12 @@ func (p *Pipeline) executeCoalescedChunk(
 			// so ZERO callbacks fire under opMu or L1 AcquireInsert().
 			ev, err := p.mp.CommitCoalescedBatch(bc, commitItems)
 			if err != nil {
+				// CommitCoalescedBatch consumed bc (committed or aborted) on
+				// this attempt, so the stage can't be flushed again. Drop it
+				// so a later handleChunkErr doesn't retry the closed committer
+				// and replace err (possibly ErrCanonicalStateUncertain) with a
+				// closed-committer ErrHeightMismatch.
+				closeStage()
 				return err
 			}
 			res.CoalescedCommits++
