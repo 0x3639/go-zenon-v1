@@ -157,6 +157,13 @@ type loopDisc struct {
 
 func startDisc(t *testing.T, ctx context.Context, cfg DiscoveryV4Config) *loopDisc {
 	t.Helper()
+	return startDiscWith(t, ctx, cfg, nil)
+}
+
+// startDiscWith is startDisc with setup, if non-nil, applied to the node before
+// Start, e.g. to replace its packet writer.
+func startDiscWith(t *testing.T, ctx context.Context, cfg DiscoveryV4Config, setup func(d *DiscoveryV4)) *loopDisc {
+	t.Helper()
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:0"
 	}
@@ -166,6 +173,9 @@ func startDisc(t *testing.T, ctx context.Context, cfg DiscoveryV4Config) *loopDi
 	}
 	rec := newProbeRecorder()
 	d.probeHook = rec.hook // before Start, as probeHook requires
+	if setup != nil {
+		setup(d)
+	}
 	t.Cleanup(func() { _ = d.Stop() })
 	if err := d.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -1021,7 +1031,7 @@ func TestDiscV4BondPortPersistedAndLegacyRecordsRevalidated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, gen, err := db.CommitBond(&p2p.Enode{ID: id, IP: loopbackIP, UDP: 30001}, true, time.Now())
+	rec, gen, err := db.CommitBond(&p2p.Enode{ID: id, IP: loopbackIP, UDP: 30001}, true, time.Time{}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1090,7 +1100,7 @@ func TestDiscV4BondSeedCannotInheritBond(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := db.CommitBond(bonded.enode(40001), true, time.Now()); err != nil {
+	if _, _, err := db.CommitBond(bonded.enode(40001), true, time.Time{}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	seed := seedEP.enode(40001)
@@ -1145,7 +1155,7 @@ func TestDiscV4BondGenerationGuardsFindFail(t *testing.T) {
 	ep2 := &p2p.Enode{ID: id, IP: loopbackIP, UDP: 30002, TCP: 30001}
 	now := time.Now()
 
-	_, g1, err := db.CommitBond(ep1, false, now)
+	_, g1, err := db.CommitBond(ep1, false, time.Time{}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1154,7 +1164,7 @@ func TestDiscV4BondGenerationGuardsFindFail(t *testing.T) {
 	}
 
 	// Re-bond at the same endpoint: a timeout from the earlier generation is stale.
-	_, g2, _ := db.CommitBond(ep1, false, now)
+	_, g2, _ := db.CommitBond(ep1, false, time.Time{}, now)
 	if g2 <= g1 {
 		t.Fatalf("generation did not advance: %d -> %d", g1, g2)
 	}
@@ -1163,7 +1173,7 @@ func TestDiscV4BondGenerationGuardsFindFail(t *testing.T) {
 	}
 
 	// Migration: neither the old endpoint nor the old generation is charged.
-	_, g3, _ := db.CommitBond(ep2, false, now)
+	_, g3, _ := db.CommitBond(ep2, false, time.Time{}, now)
 	if _, charged, _ := db.RecordFindFailIfCurrent(id, ep1.IP, ep1.UDP, g3); charged {
 		t.Fatal("charged a timeout at the pre-migration endpoint")
 	}
@@ -1189,7 +1199,7 @@ func TestDiscV4BondGenerationGuardsFindFail(t *testing.T) {
 	}
 
 	// IP-only bond updates never create a port-verified bond.
-	_, g4, _ := db.CommitBond(ep1, false, now)
+	_, g4, _ := db.CommitBond(ep1, false, time.Time{}, now)
 	if err := db.UpdateLastPongFromIP(id, loopbackIP, now); err != nil {
 		t.Fatal(err)
 	}

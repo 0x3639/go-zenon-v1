@@ -1,6 +1,9 @@
 package rpc
 
-import "github.com/0x3639/go-zenon-v1/internal/types"
+import (
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
+)
 
 // SetDetailedMomentumScanHook installs a test-only callback invoked once per
 // uncached momentum scan in ledger.getDetailedMomentumsByHeight and returns a
@@ -15,5 +18,62 @@ func SetDetailedMomentumScanHook(fn func(height uint64, hash types.Hash)) func()
 	}
 	return func() {
 		detailedMomentumScanHook.Store(prev)
+	}
+}
+
+// SetVmContextWrapper makes b wrap every contract VmContext that its handlers
+// build through contractVmContext (LUP-191). It only changes b, so each test
+// can count the storage reads of its own Backend. Set it before passing b to
+// NewServer, which copies the Backend.
+func SetVmContextWrapper(b *Backend, wrap func(abi_common.VmContext) abi_common.VmContext) {
+	b.vmContextWrap = wrap
+}
+
+// SetBridgeListDecodeHook installs a test-only callback invoked once per wrap
+// or unwrap request ABI decode performed by the embedded.bridge list scans
+// (LUP-194), with the entry's storage prefix and id, and returns a restore
+// function.
+func SetBridgeListDecodeHook(fn func(prefix byte, id types.Hash)) func() {
+	var prev *func(prefix byte, id types.Hash)
+	if fn != nil {
+		f := fn
+		prev = bridgeListDecodeHook.Swap(&f)
+	} else {
+		prev = bridgeListDecodeHook.Swap(nil)
+	}
+	return func() {
+		bridgeListDecodeHook.Store(prev)
+	}
+}
+
+// SetBridgeListWindowCapForTest makes the sorted embedded.bridge list
+// selections (LUP-194) keep at most n decoded entries at once while walking
+// towards a deep page, instead of the production default, and returns a
+// restore function. n <= 0 restores the default.
+func SetBridgeListWindowCapForTest(n int) func() {
+	prev := bridgeListWindowOverride.Swap(int64(n))
+	return func() {
+		bridgeListWindowOverride.Store(prev)
+	}
+}
+
+// BridgeListWindowCap is the window cap the sorted embedded.bridge list
+// selections currently use.
+func BridgeListWindowCap() int { return int(bridgeListWindowCap()) }
+
+// SetBridgeListSelectHook installs a test-only callback invoked once per
+// sorted embedded.bridge list selection (LUP-194) with the number of storage
+// passes it made and the most entries its heap retained at once, and returns
+// a restore function.
+func SetBridgeListSelectHook(fn func(passes, peak int)) func() {
+	var prev *func(passes, peak int)
+	if fn != nil {
+		f := fn
+		prev = bridgeListSelectHook.Swap(&f)
+	} else {
+		prev = bridgeListSelectHook.Swap(nil)
+	}
+	return func() {
+		bridgeListSelectHook.Store(prev)
 	}
 }

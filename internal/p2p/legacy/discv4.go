@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/bits"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"sync"
@@ -368,10 +369,21 @@ type pongReply struct {
 	fromPort int
 }
 
+// neighborsReply carries a decoded PacketNeighbors together with the canonical UDP source
+// endpoint it arrived from. Pending replies are keyed by NodeID only, so the FindNode
+// matcher needs the source to reject datagrams that did not come from the queried,
+// Pong-verified endpoint: its IP (LUP-172) and its UDP port (LUP-175).
 type neighborsReply struct {
 	pkt      neighborsPacket
 	fromIP   net.IP
 	fromPort int
+}
+
+// packetWriter sends one discovery datagram. *net.UDPConn implements it; tests substitute
+// a capturing writer so FindNode can be driven against non-loopback endpoints without
+// emitting real traffic.
+type packetWriter interface {
+	WriteToUDP(b []byte, addr *net.UDPAddr) (int, error)
 }
 
 // tcpClaim is the TCP port a peer signed (From.TCP) in a PING it sent from the
@@ -390,6 +402,7 @@ type DiscoveryV4 struct {
 	selfHash         [32]byte
 	selfTCP          uint16
 	conn             *net.UDPConn
+	out              packetWriter
 	db               *NodeDB
 	clock            common.Clock
 	logger           common.Logger
@@ -399,6 +412,10 @@ type DiscoveryV4 struct {
 	bondSem          chan struct{}
 	findNodeCooldown time.Duration
 	findNodeBurst    int
+	// localPrefixes returns this host's attached IPv4 interface prefixes for the relay
+	// directed-broadcast check (cached; see ifacePrefixCache). Tests may replace it before
+	// Start.
+	localPrefixes func() []netip.Prefix
 
 	mu           sync.Mutex
 	buckets      [257][]*p2p.Enode
@@ -415,6 +432,10 @@ type DiscoveryV4 struct {
 	// (finished=false) and when it ends (finished=true, with the Ping error). It
 	// is a test hook: it must be set before Start and stays nil in production.
 	probeHook func(target *p2p.Enode, finished bool, err error)
+
+	// testHookAfterBond, when set by tests, runs in ping after CommitBond
+	// persisted a bond and before the peer is inserted into the table.
+	testHookAfterBond func(n *p2p.Enode)
 }
 
 type findNodeBucket struct {
@@ -445,10 +466,17 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 	if clock == nil {
 		clock = common.NewRealClock()
 	}
+	seeds := make([]*p2p.Enode, 0, len(cfg.Seeds))
+	for _, s := range cfg.Seeds {
+		if s == nil || s.ID == cfg.Key.NodeID() {
+			continue
+		}
+		seeds = append(seeds, s)
+	}
 	db := cfg.NodeDB
 	if db == nil {
 		var err error
-		db, err = NewNodeDB(nil, clock)
+		db, err = OpenNodeDBWithOptions(nil, clock, NodeDBOptions{ProtectedIDs: seedNodeIDs(seeds, cfg.Key.NodeID())})
 		if err != nil {
 			return nil, err
 		}
@@ -466,14 +494,14 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		return nil, fmt.Errorf("discv4: listening UDP %q: %w", listenAddr, err)
 	}
 
-	seedIDs := make(map[p2p.NodeID]struct{}, len(cfg.Seeds))
-	seeds := make([]*p2p.Enode, 0, len(cfg.Seeds))
-	for _, s := range cfg.Seeds {
-		if s == nil || s.ID == cfg.Key.NodeID() {
-			continue
-		}
+	seedIDs := make(map[p2p.NodeID]struct{}, len(seeds))
+	for _, s := range seeds {
 		seedIDs[s.ID] = struct{}{}
-		seeds = append(seeds, s)
+		// Configured seeds are never evicted by the nodeDB capacity bounds. A
+		// caller-supplied NodeDB must also have been opened with them in
+		// NodeDBOptions.ProtectedIDs, or its trim at open may already have
+		// evicted them; protecting them here covers later writes.
+		db.ProtectNode(s.ID)
 		// A configured seed is not proof of its endpoint: it must not replace a
 		// port-verified bond from an earlier run, and a seed whose port differs
 		// from a stored bond is never treated as bonded (LUP-175). Bonding with
@@ -499,6 +527,7 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		selfHash:         cfg.Key.NodeID().KeccakHash(),
 		selfTCP:          cfg.TCPPort,
 		conn:             conn,
+		out:              conn,
 		db:               db,
 		clock:            clock,
 		logger:           cfg.Logger,
@@ -508,6 +537,7 @@ func NewDiscoveryV4(cfg DiscoveryV4Config) (*DiscoveryV4, error) {
 		bondSem:          make(chan struct{}, DiscV4MaxBondingPingPongs),
 		findNodeCooldown: fnCooldown,
 		findNodeBurst:    fnBurst,
+		localPrefixes:    newIfacePrefixCache(clock.Now).get,
 		preBondPings:     make(map[p2p.NodeID]time.Time),
 		tcpClaims:        make(map[p2p.NodeID]tcpClaim),
 		lastFindNode:     make(map[p2p.NodeID]findNodeBucket),
@@ -584,9 +614,22 @@ func (d *DiscoveryV4) Stop() error {
 	return nil
 }
 
+// seedNodeIDs returns the NodeIDs of seeds other than self, for protecting
+// them in the nodeDB before it is loaded.
+func seedNodeIDs(seeds []*p2p.Enode, self p2p.NodeID) []p2p.NodeID {
+	ids := make([]p2p.NodeID, 0, len(seeds))
+	for _, s := range seeds {
+		if s != nil && s.ID != self {
+			ids = append(ids, s.ID)
+		}
+	}
+	return ids
+}
+
 // AddNode inserts or refreshes a node in the Kademlia routing table (16/bucket)
-// and stores it in NodeDB. When a bucket is full, unbonded entries are evicted
-// before any bonded entry.
+// and persists its endpoint in the nodeDB, admitting it under the nodeDB bounds
+// if it is new. When a bucket is full, unbonded entries are evicted before any
+// bonded entry.
 //
 // A live bond vouches only for its stored, Pong-verified endpoint, so n never
 // replaces it: for an ID with a live bond AddNode refreshes the stored record
@@ -599,13 +642,15 @@ func (d *DiscoveryV4) AddNode(n *p2p.Enode) {
 		d.refreshBonded(stored, gen)
 		return
 	}
-	stillUnbonded := func() bool {
-		_, _, bonded := d.db.BondedNode(n.ID, DiscV4BondExpiration)
-		return !bonded
-	}
-	if d.upsertTable(n, stillUnbonded) {
+	if d.upsertTable(n, func() bool { return d.unbonded(n.ID) }) {
 		_, _ = d.db.UpdateNodeIfUnbonded(n, DiscV4BondExpiration)
 	}
+}
+
+// unbonded reports whether id holds no live port-verified bond.
+func (d *DiscoveryV4) unbonded(id p2p.NodeID) bool {
+	_, _, bonded := d.db.BondedNode(id, DiscV4BondExpiration)
+	return !bonded
 }
 
 // refreshBonded moves stored, the NodeDB record of a live bond read at bond
@@ -705,8 +750,20 @@ func (d *DiscoveryV4) bumpLocked(dist int, n *p2p.Enode) bool {
 
 // addCandidateNode records a third-party Enode learned via PacketNeighbors ONLY if its
 // Kademlia bucket has free space, appending at the tail without evicting any existing
-// entry or writing unverified rumors into persistent NodeDB.
-func (d *DiscoveryV4) addCandidateNode(n *p2p.Enode) {
+// entry or writing unverified rumors into persistent NodeDB. sender is the IP of the
+// discovery peer that relayed n; records failing checkRelayNode are dropped.
+func (d *DiscoveryV4) addCandidateNode(sender net.IP, n *p2p.Enode) {
+	if n == nil || checkRelayNode(sender, n, d.localIPv4Prefixes()) != nil {
+		return
+	}
+	d.appendCandidate(n)
+}
+
+// appendCandidate appends n at the tail of its Kademlia bucket if the bucket has free
+// space and holds no entry for n.ID. It evicts nothing and writes nothing to NodeDB. It
+// applies no relay filter: callers pass either a relayed record that passed
+// checkRelayNode (addCandidateNode) or an endpoint this node verified itself.
+func (d *DiscoveryV4) appendCandidate(n *p2p.Enode) {
 	if n == nil || n.ID == d.selfID || n.ID.IsZero() {
 		return
 	}
@@ -777,7 +834,7 @@ func (d *DiscoveryV4) sendPacket(to *net.UDPAddr, ptype byte, rlpPayload []byte)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	_, err = d.conn.WriteToUDP(pkt, to)
+	_, err = d.out.WriteToUDP(pkt, to)
 	return mac, err
 }
 
@@ -985,7 +1042,9 @@ func (d *DiscoveryV4) allowFindNodeReply(id p2p.NodeID, now time.Time) bool {
 // Ping sends a Discovery v4 ping to n and awaits the matching pong within 500ms.
 // On success it records a port-verified bond with n's UDP endpoint in NodeDB
 // (see NodeDB.CommitBond) and adds that endpoint to the routing table. The TCP
-// port in n is not trusted over a peer-confirmed one.
+// port in n is not trusted over a peer-confirmed one. A bond the nodeDB cannot
+// record (ErrNodeDBFull or a storage error) fails the ping: n is neither
+// treated as bonded nor added.
 func (d *DiscoveryV4) Ping(ctx context.Context, n *p2p.Enode) error {
 	_, _, err := d.ping(ctx, n, false)
 	return err
@@ -1045,13 +1104,18 @@ func (d *DiscoveryV4) ping(ctx context.Context, n *p2p.Enode, tcpConfirmed bool)
 	})
 	defer d.cancelPending(pr)
 
-	if _, err := d.conn.WriteToUDP(pkt, n.UDPAddr()); err != nil {
+	if _, err := d.out.WriteToUDP(pkt, n.UDPAddr()); err != nil {
 		return nil, 0, err
 	}
 	pingSentAt := d.clock.Now()
-	if _, known := d.db.Node(n.ID); known {
-		_ = d.db.UpdateLastPing(n.ID, pingSentAt)
-	} else {
+	// Only a NodeID still persisted gets its :lastping refreshed; one that is
+	// unknown, or evicted since the Node lookup, is tracked in bounded memory
+	// until its pong, exactly like a first ping.
+	known := false
+	if _, ok := d.db.Node(n.ID); ok {
+		known, _ = d.db.touchLastPing(n.ID, pingSentAt)
+	}
+	if !known {
 		d.recordPreBondPing(n.ID, pingSentAt, 0)
 	}
 
@@ -1066,15 +1130,29 @@ func (d *DiscoveryV4) ping(ctx context.Context, n *p2p.Enode, tcpConfirmed bool)
 		pongIPMu.Lock()
 		bondIP := matchedIP
 		pongIPMu.Unlock()
-		_ = d.db.UpdateLastPing(n.ID, pingSentAt)
-		stored, gen, err := d.db.CommitBond(&p2p.Enode{ID: n.ID, IP: bondIP, UDP: n.UDP, TCP: n.TCP}, tcpConfirmed, d.clock.Now())
+		// One atomic write admits a new NodeID under the nodeDB per-IP and
+		// global bounds together with its verified endpoint, ping, pong, bond IP
+		// and bond port.
+		stored, gen, err := d.db.CommitBond(&p2p.Enode{ID: n.ID, IP: bondIP, UDP: n.UDP, TCP: n.TCP}, tcpConfirmed, pingSentAt, d.clock.Now())
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, fmt.Errorf("discv4: recording bond with %s: %w", n.ID.ShortHex(), err)
 		}
 		// Clear the probe dedup entry only once the bond is visible, then pick up
 		// any PING from this endpoint that the entry deduplicated meanwhile.
 		d.clearPreBondPing(n.ID)
-		d.refreshBonded(stored, gen)
+		if hook := d.testHookAfterBond; hook != nil {
+			hook(stored)
+		}
+		// CommitBond already persisted the endpoint, so the table insert writes
+		// nothing to NodeDB. It only applies while this bond is still current. If
+		// a concurrent bond has replaced it (a port migration), the newer
+		// endpoint owns the table entry. If a concurrent bond evicted it from the
+		// bounded nodeDB, the endpoint that just answered still belongs in the
+		// in-memory table, as an unbonded entry: re-persisting it would evict
+		// that newer bond and leave n with only :discover.
+		if !d.refreshBonded(stored, gen) {
+			d.upsertTable(stored, func() bool { return d.unbonded(stored.ID) })
+		}
 		d.applyTCPClaim(stored, gen)
 		return stored, gen, nil
 	case <-timer.C:
@@ -1171,6 +1249,13 @@ func (d *DiscoveryV4) probe(target *p2p.Enode, tcpConfirmed bool) bool {
 
 // FindNode queries n for nodes closest to target, bonding first if needed.
 // Records findnode failures and evicts from NodeDB at >= 5 consecutive failures.
+//
+// Only NEIGHBORS datagrams from the Pong-verified (IP, UDP port) endpoint that
+// FINDNODE went to are matched. Collection ends once DiscV4BucketSize records
+// have been received (accepted or filtered), when that endpoint sends an empty
+// NEIGHBORS, or after DiscV4RespTimeout. Relayed records are filtered by
+// checkRelayNode, with the queried endpoint as the sender, before anything else
+// looks at them.
 func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.NodeID) ([]*p2p.Enode, error) {
 	if n == nil || n.ID == d.selfID {
 		return nil, errors.New("discv4: invalid bond target")
@@ -1184,8 +1269,11 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		return nil, err
 	}
 	n = ep
+	// Replies must come from the endpoint we query. Interface prefixes are fetched here,
+	// outside the matcher, because dispatchReply runs matchers under d.mu.
 	wantIP := canonicalNodeIP(n.IP)
 	wantPort := int(n.UDP)
+	localPrefixes := d.localIPv4Prefixes()
 
 	exp := uint64(d.clock.Now().Add(DiscV4Expiration).Unix())
 	req := encodeFindNodeRLP(findNodePacket{
@@ -1197,6 +1285,7 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		colMu     sync.Mutex
 		collected []*p2p.Enode
 		seen      = make(map[p2p.NodeID]struct{})
+		nreceived int
 		gotReply  = make(chan struct{}, 1)
 		replied   bool
 	)
@@ -1205,20 +1294,36 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		if !ok {
 			return false
 		}
-		// Only the verified endpoint that FINDNODE went to may answer it; a signed
-		// NEIGHBORS arriving from any other (IP, port) is ignored.
+		// Pending replies are keyed by NodeID, so check the canonical UDP source against
+		// the queried endpoint before touching any state, as geth's UDPv4 reply matcher
+		// does for the IP (LUP-172); the UDP port must match too, because the bond only
+		// vouches for the exact endpoint FINDNODE went to (LUP-175). A signed NEIGHBORS
+		// from any other (IP, port) must not mark the request answered, suppress the
+		// fresh-bond retry, contribute records, or complete the matcher. sameIP is false
+		// for an unusable wantIP.
 		if rep.fromPort != wantPort || !sameIP(wantIP, rep.fromIP) {
 			return false
 		}
-		nb := rep.pkt
 		select {
 		case gotReply <- struct{}{}:
 		default:
 		}
 		colMu.Lock()
+		defer colMu.Unlock()
 		replied = true
-		for _, node := range nb.Nodes {
-			if node.ID == d.selfID {
+		// Count every record the peer sent, accepted or not (geth's nreceived). A reply of
+		// up to DiscV4BucketSize records is split into datagrams of at most
+		// DiscV4MaxNeighbors that may arrive in any order, so neither a short datagram nor
+		// one whose records were all filtered out marks the end of the reply.
+		nreceived += len(rep.pkt.Nodes)
+		for _, node := range rep.pkt.Nodes {
+			if node == nil || node.ID == d.selfID {
+				continue
+			}
+			// LUP-172: drop relays the queried peer may not name (rep.fromIP == wantIP).
+			// This runs on the record as relayed, before the bonded-endpoint handling
+			// below can substitute or probe anything for it.
+			if checkRelayNode(wantIP, node, localPrefixes) != nil {
 				continue
 			}
 			if _, dup := seen[node.ID]; !dup {
@@ -1226,11 +1331,9 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 				collected = append(collected, node)
 			}
 		}
-		done := len(collected) >= DiscV4BucketSize ||
-			len(nb.Nodes) == 0 ||
-			(len(collected) == 0 && len(nb.Nodes) < DiscV4MaxNeighbors)
-		colMu.Unlock()
-		return done
+		// An empty datagram is the explicit "my table is empty" answer (see the
+		// PacketFindNode handler); otherwise wait for a full bucket or the timeout.
+		return nreceived >= DiscV4BucketSize || len(rep.pkt.Nodes) == 0
 	})
 	defer d.cancelPending(pr)
 
@@ -1281,18 +1384,28 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 		return nil, ErrDiscTimeout
 	}
 	for i, node := range out {
+		// Every record in out passed checkRelayNode in the matcher above, as relayed by
+		// n. That check comes first: a record this peer may not name (a loopback or LAN
+		// address from a public peer, say) is dropped there even when it names a node we
+		// hold a bond with, so it is never swapped for the stored endpoint and never
+		// starts a probe.
+		//
 		// A relayed record for a node we hold a live bond with is only a rumour. Use
 		// our stored endpoint instead, so the table, Lookup results and peer dials
 		// never pick up ports (or an IP) that the relaying peer made up. If it
 		// advertises another UDP port on the bonded IP, the peer may have moved:
 		// probe that port in the background, and adopt it only if it answers.
 		if stored, _, ok := d.db.BondedNode(node.ID, DiscV4BondExpiration); ok {
-			if node.UDP != 0 && node.UDP != stored.UDP && sameIP(stored.IP, node.IP) {
+			if node.UDP != stored.UDP && sameIP(stored.IP, node.IP) {
 				d.probe(&p2p.Enode{ID: node.ID, IP: stored.IP, UDP: node.UDP, TCP: node.TCP}, false)
 			}
 			out[i] = stored
+			// The stored endpoint is one this node verified itself, not a relayed
+			// claim, so the relay filter does not apply to it a second time.
+			d.appendCandidate(stored)
+			continue
 		}
-		d.addCandidateNode(out[i])
+		d.addCandidateNode(wantIP, node)
 	}
 	return out, nil
 }
@@ -1391,7 +1504,9 @@ func (d *DiscoveryV4) expireLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, _ = d.db.ExpireNodes(NodeDBExpiration, d.seedIDs)
+			if _, err := d.db.ExpireNodes(NodeDBExpiration, d.seedIDs); err != nil && d.logger != nil {
+				d.logger.Warn("discv4: expiring nodeDB", "err", err)
+			}
 		}
 	}
 }
