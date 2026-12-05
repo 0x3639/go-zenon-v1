@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -22,9 +23,17 @@ import (
 var plasmaVariablesStorageKey = []byte{0x03}
 
 // PreverifiedMomentum caches Stage-2 stateless cryptographic verdicts bound to
-// an exact *nom.Momentum pointer and immutable snapshots of its verified
-// PublicKey and Signature bytes, plus optional pointer-bound PreverifiedBlock
+// an exact *nom.Momentum pointer and immutable snapshots of every input those
+// verdicts were computed from, plus optional pointer-bound PreverifiedBlock
 // entries (spec/02 §4.2).
+//
+// HashOK is reused only while the momentum still carries the exact Hash and
+// every nom.Momentum.ComputeHash preimage field observed by PreverifyMomentum
+// (deep copies of Data and Content included). SigOK is reused only while Hash,
+// PublicKey and Signature are byte-identical to their snapshots. Any in-place
+// mutation of those fields after PreverifyMomentum therefore misses the cache
+// and falls back to full recomputation, so cached and uncached verification
+// always return the same verdict (LUP-224).
 type PreverifiedMomentum struct {
 	Momentum     *nom.Momentum
 	MomentumHash types.Hash
@@ -33,15 +42,55 @@ type PreverifiedMomentum struct {
 	SigOK        bool
 	Blocks       map[*nom.AccountBlock]*PreverifiedBlock
 
-	pubKeySnap []byte
-	sigSnap    []byte
+	// preimageSnap holds deep copies of the ComputeHash preimage fields of
+	// Momentum (Hash, PublicKey and Signature are left zero). It is nil unless
+	// built by PreverifyMomentum, so a hand-built PreverifiedMomentum never
+	// hits the HashOK fast path.
+	preimageSnap *nom.Momentum
+	pubKeySnap   []byte
+	sigSnap      []byte
+}
+
+// snapshotHashPreimage deep-copies every field read by nom.Momentum.ComputeHash
+// (spec/03 §2.3). Keep in sync with ComputeHash and hashPreimageEqual.
+func snapshotHashPreimage(m *nom.Momentum) *nom.Momentum {
+	return &nom.Momentum{
+		Version:         m.Version,
+		ChainIdentifier: m.ChainIdentifier,
+		PreviousHash:    m.PreviousHash,
+		Height:          m.Height,
+		TimestampUnix:   m.TimestampUnix,
+		Data:            append([]byte(nil), m.Data...),
+		Content:         m.Content.Copy(),
+		ChangesHash:     m.ChangesHash,
+		NextFusionPrice: m.NextFusionPrice,
+		NextWorkPrice:   m.NextWorkPrice,
+	}
+}
+
+// hashPreimageEqual reports whether m's ComputeHash preimage fields equal the
+// snapshot. NextFusionPrice and NextWorkPrice are compared for every Version:
+// a mismatch only forces a recomputation, never a different verdict.
+func hashPreimageEqual(snap, m *nom.Momentum) bool {
+	return snap.Version == m.Version &&
+		snap.ChainIdentifier == m.ChainIdentifier &&
+		snap.PreviousHash == m.PreviousHash &&
+		snap.Height == m.Height &&
+		snap.TimestampUnix == m.TimestampUnix &&
+		snap.ChangesHash == m.ChangesHash &&
+		snap.NextFusionPrice == m.NextFusionPrice &&
+		snap.NextWorkPrice == m.NextWorkPrice &&
+		bytes.Equal(snap.Data, m.Data) &&
+		slices.Equal(snap.Content, m.Content)
 }
 
 func (pm *PreverifiedMomentum) matchesHash(m *nom.Momentum) bool {
 	return pm != nil && m != nil &&
 		pm.Momentum == m &&
 		pm.MomentumHash == m.Hash &&
-		pm.ValidMask&PreverifyHash != 0
+		pm.ValidMask&PreverifyHash != 0 &&
+		pm.preimageSnap != nil &&
+		hashPreimageEqual(pm.preimageSnap, m)
 }
 
 func (pm *PreverifiedMomentum) matchesSig(m *nom.Momentum) bool {
@@ -54,7 +103,10 @@ func (pm *PreverifiedMomentum) matchesSig(m *nom.Momentum) bool {
 }
 
 // PreverifyMomentum computes stateless hash and Ed25519 signature verdicts for
-// m completely outside DB locks (spec/02 §4.2).
+// m completely outside DB locks (spec/02 §4.2). Both verdicts are computed from
+// the snapshots stored in the result, never from m directly, so each cached
+// verdict describes exactly the field values matchesHash/matchesSig compare
+// against.
 func PreverifyMomentum(m *nom.Momentum) *PreverifiedMomentum {
 	if m == nil {
 		return nil
@@ -62,13 +114,14 @@ func PreverifyMomentum(m *nom.Momentum) *PreverifiedMomentum {
 	pm := &PreverifiedMomentum{
 		Momentum:     m,
 		MomentumHash: m.Hash,
+		preimageSnap: snapshotHashPreimage(m),
 		pubKeySnap:   append([]byte(nil), m.PublicKey...),
 		sigSnap:      append([]byte(nil), m.Signature...),
 	}
-	pm.HashOK = m.ComputeHash() == m.Hash
+	pm.HashOK = pm.preimageSnap.ComputeHash() == pm.MomentumHash
 	pm.ValidMask |= PreverifyHash
-	if len(m.Signature) > 0 && len(m.PublicKey) > 0 {
-		pm.SigOK = len(m.PublicKey) == 32 && crypto.VerifyEd25519(m.PublicKey, m.Hash[:], m.Signature)
+	if len(pm.sigSnap) > 0 && len(pm.pubKeySnap) > 0 {
+		pm.SigOK = len(pm.pubKeySnap) == 32 && crypto.VerifyEd25519(pm.pubKeySnap, pm.MomentumHash[:], pm.sigSnap)
 		pm.ValidMask |= PreverifySig
 	}
 	return pm

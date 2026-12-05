@@ -27,9 +27,11 @@ const (
 )
 
 // ErrHistoricalSporkStateUnavailable is returned when an acknowledgement recency
-// check requires historical spork state at M < P on a backed MomentumStore whose
-// SporkIndex, storeLoader, and ChainCache cannot determine M's state (fail closed,
-// P2-01/P2-16).
+// check requires historical spork state at M < P on a MomentumStore whose
+// SporkIndex, storeLoader, ChainCache, and canonical store cannot determine M's
+// state, including an isolated overlay-only store (fail closed, P2-01/P2-16,
+// LUP-142). It is a local error, never a validation verdict: the block must not
+// pass, but its sender is not at fault.
 var ErrHistoricalSporkStateUnavailable = errors.New("chain: historical spork state unavailable for acknowledgement check")
 
 // MomentumStore provides typed read and staged-write access to global Zenon
@@ -1002,7 +1004,8 @@ func (ms *MomentumStore) SporkMaskAtHeight(height uint64, params *common.Protoco
 //  4. Non-bare pinned FrontierView rollback patches (strictly for abandoned non-canonical
 //     branches after reorg, or unanchored index/cache-backed views > 512 behind tip;
 //     NEVER triggered on bare NewMomentumStoreReader(kv, nil, nil, nil)).
-//  5. Isolated synthetic single-snapshot overlay -> (nil, false, nil).
+//  5. Isolated synthetic single-snapshot overlay -> (nil, false, nil); the
+//     callers decide (AcknowledgementRequirement.Check fails closed on it).
 //  6. Bare read-only store -> fail closed with ErrHistoricalSporkStateUnavailable.
 func (ms *MomentumStore) evalSporksAtHistoricalHeight(
 	frontierHH types.HashHeight,
@@ -1366,7 +1369,9 @@ func (ms *MomentumStore) evalSporksFromPinnedRollback(
 
 // areAllSporksActiveAtHistoricalHeight verifies whether every spork in ids was
 // recorded, activated, and enforced as of targetHH's own state on the canonical
-// chain ending at frontierHH.
+// chain ending at frontierHH. known is false (with allActive false and a nil
+// error) when ms has no source for targetHH's spork state (Path 5 of
+// evalSporksAtHistoricalHeight); callers must treat that as undecidable.
 func (ms *MomentumStore) areAllSporksActiveAtHistoricalHeight(
 	frontierHH types.HashHeight,
 	targetHH types.HashHeight,
@@ -1415,7 +1420,9 @@ func (ms *MomentumStore) areAllSporksActiveAtHistoricalHeight(
 
 	actives, known, err := ms.evalSporksAtHistoricalHeight(frontierHH, targetHH, targetHH.Height, ids)
 	if err != nil || !known {
-		return !known, known, err
+		// Never report allActive when the state is unknown: callers must
+		// check known and fail closed (AcknowledgementRequirement.Check).
+		return false, known, err
 	}
 	for _, a := range actives {
 		if !a {

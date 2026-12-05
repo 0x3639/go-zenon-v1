@@ -431,7 +431,184 @@ func encodeDetailedMomentum(
 	}, itemOverhead + blocksBytes, false, nil
 }
 
-func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
+// ledgerAPIOptions carries per-server ledger namespace limits.
+type ledgerAPIOptions struct {
+	publish publishAdmissionLimits
+}
+
+// publishAdmissionLimits bounds how ledger.publishRawTransaction waits out
+// momentum reorg windows (LUP-196): maxWait is ONE end-to-end parking budget
+// shared by all re-validation attempts of a publish, and parkSlots caps how
+// many publishes may be parked at once (the rest fail fast), so a reorg stall
+// can neither outlive the HTTP write deadline nor tie up every HTTP/WS call
+// slot.
+type publishAdmissionLimits struct {
+	maxWait   time.Duration
+	parkSlots chan struct{}
+}
+
+func newPublishAdmissionLimits(maxWait time.Duration, maxParked int) publishAdmissionLimits {
+	if maxWait <= 0 {
+		maxWait = DefaultPublishReorgWaitBudget
+	}
+	if maxParked <= 0 {
+		maxParked = DefaultMaxParkedPublishes
+	}
+	return publishAdmissionLimits{
+		maxWait:   maxWait,
+		parkSlots: make(chan struct{}, maxParked),
+	}
+}
+
+// publishRawTransaction runs the state-dependent refusal precedence checks
+// AND the insertion of ledger.publishRawTransaction inside ONE AccountPool
+// admission attempt (LUP-196): every chain read (expected chain id, token
+// existence, the negative-amount verifier probe, validation) happens under the
+// attempt's reorg ticket, so a verdict reached against transient reorg state
+// (e.g. "data non existent" for a token rolled back by a losing side chain) is
+// discarded and the whole publish re-runs after the window. Both backend paths
+// share this: the fallback inserts with the attempt's admit directly, and the
+// SubmitTx path (node mempool) joins the attempt via ContextWithAdmission.
+func publishRawTransaction(ctx context.Context, b *Backend, limits publishAdmissionLimits, blk *nom.AccountBlock, negativeAmount bool) error {
+	if b.AccountPool == nil {
+		// No AccountPool (and hence no reorg fence) to coordinate with.
+		return publishRawTransactionAttempt(ctx, b, blk, negativeAmount, nil)
+	}
+	admitErr := b.AccountPool.AdmitAccountBlockTransactionWith(ctx, chain.AdmissionWaitPolicy{
+		MaxWait:   limits.maxWait,
+		ParkSlots: limits.parkSlots,
+	}, func(admit chain.AdmitFunc) error {
+		return publishRawTransactionAttempt(ctx, b, blk, negativeAmount, admit)
+	})
+	if admitErr == nil {
+		return nil
+	}
+	// Attempt verdicts are always already-formatted *RPCErrors; fence verdicts
+	// (reorg in progress, park budget/slots exhausted, ctx ended, admissions
+	// halted) never are, and still need formatting.
+	var rpcErr *RPCError
+	if errors.As(admitErr, &rpcErr) {
+		return rpcErr
+	}
+	return formatPublishTxError(b, blk, admitErr)
+}
+
+// publishRawTransactionAttempt is one attempt of publishRawTransaction. admit
+// is nil only when b has no AccountPool.
+func publishRawTransactionAttempt(ctx context.Context, b *Backend, blk *nom.AccountBlock, negativeAmount bool, admit chain.AdmitFunc) error {
+	// Resolve expectedChainID and token existence under a short-lived MomentumStore
+	// snapshot before running refusal precedence checks and admission.
+	expectedChainID := b.params().ChainIdentifier()
+	var unknownToken bool
+	if b.MomentumPool != nil {
+		ms, rel, err := requireMomentumStore(b)
+		if err != nil {
+			return err
+		}
+		if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil && frontier.ChainIdentifier != 0 {
+			expectedChainID = frontier.ChainIdentifier
+		}
+		if blk.TokenStandard != types.ZeroTokenStandard {
+			vctx, vErr := newRPCVmContext(ms, types.TokenContract, b.params(), b.Consensus)
+			var known bool
+			if vErr == nil {
+				if ti, tErr := token.GetTokenInfo(vctx, blk.TokenStandard); tErr == nil && ti != nil {
+					known = true
+				}
+			}
+			unknownToken = !known
+		}
+		rel()
+	} else if blk.TokenStandard != types.ZeroTokenStandard {
+		unknownToken = true
+	}
+
+	// P7-35 & P7-36 canonical refusal precedence order:
+	//   1. Non-zero wrong chainIdentifier (chainIdentifier == 0 flows to verifier -> "momentum chain-identifier is missing")
+	if blk.ChainIdentifier != 0 && expectedChainID != 0 && blk.ChainIdentifier != expectedChainID {
+		return &RPCError{
+			Code:    ErrCodeDefault,
+			Message: fmt.Sprintf("the block has a different network Id (%d) from the node (%d)", blk.ChainIdentifier, expectedChainID),
+		}
+	}
+	//   2. Embedded contract address
+	if types.IsEmbeddedAddress(blk.Address) {
+		return &RPCError{Code: ErrCodeDefault, Message: "cannot publish a block for an embedded contract address"}
+	}
+	//   3. Unknown token standard
+	if unknownToken {
+		return &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrDataNonExistent.Error()}
+	}
+	//   4. BlockTypeContractSend only (BlockTypeContractReceive flows to verifier -> "account-block type is not suitable for user-blocks")
+	if blk.BlockType == nom.BlockTypeContractSend {
+		return &RPCError{Code: ErrCodeDefault, Message: "can't apply BlockTypeContractSend"}
+	}
+	//   5. Verifier stage: handle deferred negative amount (P7-36 B-10, P7-41) after
+	//      earlier verifier checks (height/previous incl. first-descendant anchor,
+	//      MA!=0, version, chainId==0, blockType) run in canonical verifier order,
+	//      with negative amount winning over ErrABDescendantMustBeZero.
+	if negativeAmount {
+		if b.MomentumPool != nil {
+			probe := blk.Copy()
+			probe.Amount = common.Uint256{0, 0, 0, uint64(1) << 63}
+			vctx := verifier.NewPoolContext(b.MomentumPool, b.AccountPool, b.params())
+			if err := verifier.VerifyAccountBlock(vctx, probe, true); err != nil {
+				if errors.Is(err, vmerr.ErrABAmountTooBig) || errors.Is(err, vmerr.ErrABDescendantMustBeZero) {
+					return &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABAmountNegative.Error()}
+				}
+				return formatPublishTxError(b, blk, err)
+			}
+		}
+		return &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABAmountNegative.Error()}
+	}
+
+	if b.SubmitTx != nil {
+		submitCtx := ctx
+		if admit != nil {
+			// The node mempool admission (ProtocolManager.AdmitAccountBlock)
+			// joins this attempt, so its validation and insert share the
+			// ticket that covered the checks above.
+			submitCtx = b.AccountPool.ContextWithAdmission(ctx, admit)
+		}
+		if err := b.SubmitTx(submitCtx, blk); err != nil {
+			return formatPublishTxError(b, blk, err)
+		}
+		return nil
+	}
+
+	if b.Supervisor == nil || admit == nil || b.MomentumPool == nil {
+		return &RPCError{Code: ErrCodeDefault, Message: "transaction submission unavailable"}
+	}
+	ms, rel, err := requireMomentumStore(b)
+	if err != nil {
+		return err
+	}
+	defer rel()
+
+	vctx := verifier.NewPoolContext(b.MomentumPool, b.AccountPool, b.params())
+	tx, err := b.Supervisor.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
+		StrictPoW:            true,
+		ContractReceiveRules: true,
+		External:             true,
+		MomentumStore:        ms,
+		StoreLoader:          b.MomentumPool.GetMomentumStoreAt,
+	})
+	if err != nil {
+		return formatPublishTxError(b, blk, err)
+	}
+	isDP := false
+	pF, pW := pow.MinResourcePrice, pow.MinResourcePrice
+	if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
+		isDP = b.MomentumPool.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
+		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
+	}
+	if err := admit(tx, isDP, pF, pW); err != nil {
+		return formatPublishTxError(b, blk, err)
+	}
+	return nil
+}
+
+func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager, opts ledgerAPIOptions) {
 	d.RegisterModule("ledger")
 	oversizedMomCache := newOversizedMomentumCache(maxOversizedMomentumCacheEntries)
 
@@ -445,7 +622,8 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 
 	// 2. ledger.publishRawTransaction([block: AccountBlock]) -> null
 	//    Enforces: non-null, !IsEmbeddedAddress, empty DescendantBlocks,
-	//    user block type, known ZTS, matching chain id, <=77 digits, <=10,000 depth.
+	//    user block type, known ZTS, matching chain id, <=77 digits, <=10,000 depth,
+	//    <=10,000 blocks in the descendant tree (root included).
 	d.RegisterMethod("ledger.publishRawTransaction", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 0, 1)
 		if err != nil {
@@ -459,108 +637,8 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 		if err != nil {
 			return nil, err
 		}
-
-		// Resolve expectedChainID and token existence under a short-lived MomentumStore
-		// snapshot before running refusal precedence checks and admission.
-		expectedChainID := b.params().ChainIdentifier()
-		var unknownToken bool
-		if b != nil && b.MomentumPool != nil {
-			ms, rel, err := requireMomentumStore(b)
-			if err != nil {
-				return nil, err
-			}
-			if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil && frontier.ChainIdentifier != 0 {
-				expectedChainID = frontier.ChainIdentifier
-			}
-			if blk.TokenStandard != types.ZeroTokenStandard {
-				vctx, vErr := newRPCVmContext(ms, types.TokenContract, b.params(), b.Consensus)
-				var known bool
-				if vErr == nil {
-					if ti, tErr := token.GetTokenInfo(vctx, blk.TokenStandard); tErr == nil && ti != nil {
-						known = true
-					}
-				}
-				unknownToken = !known
-			}
-			rel()
-		} else if blk.TokenStandard != types.ZeroTokenStandard {
-			unknownToken = true
-		}
-
-		// P7-35 & P7-36 canonical refusal precedence order:
-		//   1. Non-zero wrong chainIdentifier (chainIdentifier == 0 flows to verifier -> "momentum chain-identifier is missing")
-		if blk.ChainIdentifier != 0 && expectedChainID != 0 && blk.ChainIdentifier != expectedChainID {
-			return nil, &RPCError{
-				Code:    ErrCodeDefault,
-				Message: fmt.Sprintf("the block has a different network Id (%d) from the node (%d)", blk.ChainIdentifier, expectedChainID),
-			}
-		}
-		//   2. Embedded contract address
-		if types.IsEmbeddedAddress(blk.Address) {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: "cannot publish a block for an embedded contract address"}
-		}
-		//   3. Unknown token standard
-		if unknownToken {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrDataNonExistent.Error()}
-		}
-		//   4. BlockTypeContractSend only (BlockTypeContractReceive flows to verifier -> "account-block type is not suitable for user-blocks")
-		if blk.BlockType == nom.BlockTypeContractSend {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: "can't apply BlockTypeContractSend"}
-		}
-		//   5. Verifier stage: handle deferred negative amount (P7-36 B-10, P7-41) after
-		//      earlier verifier checks (height/previous incl. first-descendant anchor,
-		//      MA!=0, version, chainId==0, blockType) run in canonical verifier order,
-		//      with negative amount winning over ErrABDescendantMustBeZero.
-		if negativeAmount {
-			if b != nil && b.MomentumPool != nil {
-				probe := blk.Copy()
-				probe.Amount = common.Uint256{0, 0, 0, uint64(1) << 63}
-				vctx := verifier.NewPoolContext(b.MomentumPool, b.AccountPool, b.params())
-				if err := verifier.VerifyAccountBlock(vctx, probe, true); err != nil {
-					if errors.Is(err, vmerr.ErrABAmountTooBig) || errors.Is(err, vmerr.ErrABDescendantMustBeZero) {
-						return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABAmountNegative.Error()}
-					}
-					return nil, formatPublishTxError(b, blk, err)
-				}
-			}
-			return nil, &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABAmountNegative.Error()}
-		}
-
-		if b.SubmitTx != nil {
-			if err := b.SubmitTx(ctx, blk); err != nil {
-				return nil, formatPublishTxError(b, blk, err)
-			}
-			return nil, nil
-		}
-
-		if b.Supervisor == nil || b.AccountPool == nil || b.MomentumPool == nil {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: "transaction submission unavailable"}
-		}
-		ms, rel, err := requireMomentumStore(b)
-		if err != nil {
+		if err := publishRawTransaction(ctx, b, opts.publish, blk, negativeAmount); err != nil {
 			return nil, err
-		}
-		defer rel()
-
-		vctx := verifier.NewPoolContext(b.MomentumPool, b.AccountPool, b.params())
-		tx, err := b.Supervisor.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
-			StrictPoW:            true,
-			ContractReceiveRules: true,
-			External:             true,
-			MomentumStore:        ms,
-			StoreLoader:          b.MomentumPool.GetMomentumStoreAt,
-		})
-		if err != nil {
-			return nil, formatPublishTxError(b, blk, err)
-		}
-		isDP := false
-		pF, pW := pow.MinResourcePrice, pow.MinResourcePrice
-		if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
-			isDP = b.MomentumPool.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
-			pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
-		}
-		if err := b.AccountPool.AddAccountBlockTransaction(tx, isDP, pF, pW); err != nil {
-			return nil, formatPublishTxError(b, blk, err)
 		}
 		return nil, nil
 	})
@@ -1333,7 +1411,8 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager) {
 				return nil, err
 			}
 		default:
-			return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("the subscription %s does not exist/is not available", stream)}
+			// LUP-199: bound the echoed client-supplied stream name.
+			return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("the subscription %s does not exist/is not available", truncateForEcho(stream, maxEchoBytes))}
 		}
 		return subs.Subscribe(wc.id, stream, addr, wc.enqueueSub)
 	})

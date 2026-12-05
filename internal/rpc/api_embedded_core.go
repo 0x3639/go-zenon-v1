@@ -85,13 +85,20 @@ func queryUncollectedReward(b *Backend, contractAddr types.Address, addr types.A
 	}, nil
 }
 
-func queryRewardHistoryByPage(b *Backend, contractAddr types.Address, addr types.Address, pageIndex, pageSize uint32) (rpcRewardHistoryList, error) {
+// queryRewardHistoryByPage serves the four getFrontierRewardByPage endpoints.
+// It scans every reward history record of addr, so ctx is checked before the
+// view is acquired and before each record so that a canceled or timed-out
+// request stops early. Its count and paging semantics are unchanged here.
+func queryRewardHistoryByPage(ctx context.Context, b *Backend, contractAddr types.Address, addr types.Address, pageIndex, pageSize uint32) (rpcRewardHistoryList, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return rpcRewardHistoryList{}, ctx.Err()
+	}
 	ms, rel, err := requireMomentumStore(b)
 	if err != nil {
 		return rpcRewardHistoryList{}, err
 	}
 	defer rel()
-	vctx, err := newRPCVmContext(ms, contractAddr, b.params(), b.Consensus)
+	vctx, err := b.contractVmContext(ms, contractAddr)
 	if err != nil {
 		return rpcRewardHistoryList{}, err
 	}
@@ -108,6 +115,9 @@ func queryRewardHistoryByPage(b *Backend, contractAddr types.Address, addr types
 
 	var all []rpcRewardHistoryEntry
 	for it.First(); it.Valid(); it.Next() {
+		if ctx != nil && ctx.Err() != nil {
+			return rpcRewardHistoryList{}, ctx.Err()
+		}
 		key := it.Key()
 		if len(key) < 1+types.AddressSize+8 {
 			continue
@@ -142,6 +152,93 @@ func queryRewardHistoryByPage(b *Backend, contractAddr types.Address, addr types
 		Count: int64(len(all)),
 		List:  page,
 	}, nil
+}
+
+// pillarEpochHistoryPage serves one page of embedded.pillar.getPillarEpochHistory
+// with go-zenon's PillarApi.GetPillarEpochHistory semantics:
+//
+//   - Count is the number of epochs the pillar contract has processed
+//     (lastEpochUpdate.LastEpoch + 1, so 0 before the first epoch), not the
+//     number of records stored for name. It is computed as in go-zenon, so it
+//     wraps to math.MinInt64 for a LastEpoch of math.MaxInt64.
+//   - The page starts at epoch LastEpoch - pageIndex*pageSize and returns one
+//     entry per epoch, newest first, stopping after pageSize entries or after
+//     epoch 0. The product is computed in int64, as go-zenon dev does;
+//     go-zenon master's uint32 product wraps for a large pageIndex and returns
+//     the newest epochs instead of an empty page.
+//   - An epoch with no record for name yields an entry with zero percentages,
+//     zero block counts and weight "0".
+//
+// A missing lastEpochUpdate reads as LastEpoch -1 and gives count 0 and an
+// empty page. The pillar contract never stores any other negative LastEpoch.
+// A malformed negative marker gives count LastEpoch + 1 and an empty page,
+// with no epoch reads. go-zenon returns the same for every negative marker
+// except one below math.MinInt64 + pageIndex*pageSize, where its int64
+// subtraction wraps and it walks zero-filled epochs near math.MaxInt64.
+//
+// go-zenon scans every record of each epoch and keeps the one whose name
+// matches. Here each epoch is a single point lookup of
+// [0x05] || le_u64(epoch) || name, which returns the same record as long as
+// the chain state is well formed. The two differ only on corrupt state:
+// go-zenon unpacks every pillar's record in the epoch and fails if any of
+// them is corrupt, while this lookup reads and unpacks only name's record.
+// A request therefore costs one lastEpochUpdate read plus at most pageSize
+// exact-key reads, however many pillars and epochs are stored. The caller
+// checks ctx before acquiring the view; ctx is checked again before every
+// epoch read so that a canceled or timed-out request stops early.
+func pillarEpochHistoryPage(ctx context.Context, vctx abi_common.VmContext, name string, pageIndex, pageSize uint32) (rpcPillarEpochHistoryList, error) {
+	le, err := abi_common.GetLastEpochUpdate(vctx)
+	if err != nil {
+		return rpcPillarEpochHistoryList{}, err
+	}
+	epoch := int64(-1)
+	if le.LastEpoch >= 0 {
+		// pageIndex*pageSize is at most (2^32-1)*1024 < 2^42, so this cannot
+		// overflow for a non-negative LastEpoch.
+		epoch = le.LastEpoch - int64(pageIndex)*int64(pageSize)
+	}
+	// Entries on this page: min(pageSize, epoch+1), written so that epoch+1
+	// cannot overflow when epoch is math.MaxInt64.
+	n := 0
+	if epoch >= 0 {
+		n = int(pageSize)
+		if epoch < int64(pageSize) {
+			n = int(epoch) + 1
+		}
+	}
+	out := rpcPillarEpochHistoryList{
+		Count: le.LastEpoch + 1,
+		List:  make([]rpcPillarEpochHistory, 0, n),
+	}
+	// epoch only decreases and the loop stops once it is negative, so epoch--
+	// never wraps and epoch 0 is the last one read.
+	for remaining := pageSize; remaining > 0 && epoch >= 0; remaining-- {
+		if ctx != nil && ctx.Err() != nil {
+			return rpcPillarEpochHistoryList{}, ctx.Err()
+		}
+		e := uint64(epoch)
+		entry := rpcPillarEpochHistory{
+			Name:   name,
+			Epoch:  e,
+			Weight: AmountJSON(common.ZeroUint256()),
+		}
+		h, err := pillar.GetPillarEpochHistory(vctx, e, name)
+		switch {
+		case err == nil:
+			entry.GiveBlockRewardPercentage = h.GiveBlockRewardPercentage
+			entry.GiveDelegateRewardPercentage = h.GiveDelegateRewardPercentage
+			entry.ProducedBlockNum = h.ProducedBlockNum
+			entry.ExpectedBlockNum = h.ExpectedBlockNum
+			entry.Weight = AmountJSON(h.Weight)
+		case errors.Is(err, vmerr.ErrDataNonExistent):
+			// No record for name in this epoch: keep the zero entry.
+		default:
+			return rpcPillarEpochHistoryList{}, err
+		}
+		out.List = append(out.List, entry)
+		epoch--
+	}
+	return out, nil
 }
 
 func computeRevokeWindow(regTime, nowUnix, lockTime, revokeThresh int64) (isRevocable bool, cooldown int64) {
@@ -412,7 +509,7 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		return queryUncollectedReward(b, types.PillarContract, addr)
 	})
 
-	d.RegisterMethod("embedded.pillar.getFrontierRewardByPage", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("embedded.pillar.getFrontierRewardByPage", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -425,7 +522,7 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		return queryRewardHistoryByPage(b, types.PillarContract, addr, pIdx, pSize)
+		return queryRewardHistoryByPage(ctx, b, types.PillarContract, addr, pIdx, pSize)
 	})
 
 	d.RegisterMethod("embedded.pillar.getQsrRegistrationCost", func(_ context.Context, raw json.RawMessage) (any, error) {
@@ -599,7 +696,7 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		}, nil
 	})
 
-	d.RegisterMethod("embedded.pillar.getPillarEpochHistory", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("embedded.pillar.getPillarEpochHistory", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -608,78 +705,36 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		if len(name) > MaxPillarNameLen {
-			return nil, &RPCError{Code: ErrCodeDefault, Message: "pillar name exceeds 40 bytes"}
-		}
+		// go-zenon dev checks pageSize before the name length, so a request
+		// that breaks both bounds reports the pageSize error.
 		pIdx, pSize, err := decodePageParams(params, 1, MaxPageSize)
 		if err != nil {
 			return nil, err
+		}
+		if len(name) > MaxPillarNameLen {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "pillar name exceeds 40 bytes"}
+		}
+		// A request canceled before it starts fails without acquiring the
+		// view, even when the page would be empty (pageSize 0, a page past
+		// epoch 0 or no lastEpochUpdate) and the walk would never run.
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		ms, rel, err := requireMomentumStore(b)
 		if err != nil {
 			return nil, err
 		}
 		defer rel()
-		vctx, err := newRPCVmContext(ms, types.PillarContract, b.params(), b.Consensus)
+		vctx, err := b.contractVmContext(ms, types.PillarContract)
 		if err != nil {
 			return nil, err
 		}
-
-		it, err := vctx.NewStorageIter([]byte{pillar.PrefixPillarEpochHistory})
-		if err != nil {
-			return nil, err
-		}
-		defer it.Close()
-
-		var all []rpcPillarEpochHistory
-		for it.First(); it.Valid(); it.Next() {
-			key := it.Key()
-			// Key layout: ... || [0x05] || le_u64(epoch) || raw_bytes(name)
-			// Find prefix offset by scanning from AccountContractStorage subkey.
-			subIdx := findSubkeyPrefixOffset(key, pillar.PrefixPillarEpochHistory, 1+8)
-			if subIdx < 0 {
-				continue
-			}
-			sub := key[subIdx:]
-			epoch := binary.LittleEndian.Uint64(sub[1:9])
-			entryName := string(sub[9:])
-			if entryName != name {
-				continue
-			}
-			var h pillar.PillarEpochHistory
-			if err := pillar.ABI().UnpackVariable(&h, "pillarEpochHistory", it.Value()); err != nil {
-				continue
-			}
-			all = append(all, rpcPillarEpochHistory{
-				Name:                         entryName,
-				Epoch:                        epoch,
-				GiveBlockRewardPercentage:    h.GiveBlockRewardPercentage,
-				GiveDelegateRewardPercentage: h.GiveDelegateRewardPercentage,
-				ProducedBlockNum:             h.ProducedBlockNum,
-				ExpectedBlockNum:             h.ExpectedBlockNum,
-				Weight:                       AmountJSON(h.Weight),
-			})
-		}
-		if err := it.Error(); err != nil {
-			return nil, err
-		}
-		slices.SortFunc(all, func(a, b rpcPillarEpochHistory) int {
-			if a.Epoch > b.Epoch {
-				return -1
-			}
-			if a.Epoch < b.Epoch {
-				return 1
-			}
-			return 0
-		})
-		page, _ := paginateSlice(all, pIdx, pSize)
-		return rpcPillarEpochHistoryList{
-			Count: int64(len(all)),
-			List:  page,
-		}, nil
+		return pillarEpochHistoryPage(ctx, vctx, name, pIdx, pSize)
 	})
 
-	d.RegisterMethod("embedded.pillar.getPillarsHistoryByEpoch", func(_ context.Context, raw json.RawMessage) (any, error) {
+	// getPillarsHistoryByEpoch scans every pillar's record for the epoch, so
+	// ctx is checked before the view is acquired and before each record.
+	d.RegisterMethod("embedded.pillar.getPillarsHistoryByEpoch", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -692,12 +747,15 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		ms, rel, err := requireMomentumStore(b)
 		if err != nil {
 			return nil, err
 		}
 		defer rel()
-		vctx, err := newRPCVmContext(ms, types.PillarContract, b.params(), b.Consensus)
+		vctx, err := b.contractVmContext(ms, types.PillarContract)
 		if err != nil {
 			return nil, err
 		}
@@ -714,6 +772,9 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 
 		var all []rpcPillarEpochHistory
 		for it.First(); it.Valid(); it.Next() {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			key := it.Key()
 			subIdx := findSubkeyPrefixBytes(key, prefix[:])
 			if subIdx < 0 {
@@ -1258,7 +1319,7 @@ func registerEmbeddedSentinelAPI(d *Dispatcher, b *Backend) {
 		return queryUncollectedReward(b, types.SentinelContract, addr)
 	})
 
-	d.RegisterMethod("embedded.sentinel.getFrontierRewardByPage", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("embedded.sentinel.getFrontierRewardByPage", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -1271,7 +1332,7 @@ func registerEmbeddedSentinelAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		return queryRewardHistoryByPage(b, types.SentinelContract, addr, pIdx, pSize)
+		return queryRewardHistoryByPage(ctx, b, types.SentinelContract, addr, pIdx, pSize)
 	})
 }
 
@@ -1310,7 +1371,7 @@ func registerEmbeddedStakeAPI(d *Dispatcher, b *Backend) {
 		return queryUncollectedReward(b, types.StakeContract, addr)
 	})
 
-	d.RegisterMethod("embedded.stake.getFrontierRewardByPage", func(_ context.Context, raw json.RawMessage) (any, error) {
+	d.RegisterMethod("embedded.stake.getFrontierRewardByPage", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		params, err := decodeParams(raw, 3, 3)
 		if err != nil {
 			return nil, err
@@ -1323,7 +1384,7 @@ func registerEmbeddedStakeAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		return queryRewardHistoryByPage(b, types.StakeContract, addr, pIdx, pSize)
+		return queryRewardHistoryByPage(ctx, b, types.StakeContract, addr, pIdx, pSize)
 	})
 
 	d.RegisterMethod("embedded.stake.getEntriesByAddress", func(_ context.Context, raw json.RawMessage) (any, error) {

@@ -154,8 +154,9 @@ func newAttrFixture(t *testing.T, chainLen int, origin *attrStubPeer, others ...
 	f.d.sessionOriginPeer = origin
 	f.d.sessionProgress = clk.Now()
 	for _, dm := range f.chain {
-		f.d.hashQueueSet[dm.Momentum.Hash] = struct{}{}
-		f.d.insertOrderedHashLocked(dm.Momentum.Hash, dm.Momentum.Height)
+		if f.d.insertOrderedHashLocked(dm.Momentum.Hash, dm.Momentum.Height) {
+			f.d.hashQueueSet[dm.Momentum.Hash] = dm.Momentum.Height
+		}
 	}
 	f.d.mu.Unlock()
 	return f
@@ -740,8 +741,9 @@ func TestDeliverBlocks_LUP184_RequestMustOutliveVerification(t *testing.T) {
 				f.d.mu.Lock()
 				f.d.clearSessionQueuesLocked()
 				for _, dm := range f.chain {
-					f.d.hashQueueSet[dm.Momentum.Hash] = struct{}{}
-					f.d.insertOrderedHashLocked(dm.Momentum.Hash, dm.Momentum.Height)
+					if f.d.insertOrderedHashLocked(dm.Momentum.Hash, dm.Momentum.Height) {
+						f.d.hashQueueSet[dm.Momentum.Hash] = dm.Momentum.Height
+					}
 				}
 				f.d.peerBlockReqs[helper.id] = []*blockReq{req}
 				for _, h := range req.hashes {
