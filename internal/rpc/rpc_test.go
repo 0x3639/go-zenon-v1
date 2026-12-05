@@ -1140,6 +1140,44 @@ func TestAll12EmbeddedNamespacesAndJSONQuirks(t *testing.T) {
 	if res, err := callRPC(t, d, "embedded.accelerator.getPillarVotes", []any{"Alpha", []string{projID.String(), makeHash(9999).String()}}); err != nil || !strings.Contains(string(res), ",null]") {
 		t.Fatalf("accelerator.getPillarVotes = (%s, %v), want [vote, null]", res, err)
 	}
+	// Hash-list boundaries and errors through the bounded decoder (LUP-203, #66).
+	pillarVoteHashes := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = makeHash(uint64(20_000 + i)).String()
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name string
+		arg  any
+		want string
+	}{
+		{"null", json.RawMessage(`null`), `[]`},
+		{"empty", json.RawMessage(`[]`), `[]`},
+		{"one unknown", pillarVoteHashes(1), `[null]`},
+		{"null entry is ZeroHash", json.RawMessage(`[null]`), `[null]`},
+		{"1024 unknown", pillarVoteHashes(rpc.MaxPillarVoteHashes), "[" + strings.TrimSuffix(strings.Repeat("null,", rpc.MaxPillarVoteHashes), ",") + "]"},
+	} {
+		if res, err := callRPC(t, d, "embedded.accelerator.getPillarVotes", []any{"Alpha", tc.arg}); err != nil || string(res) != tc.want {
+			t.Fatalf("accelerator.getPillarVotes(%s) = (%.80s, %v), want %.80s", tc.name, res, err, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		arg  any
+		code int
+		msg  string
+	}{
+		{"1025 hashes", pillarVoteHashes(rpc.MaxPillarVoteHashes + 1), rpc.ErrCodeDefault, "hashes count 1025 exceeds max 1024"},
+		{"invalid hash", []any{projID.String(), nil, "zz"}, rpc.ErrCodeInvalidParams, "invalid argument 1: invalid hash at index 2: " + types.ErrInvalidHashHex.Error()},
+		{"number entry", []any{nil, 7}, rpc.ErrCodeInvalidParams, "invalid argument 1: cannot unmarshal number into expected type"},
+		{"non-array", projID.String(), rpc.ErrCodeInvalidParams, "invalid argument 1: cannot unmarshal string into expected type"},
+	} {
+		if _, err := callRPC(t, d, "embedded.accelerator.getPillarVotes", []any{"Alpha", tc.arg}); err == nil || err.Code != tc.code || err.Message != tc.msg {
+			t.Fatalf("accelerator.getPillarVotes(%s) error = %v, want (%d, %q)", tc.name, err, tc.code, tc.msg)
+		}
+	}
 
 	// --- Verify embedded.htlc (2) & embedded.ptlc (2) ---
 	if _, err := callRPC(t, d, "embedded.htlc.getById", []any{htlcID.String()}); err != nil {
