@@ -175,8 +175,11 @@ type AccountPool struct {
 	maxUncommittedAccounts    int
 	maxUncommittedBlocksTotal int
 
-	cachedRel     atomic.Pointer[cachedViewRelease]
-	momHelpers    atomic.Pointer[accountPoolMomentumHelpers]
+	cachedRel  atomic.Pointer[cachedViewRelease]
+	momHelpers atomic.Pointer[accountPoolMomentumHelpers]
+	// forceAddDirty asks MomentumPool to run a recency prune on its next commit.
+	// It is set when blocks enter without the admission recency check (force-add,
+	// snapshot restore) and when a prune keeps a block it could not judge.
 	forceAddDirty atomic.Bool
 
 	mu                sync.RWMutex
@@ -1286,7 +1289,8 @@ func (ap *AccountPool) RestoreUncommitted(snap *AccountPoolSnapshot) {
 // uncommitted user accounts, evicting each account's first definitively
 // rejected block and every higher-height descendant while deleting emptied
 // account managers. Blocks whose check hits an indeterminate error (storage
-// I/O, a closed snapshot, unreadable historical spork state) are kept (see
+// I/O, a closed snapshot, unreadable historical spork state) are kept, and the
+// pool re-arms its prune so the next momentum commit re-evaluates them (see
 // FilterUncommittedChain).
 func (ap *AccountPool) PruneStaleUncommitted(req *AcknowledgementRequirement) int {
 	batches, totalEvicted := ap.pruneStaleUncommittedDeferred(req)
@@ -1314,6 +1318,13 @@ func (ap *AccountPool) PruneStaleUncommittedDeferred(req *AcknowledgementRequire
 // pruneStaleUncommittedDeferred performs state eviction under ap.mu and returns
 // pending deletion notifications WITHOUT invoking listeners so callers such as
 // MomentumPool can fire callbacks strictly outside opMu and L1 AcquireInsert().
+//
+// When a block is kept only because its check hit an indeterminate error, this
+// pass has not judged it. MomentumPool consumes its prune triggers before the
+// pass runs, so forceAddDirty is set again here: the next momentum commit then
+// prunes once more, and keeps doing so until every kept block gets a verdict.
+// Without it a block that turned stale during a transient read failure would
+// sit in the pool until an unrelated rollback or spork change.
 func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequirement) ([]accountDeletionBatch, int) {
 	if req == nil || !req.Active() {
 		return nil, 0
@@ -1321,6 +1332,7 @@ func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequire
 
 	var batches []accountDeletionBatch
 	totalEvicted := 0
+	rearm := false
 
 	ap.mu.Lock()
 	if len(ap.managers) == 0 {
@@ -1335,7 +1347,10 @@ func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequire
 		for i, e := range mgr.entries {
 			blocks[i] = e.block
 		}
-		kept, evicted := req.FilterUncommittedChain(blocks)
+		kept, evicted, indeterminate := req.filterUncommittedChain(blocks)
+		if indeterminate {
+			rearm = true
+		}
 		if len(evicted) == 0 {
 			continue
 		}
@@ -1353,6 +1368,9 @@ func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequire
 			clear(mgr.entries[len(kept):])
 			mgr.entries = mgr.entries[:len(kept)]
 		}
+	}
+	if rearm {
+		ap.forceAddDirty.Store(true)
 	}
 	ap.mu.Unlock()
 	return batches, totalEvicted

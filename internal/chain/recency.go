@@ -196,10 +196,19 @@ func (r *AcknowledgementRequirement) Check(block *nom.AccountBlock) error {
 // suffix. Scanning continues past it, so a higher block that is definitely
 // stale still evicts itself and its descendants. Check keeps failing closed on
 // the kept block, so it is neither selected nor confirmed until its state is
-// readable again.
+// readable again. AccountPool pruning re-arms itself whenever it keeps a block
+// this way, so the next momentum commit re-evaluates it.
 func (r *AcknowledgementRequirement) FilterUncommittedChain(blocks []*nom.AccountBlock) (kept []*nom.AccountBlock, evicted []*nom.AccountBlock) {
+	kept, evicted, _ = r.filterUncommittedChain(blocks)
+	return kept, evicted
+}
+
+// filterUncommittedChain is FilterUncommittedChain plus indeterminate, which
+// reports whether at least one kept block was kept only because its Check
+// failed with an indeterminate error, so the verdict on it is still owed.
+func (r *AcknowledgementRequirement) filterUncommittedChain(blocks []*nom.AccountBlock) (kept []*nom.AccountBlock, evicted []*nom.AccountBlock, indeterminate bool) {
 	if len(blocks) == 0 {
-		return nil, nil
+		return nil, nil, false
 	}
 
 	sorted := make([]*nom.AccountBlock, len(blocks))
@@ -216,12 +225,19 @@ func (r *AcknowledgementRequirement) FilterUncommittedChain(blocks []*nom.Accoun
 	})
 
 	for i, blk := range sorted {
-		if blk == nil || IsAcknowledgementRejection(r.Check(blk)) {
+		var err error
+		if blk != nil {
+			err = r.Check(blk)
+		}
+		if blk == nil || IsAcknowledgementRejection(err) {
 			evicted = make([]*nom.AccountBlock, len(sorted)-i)
 			copy(evicted, sorted[i:])
 			break
 		}
+		if err != nil {
+			indeterminate = true
+		}
 		kept = append(kept, blk)
 	}
-	return kept, evicted
+	return kept, evicted, indeterminate
 }
