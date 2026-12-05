@@ -1150,7 +1150,7 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		batchZnn = &batchZnnKVReader{base: preView}
 	}
 
-	var allBlocks []*nom.AccountBlock
+	var allBlocks []committedAccountBlock
 	lastH := items[len(items)-1].Detailed.Momentum.Height
 	for i, item := range items {
 		m := item.Detailed.Momentum
@@ -1175,8 +1175,11 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 				PruneTargets: extractAccountAcks(item.Detailed.AccountBlocks),
 			})
 		}
-		if len(item.Detailed.AccountBlocks) > 0 {
-			allBlocks = append(allBlocks, item.Detailed.AccountBlocks...)
+		for _, blk := range item.Detailed.AccountBlocks {
+			allBlocks = append(allBlocks, committedAccountBlock{
+				block:          blk,
+				momentumHeight: m.Height,
+			})
 		}
 		if wantBasic {
 			inserted = append(inserted, m.Copy())
@@ -1241,7 +1244,7 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	var apBatches []accountDeletionBatch
 	if mp.accountPool != nil {
 		if len(allBlocks) > 0 {
-			apBatches = mp.accountPool.reconcileMomentumCommittedAt(allBlocks, lastH)
+			apBatches = mp.accountPool.reconcileMomentumCommittedBlocks(allBlocks)
 		}
 		if needPrune || mp.accountPool.consumeForceAddDirty() {
 			if pruned := mp.pruneStaleAccountPoolAfterCommit(lastH); len(pruned) > 0 {

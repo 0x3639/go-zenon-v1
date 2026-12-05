@@ -1874,3 +1874,153 @@ func TestRebroadcastRotatingFanoutAndEdgeScenarios(t *testing.T) {
 		})
 	})
 }
+
+// TestRebroadcastLifetimeAttemptCapAcrossHighAccountCount verifies that storing
+// lifetime attempt counters directly on AccountPool uncommitted entries enforces
+// MaxRebroadcastAttempts (16) even when >4,096 distinct uncommitted user accounts
+// are present without TTL eviction (pre-DP), preventing attempt-budget erasure.
+func TestRebroadcastLifetimeAttemptCapAcrossHighAccountCount(t *testing.T) {
+	const numAccounts = 5000 // > former MaxRebroadcastTrackedTxs (4096)
+
+	// Pure pre-DP env (no DynamicPlasmaSpork -> no automatic TTL eviction).
+	env := newProtoTestEnvWith(t, nil, protoTestEnvOptions{})
+	defer env.close()
+	pm := newDPLivenessPM(t, env)
+	probe := attachProbePeer(t, pm, env, 8850, 2048)
+	defer func() {
+		pm.Stop()
+		probe.close()
+	}()
+
+	var bob types.Address
+	bob[0], bob[19] = types.UserAddrByte, 0xee
+	ma := env.genesis.Identifier()
+
+	// Seed 5,000 distinct 1-block uncommitted user accounts directly into AccountPool.
+	addrs := make([]types.Address, numAccounts)
+	for i := 0; i < numAccounts; i++ {
+		var addr types.Address
+		addr[0] = types.UserAddrByte
+		addr[18] = byte((i + 1) >> 8)
+		addr[19] = byte(i + 1)
+		addrs[i] = addr
+		blk := &nom.AccountBlock{
+			Version:              1,
+			ChainIdentifier:      env.params.ChainIdentifier(),
+			BlockType:            nom.BlockTypeUserSend,
+			Height:               1,
+			MomentumAcknowledged: ma,
+			Address:              addr,
+			ToAddress:            bob,
+			Amount:               common.FromUint64(1),
+			TokenStandard:        types.ZnnTokenStandard,
+			FusedPlasma:          pow.AccountBlockBasePlasma,
+			BasePlasma:           pow.AccountBlockBasePlasma,
+			TotalPlasma:          pow.AccountBlockBasePlasma,
+		}
+		blk.Hash = blk.ComputeHash()
+		if err := env.ap.AddAccountBlockTransaction(&chain.AccountBlockTransaction{Block: blk}, false, 1000, 1000); err != nil {
+			t.Fatalf("seed account %d: %v", i, err)
+		}
+	}
+
+	// Pre-populate 15 lifetime attempts on every account head (just 1 attempt short
+	// of MaxRebroadcastAttempts=16), then advance past both RebroadcastMinPendingMomentumsPreDP
+	// and RebroadcastMaxCooldownMomentums so all 5,000 accounts are eligible for their
+	// 16th and FINAL attempt across 5000/64 = 79 rotating passes!
+	refs := make([]chain.UncommittedHeadRef, numAccounts)
+	for i, addr := range addrs {
+		p, ok := env.ap.PeekUncommittedUserHead(addr)
+		if !ok {
+			t.Fatalf("missing seeded head for account %d", i)
+		}
+		refs[i] = chain.UncommittedHeadRef{Address: addr, Hash: p.Hash}
+	}
+	for attempt := 0; attempt < int(protocol.MaxRebroadcastAttempts)-1; attempt++ {
+		env.ap.RecordUncommittedHeadRebroadcasts(refs, 1, protocol.MaxRebroadcastAttempts)
+	}
+
+	// Advance 25 pre-DP momentums (> MaxCooldown=24 and > MinPendingPreDP=6).
+	for h := 0; h < int(protocol.RebroadcastMaxCooldownMomentums)+2; h++ {
+		env.mp.AcquireInsert()
+		ms, rel := env.mp.GetFrontierMomentumStore()
+		prev, _ := ms.Frontier()
+		cand := &nom.Momentum{
+			Version:         env.params.Config().MomentumVersionV1,
+			ChainIdentifier: env.params.ChainIdentifier(),
+			PreviousHash:    prev.Hash,
+			Height:          prev.Height + 1,
+			TimestampUnix:   prev.TimestampUnix + 10,
+			PublicKey:       append([]byte(nil), env.producer.pub...),
+		}
+		tx, err := env.mvm.ApplyMomentum(ms, &nom.DetailedMomentum{Momentum: cand}, supervisor.ApplyMomentumOptions{
+			NowUnix: uint64(env.clock.Now().Unix()), BuildChangesHash: true, StoreLoader: env.mp.GetMomentumStoreAt,
+		})
+		rel()
+		if err != nil {
+			env.mp.ReleaseInsert()
+			t.Fatalf("ApplyMomentum h=%d: %v", cand.Height, err)
+		}
+		m := tx.Detailed.Momentum
+		m.Hash = m.ComputeHash()
+		m.Signature = ed25519.Sign(env.producer.priv, m.Hash[:])
+		ev, err := env.mp.AddMomentumTransactionDeferred(tx)
+		env.mp.ReleaseInsert()
+		if err != nil {
+			t.Fatalf("commit h=%d: %v", m.Height, err)
+		}
+		ev.Notify()
+	}
+
+	// Rotate through all 5,000 accounts (64/pass -> 79 passes total).
+	// Total blocks sent across the entire rotation MUST equal EXACTLY 5,000
+	// (one final 16th attempt each), and subsequent passes MUST send 0 forever!
+	totalSent := 0
+	for pass := 0; pass < 90; pass++ {
+		n := pm.RebroadcastEligibleTxs()
+		totalSent += n
+		_ = drainTxMsgs(probe.out)
+		if n == 0 {
+			break
+		}
+	}
+	if totalSent != numAccounts {
+		t.Fatalf("total 16th-attempt blocks sent across %d accounts = %d, want exact %d", numAccounts, totalSent, numAccounts)
+	}
+
+	// Advance another 30 momentums (past max cooldown) and confirm ZERO blocks are
+	// ever re-broadcast again (no budget erasure across 5,000 accounts)!
+	for h := 0; h < 30; h++ {
+		env.mp.AcquireInsert()
+		ms, rel := env.mp.GetFrontierMomentumStore()
+		prev, _ := ms.Frontier()
+		cand := &nom.Momentum{
+			Version:         env.params.Config().MomentumVersionV1,
+			ChainIdentifier: env.params.ChainIdentifier(),
+			PreviousHash:    prev.Hash,
+			Height:          prev.Height + 1,
+			TimestampUnix:   prev.TimestampUnix + 10,
+			PublicKey:       append([]byte(nil), env.producer.pub...),
+		}
+		tx, err := env.mvm.ApplyMomentum(ms, &nom.DetailedMomentum{Momentum: cand}, supervisor.ApplyMomentumOptions{
+			NowUnix: uint64(env.clock.Now().Unix()), BuildChangesHash: true, StoreLoader: env.mp.GetMomentumStoreAt,
+		})
+		rel()
+		if err != nil {
+			env.mp.ReleaseInsert()
+			t.Fatalf("ApplyMomentum post-cap: %v", err)
+		}
+		m := tx.Detailed.Momentum
+		m.Hash = m.ComputeHash()
+		m.Signature = ed25519.Sign(env.producer.priv, m.Hash[:])
+		ev, err := env.mp.AddMomentumTransactionDeferred(tx)
+		env.mp.ReleaseInsert()
+		if err != nil {
+			t.Fatalf("commit post-cap: %v", err)
+		}
+		ev.Notify()
+	}
+	if got := pm.RebroadcastEligibleTxs(); got != 0 {
+		t.Fatalf("post-cap RebroadcastEligibleTxs() across %d accounts = %d, want 0 (attempt cap violated!)", numAccounts, got)
+	}
+}

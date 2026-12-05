@@ -131,6 +131,15 @@ type UncommittedHeadPeek struct {
 	Difficulty           uint64
 	BasePlasma           uint64
 	AdmittedAtHeight     uint64
+	RebroadcastLastSent  uint64
+	RebroadcastAttempts  uint8
+}
+
+// UncommittedHeadRef identifies an uncommitted user head block for recording
+// per-entry lifetime re-broadcast progress.
+type UncommittedHeadRef struct {
+	Address types.Address
+	Hash    types.Hash
 }
 
 // AdmissionWaitPolicy bounds how one admission waits out momentum reorg
@@ -203,16 +212,20 @@ type StableStateProvider interface {
 }
 
 type uncommittedEntry struct {
-	block            *nom.AccountBlock
-	storedPatch      *storage.Patch // includes SetFrontier keys for descendants (in order) + block
-	admittedAtHeight uint64         // committed momentum height when inserted into AccountPool
+	block               *nom.AccountBlock
+	storedPatch         *storage.Patch // includes SetFrontier keys for descendants (in order) + block
+	admittedAtHeight    uint64         // committed momentum height when inserted into AccountPool
+	rebroadcastLastSent uint64         // committed momentum height of most recent head re-broadcast
+	rebroadcastAttempts uint8          // lifetime head re-broadcast count while this entry stays uncommitted
 }
 
 func (e uncommittedEntry) clone() uncommittedEntry {
 	return uncommittedEntry{
-		block:            e.block.Copy(),
-		storedPatch:      e.storedPatch.Clone(),
-		admittedAtHeight: e.admittedAtHeight,
+		block:               e.block.Copy(),
+		storedPatch:         e.storedPatch.Clone(),
+		admittedAtHeight:    e.admittedAtHeight,
+		rebroadcastLastSent: e.rebroadcastLastSent,
+		rebroadcastAttempts: e.rebroadcastAttempts,
 	}
 }
 
@@ -662,6 +675,9 @@ func (ap *AccountPool) HasUncommittedBlocks(addr types.Address) bool {
 
 // HasUncommittedBlock reports whether (addr, hh) is currently present as an
 // uncommitted entry in AccountPool without mutating ap.managers or allocating.
+// Uses an O(1) direct height-offset lookup for contiguous account chains (all
+// user accounts) with an O(log n) binary-search fallback for embedded chains
+// containing descendant-height gaps.
 func (ap *AccountPool) HasUncommittedBlock(addr types.Address, hh types.HashHeight) bool {
 	if hh.Height == 0 || hh.Hash == types.ZeroHash {
 		return false
@@ -672,13 +688,34 @@ func (ap *AccountPool) HasUncommittedBlock(addr types.Address, hh types.HashHeig
 		ap.mu.RUnlock()
 		return false
 	}
-	for _, e := range mgr.entries {
-		if e.block.Height == hh.Height && e.block.Hash == hh.Hash {
+	n := len(mgr.entries)
+	first := mgr.entries[0].block
+	last := mgr.entries[n-1].block
+	if first == nil || last == nil || hh.Height < first.Height || hh.Height > last.Height {
+		ap.mu.RUnlock()
+		return false
+	}
+	// O(1) direct height-offset fast path for contiguous chains.
+	if off := hh.Height - first.Height; off < uint64(n) {
+		if b := mgr.entries[off].block; b != nil && b.Height == hh.Height {
+			found := b.Hash == hh.Hash
 			ap.mu.RUnlock()
-			return true
+			return found
 		}
-		if e.block.Height > hh.Height {
-			break
+	}
+	// O(log n) fallback for embedded chains with descendant-height gaps.
+	lo, hi := 0, n-1
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		b := mgr.entries[mid].block
+		if b == nil || b.Height < hh.Height {
+			lo = mid + 1
+		} else if b.Height > hh.Height {
+			hi = mid - 1
+		} else {
+			found := b.Hash == hh.Hash
+			ap.mu.RUnlock()
+			return found
 		}
 	}
 	ap.mu.RUnlock()
@@ -758,9 +795,40 @@ func (ap *AccountPool) PeekUncommittedUserHead(addr types.Address) (UncommittedH
 		Difficulty:           b.Difficulty,
 		BasePlasma:           b.BasePlasma,
 		AdmittedAtHeight:     e.admittedAtHeight,
+		RebroadcastLastSent:  e.rebroadcastLastSent,
+		RebroadcastAttempts:  e.rebroadcastAttempts,
 	}
 	ap.mu.RUnlock()
 	return out, true
+}
+
+// RecordUncommittedHeadRebroadcasts updates the lifetime head re-broadcast
+// attempt counter (capped at maxAttempts) and last-sent momentum height directly
+// on each matching uncommitted user head entry so attempt budgets are never lost
+// to cache eviction regardless of uncommitted account count, and automatically
+// reset when the entry is confirmed, evicted, or replaced by a fork.
+func (ap *AccountPool) RecordUncommittedHeadRebroadcasts(heads []UncommittedHeadRef, sentAtHeight uint64, maxAttempts uint8) {
+	if ap == nil || len(heads) == 0 {
+		return
+	}
+	ap.mu.Lock()
+	for _, ref := range heads {
+		if types.IsEmbeddedAddress(ref.Address) {
+			continue
+		}
+		mgr, ok := ap.managers[ref.Address]
+		if !ok || len(mgr.entries) == 0 || mgr.entries[0].block == nil {
+			continue
+		}
+		if mgr.entries[0].block.Hash != ref.Hash {
+			continue
+		}
+		mgr.entries[0].rebroadcastLastSent = sentAtHeight
+		if mgr.entries[0].rebroadcastAttempts < maxAttempts {
+			mgr.entries[0].rebroadcastAttempts++
+		}
+	}
+	ap.mu.Unlock()
 }
 
 // GetAllUncommittedAddresses returns all addresses currently holding
@@ -2386,7 +2454,25 @@ func (ap *AccountPool) reconcileMomentumCommitted(committed []*nom.AccountBlock)
 	return ap.reconcileMomentumCommittedAt(committed, 0)
 }
 
+type committedAccountBlock struct {
+	block          *nom.AccountBlock
+	momentumHeight uint64
+}
+
 func (ap *AccountPool) reconcileMomentumCommittedAt(committed []*nom.AccountBlock, committedHeight uint64) []accountDeletionBatch {
+	if len(committed) == 0 {
+		return nil
+	}
+	items := make([]committedAccountBlock, 0, len(committed))
+	for _, blk := range committed {
+		if blk != nil {
+			items = append(items, committedAccountBlock{block: blk, momentumHeight: committedHeight})
+		}
+	}
+	return ap.reconcileMomentumCommittedBlocks(items)
+}
+
+func (ap *AccountPool) reconcileMomentumCommittedBlocks(committed []committedAccountBlock) []accountDeletionBatch {
 	if len(committed) == 0 {
 		return nil
 	}
@@ -2398,38 +2484,59 @@ func (ap *AccountPool) reconcileMomentumCommittedAt(committed []*nom.AccountBloc
 		ap.mu.Unlock()
 		return nil
 	}
-	if committedHeight == 0 {
+	var fallbackHeight uint64
+	needFallback := false
+	for _, item := range committed {
+		if item.block != nil && item.momentumHeight == 0 {
+			needFallback = true
+			break
+		}
+	}
+	if needFallback {
 		if view := ap.acquireRawStableView(); view != nil {
-			committedHeight = view.Height
+			fallbackHeight = view.Height
 			view.Release()
 		}
 	}
 
-	// Track highest committed (Hash, Height) ONLY for addresses present in ap.managers.
-	highest := make(map[types.Address]types.HashHeight)
-	for _, blk := range committed {
+	type confirmedProgress struct {
+		hh             types.HashHeight
+		momentumHeight uint64
+	}
+	// Track highest committed (Hash, Height) and the actual momentum height at
+	// which it confirmed ONLY for addresses present in ap.managers.
+	highest := make(map[types.Address]confirmedProgress)
+	for _, item := range committed {
+		blk := item.block
 		if blk == nil {
 			continue
 		}
 		if _, tracked := ap.managers[blk.Address]; !tracked {
 			continue
 		}
+		mh := item.momentumHeight
+		if mh == 0 {
+			mh = fallbackHeight
+		}
 		cur := highest[blk.Address]
-		if blk.Height >= cur.Height {
-			highest[blk.Address] = blk.Identifier()
+		if blk.Height > cur.hh.Height || (blk.Height == cur.hh.Height && mh >= cur.momentumHeight) {
+			highest[blk.Address] = confirmedProgress{
+				hh:             blk.Identifier(),
+				momentumHeight: mh,
+			}
 		}
 	}
 
-	for addr, confirmedHH := range highest {
+	for addr, prog := range highest {
 		mgr := ap.managers[addr]
 		if mgr == nil || len(mgr.entries) == 0 {
 			ap.removeManagerLocked(addr, mgr)
 			continue
 		}
 		var del []*nom.AccountBlock
-		if ap.pruneConfirmedPrefixLocked(addr, mgr, confirmedHH, &del) && committedHeight > 0 {
-			mgr.headSinceHeight = committedHeight
-			ap.noteHeadSinceLocked(addr, committedHeight)
+		if ap.pruneConfirmedPrefixLocked(addr, mgr, prog.hh, &del) && prog.momentumHeight > 0 {
+			mgr.headSinceHeight = prog.momentumHeight
+			ap.noteHeadSinceLocked(addr, prog.momentumHeight)
 		}
 		if len(mgr.entries) == 0 {
 			ap.removeManagerLocked(addr, mgr)

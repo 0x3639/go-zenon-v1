@@ -857,3 +857,271 @@ func TestAccountPoolZeroAllocFastPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountPoolHasUncommittedBlockDirectOffsetAndGappedFallback(t *testing.T) {
+	ap := NewAccountPool(nil)
+	alice := testUserAddr(244)
+	bob := testUserAddr(245)
+	ma := types.HashHeight{Hash: testHash(1), Height: 1}
+
+	// 1. 500-block contiguous user chain (MaxUncommittedBlocksPerAccount):
+	//    direct height-offset lookup must hit head, mid, and tail with 0 allocs.
+	blocks := make([]*nom.AccountBlock, MaxUncommittedBlocksPerAccount)
+	prevHash := types.ZeroHash
+	for i := 0; i < MaxUncommittedBlocksPerAccount; i++ {
+		blk := makePricedSendBlock(alice, bob, uint64(i+1), prevHash, ma, 21_000, 0, 21_000, 21_000, uint64(i+1))
+		if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: blk}, false, 1000, 1000); err != nil {
+			t.Fatalf("add h=%d: %v", i+1, err)
+		}
+		blocks[i] = blk
+		prevHash = blk.Hash
+	}
+	for _, idx := range []int{0, 249, MaxUncommittedBlocksPerAccount - 1} {
+		if !ap.HasUncommittedBlock(alice, blocks[idx].Identifier()) {
+			t.Fatalf("HasUncommittedBlock missed contiguous entry h=%d", idx+1)
+		}
+	}
+	tail := blocks[MaxUncommittedBlocksPerAccount-1]
+	wrongHashAtTail := types.HashHeight{Hash: testHash(0xfe), Height: tail.Height}
+	if ap.HasUncommittedBlock(alice, wrongHashAtTail) {
+		t.Fatal("HasUncommittedBlock matched wrong hash at tail height")
+	}
+	if ap.HasUncommittedBlock(alice, types.HashHeight{Hash: tail.Hash, Height: tail.Height + 1}) {
+		t.Fatal("HasUncommittedBlock matched out-of-range height")
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		if !ap.HasUncommittedBlock(alice, tail.Identifier()) {
+			panic("tail miss")
+		}
+	}); allocs != 0 {
+		t.Fatalf("HasUncommittedBlock tail hit allocated %.1f allocs/op, want 0", allocs)
+	}
+
+	// 2. Gapped embedded chain (DescendantBlocks precede their parent block in height):
+	//    entries stored at parent heights 3 (descendants 1, 2), 5 (descendant 4), and 6 (no descendants).
+	makeEmbeddedWithDescendants := func(startH uint64, prev types.Hash, numDesc int, tag byte) *nom.AccountBlock {
+		var descs []*nom.AccountBlock
+		curPrev := prev
+		curH := startH
+		for d := 0; d < numDesc; d++ {
+			desc := makeSendBlock(types.PlasmaContract, bob, curH, curPrev, ma, types.ZnnTokenStandard, uint64(d+1))
+			desc.BlockType = nom.BlockTypeContractSend
+			desc.Hash = desc.ComputeHash()
+			descs = append(descs, desc)
+			curPrev = desc.Hash
+			curH++
+		}
+		parent := makeReceiveBlock(types.PlasmaContract, curH, curPrev, ma, testHash(tag))
+		parent.DescendantBlocks = descs
+		parent.Hash = parent.ComputeHash()
+		return parent
+	}
+	e3 := makeEmbeddedWithDescendants(1, types.ZeroHash, 2, 0xc3) // parent height 3 (desc 1, 2)
+	e5 := makeEmbeddedWithDescendants(4, e3.Hash, 1, 0xc5)        // parent height 5 (desc 4)
+	e6 := makeEmbeddedWithDescendants(6, e5.Hash, 0, 0xc6)        // parent height 6
+	for _, eb := range []*nom.AccountBlock{e3, e5, e6} {
+		if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: eb}); err != nil {
+			t.Fatalf("ForceAdd embedded h=%d: %v", eb.Height, err)
+		}
+	}
+	for _, eb := range []*nom.AccountBlock{e3, e5, e6} {
+		if !ap.HasUncommittedBlock(types.PlasmaContract, eb.Identifier()) {
+			t.Fatalf("gapped fallback missed embedded parent h=%d", eb.Height)
+		}
+	}
+	for _, gapH := range []uint64{1, 2, 4, 7} {
+		if ap.HasUncommittedBlock(types.PlasmaContract, types.HashHeight{Hash: e5.Hash, Height: gapH}) {
+			t.Fatalf("gapped fallback falsely matched absent height %d", gapH)
+		}
+	}
+}
+
+func TestMomentumPoolCoalescedBatchPreservesActualConfirmationHeight(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	const ttl = 4
+	ap := NewAccountPoolWithConfig(AccountPoolConfig{
+		Stable:                  vs,
+		UncommittedUserBlockTTL: ttl,
+	})
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:    vs,
+		AccountPool: ap,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	// Commit genesis M1 with DynamicPlasmaSpork active from height 0, plus M2.
+	p1 := storage.NewPatch()
+	rawDP, err := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 0}.EncodeABI()
+	if err != nil {
+		t.Fatalf("EncodeABI DP: %v", err)
+	}
+	kDP := NomSporkKey(types.DynamicPlasmaSpork)
+	p1.Put(kDP[:], rawDP)
+	m1 := &nom.Momentum{Version: 1, ChainIdentifier: 1, Height: 1, TimestampUnix: 1_700_000_010}
+	m1.Hash = m1.ComputeHash()
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m1},
+		Changes:  p1,
+	}); err != nil {
+		t.Fatalf("M1: %v", err)
+	}
+	m2 := &nom.Momentum{Version: 2, ChainIdentifier: 1, PreviousHash: m1.Hash, Height: 2, TimestampUnix: 1_700_000_020, NextFusionPrice: 1000, NextWorkPrice: 1000}
+	m2.Hash = m2.ComputeHash()
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("M2: %v", err)
+	}
+
+	alice := testUserAddr(246)
+	carol := testUserAddr(247)
+	bob := testUserAddr(248)
+	a1 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m2.Identifier(), 21_000, 0, 21_000, 21_000, 1)
+	a2 := makePricedSendBlock(alice, bob, 2, a1.Hash, m2.Identifier(), 21_000, 0, 21_000, 21_000, 2)
+	c1 := makePricedSendBlock(carol, bob, 1, types.ZeroHash, m2.Identifier(), 21_000, 0, 21_000, 21_000, 3)
+	c2 := makePricedSendBlock(carol, bob, 2, c1.Hash, m2.Identifier(), 21_000, 0, 21_000, 21_000, 4)
+	for _, b := range []*nom.AccountBlock{a1, a2, c1, c2} {
+		if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: b}, true, 1000, 1000); err != nil {
+			t.Fatalf("admit %s@%d: %v", b.Address, b.Height, err)
+		}
+	}
+
+	// Single coalesced batch spanning heights 3..7:
+	//   - a1 confirms at height 3 -> alice's remaining suffix a2 has headSinceHeight = 3.
+	//     At batch tail height 7: 7 - 3 = 4 >= ttl(4), so a2 MUST expire immediately!
+	//   - c1 confirms at height 5 -> carol's remaining suffix c2 has headSinceHeight = 5.
+	//     At batch tail height 7: 7 - 5 = 2 < ttl(4), so c2 survives until height 9 (5 + 4),
+	//     NOT height 11 (7 + 4)!
+	mp.AcquireInsert()
+	bc, err := vs.NewBatchCommitter()
+	if err != nil {
+		mp.ReleaseInsert()
+		t.Fatalf("NewBatchCommitter: %v", err)
+	}
+	var items []CoalescedMomentumItem
+	prev := m2.Hash
+	for h := uint64(3); h <= 7; h++ {
+		var blks []*nom.AccountBlock
+		if h == 3 {
+			blks = []*nom.AccountBlock{a1}
+		} else if h == 5 {
+			blks = []*nom.AccountBlock{c1}
+		}
+		m := &nom.Momentum{
+			Version:         2,
+			ChainIdentifier: 1,
+			PreviousHash:    prev,
+			Height:          h,
+			TimestampUnix:   1_700_000_000 + h*10,
+			NextFusionPrice: 1000,
+			NextWorkPrice:   1000,
+		}
+		m.Hash = m.ComputeHash()
+		fp, fpErr := ensureMomentumFrontierPatch(m, storage.NewPatch())
+		if fpErr != nil {
+			bc.Abort()
+			mp.ReleaseInsert()
+			t.Fatalf("ensureMomentumFrontierPatch(%d): %v", h, fpErr)
+		}
+		if stErr := bc.Stage(h, m.Hash, fp); stErr != nil {
+			bc.Abort()
+			mp.ReleaseInsert()
+			t.Fatalf("bc.Stage(%d): %v", h, stErr)
+		}
+		items = append(items, CoalescedMomentumItem{
+			Detailed:  &nom.DetailedMomentum{Momentum: m, AccountBlocks: blks},
+			FullPatch: fp,
+		})
+		prev = m.Hash
+	}
+	evBatch, err := mp.CommitCoalescedBatch(bc, items)
+	mp.ReleaseInsert()
+	if err != nil {
+		t.Fatalf("CommitCoalescedBatch(3..7): %v", err)
+	}
+	evBatch.Notify()
+
+	if ap.HasUncommittedBlocks(alice) {
+		t.Fatal("alice suffix a2 (confirmed head a1 at height 3, ttl=4) was NOT evicted at batch tail height 7")
+	}
+	if !ap.HasUncommittedBlock(carol, c2.Identifier()) {
+		t.Fatal("carol suffix c2 (confirmed head c1 at height 5, ttl=4) was evicted prematurely at height 7")
+	}
+
+	// Height 8 (8 - 5 = 3 < 4): carol still survives.
+	m8 := &nom.Momentum{Version: 2, ChainIdentifier: 1, PreviousHash: prev, Height: 8, TimestampUnix: 1_700_000_080, NextFusionPrice: 1000, NextWorkPrice: 1000}
+	m8.Hash = m8.ComputeHash()
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m8},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("M8: %v", err)
+	}
+	if !ap.HasUncommittedBlock(carol, c2.Identifier()) {
+		t.Fatal("carol suffix c2 evicted prematurely at height 8")
+	}
+
+	// Height 9 (9 - 5 = 4 >= 4): carol MUST expire now (NOT at 7 + 4 = 11)!
+	m9 := &nom.Momentum{Version: 2, ChainIdentifier: 1, PreviousHash: m8.Hash, Height: 9, TimestampUnix: 1_700_000_090, NextFusionPrice: 1000, NextWorkPrice: 1000}
+	m9.Hash = m9.ComputeHash()
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m9},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("M9: %v", err)
+	}
+	if ap.HasUncommittedBlocks(carol) {
+		t.Fatal("carol suffix c2 (confirmed head c1 at height 5, ttl=4) was NOT evicted at height 9; batch tail wrongly extended TTL")
+	}
+}
+
+func TestAccountPoolRebroadcastAttemptsLifecycleAndSnapshot(t *testing.T) {
+	ap := NewAccountPool(nil)
+	alice := testUserAddr(249)
+	bob := testUserAddr(250)
+	ma := types.HashHeight{Hash: testHash(1), Height: 1}
+
+	a1 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, ma, 21_000, 0, 21_000, 21_000, 1)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: a1}, true, 1000, 1000); err != nil {
+		t.Fatalf("add a1: %v", err)
+	}
+	ap.RecordUncommittedHeadRebroadcasts([]UncommittedHeadRef{{Address: alice, Hash: a1.Hash}}, 10, 3)
+	ap.RecordUncommittedHeadRebroadcasts([]UncommittedHeadRef{{Address: alice, Hash: a1.Hash}}, 15, 3)
+	ap.RecordUncommittedHeadRebroadcasts([]UncommittedHeadRef{{Address: alice, Hash: a1.Hash}}, 20, 3)
+	ap.RecordUncommittedHeadRebroadcasts([]UncommittedHeadRef{{Address: alice, Hash: a1.Hash}}, 25, 3) // capped at 3
+
+	peek, ok := ap.PeekUncommittedUserHead(alice)
+	if !ok || peek.RebroadcastAttempts != 3 || peek.RebroadcastLastSent != 25 {
+		t.Fatalf("peek after 4 records (cap=3) = (%+v, %v), want attempts=3 lastSent=25", peek, ok)
+	}
+
+	// Snapshot/Restore preserves per-entry rebroadcast state across failed reorgs.
+	snap := ap.SnapshotUncommitted()
+	a1Better := makePricedSendBlock(alice, bob, 1, types.ZeroHash, ma, 42_000, 0, 21_000, 42_000, 2)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: a1Better}, true, 1000, 1000); err != nil {
+		t.Fatalf("Case-2 replacement: %v", err)
+	}
+	// Case-2 replacement resets attempts for the new head!
+	peekRepl, ok := ap.PeekUncommittedUserHead(alice)
+	if !ok || peekRepl.Hash != a1Better.Hash || peekRepl.RebroadcastAttempts != 0 || peekRepl.RebroadcastLastSent != 0 {
+		t.Fatalf("peek after Case-2 replacement = (%+v, %v), want fresh attempts=0", peekRepl, ok)
+	}
+
+	// Restoring snapshot brings back original a1 with its preserved attempts=3, lastSent=25.
+	ap.RestoreUncommitted(snap)
+	peekRestored, ok := ap.PeekUncommittedUserHead(alice)
+	if !ok || peekRestored.Hash != a1.Hash || peekRestored.RebroadcastAttempts != 3 || peekRestored.RebroadcastLastSent != 25 {
+		t.Fatalf("peek after restore = (%+v, %v), want a1 attempts=3 lastSent=25", peekRestored, ok)
+	}
+}

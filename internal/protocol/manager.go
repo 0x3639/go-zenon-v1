@@ -294,10 +294,9 @@ type ProtocolManager struct {
 
 	// rebroadcaster manages bounded, price-aware re-gossip of stuck uncommitted
 	// user blocks on canonical momentum commits (owned by tg).
-	rebroadcastWake        chan struct{}
-	rebroadcastListener    *rebroadcastMomentumListener
-	rebroadcastAcctWatcher *rebroadcastAccountListener
-	rebroadcaster          *txRebroadcaster
+	rebroadcastWake     chan struct{}
+	rebroadcastListener *rebroadcastMomentumListener
+	rebroadcaster       *txRebroadcaster
 
 	// deferredTxBytes is the TxMsg wire size currently retained by all peers'
 	// deferred admission queues (bounded by MaxDeferredTxBytes).
@@ -411,7 +410,6 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		rebroadcaster:   newTxRebroadcaster(),
 	}
 	pm.rebroadcastListener = &rebroadcastMomentumListener{pm: pm}
-	pm.rebroadcastAcctWatcher = &rebroadcastAccountListener{rb: pm.rebroadcaster}
 
 	pm.downloader = NewDownloader(DownloaderConfig{
 		CurrentHead:       pm.currentHead,
@@ -498,9 +496,6 @@ func (pm *ProtocolManager) Start(ctx context.Context) error {
 	}
 	pm.downloader.Start(tg.Context())
 	pm.fetcher.Start(tg.Context())
-	if pm.ap != nil && pm.rebroadcastAcctWatcher != nil {
-		pm.ap.RegisterListener(pm.rebroadcastAcctWatcher)
-	}
 	if pm.mp != nil && pm.rebroadcastListener != nil {
 		pm.mp.RegisterListener(pm.rebroadcastListener)
 	}
@@ -519,9 +514,6 @@ func (pm *ProtocolManager) Stop() {
 
 	if pm.mp != nil && pm.rebroadcastListener != nil {
 		pm.mp.UnregisterListener(pm.rebroadcastListener)
-	}
-	if pm.ap != nil && pm.rebroadcastAcctWatcher != nil {
-		pm.ap.UnregisterListener(pm.rebroadcastAcctWatcher)
 	}
 
 	// Disconnect active peers outside peerSetMu.

@@ -38,7 +38,10 @@ const (
 	RebroadcastMaxCooldownMomentums uint64 = 24
 
 	// MaxRebroadcastAttempts caps how many times a single uncommitted head block
-	// is re-broadcast before leaving final cleanup to AccountPool TTL eviction.
+	// is re-broadcast while it remains in AccountPool. Tracked directly on the
+	// uncommitted entry so attempt budgets are never erased by cache eviction
+	// regardless of uncommitted account count, and automatically reset if the
+	// block is evicted and later resubmitted.
 	MaxRebroadcastAttempts uint8 = 16
 
 	// MaxRebroadcastBlocksPerAccount bounds the contiguous prefix of price-eligible
@@ -54,21 +57,10 @@ const (
 	// BroadcastQueueMaxBytes).
 	MaxRebroadcastBytesPerPass = 256 * 1024
 
-	// MaxRebroadcastTrackedTxs bounds the per-head backoff history map.
-	MaxRebroadcastTrackedTxs = 4096
-
 	// rebroadcastPeerQueueHeadroomDiv limits best-effort re-broadcast enqueues
 	// to peers below 1/2 of BroadcastQueueMaxMsgs and BroadcastQueueMaxBytes.
 	rebroadcastPeerQueueHeadroomDiv = 2
 )
-
-type rebroadcastRecord struct {
-	addr             types.Address
-	height           uint64
-	admittedAtHeight uint64
-	lastSentHeight   uint64
-	attempts         uint8
-}
 
 type txRebroadcaster struct {
 	mu         sync.Mutex // leaf lock: NEVER held across AccountPool, MomentumPool, or peerSet calls
@@ -78,13 +70,10 @@ type txRebroadcaster struct {
 	lastPW     uint64
 	cursorAddr types.Address
 	peerOffset uint64
-	history    map[types.Hash]rebroadcastRecord
 }
 
 func newTxRebroadcaster() *txRebroadcaster {
-	return &txRebroadcaster{
-		history: make(map[types.Hash]rebroadcastRecord, 64),
-	}
+	return &txRebroadcaster{}
 }
 
 type rebroadcastMomentumListener struct {
@@ -107,25 +96,6 @@ func (l *rebroadcastMomentumListener) InsertMomentum(_ *nom.Momentum) {
 }
 
 func (l *rebroadcastMomentumListener) DeleteMomentum(_ *nom.Momentum) {}
-
-type rebroadcastAccountListener struct {
-	rb *txRebroadcaster
-}
-
-func (l *rebroadcastAccountListener) InsertAccountBlock(_ types.Address, _ *nom.AccountBlock) {}
-
-// DeleteAccountBlock clears backoff history whenever a block leaves AccountPool
-// (confirmed, evicted by TTL/LRU, or replaced by a fork) so a later resubmission
-// of identical signed bytes always receives a fresh re-broadcast budget.
-// Invoked strictly outside AccountPool locks and L1 (Unlock-Before-Callback Law).
-func (l *rebroadcastAccountListener) DeleteAccountBlock(_ types.Address, block *nom.AccountBlock) {
-	if l == nil || l.rb == nil || block == nil {
-		return
-	}
-	l.rb.mu.Lock()
-	delete(l.rb.history, block.Hash)
-	l.rb.mu.Unlock()
-}
 
 func (pm *ProtocolManager) runTxRebroadcaster(ctx context.Context) {
 	for {
@@ -159,12 +129,13 @@ func rebroadcastCooldown(attempts uint8) uint64 {
 func isHeadEligibleForRebroadcast(
 	frontierHeight, admittedAt, minPending uint64,
 	priceDropped, newlyPriceEligible bool,
-	rec rebroadcastRecord,
+	lastSentHeight uint64,
+	attempts uint8,
 ) bool {
-	if rec.attempts >= MaxRebroadcastAttempts {
+	if attempts >= MaxRebroadcastAttempts {
 		return false
 	}
-	if rec.attempts == 0 {
+	if attempts == 0 {
 		if (priceDropped || newlyPriceEligible) && frontierHeight > admittedAt {
 			return true
 		}
@@ -173,18 +144,18 @@ func isHeadEligibleForRebroadcast(
 	// If a price decrease just moved this head from underpriced to price-eligible,
 	// bypass the cooldown immediately once per transition (without re-firing on
 	// consecutive empty step-downs while already eligible).
-	if newlyPriceEligible && frontierHeight > rec.lastSentHeight {
+	if newlyPriceEligible && frontierHeight > lastSentHeight {
 		return true
 	}
 	// If a reorg rolled the chain back below lastSentHeight, allow recovery once
 	// the block is older than the frontier (or price dropped).
-	if frontierHeight < rec.lastSentHeight {
+	if frontierHeight < lastSentHeight {
 		if (priceDropped || newlyPriceEligible) && frontierHeight > admittedAt {
 			return true
 		}
 		return frontierHeight > admittedAt && frontierHeight-admittedAt >= minPending
 	}
-	return frontierHeight-rec.lastSentHeight >= rebroadcastCooldown(rec.attempts)
+	return frontierHeight-lastSentHeight >= rebroadcastCooldown(attempts)
 }
 
 func resolveRebroadcastBasePlasma(ms *chain.MomentumStore, params *common.ProtocolParams, blk *nom.AccountBlock) (uint64, bool) {
@@ -305,7 +276,6 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 		return 0
 	}
 	if !pm.ap.HasAnyUncommittedUserBlocks() {
-		pm.rebroadcaster.clearHistory()
 		return 0
 	}
 	if pm.ap.ReorgWindowOpen() {
@@ -376,7 +346,6 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 	addrs := pm.ap.GetAllUncommittedUserAddresses()
 	if len(addrs) == 0 {
 		release()
-		rb.clearHistory()
 		return 0
 	}
 
@@ -395,13 +364,9 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 		minPending = RebroadcastMinPendingMomentumsPreDP
 	}
 
-	type selectedHead struct {
-		block            *nom.AccountBlock
-		admittedAtHeight uint64
-	}
 	var (
 		selected         []*nom.AccountBlock
-		selectedHeads    []selectedHead
+		selectedHeads    []chain.UncommittedHeadRef
 		usedBytes        = 5 // outer RLP list header overhead
 		lastAdvancedAddr types.Address
 		hitPassCap       bool
@@ -416,17 +381,7 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 		if !ok {
 			continue
 		}
-
-		rb.mu.Lock()
-		rec := rb.history[peek.Hash]
-		rb.mu.Unlock()
-		// Re-admission after an earlier eviction resets stale backoff history
-		// even if DeleteAccountBlock callbacks did not run (e.g. unstarted PM).
-		if rec.attempts > 0 && (peek.AdmittedAtHeight > rec.lastSentHeight ||
-			(rec.admittedAtHeight > 0 && peek.AdmittedAtHeight != rec.admittedAtHeight)) {
-			rec = rebroadcastRecord{}
-		}
-		if rec.attempts >= MaxRebroadcastAttempts {
+		if peek.RebroadcastAttempts >= MaxRebroadcastAttempts {
 			continue
 		}
 
@@ -440,11 +395,19 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 				hasParent, parentPF, parentPW,
 				hasLast, prevPF, prevPW,
 			)
-			if !isHeadEligibleForRebroadcast(frontier.Height, peek.AdmittedAtHeight, minPending, priceDropped, newlyEligible, rec) {
+			if !isHeadEligibleForRebroadcast(
+				frontier.Height, peek.AdmittedAtHeight, minPending,
+				priceDropped, newlyEligible,
+				peek.RebroadcastLastSent, peek.RebroadcastAttempts,
+			) {
 				continue
 			}
 		} else if !isDP {
-			if !isHeadEligibleForRebroadcast(frontier.Height, peek.AdmittedAtHeight, minPending, false, false, rec) {
+			if !isHeadEligibleForRebroadcast(
+				frontier.Height, peek.AdmittedAtHeight, minPending,
+				false, false,
+				peek.RebroadcastLastSent, peek.RebroadcastAttempts,
+			) {
 				continue
 			}
 		}
@@ -479,7 +442,11 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 				hasParent, parentPF, parentPW,
 				hasLast, prevPF, prevPW,
 			)
-			if !isHeadEligibleForRebroadcast(frontier.Height, head.AdmittedAtHeight, minPending, priceDropped, newlyEligible, rec) {
+			if !isHeadEligibleForRebroadcast(
+				frontier.Height, head.AdmittedAtHeight, minPending,
+				priceDropped, newlyEligible,
+				peek.RebroadcastLastSent, peek.RebroadcastAttempts,
+			) {
 				continue
 			}
 		}
@@ -525,9 +492,9 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 			addedForAddr++
 		}
 		if addedForAddr > 0 {
-			selectedHeads = append(selectedHeads, selectedHead{
-				block:            head.Block,
-				admittedAtHeight: head.AdmittedAtHeight,
+			selectedHeads = append(selectedHeads, chain.UncommittedHeadRef{
+				Address: head.Block.Address,
+				Hash:    head.Block.Hash,
 			})
 			lastAdvancedAddr = addr
 		}
@@ -541,97 +508,17 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 	if len(selected) > 0 {
 		if sentPeers := pm.RebroadcastTxs(selected); sentPeers > 0 {
 			sentCount = len(selected)
-			rb.mu.Lock()
 			if lastAdvancedAddr != types.ZeroAddress {
+				rb.mu.Lock()
 				rb.cursorAddr = lastAdvancedAddr
+				rb.mu.Unlock()
 			}
-			// Record attempt budget on the account HEAD only, so tail blocks
-			// piggybacking behind head retain a fresh budget if head confirms.
-			for _, sh := range selectedHeads {
-				blk := sh.block
-				rec := rb.history[blk.Hash]
-				if rec.attempts > 0 && (sh.admittedAtHeight > rec.lastSentHeight ||
-					(rec.admittedAtHeight > 0 && sh.admittedAtHeight != rec.admittedAtHeight)) {
-					rec = rebroadcastRecord{}
-				}
-				rec.addr = blk.Address
-				rec.height = blk.Height
-				rec.admittedAtHeight = sh.admittedAtHeight
-				rec.lastSentHeight = frontierHeight
-				if rec.attempts < MaxRebroadcastAttempts {
-					rec.attempts++
-				}
-				rb.history[blk.Hash] = rec
-			}
-			rb.mu.Unlock()
+			// Record lifetime attempt budget directly on each uncommitted head
+			// entry (holding NO rb.mu or FrontierView), so tail blocks retain
+			// fresh budgets and attempt caps never reset under high account counts.
+			pm.ap.RecordUncommittedHeadRebroadcasts(selectedHeads, frontierHeight, MaxRebroadcastAttempts)
 		}
 	}
 
-	pm.pruneRebroadcastHistory(frontierHeight)
 	return sentCount
-}
-
-func (rb *txRebroadcaster) clearHistory() {
-	rb.mu.Lock()
-	if len(rb.history) > 0 {
-		clear(rb.history)
-	}
-	rb.mu.Unlock()
-}
-
-func (pm *ProtocolManager) pruneRebroadcastHistory(frontierHeight uint64) {
-	rb := pm.rebroadcaster
-	rb.mu.Lock()
-	n := len(rb.history)
-	if n == 0 || (n <= MaxRebroadcastTrackedTxs/2 && frontierHeight%16 != 0) {
-		rb.mu.Unlock()
-		return
-	}
-	type tracked struct {
-		hash   types.Hash
-		addr   types.Address
-		height uint64
-		sentAt uint64
-	}
-	snapshot := make([]tracked, 0, n)
-	for h, rec := range rb.history {
-		snapshot = append(snapshot, tracked{
-			hash:   h,
-			addr:   rec.addr,
-			height: rec.height,
-			sentAt: rec.lastSentHeight,
-		})
-	}
-	rb.mu.Unlock()
-
-	var stale []types.Hash
-	for _, item := range snapshot {
-		if !pm.ap.HasUncommittedBlock(item.addr, types.HashHeight{Hash: item.hash, Height: item.height}) {
-			stale = append(stale, item.hash)
-		}
-	}
-
-	rb.mu.Lock()
-	for _, h := range stale {
-		delete(rb.history, h)
-	}
-	for len(rb.history) > MaxRebroadcastTrackedTxs {
-		var (
-			oldestHash types.Hash
-			oldestSent uint64
-			first      = true
-		)
-		for h, rec := range rb.history {
-			if first || rec.lastSentHeight < oldestSent {
-				oldestHash = h
-				oldestSent = rec.lastSentHeight
-				first = false
-			}
-		}
-		if first {
-			break
-		}
-		delete(rb.history, oldestHash)
-	}
-	rb.mu.Unlock()
 }
