@@ -184,7 +184,8 @@ type FetcherConfig struct {
 	// RequestBlocks asks peerID for the announced momentum hashes via
 	// GetBlocksMsg, at most FetcherMaxRequestBatch at a time. While the
 	// Fetcher runs it is called from the Fetcher's sender goroutines; before
-	// Start it is called inline. It is never called once Stop has returned.
+	// the first Start it is called inline. It is never called between Stop
+	// returning and the next Start.
 	RequestBlocks func(peerID p2p.NodeID, hashes []types.Hash) error
 	// ImportBlock imports an admitted tip momentum (typically ReorgManager.ApplyBatch).
 	ImportBlock func(ctx context.Context, origin p2p.NodeID, dm *nom.DetailedMomentum) error
@@ -228,15 +229,21 @@ type Fetcher struct {
 	// is the current or an alternate announcer.
 	announcesByPr map[p2p.NodeID]int
 	nextEntryID   uint64
+	// oldestSince is at or before the since of every tracked entry, and zero
+	// when nothing was tracked at the last sweep. Entries only ever move to a
+	// later since, so an early value at worst causes one extra sweep, which
+	// recomputes it.
+	oldestSince time.Time
 	// sends holds the requests waiting to be written, per peer. sendOrder
 	// lists, oldest first, the peers with waiting requests that no sender
 	// has claimed.
 	sends     map[p2p.NodeID]*peerSends
 	sendOrder []p2p.NodeID
-	// started is set by Start. stopping is set by Stop before the TaskGroup is
-	// cancelled, and from then on no request is scheduled or written.
-	started  bool
-	stopping bool
+	// started is set while the Fetcher runs. stopped is set by Stop before the
+	// TaskGroup is cancelled and cleared by Start: while it is set Notify
+	// records nothing and no request is written.
+	started bool
+	stopped bool
 	// sendWG counts the RequestBlocks calls in progress; Stop waits for it.
 	sendWG sync.WaitGroup
 
@@ -267,7 +274,8 @@ func NewFetcher(cfg FetcherConfig) *Fetcher {
 }
 
 // Start launches the Fetcher's import loop and request senders under a
-// common.TaskGroup. It does nothing once Stop has been called.
+// common.TaskGroup. A Fetcher that was stopped may be started again: requests
+// that were waiting when it stopped are written then.
 func (f *Fetcher) Start(ctx context.Context) {
 	f.tgMu.Lock()
 	defer f.tgMu.Unlock()
@@ -275,37 +283,51 @@ func (f *Fetcher) Start(ctx context.Context) {
 		return
 	}
 	f.mu.Lock()
-	stopping := f.stopping
-	f.mu.Unlock()
-	if stopping {
-		return
+	f.stopped = false
+	f.started = true
+	// Requests scheduled while the Fetcher was stopped were queued but not
+	// listed for a sender. List their peers now, oldest request first.
+	var waiting []p2p.NodeID
+	for peer, ps := range f.sends {
+		if len(ps.items) > 0 && !ps.listed && !ps.claimed {
+			waiting = append(waiting, peer)
+		}
 	}
+	slices.SortFunc(waiting, func(a, b p2p.NodeID) int {
+		return cmp.Compare(f.sends[a].items[0].id, f.sends[b].items[0].id)
+	})
+	for _, peer := range waiting {
+		f.relistLocked(peer, f.sends[peer])
+	}
+	f.mu.Unlock()
+
 	tg := common.NewTaskGroup(ctx)
 	tg.Go(f.loop)
 	for range FetcherMaxConcurrentSends {
 		tg.Go(f.sender)
 	}
 	f.tg = tg
-
-	f.mu.Lock()
-	f.started = true
-	f.mu.Unlock()
 	f.wakeSenders()
 }
 
 // Stop cancels and joins the Fetcher's goroutines. It first marks the Fetcher
-// stopping, so no request is scheduled or written from then on, whether by a
-// sender, a departing peer's UnregisterPeer or any other caller. When Stop
-// returns no RequestBlocks call is in progress and none will be made.
-// Idempotent.
+// stopped, so no request is written and Notify records nothing from then on,
+// whether by a sender, a departing peer's UnregisterPeer or any other caller.
+// When Stop returns no RequestBlocks call is in progress, and none is made
+// until Start is called again. Idempotent.
 func (f *Fetcher) Stop() {
+	// tgMu is held throughout, so a concurrent Start cannot spawn senders
+	// while this Stop still waits for the previous ones.
+	f.tgMu.Lock()
+	defer f.tgMu.Unlock()
+
 	f.mu.Lock()
-	f.stopping = true
+	f.stopped = true
+	f.started = false
 	f.mu.Unlock()
 
-	f.tgMu.Lock()
 	tg := f.tg
-	f.tgMu.Unlock()
+	f.tg = nil
 	if tg != nil {
 		tg.Stop()
 	}
@@ -413,70 +435,156 @@ func (f *Fetcher) enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum, requested
 //
 // A hash that is already being fetched from another peer is not requested
 // again. peerID is remembered as an alternate instead (at most
-// FetcherMaxAnnouncersPerHash peers per hash, each charged against its
-// FetcherMaxAnnouncesPerPeer allowance), and is asked if the earlier announcers
-// fail to deliver (LUP-186). Hashes already canonical are skipped before any
-// allowance is charged, and stop being tracked.
+// FetcherMaxAnnouncersPerHash peers per hash), and is asked if the earlier
+// announcers fail to deliver (LUP-186). Being the current announcer or an
+// alternate of a hash each costs one unit of the peer's
+// FetcherMaxAnnouncesPerPeer allowance.
+//
+// Work per call is bounded: only the first MaxHashFetch hashes (the most one
+// NewBlockHashesMsg may carry) are inspected, and each at most once.
+// Canonical-store lookups (HasMomentum) are the expensive step, so they run
+// last, at most one per free unit of the peer's allowance and round, and never
+// under f.mu (LUP-187). The hashes are walked in order, in rounds:
+//  1. Under f.mu, sweep expired requests if the peer is at its allowance and
+//     stop if it still is. Otherwise take the next hashes, skipping zero and
+//     repeated ones, queued ones, and tracked ones the peer is already listed
+//     for or that have FetcherMaxAnnouncersPerHash announcers, until there is
+//     one candidate per free unit.
+//  2. Without f.mu, look every candidate up. A canonical one costs the peer
+//     nothing.
+//  3. Under f.mu again, stop tracking the canonical candidates and re-check
+//     the others against state that changed while unlocked. A candidate that
+//     was queued meanwhile is skipped; one that another peer announced
+//     meanwhile is joined as an alternate; the rest are tracked and their
+//     request to peerID is scheduled.
+//
+// When a round uses fewer units than the peer had free (candidates were
+// canonical or queued meanwhile), the next round carries on with the hashes
+// not yet inspected.
 //
 // Notify returns the number of hashes newly scheduled for request from peerID.
 // Before Start the requests are written before Notify returns, and hashes whose
-// write failed are not counted.
+// write failed are not counted. While the Fetcher is stopped Notify records
+// nothing; a Stop that lands mid-call undoes what the call recorded.
 func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
+	if len(hashes) > MaxHashFetch {
+		hashes = hashes[:MaxHashFetch]
+	}
 	if len(hashes) == 0 {
 		return 0
 	}
-	// Canonical-store lookups run before f.mu is taken.
-	known := make([]bool, len(hashes))
-	if f.cfg.HasMomentum != nil {
-		for i, h := range hashes {
-			known[i] = h != types.ZeroHash && f.cfg.HasMomentum(h)
-		}
-	}
-	now := f.clock.Now()
-	var scheduled []sendItem
 
-	f.mu.Lock()
-	if f.stopping {
-		f.mu.Unlock()
-		return 0
-	}
-	for i, h := range hashes {
-		if h == types.ZeroHash {
-			continue
+	var (
+		created    []sendItem // entries this call created, on their first attempt
+		joined     []sendItem // entries this call added peerID to as an alternate
+		candidates []types.Hash
+		known      []bool
+		seen       map[types.Hash]struct{}
+		next       int  // index of the first hash not yet inspected
+		kick       bool // an expired request was handed to its next announcer
+	)
+	for next < len(hashes) {
+		// Phase 1: cheap in-memory filtering under f.mu.
+		now := f.clock.Now()
+		f.mu.Lock()
+		if f.stopped {
+			f.undoNotifyLocked(peerID, created, joined, now)
+			f.mu.Unlock()
+			return 0
 		}
-		ent, tracked := f.announces[h]
-		if known[i] {
-			if tracked {
-				f.forgetLocked(h, ent)
+		if f.releaseExpiredLocked(peerID, now) {
+			kick = true
+		}
+		room := FetcherMaxAnnouncesPerPeer - f.announcesByPr[peerID]
+		candidates = candidates[:0]
+		for len(candidates) < room && next < len(hashes) {
+			h := hashes[next]
+			next++
+			if h == types.ZeroHash {
+				continue
 			}
-			continue
+			ok, expired := f.announceableLocked(peerID, h, now)
+			kick = kick || expired
+			if !ok {
+				continue
+			}
+			if len(hashes) > 1 {
+				if seen == nil {
+					seen = make(map[types.Hash]struct{}, min(len(hashes), room))
+				}
+				if _, dup := seen[h]; dup {
+					continue
+				}
+				seen[h] = struct{}{}
+			}
+			candidates = append(candidates, h)
 		}
-		if _, dup := f.queuedByHash[h]; dup {
-			continue
+		f.mu.Unlock()
+		if len(candidates) == 0 {
+			break
 		}
-		if tracked {
-			if ent.has(peerID) || len(ent.peers) >= FetcherMaxAnnouncersPerHash {
+
+		// Phase 2: canonical-store lookups without f.mu.
+		known = known[:0]
+		if f.cfg.HasMomentum != nil {
+			for _, h := range candidates {
+				known = append(known, f.cfg.HasMomentum(h))
+			}
+		}
+
+		// Phase 3: record the announcements, re-checking state changed while unlocked.
+		now = f.clock.Now()
+		f.mu.Lock()
+		if f.stopped {
+			f.undoNotifyLocked(peerID, created, joined, now)
+			f.mu.Unlock()
+			return 0
+		}
+		for i, h := range candidates {
+			if len(known) > 0 && known[i] {
+				// Canonical: nothing is charged, and a fetch still running
+				// for it has nothing left to deliver.
+				if ent, tracked := f.announces[h]; tracked {
+					f.forgetLocked(h, ent)
+				}
+				continue
+			}
+			ok, expired := f.announceableLocked(peerID, h, now)
+			kick = kick || expired
+			if !ok {
 				continue
 			}
 			if f.announcesByPr[peerID] >= FetcherMaxAnnouncesPerPeer {
-				break
+				if f.releaseExpiredLocked(peerID, now) {
+					kick = true
+				}
+				if f.announcesByPr[peerID] >= FetcherMaxAnnouncesPerPeer {
+					break
+				}
+				// The sweep may have moved h on to peerID or dropped it.
+				if ok, _ = f.announceableLocked(peerID, h, now); !ok {
+					continue
+				}
 			}
-			ent.peers = append(ent.peers, peerID)
+			if ent, tracked := f.announces[h]; tracked {
+				ent.peers = append(ent.peers, peerID)
+				f.announcesByPr[peerID]++
+				joined = append(joined, sendItem{hash: h, id: ent.id})
+				continue
+			}
+			f.nextEntryID++
+			ent := &announceEntry{id: f.nextEntryID, peers: []p2p.NodeID{peerID}, next: 1}
+			f.announces[h] = ent
 			f.announcesByPr[peerID]++
-			continue
+			f.scheduleLocked(h, ent, now)
+			if f.oldestSince.IsZero() || now.Before(f.oldestSince) {
+				f.oldestSince = now
+			}
+			created = append(created, sendItem{hash: h, id: ent.id, attempt: ent.attempt})
 		}
-		if f.announcesByPr[peerID] >= FetcherMaxAnnouncesPerPeer {
-			break
-		}
-		f.nextEntryID++
-		ent = &announceEntry{id: f.nextEntryID, peers: []p2p.NodeID{peerID}, next: 1}
-		f.announces[h] = ent
-		f.announcesByPr[peerID]++
-		f.scheduleLocked(h, ent, now)
-		scheduled = append(scheduled, sendItem{hash: h, id: ent.id})
+		f.mu.Unlock()
 	}
-	f.mu.Unlock()
-	if len(scheduled) == 0 {
+	if len(created) == 0 && !kick {
 		return 0
 	}
 
@@ -484,13 +592,115 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 
 	n := 0
 	f.mu.Lock()
-	for _, it := range scheduled {
+	for _, it := range created {
 		if ent := f.announces[it.hash]; ent != nil && ent.id == it.id && ent.current() == peerID {
 			n++
 		}
 	}
 	f.mu.Unlock()
 	return n
+}
+
+// announceableLocked reports whether peerID announcing h may record anything:
+// h is not queued for import, and it is either untracked or tracked with room
+// for peerID as a further announcer. A tracked request past
+// FetcherAnnounceFetchTimeout that the ticker has not swept yet is handed to
+// its next announcer first (expired is then true and the caller must get the
+// sends written), or forgotten when it has none, so it can neither keep the
+// hash from a later announcer nor hold a stale announcer's place.
+// f.mu must be held.
+func (f *Fetcher) announceableLocked(peerID p2p.NodeID, h types.Hash, now time.Time) (ok, expired bool) {
+	if _, queued := f.queuedByHash[h]; queued {
+		return false, false
+	}
+	ent, tracked := f.announces[h]
+	if !tracked {
+		return true, false
+	}
+	if now.Sub(ent.since) >= FetcherAnnounceFetchTimeout {
+		if !f.advanceLocked(h, ent, now) {
+			return true, false
+		}
+		expired = true
+	}
+	return !ent.has(peerID) && len(ent.peers) < FetcherMaxAnnouncersPerHash, expired
+}
+
+// releaseExpiredLocked sweeps expired requests when peerID is at
+// FetcherMaxAnnouncesPerPeer and the oldest tracked request has passed
+// FetcherAnnounceFetchTimeout, so a capped peer is judged on live entries
+// only, as upstream's releaseExpired does. The ticker sweeps once a second, so
+// without this a peer whose requests had all just expired would still be
+// refused. The sweep runs only when something may actually have expired, so
+// refused announcements from a capped peer cannot make every call walk the
+// table. It reports whether a request was handed to another announcer.
+// f.mu must be held.
+func (f *Fetcher) releaseExpiredLocked(peerID p2p.NodeID, now time.Time) bool {
+	if f.announcesByPr[peerID] < FetcherMaxAnnouncesPerPeer ||
+		f.oldestSince.IsZero() ||
+		now.Sub(f.oldestSince) < FetcherAnnounceFetchTimeout {
+		return false
+	}
+	return f.sweepExpiredLocked(now)
+}
+
+// sweepExpiredLocked hands every request past FetcherAnnounceFetchTimeout to
+// its next announcer, in announcement order, forgetting the hashes that have
+// none left, and recomputes oldestSince. Unlike pruneExpiredAnnounces it makes
+// no canonical-store lookup, so it may run under f.mu: a hash imported
+// meanwhile is asked from its next announcer once more and dropped on
+// delivery or at the next expiry. It reports whether a request was handed on.
+// f.mu must be held.
+func (f *Fetcher) sweepExpiredLocked(now time.Time) bool {
+	var (
+		expired []types.Hash
+		oldest  time.Time
+	)
+	for h, ent := range f.announces {
+		if now.Sub(ent.since) >= FetcherAnnounceFetchTimeout {
+			expired = append(expired, h)
+		} else if oldest.IsZero() || ent.since.Before(oldest) {
+			oldest = ent.since
+		}
+	}
+	f.sortByEntryLocked(expired)
+	advanced := false
+	for _, h := range expired {
+		if f.advanceLocked(h, f.announces[h], now) {
+			advanced = true
+		}
+	}
+	if advanced && (oldest.IsZero() || now.Before(oldest)) {
+		oldest = now
+	}
+	f.oldestSince = oldest
+	return advanced
+}
+
+// undoNotifyLocked takes back what a Notify call that was overtaken by Stop
+// recorded for peerID. An entry the call created is handed to the announcer
+// that joined it meanwhile, or forgotten; it is recognised by its (id,
+// attempt), so an entry that was dropped and recorded again, or that already
+// moved on, is left alone. peerID is removed from the entries it joined.
+// f.mu must be held.
+func (f *Fetcher) undoNotifyLocked(peerID p2p.NodeID, created, joined []sendItem, now time.Time) {
+	for _, it := range joined {
+		ent := f.announces[it.hash]
+		if ent == nil || ent.id != it.id {
+			continue
+		}
+		if ent.removeAlternate(peerID) {
+			f.releaseLocked(peerID)
+		} else if ent.current() == peerID {
+			// Promoted to current announcer meanwhile.
+			f.advanceLocked(it.hash, ent, now)
+		}
+	}
+	for _, it := range created {
+		if ent := f.announces[it.hash]; it.matches(ent) {
+			f.advanceLocked(it.hash, ent, now)
+		}
+	}
 }
 
 // Filter splits a BlocksMsg reply that arrived from origin, mirroring the
@@ -585,7 +795,7 @@ func (f *Fetcher) Filter(origin p2p.NodeID, blocks []*nom.DetailedMomentum) (req
 // Hashes whose request was queued or in flight to peerID are asked from their
 // next alternate announcer at once, without waiting for
 // FetcherAnnounceFetchTimeout (LUP-186). Call it when the peer disconnects.
-// Once Stop has been called it only releases state.
+// While the Fetcher is stopped it only updates state: nothing is written.
 func (f *Fetcher) UnregisterPeer(peerID p2p.NodeID) {
 	now := f.clock.Now()
 
@@ -663,16 +873,21 @@ func (f *Fetcher) pruneExpiredAnnounces() {
 	var retry []sendItem
 
 	f.mu.Lock()
+	var oldest time.Time
 	for h, ent := range f.announces {
-		if now.Sub(ent.since) < FetcherAnnounceFetchTimeout {
-			continue
-		}
-		if !ent.hasAlternate() {
+		expired := now.Sub(ent.since) >= FetcherAnnounceFetchTimeout
+		if expired && !ent.hasAlternate() {
 			f.forgetLocked(h, ent)
 			continue
 		}
-		retry = append(retry, sendItem{hash: h, id: ent.id, attempt: ent.attempt})
+		if oldest.IsZero() || ent.since.Before(oldest) {
+			oldest = ent.since
+		}
+		if expired {
+			retry = append(retry, sendItem{hash: h, id: ent.id, attempt: ent.attempt})
+		}
 	}
+	f.oldestSince = oldest
 	f.mu.Unlock()
 	if len(retry) == 0 {
 		return
@@ -741,15 +956,13 @@ func (f *Fetcher) advanceLocked(h types.Hash, ent *announceEntry, now time.Time)
 
 // scheduleLocked starts a new attempt at fetching h from its current
 // announcer and queues the request for a sender. Any earlier request for h
-// becomes stale. Once Stop has been called nothing is queued.
+// becomes stale. While the Fetcher is stopped the request only waits in the
+// peer's queue; Start lists it for a sender.
 func (f *Fetcher) scheduleLocked(h types.Hash, ent *announceEntry, now time.Time) {
 	ent.attempt++
 	ent.state = fetchQueued
 	ent.since = now
 	ent.req = nil
-	if f.stopping {
-		return
-	}
 	peer := ent.current()
 	ps := f.sends[peer]
 	if ps == nil {
@@ -767,7 +980,8 @@ func (f *Fetcher) scheduleLocked(h types.Hash, ent *announceEntry, now time.Time
 }
 
 // relistLocked puts peer back in sendOrder when it has waiting requests and no
-// sender, and drops its queue once it is empty and unused.
+// sender, and drops its queue once it is empty and unused. While the Fetcher
+// is stopped the peer is not listed; Start does that.
 func (f *Fetcher) relistLocked(peer p2p.NodeID, ps *peerSends) {
 	if ps.claimed || ps.listed {
 		return
@@ -776,7 +990,7 @@ func (f *Fetcher) relistLocked(peer p2p.NodeID, ps *peerSends) {
 		delete(f.sends, peer)
 		return
 	}
-	if f.stopping {
+	if f.stopped {
 		return
 	}
 	ps.listed = true
@@ -794,9 +1008,9 @@ func (f *Fetcher) sortByEntryLocked(hs []types.Hash) {
 // takeSendLocked claims the oldest listed peer and up to
 // FetcherMaxRequestBatch of its waiting hashes that are still current, marking
 // them fetchSending. Stale items are dropped on the way. It returns false when
-// nothing is left to send or the Fetcher is stopping.
+// nothing is left to send or the Fetcher is stopped.
 func (f *Fetcher) takeSendLocked() (p2p.NodeID, []sendItem, bool) {
-	for !f.stopping && len(f.sendOrder) > 0 {
+	for !f.stopped && len(f.sendOrder) > 0 {
 		peer := f.sendOrder[0]
 		f.sendOrder = f.sendOrder[1:]
 		if len(f.sendOrder) == 0 {
@@ -864,13 +1078,13 @@ func (f *Fetcher) finishSendLocked(peer p2p.NodeID, batch []sendItem, hashes []t
 }
 
 // kickSends gets waiting requests written: by the senders while the Fetcher
-// runs, inline before Start, and not at all once Stop has been called.
+// runs, inline before its first Start, and not at all while it is stopped.
 func (f *Fetcher) kickSends() {
 	f.mu.Lock()
-	started, stopping, pending := f.started, f.stopping, len(f.sendOrder) > 0
+	started, stopped, pending := f.started, f.stopped, len(f.sendOrder) > 0
 	f.mu.Unlock()
 	switch {
-	case stopping || !pending:
+	case stopped || !pending:
 	case started:
 		f.wakeSenders()
 	default:
@@ -879,7 +1093,7 @@ func (f *Fetcher) kickSends() {
 }
 
 // drainSends writes waiting requests until none is left that it may take, ctx
-// is cancelled or the Fetcher is stopping.
+// is cancelled or the Fetcher is stopped.
 func (f *Fetcher) drainSends(ctx context.Context) {
 	for ctx.Err() == nil {
 		f.mu.Lock()

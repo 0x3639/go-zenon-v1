@@ -16,7 +16,7 @@ import (
 // LUP-186 follow-ups: how the Fetcher writes its GetBlocksMsg requests. Retries
 // go through a bounded set of senders, a request's response timer starts when
 // the transport accepts it, the outcome of a write that was overtaken is
-// ignored, and nothing is written once Stop has returned.
+// ignored, and nothing is written between Stop returning and the next Start.
 
 // callsTo returns the recorded writes to peer, in order.
 func callsTo(calls []fetchCall, peer p2p.NodeID) []fetchCall {
@@ -274,7 +274,9 @@ func TestFetcherStaleSendErrorCannotCancelFreshRequest(t *testing.T) {
 
 // Codex #5: Stop racing peers that disconnect (UnregisterPeer) never lets a
 // request be written after Stop has returned, whether the Fetcher was started
-// (senders) or not (inline writes), and later calls write nothing.
+// (senders) or not (inline writes), and later calls write nothing while it
+// stays stopped. A restart then finds nothing left to write, every announcer
+// having gone.
 func TestFetcherStopRacesUnregisterPeer(t *testing.T) {
 	for iter := range 40 {
 		started := iter%2 == 0
@@ -318,17 +320,23 @@ func TestFetcherStopRacesUnregisterPeer(t *testing.T) {
 			t.Fatalf("iter %d (started=%v): RequestBlocks called after Stop returned: %v", iter, started, late)
 		}
 
-		// After Stop nothing is scheduled or written any more.
+		// While stopped nothing is recorded or written any more.
 		f.UnregisterPeer(d)
 		if got := f.Notify(makeNodeID(6005), []types.Hash{makeHash(uint64(690000 + iter))}); got != 0 {
 			t.Fatalf("iter %d: Notify after Stop scheduled %d, want 0", iter, got)
 		}
 		e.clk.Advance(protocol.FetcherAnnounceFetchTimeout)
 		f.ExpireAnnouncesForTest()
+		if late := rec.lateCalls(); len(late) != 0 {
+			t.Fatalf("iter %d (started=%v): RequestBlocks called after Stop: %v", iter, started, late)
+		}
+		expectAnnounceState(t, f, 0, nil)
+
+		// Every announcer is gone, so a restart has no request to write.
 		f.Start(context.Background())
 		f.Stop()
 		if late := rec.lateCalls(); len(late) != 0 {
-			t.Fatalf("iter %d (started=%v): RequestBlocks called after Stop: %v", iter, started, late)
+			t.Fatalf("iter %d (started=%v): RequestBlocks called by a restart with nothing tracked: %v", iter, started, late)
 		}
 	}
 }
