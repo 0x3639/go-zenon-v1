@@ -543,13 +543,6 @@ func (ap *AccountPool) addBlocksLocked(addr types.Address, delta int) {
 	}
 }
 
-func (ap *AccountPool) resetBlockCountsLocked() {
-	ap.totalBlocks = 0
-	ap.totalBlocksAtomic.Store(0)
-	ap.userBlocks = 0
-	ap.userBlocksAtomic.Store(0)
-}
-
 func (ap *AccountPool) noteHeadSinceLocked(addr types.Address, headSince uint64) {
 	if types.IsEmbeddedAddress(addr) || ap.uncommittedUserTTL == 0 || headSince == 0 {
 		return
@@ -1314,6 +1307,10 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 		return ErrAccountHeightAlreadyConfirmed
 	}
 
+	effIsDP := isDP
+	effPF, effPW := pF, pW
+	effGrace := grace
+
 	if view != nil && view.Height > 1 && !types.IsEmbeddedAddress(addr) {
 		var sporkIdx *SporkIndex
 		var cc *cache.ChainCache
@@ -1342,6 +1339,30 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 				return checkErr
 			}
 		}
+		// Bind Dynamic Plasma frontier prices and any requested 1-step parent
+		// grace directly to the SAME admission FrontierView that supplies
+		// admittedAt, so a concurrent canonical commit between ApplyBlock and
+		// insertion can never widen parent grace beyond 1 momentum or grant a
+		// Case-2 TTL reset to a block underpriced at admittedAt.
+		if sporkIdx != nil {
+			effIsDP = sporkIdx.IsSporkActiveAt(view.Height, types.DynamicPlasmaSpork)
+			if effIsDP {
+				if fm, fmErr := ms.Frontier(); fmErr == nil && fm != nil {
+					effPF, effPW = pow.ActivePrices(fm.Version, fm.NextFusionPrice, fm.NextWorkPrice)
+					if grace.FusionPrice >= pow.MinResourcePrice && grace.WorkPrice >= pow.MinResourcePrice {
+						effGrace = PriceGrace{}
+						if fm.Height > 1 {
+							if pm, pmErr := ms.ByHeight(fm.Height - 1); pmErr == nil && pm != nil && pm.Hash == fm.PreviousHash {
+								effGrace.FusionPrice, effGrace.WorkPrice = pow.ActivePrices(pm.Version, pm.NextFusionPrice, pm.NextWorkPrice)
+							}
+						}
+					}
+				}
+			} else {
+				effPF, effPW = pow.MinResourcePrice, pow.MinResourcePrice
+				effGrace = PriceGrace{}
+			}
+		}
 	}
 	if view != nil {
 		view.Release()
@@ -1368,10 +1389,10 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 	// Case 1: Fast-forward append at current frontier.
 	if prevID == curFrontier {
 		if !types.IsEmbeddedAddress(addr) {
-			if isDP && pF >= pow.MinResourcePrice && pW >= pow.MinResourcePrice && incoming.BasePlasma > 0 {
-				valid := pow.ValidPrice(incoming.FusedPlasma, incoming.Difficulty, incoming.BasePlasma, pF, pW, true)
-				if !valid && grace.FusionPrice >= pow.MinResourcePrice && grace.WorkPrice >= pow.MinResourcePrice {
-					valid = pow.ValidPrice(incoming.FusedPlasma, incoming.Difficulty, incoming.BasePlasma, grace.FusionPrice, grace.WorkPrice, true)
+			if effIsDP && effPF >= pow.MinResourcePrice && effPW >= pow.MinResourcePrice && incoming.BasePlasma > 0 {
+				valid := pow.ValidPrice(incoming.FusedPlasma, incoming.Difficulty, incoming.BasePlasma, effPF, effPW, true)
+				if !valid && effGrace.FusionPrice >= pow.MinResourcePrice && effGrace.WorkPrice >= pow.MinResourcePrice {
+					valid = pow.ValidPrice(incoming.FusedPlasma, incoming.Difficulty, incoming.BasePlasma, effGrace.FusionPrice, effGrace.WorkPrice, true)
 				}
 				if !valid {
 					ap.mu.Unlock()
@@ -1465,7 +1486,7 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 		return ErrEmbeddedBlockImmutable
 	}
 
-	if err := compareUncommittedPriority(incoming, existing, isDP, pF, pW); err != nil {
+	if err := compareUncommittedPriority(incoming, existing, effIsDP, effPF, effPW); err != nil {
 		ap.mu.Unlock()
 		ap.notifyEvents(addr, deleted, nil)
 		return err
@@ -1484,12 +1505,12 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 	})
 	if replaceIdx == 0 {
 		// Only reset the stalled-head TTL clock when the replacement is
-		// price-valid at the current frontier (or pre-DP); otherwise an
+		// price-valid at the admission frontier (or pre-DP); otherwise an
 		// underpriced equal-priority smaller-hash fork could pin an account
 		// past UncommittedUserBlockTTL indefinitely.
-		priceValidAtFrontier := !isDP || pF < pow.MinResourcePrice || pW < pow.MinResourcePrice ||
+		priceValidAtFrontier := !effIsDP || effPF < pow.MinResourcePrice || effPW < pow.MinResourcePrice ||
 			incoming.BasePlasma == 0 ||
-			pow.ValidPrice(incoming.FusedPlasma, incoming.Difficulty, incoming.BasePlasma, pF, pW, true)
+			pow.ValidPrice(incoming.FusedPlasma, incoming.Difficulty, incoming.BasePlasma, effPF, effPW, true)
 		if priceValidAtFrontier {
 			mgr.headSinceHeight = admittedAt
 			ap.noteHeadSinceLocked(addr, admittedAt)
@@ -2194,8 +2215,11 @@ func (ap *AccountPool) restoreUncommittedLocked(snap *AccountPoolSnapshot) {
 		}
 		ap.managers = make(map[types.Address]*accountManager, len(snap.accounts))
 		ap.evictOrder.Init()
-		ap.resetBlockCountsLocked()
-		// Re-attach in recorded FIFO order so eviction order is preserved.
+		restoredTotal := 0
+		restoredUsers := 0
+		// Re-attach in recorded FIFO order so eviction order is preserved,
+		// accumulating counts locally so lock-free readers never observe a
+		// transient empty pool mid-restore.
 		for _, addr := range order {
 			entries := snap.accounts[addr]
 			if len(entries) == 0 {
@@ -2215,8 +2239,15 @@ func (ap *AccountPool) restoreUncommittedLocked(snap *AccountPoolSnapshot) {
 				hs = cp[0].admittedAtHeight
 			}
 			mgr.headSinceHeight = hs
-			ap.addBlocksLocked(addr, len(cp))
+			restoredTotal += len(cp)
+			if !types.IsEmbeddedAddress(addr) {
+				restoredUsers += len(cp)
+			}
 		}
+		ap.totalBlocks = restoredTotal
+		ap.userBlocks = restoredUsers
+		ap.totalBlocksAtomic.Store(int64(restoredTotal))
+		ap.userBlocksAtomic.Store(int64(restoredUsers))
 		ap.recomputeEarliestExpiryLocked()
 		if ap.totalBlocks > 0 {
 			ap.forceAddDirty.Store(true)
@@ -2380,13 +2411,58 @@ func (ap *AccountPool) pruneExpiredUncommittedDeferred(currentHeight uint64) ([]
 		return nil, 0
 	}
 
-	var batches []accountDeletionBatch
-	totalEvicted := 0
+	ap.mu.Lock()
+	batches, totalEvicted := ap.pruneExpiredLocked(currentHeight, nil, 0)
+	ap.mu.Unlock()
+	return batches, totalEvicted
+}
+
+// pruneExpiredAtLiveFrontierDeferred prunes stalled user-block heads against
+// the live canonical FrontierView height read under ap.mu, validated with
+// MomentumPool's rollbackSeq seqlock so an un-fenced concurrent RollbackTo
+// cannot cause eviction at a rolled-back height.
+func (ap *AccountPool) pruneExpiredAtLiveFrontierDeferred(sporkIdx *SporkIndex) ([]accountDeletionBatch, int) {
+	if ap.uncommittedUserTTL == 0 || sporkIdx == nil {
+		return nil, 0
+	}
+	var rollbackSeq *atomic.Uint64
+	if h := ap.momHelpers.Load(); h != nil {
+		rollbackSeq = h.rollbackSeq
+	}
 
 	ap.mu.Lock()
+	var seqBefore uint64
+	if rollbackSeq != nil {
+		seqBefore = rollbackSeq.Load()
+		if seqBefore&1 != 0 {
+			ap.mu.Unlock()
+			return nil, 0
+		}
+	}
+	view := ap.acquireRawStableView()
+	if view == nil {
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	curH := view.Height
+	view.Release()
+	if curH <= 1 || !sporkIdx.IsSporkActiveAt(curH, types.DynamicPlasmaSpork) {
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	earliest := ap.earliestExpiryHeight.Load()
+	if earliest == 0 || curH < earliest {
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	batches, totalEvicted := ap.pruneExpiredLocked(curH, rollbackSeq, seqBefore)
+	ap.mu.Unlock()
+	return batches, totalEvicted
+}
+
+func (ap *AccountPool) pruneExpiredLocked(currentHeight uint64, rollbackSeq *atomic.Uint64, seqBefore uint64) ([]accountDeletionBatch, int) {
 	if ap.evictOrder.Len() == 0 {
 		ap.earliestExpiryHeight.Store(0)
-		ap.mu.Unlock()
 		return nil, 0
 	}
 
@@ -2409,7 +2485,12 @@ func (ap *AccountPool) pruneExpiredUncommittedDeferred(currentHeight uint64) ([]
 			}
 		}
 	}
+	if rollbackSeq != nil && rollbackSeq.Load() != seqBefore {
+		return nil, 0
+	}
 
+	var batches []accountDeletionBatch
+	totalEvicted := 0
 	for _, addr := range expiredAddrs {
 		mgr := ap.managers[addr]
 		if mgr == nil || len(mgr.entries) == 0 {
@@ -2427,7 +2508,6 @@ func (ap *AccountPool) pruneExpiredUncommittedDeferred(currentHeight uint64) ([]
 		ap.removeManagerLocked(addr, mgr)
 	}
 	ap.earliestExpiryHeight.Store(nextEarliest)
-	ap.mu.Unlock()
 	return batches, totalEvicted
 }
 

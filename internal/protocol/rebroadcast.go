@@ -364,10 +364,11 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 		minPending = RebroadcastMinPendingMomentumsPreDP
 	}
 
+	const outerRLPHeaderOverhead = 5
 	var (
 		selected         []*nom.AccountBlock
 		selectedHeads    []chain.UncommittedHeadRef
-		usedBytes        = 5 // outer RLP list header overhead
+		usedBytes        = outerRLPHeaderOverhead
 		lastAdvancedAddr types.Address
 		hitPassCap       bool
 	)
@@ -483,6 +484,12 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 				break
 			}
 			estBytes := len(enc) + 5
+			if outerRLPHeaderOverhead+estBytes > MaxRebroadcastBytesPerPass {
+				// Single block cannot fit even an empty pass (e.g. oversized
+				// pre-DP Bridge.SetNetwork metadata): skip this block/account
+				// without ending the pass so smaller accounts behind it are not starved.
+				break
+			}
 			if usedBytes+estBytes > MaxRebroadcastBytesPerPass {
 				hitPassCap = true
 				break

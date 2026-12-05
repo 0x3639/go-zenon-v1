@@ -759,20 +759,39 @@ func TestAccountPoolEarliestExpiryAndCountsRandomizedProperty(t *testing.T) {
 				_ = ap.reconcileMomentumCommittedAt([]*nom.AccountBlock{existing[0]}, frontH)
 			}
 		case op < 84:
-			// PruneExpiredUncommitted at current height and verify exact set evicted!
+			// PruneExpiredUncommitted at current height and verify exact set evicted
+			// (both block count AND per-account due vs retained membership)!
 			frontH := curHeight - 1
 			var wantExpired int
+			dueAddrs := make(map[types.Address]bool)
+			keepAddrs := make(map[types.Address]int)
 			ap.mu.RLock()
 			for addr, mgr := range ap.managers {
-				if !types.IsEmbeddedAddress(addr) && len(mgr.entries) > 0 &&
-					frontH >= mgr.headSinceHeight && frontH-mgr.headSinceHeight >= uint64(ap.uncommittedUserTTL) {
+				if len(mgr.entries) == 0 {
+					continue
+				}
+				if !types.IsEmbeddedAddress(addr) &&
+					frontH > mgr.headSinceHeight && frontH-mgr.headSinceHeight >= uint64(ap.uncommittedUserTTL) {
 					wantExpired += len(mgr.entries)
+					dueAddrs[addr] = true
+				} else {
+					keepAddrs[addr] = len(mgr.entries)
 				}
 			}
 			ap.mu.RUnlock()
 			gotExpired := ap.PruneExpiredUncommitted(frontH)
 			if gotExpired != wantExpired {
 				t.Fatalf("step %d: PruneExpiredUncommitted(%d) = %d, want %d", step, frontH, gotExpired, wantExpired)
+			}
+			for addr := range dueAddrs {
+				if ap.HasUncommittedBlocks(addr) {
+					t.Fatalf("step %d: due account %s was NOT evicted at height %d", step, addr, frontH)
+				}
+			}
+			for addr, wantCount := range keepAddrs {
+				if got := len(ap.GetUncommittedAccountBlocksByAddress(addr)); got != wantCount {
+					t.Fatalf("step %d: non-due account %s retained %d blocks, want %d", step, addr, got, wantCount)
+				}
 			}
 		case op < 92:
 			// Snapshot or restore.
@@ -1123,5 +1142,130 @@ func TestAccountPoolRebroadcastAttemptsLifecycleAndSnapshot(t *testing.T) {
 	peekRestored, ok := ap.PeekUncommittedUserHead(alice)
 	if !ok || peekRestored.Hash != a1.Hash || peekRestored.RebroadcastAttempts != 3 || peekRestored.RebroadcastLastSent != 25 {
 		t.Fatalf("peek after restore = (%+v, %v), want a1 attempts=3 lastSent=25", peekRestored, ok)
+	}
+}
+
+func TestAccountPoolAdmissionFrontierBindsGraceAndCase2TTLReset(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	const ttl = 4
+	ap := NewAccountPoolWithConfig(AccountPoolConfig{
+		Stable:                  vs,
+		UncommittedUserBlockTTL: ttl,
+	})
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:    vs,
+		AccountPool: ap,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	commitV2 := func(h uint64, prev types.Hash, pF uint64, extra *storage.Patch) *nom.Momentum {
+		t.Helper()
+		if extra == nil {
+			extra = storage.NewPatch()
+		}
+		m := &nom.Momentum{
+			Version:         2,
+			ChainIdentifier: 1,
+			PreviousHash:    prev,
+			Height:          h,
+			TimestampUnix:   1_700_000_000 + h*10,
+			NextFusionPrice: pF,
+			NextWorkPrice:   1000,
+		}
+		if h == 1 {
+			m.Version = 1
+			m.NextFusionPrice = 0
+			m.NextWorkPrice = 0
+		}
+		m.Hash = m.ComputeHash()
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  extra,
+		}); err != nil {
+			t.Fatalf("commit M%d: %v", h, err)
+		}
+		return m
+	}
+
+	p1 := storage.NewPatch()
+	rawDP, _ := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 0}.EncodeABI()
+	kDP := NomSporkKey(types.DynamicPlasmaSpork)
+	p1.Put(kDP[:], rawDP)
+	m1 := commitV2(1, types.ZeroHash, 0, p1)
+	m2 := commitV2(2, m1.Hash, 1000, nil)
+	m3 := commitV2(3, m2.Hash, 1100, nil)
+	m4 := commitV2(4, m3.Hash, 1210, nil)
+
+	alice := testUserAddr(251)
+	carol := testUserAddr(252)
+	bob := testUserAddr(253)
+
+	// 1. Stale 2-step parent grace MUST NOT pass Case 1:
+	//    Live frontier is M4 (pF=1210, immediate parent M3 pF=1100).
+	//    Caller passes stale M3 prices (1100) + stale M2 grace (1000) as if M4
+	//    committed concurrently after validation. A block priced only at 1000
+	//    (F=21,000) fails both live M4 (1210) and live immediate parent M3 (1100),
+	//    so AccountPool MUST reject it with pow.ErrBlockPriceTooSmall!
+	staleOnlyAtM2 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m4.Identifier(), 21_000, 0, 21_000, 21_000, 1)
+	err = ap.AddAccountBlockTransactionWithGrace(
+		&AccountBlockTransaction{Block: staleOnlyAtM2},
+		true, 1100, 1000, PriceGrace{FusionPrice: 1000, WorkPrice: 1000},
+	)
+	if !errors.Is(err, pow.ErrBlockPriceTooSmall) {
+		t.Fatalf("stale 2-step grace err = %v, want pow.ErrBlockPriceTooSmall", err)
+	}
+
+	// A block priced at M3 (1100 -> F=23,100) STILL qualifies under M4's live immediate parent M3!
+	validAtM3 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m4.Identifier(), 23_100, 0, 21_000, 23_100, 2)
+	if err := ap.AddAccountBlockTransactionWithGrace(
+		&AccountBlockTransaction{Block: validAtM3},
+		true, 1100, 1000, PriceGrace{FusionPrice: 1000, WorkPrice: 1000},
+	); err != nil {
+		t.Fatalf("live 1-step parent (M3=1100) grace rejected: %v", err)
+	}
+
+	// 2. Stale Case-2 TTL reset MUST use live admission frontier M4 (pF=1210):
+	//    Seed carol at height 4 with F=21,000 (headSinceHeight=4), then commit M5
+	//    (pF=1210) and M6 (pF=1210) so height is 6. Now pass a Case-2 replacement
+	//    with F=23,100 (valid at stale pF=1100, UNDERPRICED at live M6 pF=1210!)
+	//    using stale caller pF=1100: it beats 21,000 by price, but MUST NOT reset
+	//    headSinceHeight from 4 to 6!
+	cOrig := makePricedSendBlock(carol, bob, 1, types.ZeroHash, m4.Identifier(), 23_100, 0, 21_000, 23_100, 10)
+	if err := ap.AddAccountBlockTransactionWithGrace(
+		&AccountBlockTransaction{Block: cOrig},
+		true, 1210, 1000, PriceGrace{FusionPrice: 1100, WorkPrice: 1000},
+	); err != nil {
+		t.Fatalf("seed carol at M4: %v", err)
+	}
+	m5 := commitV2(5, m4.Hash, 1210, nil)
+	m6 := commitV2(6, m5.Hash, 1210, nil)
+
+	// Higher than 23,100 (F=24,000), valid at stale pF=1100, STILL underpriced at live M6 pF=1210 (requires 25,410)!
+	cRepl := makePricedSendBlock(carol, bob, 1, types.ZeroHash, m6.Identifier(), 24_000, 0, 21_000, 24_000, 11)
+	if err := ap.AddAccountBlockTransaction(
+		&AccountBlockTransaction{Block: cRepl},
+		true, 1100, 1000,
+	); err != nil {
+		t.Fatalf("Case-2 replacement with stale caller pF: %v", err)
+	}
+	// Because live M6 pF=1210 > 24,000/21,000, headSinceHeight MUST remain 4 (NOT 6):
+	// carol expires at height 8 (4 + TTL=4), NOT height 10 (6 + TTL=4)!
+	m7 := commitV2(7, m6.Hash, 1210, nil)
+	if !ap.HasUncommittedBlock(carol, cRepl.Identifier()) {
+		t.Fatal("carol evicted prematurely at height 7")
+	}
+	_ = commitV2(8, m7.Hash, 1210, nil)
+	if ap.HasUncommittedBlocks(carol) {
+		t.Fatal("stale caller pF wrongly reset carol's headSinceHeight to 6 instead of checking live M6 pF=1210")
 	}
 }

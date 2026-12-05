@@ -6,6 +6,7 @@ import (
 	"errors"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -445,6 +446,16 @@ func TestDynamicPlasmaMultiMomentumRaceRebroadcastRecovery(t *testing.T) {
 	connTG := common.NewTaskGroup(ctx)
 	connTG.Go(func(_ context.Context) { _ = pmA.HandlePeer(pB, rwA) })
 	connTG.Go(func(_ context.Context) { _ = pmB.HandlePeer(pA, rwB) })
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			closePipe()
+			pmA.Stop()
+			pmB.Stop()
+			connTG.Stop()
+		})
+	}
+	defer cleanup()
 	waitCondition(t, 3*time.Second, "A and B peer handshake", func() bool {
 		return pmA.PeerCount() == 1 && pmB.PeerCount() == 1
 	})
@@ -530,10 +541,7 @@ func TestDynamicPlasmaMultiMomentumRaceRebroadcastRecovery(t *testing.T) {
 	}
 
 	// Clean teardown & zero-goroutine-leak verification.
-	closePipe()
-	pmA.Stop()
-	pmB.Stop()
-	connTG.Stop()
+	cleanup()
 
 	runtime.Gosched()
 	time.Sleep(40 * time.Millisecond)
@@ -2022,5 +2030,106 @@ func TestRebroadcastLifetimeAttemptCapAcrossHighAccountCount(t *testing.T) {
 	}
 	if got := pm.RebroadcastEligibleTxs(); got != 0 {
 		t.Fatalf("post-cap RebroadcastEligibleTxs() across %d accounts = %d, want 0 (attempt cap violated!)", numAccounts, got)
+	}
+}
+
+// TestRebroadcastOversizedHeadDoesNotStarveOtherAccounts verifies that an
+// oversized pre-DP head block (> MaxRebroadcastBytesPerPass = 256 KiB, e.g.
+// large Bridge.SetNetwork JSON metadata) ordered first is skipped without
+// prematurely ending the pass or starving smaller eligible accounts behind it.
+func TestRebroadcastOversizedHeadDoesNotStarveOtherAccounts(t *testing.T) {
+	env := newProtoTestEnvWith(t, nil, protoTestEnvOptions{})
+	defer env.close()
+	pm := newDPLivenessPM(t, env)
+	probe := attachProbePeer(t, pm, env, 8860, 32)
+	defer func() {
+		pm.Stop()
+		probe.close()
+	}()
+
+	var bigAddr, smallAddr, bob types.Address
+	bigAddr[0], bigAddr[19] = types.UserAddrByte, 0x01 // sorts BEFORE smallAddr!
+	smallAddr[0], smallAddr[19] = types.UserAddrByte, 0x02
+	bob[0], bob[19] = types.UserAddrByte, 0xee
+	ma := env.genesis.Identifier()
+
+	hugeData := make([]byte, protocol.MaxRebroadcastBytesPerPass+1024)
+	hugeBlk := &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: ma,
+		Address:              bigAddr,
+		ToAddress:            types.BridgeContract,
+		Data:                 hugeData,
+		FusedPlasma:          pow.EmbeddedSimplePlasma,
+		BasePlasma:           pow.EmbeddedSimplePlasma,
+		TotalPlasma:          pow.EmbeddedSimplePlasma,
+	}
+	hugeBlk.Hash = hugeBlk.ComputeHash()
+
+	smallBlk := &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      env.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: ma,
+		Address:              smallAddr,
+		ToAddress:            bob,
+		Amount:               common.FromUint64(1),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          pow.AccountBlockBasePlasma,
+		BasePlasma:           pow.AccountBlockBasePlasma,
+		TotalPlasma:          pow.AccountBlockBasePlasma,
+	}
+	smallBlk.Hash = smallBlk.ComputeHash()
+
+	if err := env.ap.AddAccountBlockTransaction(&chain.AccountBlockTransaction{Block: hugeBlk}, false, 1000, 1000); err != nil {
+		t.Fatalf("seed hugeBlk: %v", err)
+	}
+	if err := env.ap.AddAccountBlockTransaction(&chain.AccountBlockTransaction{Block: smallBlk}, false, 1000, 1000); err != nil {
+		t.Fatalf("seed smallBlk: %v", err)
+	}
+
+	// Advance past RebroadcastMinPendingMomentumsPreDP (6).
+	for h := uint64(0); h < protocol.RebroadcastMinPendingMomentumsPreDP; h++ {
+		env.mp.AcquireInsert()
+		ms, rel := env.mp.GetFrontierMomentumStore()
+		prev, _ := ms.Frontier()
+		cand := &nom.Momentum{
+			Version:         env.params.Config().MomentumVersionV1,
+			ChainIdentifier: env.params.ChainIdentifier(),
+			PreviousHash:    prev.Hash,
+			Height:          prev.Height + 1,
+			TimestampUnix:   prev.TimestampUnix + 10,
+			PublicKey:       append([]byte(nil), env.producer.pub...),
+		}
+		tx, err := env.mvm.ApplyMomentum(ms, &nom.DetailedMomentum{Momentum: cand}, supervisor.ApplyMomentumOptions{
+			NowUnix: uint64(env.clock.Now().Unix()), BuildChangesHash: true, StoreLoader: env.mp.GetMomentumStoreAt,
+		})
+		rel()
+		if err != nil {
+			env.mp.ReleaseInsert()
+			t.Fatalf("ApplyMomentum: %v", err)
+		}
+		m := tx.Detailed.Momentum
+		m.Hash = m.ComputeHash()
+		m.Signature = ed25519.Sign(env.producer.priv, m.Hash[:])
+		ev, err := env.mp.AddMomentumTransactionDeferred(tx)
+		env.mp.ReleaseInsert()
+		if err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+		ev.Notify()
+	}
+
+	// Oversized bigAddr MUST be skipped without terminating the pass; smallAddr MUST be sent!
+	if got := pm.RebroadcastEligibleTxs(); got != 1 {
+		t.Fatalf("RebroadcastEligibleTxs() with oversized leading head = %d, want 1 (smallBlk)", got)
+	}
+	blks := readNextTxMsg(t, probe.out)
+	if len(blks) != 1 || blks[0].Hash != smallBlk.Hash {
+		t.Fatalf("re-broadcast blocks = %v, want [smallBlk]", blks)
 	}
 }

@@ -447,23 +447,42 @@ func TestTwoNodeContentSelectorDynamicPlasmaLiveness(t *testing.T) {
 	if err := rpcNode.pm.Mempool().DisseminateBlock(ctx, c3); err != nil {
 		t.Fatalf("rpcNode DisseminateBlock(c3): %v", err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	// FIFO barrier on the same peer connection: send a Bob block priced at M4 (1210 -> F=25,410)
+	// strictly AFTER c2 and c3. Once Pillar admits it via M4 parent grace while still at M5,
+	// Pillar's read loop has deterministically already processed and rejected both c2 and c3!
+	barrier := signHarnessSend(t, chainID, bob, alice.Address, types.ZeroHashHeight, dm3.Momentum.Identifier(), 25_410, 1)
+	if err := rpcNode.pm.Mempool().DisseminateBlock(ctx, barrier); err != nil {
+		t.Fatalf("rpcNode DisseminateBlock(barrier): %v", err)
+	}
+	waitFor("pillar processes FIFO barrier at M5 after c2 and c3", func() bool {
+		return pillarNode.ap.HasUncommittedBlock(bob.Address, barrier.Identifier())
+	})
 	if pillarNode.ap.HasUncommittedBlocks(carol.Address) {
 		t.Fatal("pillar unexpectedly admitted Carol's 1100-priced blocks at M5 (pF=1331, parent=1210)")
 	}
 
-	// Sync M4, M5 to RPC, then produce empty momentums M6..M9 stepping pF back down <= 1100.
+	// Sync M4, M5 to RPC, then produce momentums stepping pF back down <= 1100.
 	if _, err := rpcNode.pm.ReorgManager().ApplyBatch(ctx, makePillarNodeID(1), []*nom.DetailedMomentum{dm4, dm5}); err != nil {
 		t.Fatalf("sync M4..M5: %v", err)
 	}
-	for step := 0; step < 4; step++ {
+	for step := 0; step < 8; step++ {
+		fMom, fErr := pillarNode.mp.Frontier()
+		if fErr != nil || fMom == nil {
+			t.Fatalf("pillar frontier: (%v, %v)", fMom, fErr)
+		}
+		if fMom.NextFusionPrice <= 1100 {
+			break
+		}
 		res, dm := pillarNode.produceNext(t)
 		if got := res.Selection.SkippedAddresses[alice.Address]; got != SkipPrice {
 			t.Fatalf("step %d ContentSelector skipped alice with %q, want %q", step, got, SkipPrice)
 		}
 		if _, err := rpcNode.pm.ReorgManager().ApplyBatch(ctx, makePillarNodeID(1), []*nom.DetailedMomentum{dm}); err != nil {
-			t.Fatalf("sync empty step %d: %v", step, err)
+			t.Fatalf("sync step %d: %v", step, err)
 		}
+	}
+	if fMom, _ := pillarNode.mp.Frontier(); fMom.NextFusionPrice > 1100 {
+		t.Fatalf("pillar pF did not step down <= 1100: got %d", fMom.NextFusionPrice)
 	}
 
 	// RPC's automatic rebroadcaster MUST heal Carol [c2, c3] on Pillar once pF <= 1100!

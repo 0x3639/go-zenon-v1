@@ -927,10 +927,8 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 				apBatches = append(apBatches, pruned...)
 			}
 		}
-		if m.Height > 1 && mp.sporkIdx.IsSporkActiveAt(m.Height, types.DynamicPlasmaSpork) {
-			if expired, _ := mp.accountPool.pruneExpiredUncommittedDeferred(m.Height); len(expired) > 0 {
-				apBatches = append(apBatches, expired...)
-			}
+		if expired := mp.pruneExpiredAccountPoolAfterCommit(); len(expired) > 0 {
+			apBatches = append(apBatches, expired...)
 		}
 	}
 
@@ -1251,10 +1249,8 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 				apBatches = append(apBatches, pruned...)
 			}
 		}
-		if lastH > 1 && mp.sporkIdx.IsSporkActiveAt(lastH, types.DynamicPlasmaSpork) {
-			if expired, _ := mp.accountPool.pruneExpiredUncommittedDeferred(lastH); len(expired) > 0 {
-				apBatches = append(apBatches, expired...)
-			}
+		if expired := mp.pruneExpiredAccountPoolAfterCommit(); len(expired) > 0 {
+			apBatches = append(apBatches, expired...)
 		}
 	}
 
@@ -1390,6 +1386,30 @@ func (mp *MomentumPool) pruneStaleAccountPoolAfterCommit(newFrontierH uint64) []
 		return nil
 	}
 	batches, _ := mp.accountPool.pruneStaleUncommittedDeferred(req)
+	return batches
+}
+
+// pruneExpiredAccountPoolAfterCommit prunes expired stalled user-block heads
+// using the live canonical frontier height observed when pruning runs, so even
+// an un-fenced concurrent RollbackTo cannot cause pruning against a stale height.
+func (mp *MomentumPool) pruneExpiredAccountPoolAfterCommit() []accountDeletionBatch {
+	if mp.accountPool == nil || !mp.accountPool.HasAnyUncommittedUserBlocks() {
+		return nil
+	}
+	earliest := mp.accountPool.earliestExpiryHeight.Load()
+	if earliest == 0 {
+		return nil
+	}
+	view := mp.nomStore.AcquireView()
+	if view == nil {
+		return nil
+	}
+	curH := view.Height
+	view.Release()
+	if curH <= 1 || curH < earliest || !mp.sporkIdx.IsSporkActiveAt(curH, types.DynamicPlasmaSpork) {
+		return nil
+	}
+	batches, _ := mp.accountPool.pruneExpiredAtLiveFrontierDeferred(mp.sporkIdx)
 	return batches
 }
 
