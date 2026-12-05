@@ -198,15 +198,31 @@ func readStreamFullDoubling(r io.Reader, n int) ([]byte, error) {
 
 // ReadStreamFrame reads one /znn/eth/1 frame enforcing maxCap before allocation.
 func ReadStreamFrame(r io.Reader, maxCap uint32) (p2p.Msg, error) {
-	var hdr [8]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+	code, plen, err := readStreamFrameHeader(r, maxCap)
+	if err != nil {
 		return p2p.Msg{}, err
 	}
-	code := binary.BigEndian.Uint32(hdr[0:4])
-	plen := binary.BigEndian.Uint32(hdr[4:8])
-	if plen > maxCap || plen > p2p.MaxMsgSize {
-		return p2p.Msg{}, fmt.Errorf("%w: %d > %d", ErrStreamPayloadCap, plen, maxCap)
+	return readStreamFramePayload(r, code, plen)
+}
+
+// readStreamFrameHeader reads the 8-byte /znn/eth/1 frame header and rejects a
+// payload length over maxCap or p2p.MaxMsgSize before anything is allocated.
+func readStreamFrameHeader(r io.Reader, maxCap uint32) (code, plen uint32, err error) {
+	var hdr [8]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, 0, err
 	}
+	code = binary.BigEndian.Uint32(hdr[0:4])
+	plen = binary.BigEndian.Uint32(hdr[4:8])
+	if plen > maxCap || plen > p2p.MaxMsgSize {
+		return 0, 0, fmt.Errorf("%w: %d > %d", ErrStreamPayloadCap, plen, maxCap)
+	}
+	return code, plen, nil
+}
+
+// readStreamFramePayload reads exactly plen payload bytes following a header
+// already validated by readStreamFrameHeader.
+func readStreamFramePayload(r io.Reader, code, plen uint32) (p2p.Msg, error) {
 	payload, err := readStreamFullDoubling(r, int(plen))
 	if err != nil {
 		return p2p.Msg{}, err
@@ -263,8 +279,9 @@ type ServerConfig struct {
 	// (LUP-179). Addresses are merged per peer ID with BootstrapPeers, so a hint can
 	// supply the live endpoint of a configured peer whose configured address is stale.
 	// Up to the outbound target are dialed at Start; the maintain loop retries the
-	// rest, sharing its budget with PeerDB seeds, until DialHintTTL expires or an
-	// outbound handshake verifies the peer. Hints are never DHT bootstrap peers.
+	// rest, sharing its budget with PeerDB seeds, until DialHintTTL expires or a
+	// handshake over a connection this node dialled verifies the peer. Hints are
+	// never DHT bootstrap peers.
 	DialHints []string
 	// DialHintTTL bounds how long DialHints remain retry candidates
 	// (DefaultDialHintTTL when <= 0).
@@ -309,6 +326,17 @@ type Libp2pServer struct {
 	stopped              bool
 	tg                   *common.TaskGroup
 	peerWG               sync.WaitGroup
+
+	// maintMu serializes maintainPeersOnce and guards seedQueue. Lock order:
+	// maintMu, then mu; and maintMu, then PeerDB.seedMu, then PeerDB.mu.
+	// Nothing acquires maintMu while holding mu.
+	maintMu sync.Mutex
+	// seedQueue holds the PeerDB seeds from the latest PeerDB.Seeds batch
+	// that maintainPeersOnce has not examined yet, in Seeds order. Each tick
+	// resumes here and refills from Seeds only when the queue is empty, so a
+	// tick that needs one dial does not discard the rest of the batch while
+	// the PeerDB rotation moves past it. Cleared on Stop.
+	seedQueue []peer.ID
 }
 
 // NewServer constructs a Libp2pServer ready to Start.
@@ -561,6 +589,10 @@ func (s *Libp2pServer) Stop() error {
 	if peerDB != nil {
 		_ = peerDB.Close()
 	}
+	// tg.Stop joined maintainPeersLoop, so no tick runs after this point.
+	s.maintMu.Lock()
+	s.seedQueue = nil
+	s.maintMu.Unlock()
 	return nil
 }
 
@@ -810,6 +842,7 @@ func (s *Libp2pServer) dialAddrInfoAuto(ai peer.AddrInfo) bool {
 		s.mu.Unlock()
 		return false
 	}
+	claim := &dialClaim{id: ai.ID}
 	s.dialingPeers[ai.ID] = struct{}{}
 	tg := s.tg
 	s.mu.Unlock()
@@ -819,19 +852,44 @@ func (s *Libp2pServer) dialAddrInfoAuto(ai peer.AddrInfo) bool {
 		Addrs: append([]ma.Multiaddr(nil), ai.Addrs...),
 	}
 	if !tg.Go(func(dctx context.Context) {
-		defer func() {
-			s.mu.Lock()
-			delete(s.dialingPeers, infoCopy.ID)
-			s.mu.Unlock()
-		}()
-		_ = s.dialAddrInfo(dctx, infoCopy)
+		s.runClaimedDial(dctx, infoCopy, claim)
 	}) {
-		s.mu.Lock()
-		delete(s.dialingPeers, infoCopy.ID)
-		s.mu.Unlock()
+		s.releaseDialClaim(claim)
 		return false
 	}
 	return true
+}
+
+// dialClaim is the dialingPeers[id] marker that one dialAddrInfoAuto worker
+// owns. Only that worker releases it: when the dialled peer is admitted (the
+// dial is over even though the session is not) or when the worker exits,
+// whichever comes first. Inbound admissions and AddPeer dials never touch it.
+// released is guarded by s.mu, so the worker's exit cannot delete a marker
+// that a newer dial claimed after this one was released at admission.
+type dialClaim struct {
+	id       peer.ID
+	released bool
+}
+
+func (s *Libp2pServer) releaseDialClaimLocked(c *dialClaim) {
+	if c == nil || c.released {
+		return
+	}
+	c.released = true
+	delete(s.dialingPeers, c.id)
+}
+
+func (s *Libp2pServer) releaseDialClaim(c *dialClaim) {
+	s.mu.Lock()
+	s.releaseDialClaimLocked(c)
+	s.mu.Unlock()
+}
+
+// runClaimedDial dials ai on behalf of the dialAddrInfoAuto worker that owns
+// claim, and releases the claim when the dial (and any admitted session) ends.
+func (s *Libp2pServer) runClaimedDial(ctx context.Context, ai peer.AddrInfo, claim *dialClaim) {
+	defer s.releaseDialClaim(claim)
+	_ = s.dialAddrInfoClaimed(ctx, ai, claim)
 }
 
 func (s *Libp2pServer) maintainPeersLoop(ctx context.Context) {
@@ -852,8 +910,11 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	now := s.clock.Now()
 
+	s.maintMu.Lock()
+	defer s.maintMu.Unlock()
+
+	now := s.clock.Now()
 	s.mu.Lock()
 	if s.stopped || s.host == nil {
 		s.mu.Unlock()
@@ -881,28 +942,20 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 	// cannot hide a live one from another (LUP-179).
 	cands := newDialCandidates(h.ID())
 	bootTargets, hintOnly := bootstrapDialTargets(bootInfos, hintInfos, peerDB)
-	var bootTier, hintTier, seedTier, restTier []int
+	var bootTier, hintTier []int
 	for _, ai := range bootTargets {
 		bootTier = cands.add(bootTier, ai)
 	}
 	for _, ai := range hintOnly {
+		// Hint address first, then any PeerDB-verified addresses. PeerDB seeds are
+		// drawn from seedQueue only as dial slots need them, so a hint's PeerDB
+		// addresses are merged here rather than when its own seed comes up.
+		ai.Addrs = appendUniqueAddrs(appendUniqueAddrs(nil, ai.Addrs...), peerDBAddrs(peerDB, ai.ID)...)
 		hintTier = cands.add(hintTier, ai)
-	}
-	if peerDB != nil {
-		for _, seed := range peerDB.Seeds(max(s.outboundTarget()*2, 16)) {
-			seedTier = cands.add(seedTier, peer.AddrInfo{ID: seed.ID, Addrs: parseMultiaddrSlice(seed.Record.Addrs)})
-		}
-	}
-	if kdht != nil {
-		for _, pid := range kdht.RoutingTable().ListPeers() {
-			restTier = cands.add(restTier, peer.AddrInfo{ID: pid, Addrs: h.Peerstore().Addrs(pid)})
-		}
-	}
-	for _, pid := range h.Peerstore().PeersWithAddrs() {
-		restTier = cands.add(restTier, peer.AddrInfo{ID: pid, Addrs: h.Peerstore().Addrs(pid)})
 	}
 
 	dialed := 0
+	done := func() bool { return dialed >= needed }
 	// dialNext dials the first eligible candidate of tier from *pos on, if any.
 	dialNext := func(tier []int, pos *int) {
 		for *pos < len(tier) {
@@ -914,24 +967,101 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 			}
 		}
 	}
-	var bootPos, seedPos, hintPos, restPos int
-	for dialed < needed && bootPos < len(bootTier) {
+	// dialNew dials ai if its peer ID is not a candidate yet this tick, and reports
+	// whether a dial was scheduled. A repeated ID only adds ai's addresses to the
+	// existing candidate, which is dialed in its own tier.
+	dialNew := func(ai peer.AddrInfo) bool {
+		tier := cands.add(nil, ai)
+		if len(tier) == 0 || !s.dialAddrInfoAuto(cands.infos[tier[0]]) {
+			return false
+		}
+		dialed++
+		return true
+	}
+
+	var bootPos, hintPos int
+	for !done() && bootPos < len(bootTier) {
 		dialNext(bootTier, &bootPos)
 	}
 	// Unverified cutover hints share the remaining budget with origin-diverse PeerDB
-	// seeds slot for slot (seed first), so dead hints cannot crowd PeerDB out.
-	for dialed < needed && (seedPos < len(seedTier) || hintPos < len(hintTier)) {
-		dialNext(seedTier, &seedPos)
-		if dialed < needed {
-			dialNext(hintTier, &hintPos)
+	// seeds slot for slot (seed first), so dead hints cannot crowd PeerDB out. The
+	// seeds come from seedQueue (LUP-174): every seed of a PeerDB.Seeds batch is
+	// examined before the next batch is requested, and each seed dial hands the next
+	// slot to a hint.
+	if peerDB != nil && !done() {
+		s.dialQueuedSeedsLocked(peerDB, max(s.outboundTarget()*2, 16), done, func(ai peer.AddrInfo) {
+			if dialNew(ai) && !done() {
+				dialNext(hintTier, &hintPos)
+			}
+		})
+	}
+	// No queued seed is left to dial this tick, so hints take the remaining slots.
+	for !done() && hintPos < len(hintTier) {
+		dialNext(hintTier, &hintPos)
+	}
+	// Then the DHT routing table and the peerstore.
+	if kdht != nil && !done() {
+		for _, pid := range kdht.RoutingTable().ListPeers() {
+			if done() {
+				break
+			}
+			dialNew(peer.AddrInfo{ID: pid, Addrs: h.Peerstore().Addrs(pid)})
 		}
 	}
-	for dialed < needed && restPos < len(restTier) {
-		dialNext(restTier, &restPos)
+	if !done() {
+		for _, pid := range h.Peerstore().PeersWithAddrs() {
+			if done() {
+				break
+			}
+			dialNew(peer.AddrInfo{ID: pid, Addrs: h.Peerstore().Addrs(pid)})
+		}
 	}
 
 	if kdht != nil && dialingCount+dialed < needed {
 		kdht.RefreshRoutingTable()
+	}
+}
+
+// dialQueuedSeedsLocked examines PeerDB seeds from s.seedQueue in order until
+// done reports true. Each examined seed leaves the queue whether or not a dial
+// was scheduled: a seed that is connected, already dialing, cooling down,
+// seen earlier this tick, deleted from PeerDB or left without addresses is
+// skipped. The queue is refilled with PeerDB.Seeds(batch) only when it is
+// empty, at most once per call, so every seed in a batch is examined before
+// the PeerDB rotation advances to the next batch, even when each tick needs a
+// single dial. s.maintMu must be held.
+func (s *Libp2pServer) dialQueuedSeedsLocked(peerDB *PeerDB, batch int, done func() bool, tryDial func(peer.AddrInfo)) {
+	refilled := false
+	for !done() {
+		if len(s.seedQueue) == 0 {
+			if refilled {
+				return
+			}
+			refilled = true
+			seeds := peerDB.Seeds(batch)
+			if len(seeds) == 0 {
+				return
+			}
+			queue := make([]peer.ID, len(seeds))
+			for i, seed := range seeds {
+				queue[i] = seed.ID
+			}
+			s.seedQueue = queue
+		}
+		id := s.seedQueue[0]
+		s.seedQueue = s.seedQueue[1:]
+		if len(s.seedQueue) == 0 {
+			s.seedQueue = nil
+		}
+		// Use the current record: it may have been deleted or its
+		// addresses updated since the batch was taken.
+		rec, ok := peerDB.Get(id)
+		if !ok {
+			continue
+		}
+		if addrs := parseMultiaddrSlice(rec.Addrs); len(addrs) > 0 {
+			tryDial(peer.AddrInfo{ID: id, Addrs: addrs})
+		}
 	}
 }
 
@@ -971,8 +1101,9 @@ func (s *Libp2pServer) pruneDialHintsLocked(now time.Time) {
 	s.dialHints = kept
 }
 
-// dropDialHintLocked forgets the cutover dial hint for pid once an outbound handshake
-// has verified the peer (PeerDB now records its address). s.mu must be held.
+// dropDialHintLocked forgets the cutover dial hint for pid once a handshake over a
+// connection this node dialled has verified the peer (PeerDB now records its address).
+// s.mu must be held.
 func (s *Libp2pServer) dropDialHintLocked(pid peer.ID) {
 	for i, hint := range s.dialHints {
 		if hint.info.ID == pid {
@@ -987,6 +1118,18 @@ func (s *Libp2pServer) dropDialHintLocked(pid peer.ID) {
 type dialHint struct {
 	info      peer.AddrInfo
 	expiresAt time.Time
+}
+
+// peerDBAddrs returns the addresses PeerDB holds for pid, if any.
+func peerDBAddrs(peerDB *PeerDB, pid peer.ID) []ma.Multiaddr {
+	if peerDB == nil {
+		return nil
+	}
+	rec, ok := peerDB.Get(pid)
+	if !ok {
+		return nil
+	}
+	return parseMultiaddrSlice(rec.Addrs)
 }
 
 // dialCandidates collects maintain-loop dial candidates, one per peer ID.
@@ -1090,6 +1233,13 @@ func appendUniqueAddrs(dst []ma.Multiaddr, src ...ma.Multiaddr) []ma.Multiaddr {
 }
 
 func (s *Libp2pServer) dialAddrInfo(ctx context.Context, ai peer.AddrInfo) error {
+	return s.dialAddrInfoClaimed(ctx, ai, nil)
+}
+
+// dialAddrInfoClaimed connects to ai and runs the session. claim is the
+// dialingPeers marker the caller owns (nil when it owns none); it is released
+// as soon as the peer is admitted.
+func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo, claim *dialClaim) error {
 	s.mu.RLock()
 	h := s.host
 	stopped := s.stopped
@@ -1132,7 +1282,7 @@ func (s *Libp2pServer) dialAddrInfo(ctx context.Context, ai peer.AddrInfo) error
 		s.recordPeerDialFailure(ai.ID)
 		return err
 	}
-	if !s.setupStream(stream, ai.ID, expectedNodeID, remoteMA, origin, exempt, false) {
+	if !s.setupStream(stream, ai.ID, expectedNodeID, remoteMA, origin, exempt, false, claim) {
 		s.recordPeerDialFailure(ai.ID)
 	}
 	return nil
@@ -1149,6 +1299,13 @@ func writeStreamDisc(stream network.Stream, reason p2p.DiscReason, timeout time.
 func rejectStreamWithReason(stream network.Stream, reason p2p.DiscReason) {
 	writeStreamDisc(stream, reason, discWriteTimeout)
 	_ = stream.Close()
+}
+
+// streamOverOutboundConn reports whether stream runs on a connection this host
+// dialled. A stream we open is not enough: it may ride an inbound connection.
+func streamOverOutboundConn(stream network.Stream) bool {
+	conn := stream.Conn()
+	return conn != nil && conn.Stat().Direction == network.DirOutbound
 }
 
 func (s *Libp2pServer) closeConnIfDisconnected(stream network.Stream, id p2p.NodeID) {
@@ -1234,7 +1391,7 @@ func (s *Libp2pServer) setupStreamWithInboundRelease(
 	exempt bool,
 ) {
 	defer func() { <-s.inboundSem }()
-	_ = s.setupStream(stream, remotePeerID, expectedNodeID, remoteMA, origin, exempt, true)
+	_ = s.setupStream(stream, remotePeerID, expectedNodeID, remoteMA, origin, exempt, true, nil)
 }
 
 func (s *Libp2pServer) localProtoHandshake() p2p.ProtoHandshake {
@@ -1282,7 +1439,15 @@ func (s *Libp2pServer) setupStream(
 	origin string,
 	exempt bool,
 	inbound bool,
+	claim *dialClaim,
 ) bool {
+	// inbound says who opened this stream; dialConfirmed says whether we dialled
+	// the connection under it. Host.Connect returns early when any connection to
+	// the peer exists, so a stream we open can ride the peer's inbound TCP
+	// connection. Only a connection we dialled proves the peer is dialable and
+	// exposes its listen address rather than an ephemeral source port (LUP-176).
+	dialConfirmed := !inbound && streamOverOutboundConn(stream)
+
 	inFlightCleared := false
 	clearInFlightLocked := func() {
 		if !inbound || inFlightCleared {
@@ -1423,13 +1588,21 @@ func (s *Libp2pServer) setupStream(
 	if countedOrigin {
 		s.originCounts[origin]++
 	}
-	delete(s.dialCooldowns, remotePeerID)
-	delete(s.dialingPeers, remotePeerID)
-	if !inbound {
-		// An outbound handshake verified this endpoint and PeerDB records it below, so
-		// the unverified cutover hint for this identity is no longer needed.
+	// Only a completed outbound dial proves we can reach the peer, so only it
+	// clears the dial backoff. An inbound connection says nothing about
+	// dialability; clearing here would let an unreachable peer that keeps
+	// dialing in reset its own backoff (LUP-176).
+	if dialConfirmed {
+		delete(s.dialCooldowns, remotePeerID)
+		// The dial verified this endpoint and PeerDB records it below, so the
+		// unverified cutover hint for this identity is no longer needed. A stream
+		// we opened over the peer's inbound connection verifies no endpoint and
+		// TouchInbound stores no address, so that hint is kept (LUP-179).
 		s.dropDialHintLocked(remotePeerID)
 	}
+	// The dial that owns the dialingPeers marker is over. Any other admission
+	// (inbound, or an unclaimed AddPeer dial) leaves the owner's marker alone.
+	s.releaseDialClaimLocked(claim)
 	s.peers[remoteHS.ID] = lp
 	s.peerWG.Add(1)
 	peerDB := s.peerDB
@@ -1437,14 +1610,15 @@ func (s *Libp2pServer) setupStream(
 
 	// Protect peer connection under "zenon-peer" and record in PeerDB without poisoning
 	// PeerDB with inbound ephemeral TCP client ports (OWNERSHIP.tsv line 13).
+	// A peer on a connection we did not dial only refreshes an existing record:
+	// TouchInbound keeps Addrs and FailCount and never inserts an unknown peer
+	// (LUP-176).
 	h.ConnManager().Protect(remotePeerID, PeerProtectionTag)
 	if peerDB != nil {
-		if !inbound && remoteAddrStr != "" {
+		if !dialConfirmed {
+			_, _ = peerDB.TouchInbound(remotePeerID, origin)
+		} else if remoteAddrStr != "" {
 			_, _, _ = peerDB.Upsert(remotePeerID, []string{remoteAddrStr}, origin)
-		} else if inbound {
-			if _, exists := peerDB.Get(remotePeerID); exists {
-				_, _, _ = peerDB.Upsert(remotePeerID, nil, origin)
-			}
 		}
 	}
 
@@ -1488,7 +1662,8 @@ type libp2pPeer struct {
 	writeMu    sync.Mutex
 	tg         *common.TaskGroup
 	writeCh    chan p2p.Msg
-	readCh     chan p2p.Msg
+	readCh     chan queuedReadMsg
+	readBudget *readByteBudget
 	discOnce   sync.Once
 	discReason atomic.Uint32
 }
@@ -1520,7 +1695,8 @@ func newLibp2pPeer(
 		protocols:  protocols,
 		tg:         common.NewTaskGroup(parent),
 		writeCh:    make(chan p2p.Msg, libp2pWriteQueueSize),
-		readCh:     make(chan p2p.Msg, libp2pReadQueueSize),
+		readCh:     make(chan queuedReadMsg, libp2pReadQueueSize),
+		readBudget: newReadByteBudget(libp2pReadQueueByteCap),
 	}
 	lp.discReason.Store(uint32(p2p.DiscRequested))
 	return lp
@@ -1584,10 +1760,25 @@ func (p *libp2pPeer) WriteMsg(msg p2p.Msg) error {
 
 func (p *libp2pPeer) ReadMsg() (p2p.Msg, error) {
 	select {
-	case msg := <-p.readCh:
-		return msg, nil
+	case q := <-p.readCh:
+		p.readBudget.release(q.reserved)
+		return q.msg, nil
 	case <-p.tg.Context().Done():
 		return p2p.Msg{}, p2p.ErrServerStopped
+	}
+}
+
+// drainReadQueue drops every message still queued in readCh and returns its
+// byte reservation. run calls it after the task group has stopped, when
+// readLoop can no longer enqueue.
+func (p *libp2pPeer) drainReadQueue() {
+	for {
+		select {
+		case q := <-p.readCh:
+			p.readBudget.release(q.reserved)
+		default:
+			return
+		}
 	}
 }
 
@@ -1617,44 +1808,108 @@ func (p *libp2pPeer) run() {
 	<-p.tg.Context().Done()
 	_ = p.stream.Reset()
 	p.tg.Stop()
+	p.drainReadQueue()
 }
 
 func (p *libp2pPeer) readLoop(ctx context.Context) {
 	for {
-		_ = p.stream.SetReadDeadline(time.Now().Add(StreamReadTimeout))
-		msg, err := ReadStreamFrame(p.stream, p2p.MaxMsgSize)
+		// Each frame gets StreamReadTimeout of remote-attributable time for
+		// its header and payload together.
+		deadline := time.Now().Add(StreamReadTimeout)
+		_ = p.stream.SetReadDeadline(deadline)
+		code, plen, err := readStreamFrameHeader(p.stream, p2p.MaxMsgSize)
 		if err != nil {
 			p.Disconnect(p2p.DiscNetworkError)
 			return
 		}
-		switch msg.Code {
-		case p2p.DiscMsgCode:
-			reason, _ := p2p.DecodeDiscReason(msg.Payload)
-			p.discOnce.Do(func() {
-				p.discReason.Store(uint32(reason))
-				p.tg.Cancel()
-				_ = p.stream.Reset()
-			})
+		if uint64(code) < p2p.BaseProtocolLength {
+			// Control frames never touch the byte budget, so a full data
+			// queue cannot delay a Pong or a remote disconnect (LUP-178).
+			if !p.handleControlFrame(ctx, uint64(code), plen) {
+				return
+			}
+			continue
+		}
+		// Reserve the payload bytes before allocating or reading them (LUP-178).
+		// If they would push this peer's held bytes past the cap, park without
+		// reading the stream, so yamux/TCP flow control throttles the sender.
+		// An empty budget always admits, so a max-size frame is never stuck.
+		reserved := int64(plen)
+		waited, err := p.readBudget.acquire(ctx, reserved)
+		if err != nil {
+			return // peer is shutting down; nothing was reserved
+		}
+		if waited > 0 {
+			// The stall was ours, not the remote's: push the frame's
+			// deadline back by exactly the time we spent parked, leaving
+			// the remote only what it had left before the stall.
+			deadline = deadline.Add(waited)
+			_ = p.stream.SetReadDeadline(deadline)
+		}
+		msg, err := readStreamFramePayload(p.stream, code, plen)
+		if err != nil {
+			p.readBudget.release(reserved)
+			p.Disconnect(p2p.DiscNetworkError)
 			return
-		case p2p.PingMsgCode:
+		}
+		select {
+		case p.readCh <- queuedReadMsg{msg: msg, reserved: reserved}:
+			// ReadMsg or the teardown drain releases reserved.
+		case <-ctx.Done():
+			p.readBudget.release(reserved)
+			return
+		}
+	}
+}
+
+// maxDiscPayloadSize bounds the Disc payload readLoop will read. A canonical
+// reason, RLP([uint8]), is 2 or 3 bytes; anything longer than this is treated
+// as a protocol violation instead of being buffered.
+const maxDiscPayloadSize = 1024
+
+// handleControlFrame consumes the payload of a base-protocol frame (code <
+// p2p.BaseProtocolLength) whose header readLoop has just read, and acts on it.
+// It never reserves from the read byte budget and holds at most
+// maxDiscPayloadSize bytes of payload in memory: Ping and Pong payloads are
+// discarded through io.Discard's small pooled buffer, however large they are.
+// It reports whether readLoop should keep reading.
+func (p *libp2pPeer) handleControlFrame(ctx context.Context, code uint64, plen uint32) bool {
+	switch code {
+	case p2p.DiscMsgCode:
+		reason := p2p.DiscProtocolError
+		if plen <= maxDiscPayloadSize {
+			payload := make([]byte, plen)
+			if _, err := io.ReadFull(p.stream, payload); err != nil {
+				p.Disconnect(p2p.DiscNetworkError)
+				return false
+			}
+			reason, _ = p2p.DecodeDiscReason(payload)
+		}
+		p.discOnce.Do(func() {
+			p.discReason.Store(uint32(reason))
+			p.tg.Cancel()
+			_ = p.stream.Reset()
+		})
+		return false
+	case p2p.PingMsgCode, p2p.PongMsgCode:
+		if _, err := io.CopyN(io.Discard, p.stream, int64(plen)); err != nil {
+			p.Disconnect(p2p.DiscNetworkError)
+			return false
+		}
+		if code == p2p.PingMsgCode {
 			select {
 			case p.writeCh <- p2p.Msg{Code: p2p.PongMsgCode, Payload: p2p.EmptyListRLP}:
 			case <-ctx.Done():
-				return
-			}
-		case p2p.PongMsgCode:
-			// Keepalive pong received.
-		default:
-			if msg.Code < p2p.BaseProtocolLength {
-				p.Disconnect(p2p.DiscProtocolError)
-				return
-			}
-			select {
-			case p.readCh <- msg:
-			case <-ctx.Done():
-				return
+				return false
 			}
 		}
+		// A Pong is a keepalive reply; nothing more to do.
+		return true
+	default:
+		// No other base-protocol code is valid after the handshake. Drop the
+		// peer without reading a payload we would only throw away.
+		p.Disconnect(p2p.DiscProtocolError)
+		return false
 	}
 }
 
