@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
@@ -56,4 +57,19 @@ func (f *Fetcher) PendingSendsForTest(peer p2p.NodeID) int {
 		return len(ps.items)
 	}
 	return 0
+}
+
+// SetBlockBytesForTest makes d charge f(dm) block cache bytes for each block,
+// so tests can stand valid but small momentums in for large ones.
+func SetBlockBytesForTest(d *Downloader, f func(*nom.DetailedMomentum) int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.blockBytes = f
+}
+
+// BlockCacheBytesForTest returns the bytes d's block cache holds.
+func BlockCacheBytesForTest(d *Downloader) int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.blockCacheBytes
 }

@@ -169,7 +169,9 @@ func TestRealNamesFitEchoBound(t *testing.T) {
 	for _, ns := range AllNamespaces() {
 		enabled[ns] = true
 	}
-	registerAllAPIs(d, &Backend{}, NewSubscriptionManager(4, 16), enabled)
+	registerAllAPIs(d, &Backend{}, NewSubscriptionManager(4, 16), enabled, ledgerAPIOptions{
+		publish: newPublishAdmissionLimits(0, 0),
+	})
 	names := d.MethodNames()
 	if len(names) == 0 {
 		t.Fatal("no registered methods")
@@ -297,7 +299,9 @@ func TestOversizedMultiByteUnknownMethodValidUTF8(t *testing.T) {
 
 func TestLedgerSubscribeUnknownStreamBounded(t *testing.T) {
 	d := NewDispatcher(MaxBatchCalls, MaxBatchResponseBytes)
-	registerLedgerAPI(d, &Backend{}, NewSubscriptionManager(4, 16))
+	registerLedgerAPI(d, &Backend{}, NewSubscriptionManager(4, 16), ledgerAPIOptions{
+		publish: newPublishAdmissionLimits(0, 0),
+	})
 	ctx := withWSConn(context.Background(), &wsConn{id: 1})
 
 	call := func(stream string) []byte {
