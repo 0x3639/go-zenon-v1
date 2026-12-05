@@ -134,8 +134,9 @@ func lup189SyncingDownloader(dms []*nom.DetailedMomentum) *Downloader {
 	d.syncing = true
 	for _, dm := range dms {
 		h := dm.Momentum.Hash
-		d.hashQueueSet[h] = struct{}{}
-		d.insertOrderedHashLocked(h, dm.Momentum.Height)
+		if d.insertOrderedHashLocked(h, dm.Momentum.Height) {
+			d.hashQueueSet[h] = dm.Momentum.Height
+		}
 	}
 	d.mu.Unlock()
 	return d
@@ -688,10 +689,14 @@ func TestLUP189_CacheBlockLockedReplacementReleasesPriorCharge(t *testing.T) {
 // highest heights so blockCacheBytes sits at or next to math.MaxInt64, then
 // delivers small valid head-of-line momentums. The pre-fix check
 // (cached+size > cap) wrapped negative there and admitted without evicting,
-// and the pre-fix charge (cached += size) wrapped the total negative. The fix
-// must evict exactly the highest cached height per arrival and keep
-// blockCacheBytes equal to the saturating sum of the charges through every
-// admission, eviction and release until only exact estimates remain.
+// and the pre-fix charge (cached += size) wrapped the total negative.
+//
+// Since LUP-185 the byte cap binds at any cache size and an arrival evicts the
+// highest cached heights until the cap holds again. So the first arrival must
+// evict every seeded entry, highest first, and nothing below them; later
+// arrivals fit without evicting. blockCacheBytes must equal the saturating sum
+// of the charges through every admission, eviction and release until only
+// exact estimates remain.
 func TestLUP189_NearMaxCachedBytesCannotWrapAdmission(t *testing.T) {
 	cases := []struct {
 		name string
@@ -747,16 +752,24 @@ func TestLUP189_NearMaxCachedBytesCannotWrapAdmission(t *testing.T) {
 				if added := d.DeliverBlocks(peer, []*nom.DetailedMomentum{dm}); added != 1 {
 					t.Fatalf("small head-of-line momentum %d admitted %d, want 1", i, added)
 				}
-				victim := filler[len(filler)-1-i]
 				d.mu.Lock()
-				_, victimKept := d.blockCache[victim.Momentum.Hash]
-				_, nextKept := d.blockCache[filler[len(filler)-2-i].Momentum.Hash]
+				seededKept := 0
+				for j := 0; j < tc.seedCount; j++ {
+					if _, kept := d.blockCache[filler[len(filler)-1-j].Momentum.Hash]; kept {
+						seededKept++
+					}
+				}
+				_, nextKept := d.blockCache[filler[len(filler)-1-tc.seedCount].Momentum.Hash]
 				n := len(d.blockCache)
+				total := d.blockCacheBytes
 				err := lup189CacheSumErrLocked(d)
 				d.mu.Unlock()
-				if victimKept || !nextKept || n != HeadOfLinePrioritySlots {
-					t.Fatalf("arrival %d: highest height evicted=%v, next height kept=%v, len=%d (want true, true, %d): the near-max total wrapped the cap check",
-						i, !victimKept, nextKept, n, HeadOfLinePrioritySlots)
+				// The first arrival evicts the seedCount seeded entries and adds
+				// itself; every later arrival only adds itself.
+				wantLen := HeadOfLinePrioritySlots - tc.seedCount + i + 1
+				if seededKept != 0 || !nextKept || n != wantLen || total > BlockCacheMaxBytes {
+					t.Fatalf("arrival %d: seeded entries still cached=%d, next height kept=%v, len=%d, blockCacheBytes=%d (want 0, true, %d, <= %d): the near-max total wrapped the cap check",
+						i, seededKept, nextKept, n, total, wantLen, BlockCacheMaxBytes)
 				}
 				if err != nil {
 					t.Fatalf("arrival %d: %v", i, err)

@@ -485,7 +485,9 @@ func NewServer(cfg Config, backend Backend) *Server {
 	lc := newRPCLifecycle()
 
 	enabled := ParseEnabledNamespaces(cfg.Endpoints)
-	registerAllAPIs(disp, &backend, subs, enabled)
+	registerAllAPIs(disp, &backend, subs, enabled, ledgerAPIOptions{
+		publish: newPublishAdmissionLimits(cfg.PublishReorgWaitBudget, cfg.MaxParkedPublishes),
+	})
 
 	s := &Server{
 		cfg:            cfg,

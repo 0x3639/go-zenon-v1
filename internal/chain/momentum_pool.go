@@ -388,7 +388,9 @@ func (mp *MomentumPool) advanceFinalityLocked(frontierHeight uint64) {
 	}
 }
 
-// SetFinalizedHeight advances the monotonic FinalityWatermark on NomStore.
+// SetFinalizedHeight advances the monotonic FinalityWatermark on NomStore. A
+// height at or below the current watermark, or above the committed frontier
+// (for example one a concurrent rollback has just removed), is ignored.
 func (mp *MomentumPool) SetFinalizedHeight(height uint64) {
 	mp.nomStore.SetFinalizedHeight(height)
 }

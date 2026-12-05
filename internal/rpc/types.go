@@ -55,6 +55,14 @@ const (
 	DefaultMaxSubsPerConn            = 64
 	DefaultMaxSubsGlobal             = 4096
 
+	// ledger.publishRawTransaction momentum-reorg admission bounds (LUP-196):
+	// one end-to-end parking budget per publish, well below HTTPWriteTimeout
+	// so clients reliably receive the retryable -32000 verdict, and a cap on
+	// concurrently parked publishes so a reorg stall cannot exhaust the HTTP
+	// request semaphore or per-connection WS call slots.
+	DefaultPublishReorgWaitBudget = 5 * time.Second
+	DefaultMaxParkedPublishes     = 64
+
 	// Pagination & parameter caps (spec/08 §3.2).
 	MaxPageSize           = 1024
 	MaxUnreceivedPageSize = 50
@@ -201,6 +209,25 @@ type Backend struct {
 	SubmitTx     func(ctx context.Context, blk *nom.AccountBlock) error
 	Process      ProcessInfo
 	Clock        common.Clock
+
+	// vmContextWrap, when non-nil, wraps every contract VmContext built by
+	// contractVmContext. It is a per-Backend test seam, set only from
+	// export_test.go to count storage reads and forbid iterator scans; it is
+	// always nil in production.
+	vmContextWrap func(abi_common.VmContext) abi_common.VmContext
+}
+
+// contractVmContext builds the read-only VmContext of contract over ms,
+// wrapped by b.vmContextWrap when a test has installed one.
+func (b *Backend) contractVmContext(ms *chain.MomentumStore, contract types.Address) (abi_common.VmContext, error) {
+	vctx, err := newRPCVmContext(ms, contract, b.params(), b.Consensus)
+	if err != nil {
+		return nil, err
+	}
+	if b.vmContextWrap != nil {
+		return b.vmContextWrap(vctx), nil
+	}
+	return vctx, nil
 }
 
 func (b *Backend) params() *common.ProtocolParams {
@@ -263,6 +290,14 @@ type Config struct {
 	WSFrameReadTimeout       time.Duration
 	// Logger, when set, reports RPC panics the servers recover from.
 	Logger common.Logger
+	// PublishReorgWaitBudget is the single end-to-end budget one
+	// ledger.publishRawTransaction may spend parked on momentum reorg windows
+	// (<= 0: DefaultPublishReorgWaitBudget).
+	PublishReorgWaitBudget time.Duration
+	// MaxParkedPublishes caps publishRawTransaction calls parked on a reorg
+	// window at once; further publishes fail fast with a retryable -32000
+	// (<= 0: DefaultMaxParkedPublishes).
+	MaxParkedPublishes int
 }
 
 // DefaultConfig returns a Config populated with spec/08 §3.1 / §4.1 defaults.
@@ -285,6 +320,8 @@ func DefaultConfig() Config {
 		MaxBatchCalls:            MaxBatchCalls,
 		MaxBatchResponseBytes:    MaxBatchResponseBytes,
 		WSPingInterval:           WSPingInterval,
+		PublishReorgWaitBudget:   DefaultPublishReorgWaitBudget,
+		MaxParkedPublishes:       DefaultMaxParkedPublishes,
 	}
 }
 
@@ -326,6 +363,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.WSPingInterval <= 0 {
 		c.WSPingInterval = WSPingInterval
+	}
+	if c.PublishReorgWaitBudget <= 0 {
+		c.PublishReorgWaitBudget = DefaultPublishReorgWaitBudget
+	}
+	if c.MaxParkedPublishes <= 0 {
+		c.MaxParkedPublishes = DefaultMaxParkedPublishes
 	}
 	return c
 }

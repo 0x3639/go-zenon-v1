@@ -178,14 +178,25 @@ law hot_cache_coherent_after_add_and_pop:
   & {M.vs_hot_get(M.vs_pop(M.vs_add(vs, p)), k) == M.vs_frontier_get(M.vs_pop(M.vs_add(vs, p)), k) : Maybe<&2, Nat>}
   & {M.vs_hot_get(M.vs_pop(M.vs_add(vs, p)), k) == M.vs_frontier_get(vs, k) : Maybe<&2, Nat>}
 
-# Law 19: FinalityWatermark is strictly monotonic (max) and forbids Pop at or below finalizedHeight.
+# Law 19: FinalityWatermark forbids Pop at or below finalizedHeight and never exceeds the height:
+# Pop and SetFinalizedHeight both preserve finalized <= height, and SetFinalizedHeight(n) is
+# monotonic, advancing to exactly n iff finalized < n <= height and otherwise leaving the
+# store unchanged (a stale advance above a rolled-back height is ignored, LUP-210 #83).
 law finality_watermark_forbids_deep_pop:
   for +vs: M.VersionedStore
   for +new_fin: Nat
   ({Nat.is_le(M.vs_height(vs), M.vs_finalized(vs)) == True{} : Bool} ->
    {M.vs_pop(vs) == vs : M.VersionedStore})
+  & ({Nat.is_le(M.vs_finalized(vs), M.vs_height(vs)) == True{} : Bool} ->
+     {Nat.is_le(M.vs_finalized(M.vs_pop(vs)), M.vs_height(M.vs_pop(vs))) == True{} : Bool})
+  & ({Nat.is_le(M.vs_finalized(vs), M.vs_height(vs)) == True{} : Bool} ->
+     {Nat.is_le(M.vs_finalized(M.vs_set_finalized(vs, new_fin)),
+                M.vs_height(M.vs_set_finalized(vs, new_fin))) == True{} : Bool})
   & {Nat.is_le(M.vs_finalized(vs), M.vs_finalized(M.vs_set_finalized(vs, new_fin))) == True{} : Bool}
-  & {Nat.is_le(new_fin, M.vs_finalized(M.vs_set_finalized(vs, new_fin))) == True{} : Bool}
+  & ({Bool.and(Nat.is_lt(M.vs_finalized(vs), new_fin), Nat.is_le(new_fin, M.vs_height(vs))) == True{} : Bool} ->
+     {M.vs_finalized(M.vs_set_finalized(vs, new_fin)) == new_fin : Nat})
+  & ({Bool.and(Nat.is_lt(M.vs_finalized(vs), new_fin), Nat.is_le(new_fin, M.vs_height(vs))) == False{} : Bool} ->
+     {M.vs_set_finalized(vs, new_fin) == vs : M.VersionedStore})
 
 # Law 20: ChainCache findValue never returns an entry with height > target and finds exact Put at height h.
 law cache_find_value_at_height_exact:
