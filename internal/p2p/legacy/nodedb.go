@@ -1397,7 +1397,10 @@ func (db *NodeDB) HasBond(id p2p.NodeID, maxAge time.Duration) bool {
 }
 
 // HasBondWithIP reports whether id completed a ping->pong bond from ip within maxAge.
-// It does not check the UDP port; discovery uses BondedNode and HasBondWithEndpoint.
+// It does not check the UDP port: it also holds for a bond verified at another
+// port of ip and for an IP-only bond written before ":bondport" existed.
+// Discovery uses BondedNode and HasBondWithEndpoint to trust an endpoint, and
+// HasBondWithIP only to decide whether a changed port is worth revalidating.
 func (db *NodeDB) HasBondWithIP(id p2p.NodeID, ip net.IP, maxAge time.Duration) bool {
 	wantIP := canonicalNodeIP(ip)
 	if wantIP == nil {

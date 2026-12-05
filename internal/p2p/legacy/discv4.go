@@ -1410,6 +1410,37 @@ func (d *DiscoveryV4) FindNode(ctx context.Context, n *p2p.Enode, target p2p.Nod
 	return out, nil
 }
 
+// revalidateFindNodeSender handles a FINDNODE from (ip, port) that holds no
+// port-verified bond there. The request is never answered: NEIGHBORS only goes
+// to an endpoint that returned a Pong.
+//
+// If id holds a live bond on that same IP, though, the sender is most likely a
+// peer we already bonded with whose endpoint we can no longer match: its NAT
+// rebound its UDP source port, or its bond was persisted by a build that
+// recorded no ":bondport" and so loads as IP-only. Such a peer has no reason to
+// PING first (it still holds its bond with us), so dropping silently would cost
+// it a findnode failure on every query until it drops us from its table. Start
+// the bounded revalidation probe instead: a Pong from (ip, port) migrates the
+// bond there, and the peer's next FINDNODE is answered.
+//
+// A sender with no live bond on ip gets nothing, not even the probe, so this
+// adds no traffic towards addresses that never completed a Ping->Pong. The
+// probe is one PING, no larger than the FINDNODE that triggered it, at most one
+// per NodeID per DiscV4RespTimeout and DiscV4MaxInboundBonds in flight.
+func (d *DiscoveryV4) revalidateFindNodeSender(id p2p.NodeID, ip net.IP, port uint16) {
+	if port == 0 || !d.db.HasBondWithIP(id, ip, DiscV4BondExpiration) {
+		return
+	}
+	// FINDNODE carries no TCP port. Carry the stored one over when the record is
+	// on this IP; CommitBond prefers a peer-confirmed TCP port in any case and
+	// falls back to the UDP port.
+	target := &p2p.Enode{ID: id, IP: ip, UDP: port}
+	if rec, ok := d.db.Node(id); ok && sameIP(rec.IP, ip) {
+		target.TCP = rec.TCP
+	}
+	d.probe(target, false)
+}
+
 // chargeFindFail records a FINDNODE failure against ep, the bonded endpoint the
 // request went to at bond generation gen. NodeDB charges it only if ep and gen
 // are still current, so a timeout that predates a port migration or re-bond
@@ -1595,7 +1626,9 @@ func (d *DiscoveryV4) handlePacket(ctx context.Context, fromAddr *net.UDPAddr, r
 		// Mandatory spec/08 §1.2 bond rule: findnode REQUIRES a live 24h ping->pong
 		// bond with the exact UDP endpoint (IP and source port) it comes from.
 		fromIP := canonicalNodeIP(fromAddr.IP)
-		if !d.db.HasBondWithEndpoint(fromID, fromIP, uint16(fromAddr.Port), DiscV4BondExpiration) {
+		fromPort := uint16(fromAddr.Port)
+		if !d.db.HasBondWithEndpoint(fromID, fromIP, fromPort, DiscV4BondExpiration) {
+			d.revalidateFindNodeSender(fromID, fromIP, fromPort)
 			return
 		}
 		if !d.allowFindNodeReply(fromID, d.clock.Now()) {

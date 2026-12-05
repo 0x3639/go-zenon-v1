@@ -900,11 +900,31 @@ func TestDiscV4BondFindNodeAndNeighborsBoundToVerifiedEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitDatagram(t, x.neighbors, "NEIGHBORS at the bonded port")
+	// X holds a live bond on this IP, so the unbonded port is revalidated with one
+	// PING (see revalidateFindNodeSender) but never answered. Nothing answers that
+	// PING here, so the probe times out and X's bond stays where it was.
+	otherPort := uint16(other.LocalAddr().(*net.UDPAddr).Port)
+	if ev := discA.probes.waitProbe(t, keyX.NodeID(), otherPort); !errors.Is(ev.err, ErrDiscTimeout) {
+		t.Fatalf("probe of the unbonded port ended with %v, want ErrDiscTimeout", ev.err)
+	}
 	_ = other.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	buf := make([]byte, DiscV4MaxPacketSize)
-	if n, _, err := other.ReadFromUDP(buf); err == nil {
-		t.Fatalf("A answered FINDNODE from an unbonded port of a bonded IP (%d bytes)", n)
+	pings := 0
+	for {
+		n, _, err := other.ReadFromUDP(buf)
+		if err != nil {
+			break
+		}
+		_, _, ptype, _, err := DecodeDiscV4Packet(buf[:n])
+		if err != nil || ptype != PacketPing {
+			t.Fatalf("A sent packet type %d (err %v, %d bytes) to an unbonded port of a bonded IP, want only the revalidation PING", ptype, err, n)
+		}
+		pings++
 	}
+	if pings != 1 {
+		t.Fatalf("unbonded port of a bonded IP received %d PINGs, want exactly 1", pings)
+	}
+	assertHonestEndpoint(t, discA, x.enode(40001), "unanswered revalidation probe")
 
 	// Outbound FINDNODE to X: a NEIGHBORS signed by X but sent from another port
 	// is ignored; only the one from X's bonded endpoint counts.
