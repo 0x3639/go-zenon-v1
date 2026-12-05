@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"strings"
 	"testing"
@@ -801,4 +802,188 @@ func TestValidateRejectsWrappedQsrShareTotals(t *testing.T) {
 			t.Fatalf("shares %v: Validate() err = %v, want ErrInvalidProtocolParams", shares, err)
 		}
 	}
+}
+
+// validateNoPanic runs cfg.Validate and turns a panic into a test failure, so a
+// regression of LUP-147 names the offending case instead of crashing the whole
+// (parallel) test binary.
+func validateNoPanic(t *testing.T, cfg ProtocolParamsConfig) (err error) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Validate panicked: %v", r)
+		}
+	}()
+	return cfg.Validate()
+}
+
+// electionTickConfig returns Alphanet params with the election/epoch timing
+// fields replaced. RandCount is clamped to NodeCount so the RandCount bound is
+// never the reason a case is rejected.
+func electionTickConfig(blockTime, nodeCount, electionTick, epochDuration, ticksPerEpoch, momentumsPerEpoch uint64) ProtocolParamsConfig {
+	cfg := AlphanetParams().Config()
+	cfg.BlockTimeSec = blockTime
+	cfg.NodeCount = nodeCount
+	cfg.RandCount = min(cfg.RandCount, nodeCount)
+	cfg.ElectionTickSec = electionTick
+	cfg.EpochDurationSec = epochDuration
+	cfg.TicksPerEpoch = ticksPerEpoch
+	cfg.MomentumsPerEpoch = momentumsPerEpoch
+	return cfg
+}
+
+// TestProtocolParamsValidateElectionTickOverflow covers LUP-147 (#15):
+// BlockTimeSec*NodeCount must not wrap uint64 onto ElectionTickSec, and a zero
+// ElectionTickSec must be rejected before it is used as a divisor.
+func TestProtocolParamsValidateElectionTickOverflow(t *testing.T) {
+	t.Parallel()
+
+	const (
+		two32 = uint64(1) << 32
+		max64 = uint64(math.MaxUint64)
+	)
+
+	rejected := []struct {
+		name string
+		cfg  ProtocolParamsConfig
+	}{
+		{
+			// Issue repro: 2^32 * 2^32 wraps to 0 == ElectionTickSec, so the
+			// pre-fix code reached EpochDurationSec % 0 and panicked.
+			name: "product wraps to zero with zero election tick",
+			cfg:  electionTickConfig(two32, two32, 0, 86_400, 288, 8_640),
+		},
+		{
+			name: "product wraps to zero with zero election tick and zero epoch counts",
+			cfg:  electionTickConfig(two32, two32, 0, two32, 0, 1),
+		},
+		{
+			// 2^32 * (2^32+1) wraps to 2^32. Every other timing invariant holds
+			// for the wrapped value, so the pre-fix code accepted this config.
+			name: "product wraps to non-zero with otherwise consistent epoch",
+			cfg:  electionTickConfig(two32, two32+1, two32, two32, 1, 1),
+		},
+		{
+			// (2^64-1)^2 wraps to 1; also accepted by the pre-fix code.
+			name: "max uint64 squared wraps to one",
+			cfg:  electionTickConfig(max64, max64, 1, max64, max64, 1),
+		},
+		{
+			// (2^32+1) * 2^32 wraps to 2^32.
+			name: "product (2^32+1)*2^32 wraps to 2^32",
+			cfg:  electionTickConfig(two32+1, two32, two32, two32, 1, 0),
+		},
+		{
+			// (2^63+1) * 2 wraps to 2.
+			name: "product (MaxUint64/2+2)*2 wraps to 2",
+			cfg:  electionTickConfig(max64/2+2, 2, 2, max64/2+2, (max64/2+2)/2, 1),
+		},
+		{
+			name: "zero election tick with unit factors",
+			cfg:  electionTickConfig(1, 1, 0, 86_400, 0, 86_400),
+		},
+		{
+			name: "zero election tick with Alphanet factors",
+			cfg:  electionTickConfig(10, 30, 0, 86_400, 0, 8_640),
+		},
+	}
+	for _, tc := range rejected {
+		if err := validateNoPanic(t, tc.cfg); !errors.Is(err, ErrInvalidProtocolParams) {
+			t.Errorf("%s: Validate() err = %v, want ErrInvalidProtocolParams", tc.name, err)
+		}
+	}
+
+	accepted := []struct {
+		name string
+		cfg  ProtocolParamsConfig
+	}{
+		{name: "Alphanet defaults", cfg: AlphanetParams().Config()},
+		{
+			// (2^32-1)*(2^32+1) == 2^64-1 exactly: the largest product that
+			// does not overflow must still be accepted.
+			name: "largest exact product with both factors above one",
+			cfg:  electionTickConfig(two32-1, two32+1, max64, max64, 1, two32+1),
+		},
+		{
+			name: "max uint64 block time times one node",
+			cfg:  electionTickConfig(max64, 1, max64, max64, 1, 1),
+		},
+		{
+			name: "one second block time times max uint64 nodes",
+			cfg:  electionTickConfig(1, max64, max64, max64, 1, max64),
+		},
+	}
+	for _, tc := range accepted {
+		if err := validateNoPanic(t, tc.cfg); err != nil {
+			t.Errorf("%s: Validate() err = %v, want nil", tc.name, err)
+		}
+	}
+
+	// The public constructors route through Validate and must not panic either.
+	p := AlphanetParams()
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("With() panicked on overflowing election tick: %v", r)
+			}
+		}()
+		if _, err := p.With(func(c *ProtocolParamsConfig) {
+			c.BlockTimeSec = two32
+			c.NodeCount = two32
+			c.ElectionTickSec = 0
+		}); !errors.Is(err, ErrInvalidProtocolParams) {
+			t.Errorf("With() err = %v, want ErrInvalidProtocolParams", err)
+		}
+	}()
+}
+
+// FuzzProtocolParamsValidateElectionTick checks that Validate never panics on
+// arbitrary election/epoch timing values and accepts them exactly when the
+// mathematically exact (unbounded) product BlockTimeSec*NodeCount equals
+// ElectionTickSec and the epoch divides evenly by both periods.
+func FuzzProtocolParamsValidateElectionTick(f *testing.F) {
+	const (
+		two32 = uint64(1) << 32
+		max64 = uint64(math.MaxUint64)
+	)
+	seeds := [][4]uint64{
+		{10, 30, 300, 86_400},
+		{two32, two32, 0, 86_400},
+		{two32, two32 + 1, two32, two32},
+		{max64, max64, 1, max64},
+		{two32 + 1, two32, two32, two32},
+		{max64/2 + 2, 2, 2, max64/2 + 2},
+		{two32 - 1, two32 + 1, max64, max64},
+		{1, 1, 0, 86_400},
+		{0, 0, 0, 0},
+	}
+	for _, s := range seeds {
+		f.Add(s[0], s[1], s[2], s[3])
+	}
+
+	f.Fuzz(func(t *testing.T, blockTime, nodeCount, electionTick, epochDuration uint64) {
+		// Derive the dependent counts the way a consistent config would, so the
+		// election-tick and divisibility checks are what decide the outcome.
+		var ticks, momentums uint64
+		if electionTick != 0 {
+			ticks = epochDuration / electionTick
+		}
+		if blockTime != 0 {
+			momentums = epochDuration / blockTime
+		}
+		cfg := electionTickConfig(blockTime, nodeCount, electionTick, epochDuration, ticks, momentums)
+		err := validateNoPanic(t, cfg)
+		if err != nil && !errors.Is(err, ErrInvalidProtocolParams) {
+			t.Fatalf("Validate() err = %v, want nil or ErrInvalidProtocolParams", err)
+		}
+
+		exact := new(big.Int).Mul(new(big.Int).SetUint64(blockTime), new(big.Int).SetUint64(nodeCount))
+		wantOK := blockTime != 0 && nodeCount != 0 && electionTick != 0 &&
+			exact.Cmp(new(big.Int).SetUint64(electionTick)) == 0 &&
+			epochDuration != 0 && epochDuration%electionTick == 0 && epochDuration%blockTime == 0
+		if gotOK := err == nil; gotOK != wantOK {
+			t.Fatalf("Validate(BlockTimeSec=%d, NodeCount=%d, ElectionTickSec=%d, EpochDurationSec=%d) ok = %v, want %v (err = %v)",
+				blockTime, nodeCount, electionTick, epochDuration, gotOK, wantOK, err)
+		}
+	})
 }
