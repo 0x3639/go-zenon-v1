@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
@@ -18,6 +19,26 @@ type Argument struct {
 
 // Arguments is an ordered list of ABI parameters.
 type Arguments []Argument
+
+// headSize returns the byte size of the tuple head for args: the sum of every
+// argument's headBytes. NewType only bounds a single T[N] so that its own head
+// fits in int; several such arrays (or one plus any other argument) can still
+// sum past math.MaxInt and wrap, e.g. 2 x uint8[math.MaxInt/32] goes negative
+// and 3 x wraps back to a plausible positive size. Every sum is checked.
+func (args Arguments) headSize() (int, error) {
+	total := 0
+	for i, arg := range args {
+		hb, err := arg.Type.headBytes()
+		if err != nil {
+			return 0, fmt.Errorf("abi: arg %d: %w", i, err)
+		}
+		if hb > math.MaxInt-total {
+			return 0, fmt.Errorf("%w: arg %d (%s) adds %d bytes to a %d-byte head", ErrHeadSizeOverflow, i, arg.Type.String(), hb, total)
+		}
+		total += hb
+	}
+	return total, nil
+}
 
 // Method represents a callable embedded contract ABI function.
 type Method struct {
@@ -91,6 +112,11 @@ func ParseJSON(data []byte) (ABI, error) {
 			}
 			args[i] = Argument{Name: in.Name, Type: typ}
 			typeNames[i] = typ.String()
+		}
+		// Reject schemas whose aggregate head cannot be addressed, for every entry
+		// kind, so neither PackMethod/PackVariable nor the unpack paths ever see one.
+		if _, err := args.headSize(); err != nil {
+			return ABI{}, fmt.Errorf("abi: entry %q: %w", e.Name, err)
 		}
 
 		kind := e.Type
