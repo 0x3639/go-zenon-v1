@@ -535,7 +535,13 @@ func (c *wsConn) acquireCallSlot(ctx context.Context) (admitted bool, alive bool
 	}
 }
 
-func marshalWSOverloadError(payload []byte) ([]byte, bool) {
+// marshalWSOverloadError builds the reply to a WS message that timed out
+// waiting for a call slot: -32005 with the exact request id for every call
+// that would have run. A batch that d rejects as a whole (empty, or more than
+// d's configured call cap) gets d's own -32600 reply instead, byte for byte,
+// so the batch-size error is the same whether or not a slot was free
+// (spec/08 §3.1; upstream go-zenon answers both before slot acquisition).
+func marshalWSOverloadError(d *Dispatcher, payload []byte) ([]byte, bool) {
 	const overloadMsg = "too many concurrent websocket calls"
 	trimmed := bytes.TrimSpace(payload)
 	if len(trimmed) == 0 {
@@ -563,9 +569,11 @@ func marshalWSOverloadError(payload []byte) ([]byte, bool) {
 		return MarshalErrorResponse(id, ErrCodeLimitExceeded, overloadMsg), true
 
 	case '[':
-		var items []json.RawMessage
-		if err := json.Unmarshal(firstVal, &items); err != nil || len(items) == 0 || len(items) > MaxBatchCalls {
-			return MarshalErrorResponse(nil, ErrCodeLimitExceeded, overloadMsg), true
+		// This runs on the read loop, outside any call slot, so an oversized
+		// batch must be answered without decoding all of it (LUP-197, #60).
+		items, errResp := d.splitBatch(firstVal)
+		if errResp != nil {
+			return errResp, true
 		}
 		var buf bytes.Buffer
 		buf.WriteByte('[')
@@ -1303,7 +1311,7 @@ func (s *WSServer) serveConn(srvCtx context.Context, wc *wsConn) {
 			return
 		}
 		if !admitted {
-			if errBytes, hasResp := marshalWSOverloadError(payload); hasResp {
+			if errBytes, hasResp := marshalWSOverloadError(wc.dispatcher, payload); hasResp {
 				wc.sendResponse(callCtx, errBytes)
 			}
 			continue
