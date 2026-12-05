@@ -9,10 +9,13 @@ import (
 	"math"
 	mrand "math/rand/v2"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	ma "github.com/multiformats/go-multiaddr"
+	manet "github.com/multiformats/go-multiaddr/net"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
@@ -208,6 +211,13 @@ func (db *PeerDB) Get(id peer.ID) (PeerRecord, bool) {
 //     newcomer (largest firstSeen; never evicting any established >= 24h peer).
 //   - Tier 2: When all peers are established (>= 24h), evict the oldest-seen
 //     (smallest lastSeen) peer from the largest origin group.
+//
+// Updating a known peer with at least one dialable addr is a dial confirmation:
+// it replaces Addrs and resets FailCount to 0. Entries that are not dialable
+// TCP multiaddrs (see dialableAddr) are dropped first. An update left with no
+// addrs refreshes LastSeen and Origin only and preserves FailCount and Addrs,
+// because it proves nothing about whether the peer can be dialled (LUP-176).
+// Inbound connections use TouchInbound.
 func (db *PeerDB) Upsert(id peer.ID, addrs []string, origin string) (evicted peer.ID, didEvict bool, err error) {
 	if id == "" {
 		return "", false, errors.New("libp2p peerdb: empty peer ID")
@@ -224,14 +234,14 @@ func (db *PeerDB) Upsert(id peer.ID, addrs []string, origin string) (evicted pee
 
 	now := db.clock.Now().UTC()
 	nowSec := now.Unix()
-	cleanedAddrs := dedupStrings(addrs)
+	cleanedAddrs := cleanDialAddrs(addrs)
 
 	if existing, ok := db.records[id]; ok {
 		existing.Version = PeerDBSchemaVersion
 		existing.LastSeen = nowSec
-		existing.FailCount = 0
 		if len(cleanedAddrs) > 0 {
 			existing.Addrs = cleanedAddrs
+			existing.FailCount = 0
 		}
 		if origin != OriginUnobserved || existing.Origin == "" {
 			existing.Origin = origin
@@ -271,6 +281,42 @@ func (db *PeerDB) Upsert(id peer.ID, addrs []string, origin string) (evicted pee
 	return evicted, didEvict, nil
 }
 
+// TouchInbound refreshes an already-known peer after it completed an inbound
+// handshake. It advances LastSeen and updates Origin under the same rule as
+// Upsert (OriginUnobserved never overwrites an observed origin), but preserves
+// Addrs and FailCount: an inbound connection exposes only the peer's ephemeral
+// source port and proves nothing about whether we can dial it (LUP-176).
+//
+// An unknown peer is ignored, never inserted as an addressless record, so
+// refreshed is false and err is nil. The lookup and the write happen under one
+// lock, so a concurrent eviction cannot turn the refresh into an insert.
+func (db *PeerDB) TouchInbound(id peer.ID, origin string) (refreshed bool, err error) {
+	if origin == "" {
+		origin = OriginUnobserved
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return false, storage.ErrClosed
+	}
+
+	existing, ok := db.records[id]
+	if !ok {
+		return false, nil
+	}
+	existing.Version = PeerDBSchemaVersion
+	existing.LastSeen = db.clock.Now().UTC().Unix()
+	if origin != OriginUnobserved || existing.Origin == "" {
+		existing.Origin = origin
+	}
+	if err := db.persistRecordLocked(id, existing); err != nil {
+		return false, err
+	}
+	db.records[id] = existing
+	return true, nil
+}
+
 // UpsertAt inserts or updates a peer with explicit firstSeen/lastSeen timestamps
 // (used for deterministic testing and recovery).
 func (db *PeerDB) UpsertAt(id peer.ID, addrs []string, origin string, firstSeen, lastSeen time.Time) (peer.ID, bool, error) {
@@ -286,7 +332,7 @@ func (db *PeerDB) UpsertAt(id peer.ID, addrs []string, origin string, firstSeen,
 		return "", false, storage.ErrClosed
 	}
 
-	cleanedAddrs := dedupStrings(addrs)
+	cleanedAddrs := cleanDialAddrs(addrs)
 	var evicted peer.ID
 	var didEvict bool
 	if prev, exists := db.records[id]; exists {
@@ -592,21 +638,56 @@ func (db *PeerDB) Close() error {
 	return nil
 }
 
-func dedupStrings(in []string) []string {
+// cleanDialAddrs returns the distinct dialable addrs in in, in input order and
+// canonical multiaddr form. It returns nil when none is dialable, so a malformed
+// or unusable entry can never count as a dial confirmation in Upsert (LUP-176).
+func cleanDialAddrs(in []string) []string {
 	if len(in) == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(in))
 	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if s == "" {
+	for _, raw := range in {
+		addr, ok := dialableAddr(raw)
+		if !ok {
 			continue
 		}
-		if _, ok := seen[s]; ok {
+		if _, dup := seen[addr]; dup {
 			continue
 		}
-		seen[s] = struct{}{}
-		out = append(out, s)
+		seen[addr] = struct{}{}
+		out = append(out, addr)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
+}
+
+// dialableAddr reports whether raw is an address this node's TCP-only libp2p
+// host can dial, returning its canonical form. It must be exactly
+// /{ip4,ip6,dns,dns4,dns6}/<host>/tcp/<port>, with a non-zero port and a
+// specified IP. That is the shape of the RemoteMultiaddr of an outbound TCP
+// connection, which is the only address the server stores (no /p2p suffix).
+func dialableAddr(raw string) (string, bool) {
+	m, err := ma.NewMultiaddr(raw)
+	if err != nil || len(m) != 2 {
+		return "", false
+	}
+	switch m[0].Code() {
+	case ma.P_IP4, ma.P_IP6:
+		if manet.IsIPUnspecified(m) {
+			return "", false
+		}
+	case ma.P_DNS, ma.P_DNS4, ma.P_DNS6:
+	default:
+		return "", false
+	}
+	if m[1].Code() != ma.P_TCP {
+		return "", false
+	}
+	if port, err := strconv.ParseUint(m[1].Value(), 10, 16); err != nil || port == 0 {
+		return "", false
+	}
+	return m.String(), true
 }
