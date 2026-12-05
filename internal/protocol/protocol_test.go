@@ -80,11 +80,28 @@ type protoTestEnv struct {
 
 func newProtoTestEnv(t *testing.T, funded []pKey) *protoTestEnv {
 	t.Helper()
+	return newProtoTestEnvWith(t, funded, protoTestEnvOptions{})
+}
+
+// protoTestEnvOptions customizes newProtoTestEnvWith. The zero value matches
+// newProtoTestEnv.
+type protoTestEnvOptions struct {
+	// nomEngine backs the nom VersionedStore (default: a fresh MemEngine).
+	nomEngine storage.KVEngine
+	// extraGenesis adds entries (for example spork records) to the genesis patch.
+	extraGenesis func(*storage.Patch)
+}
+
+func newProtoTestEnvWith(t *testing.T, funded []pKey, envOpts protoTestEnvOptions) *protoTestEnv {
+	t.Helper()
 	prod := makePKey(1)
 	sporkK := makePKey(2)
 	params := common.AlphanetParams().WithGenesis(int64(protoTestGenesisTs), sporkK.addr)
 
-	nomEng := storage.NewMemEngine()
+	nomEng := envOpts.nomEngine
+	if nomEng == nil {
+		nomEng = storage.NewMemEngine()
+	}
 	hot := storage.NewHotStateCache(4 << 20)
 	opts := storage.DefaultVersionedOptions()
 	opts.HotCache = hot
@@ -135,6 +152,9 @@ func newProtoTestEnv(t *testing.T, funded []pKey) *protoTestEnv {
 		fusedKey[len(plasmaPref)+1] = 0x02
 		copy(fusedKey[len(plasmaPref)+2:], k.addr[:])
 		genPatch.Put(fusedKey, bal32[:])
+	}
+	if envOpts.extraGenesis != nil {
+		envOpts.extraGenesis(genPatch)
 	}
 
 	genMom := &nom.Momentum{
