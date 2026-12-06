@@ -409,7 +409,10 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		return nil, err
 	}
 
-	totalPreverifySlots := runtime.GOMAXPROCS(0)
+	// Reserve half of available cores (clamped to [2, maxGossipPreverifyTotalWorkers])
+	// for inbound gossip pre-verification so Pillar, consensus, RPC, and Pebble
+	// always retain CPU headroom under multi-peer bursts.
+	totalPreverifySlots := runtime.GOMAXPROCS(0) / 2
 	if totalPreverifySlots > maxGossipPreverifyTotalWorkers {
 		totalPreverifySlots = maxGossipPreverifyTotalWorkers
 	}
@@ -1197,12 +1200,8 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 	)
 	if frontier != nil {
 		expectedChainID = frontier.ChainIdentifier
-		dpID := types.DynamicPlasmaSpork
-		if pm.params != nil {
-			dpID = types.Hash(pm.params.Config().DynamicPlasmaSporkID)
-		}
 		if sporkIdx := pm.mp.SporkIndex(); sporkIdx != nil {
-			isDP = sporkIdx.IsSporkActiveAt(frontier.Height, dpID)
+			isDP = sporkIdx.IsSporkActiveAt(frontier.Height, pm.dpSporkID())
 		}
 		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 		if isDP && frontier.Height > 1 {
@@ -1559,7 +1558,7 @@ func (pm *ProtocolManager) admitAccountBlockWithPreverified(ctx context.Context,
 			grace  chain.PriceGrace
 		)
 		if frontier != nil {
-			isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
+			isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, pm.dpSporkID())
 			pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 			// Allow a 1-step parent-momentum price grace window on P2P TxMsg
 			// gossip admission to eliminate the single-momentum rising-price
@@ -1682,6 +1681,14 @@ func (pm *ProtocolManager) BroadcastMomentum(dm *nom.DetailedMomentum, propagate
 	}
 }
 
+// dpSporkID returns the configured DynamicPlasmaSpork ID for pm.
+func (pm *ProtocolManager) dpSporkID() types.Hash {
+	if pm != nil && pm.params != nil {
+		return types.Hash(pm.params.Config().DynamicPlasmaSporkID)
+	}
+	return types.DynamicPlasmaSpork
+}
+
 // isDynamicPlasmaActiveAtFrontier reports whether DynamicPlasmaSpork is active
 // at the current canonical frontier momentum.
 func (pm *ProtocolManager) isDynamicPlasmaActiveAtFrontier() bool {
@@ -1701,11 +1708,7 @@ func (pm *ProtocolManager) isDynamicPlasmaActiveAtFrontier() bool {
 	if err != nil || frontier == nil {
 		return false
 	}
-	dpID := types.DynamicPlasmaSpork
-	if pm.params != nil {
-		dpID = types.Hash(pm.params.Config().DynamicPlasmaSporkID)
-	}
-	return sporkIdx.IsSporkActiveAt(frontier.Height, dpID)
+	return sporkIdx.IsSporkActiveAt(frontier.Height, pm.dpSporkID())
 }
 
 // BroadcastTxs propagates blocks via TxMsg (0x12) to peers that do not yet know
@@ -1727,8 +1730,9 @@ func (pm *ProtocolManager) BroadcastTxs(blocks []*nom.AccountBlock) {
 		return
 	}
 	if !pm.isDynamicPlasmaActiveAtFrontier() {
-		if pm.txBatch != nil && pm.txBatch.pendingLen() > 0 {
-			pm.drainTxBatchSingleFrames()
+		if pm.txBatch != nil && pm.txBatchActive.Load() {
+			pm.broadcastPreDPSerialized(blocks)
+			return
 		}
 		pm.broadcastTxsSingleFrames(blocks)
 		return

@@ -429,7 +429,7 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 		return 0
 	}
 
-	isDP := pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
+	isDP := pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, pm.dpSporkID())
 	curPF, curPW := pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 
 	var (
@@ -640,7 +640,8 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 
 	sentCount := 0
 	if len(selected) > 0 {
-		if sentPeers, delivered := pm.rebroadcastTxsWithDelivery(selected, isDP); sentPeers > 0 && len(delivered) > 0 {
+		allowBatch := isDP && pm.isDynamicPlasmaActiveAtFrontier()
+		if sentPeers, delivered := pm.rebroadcastTxsWithDelivery(selected, allowBatch); sentPeers > 0 && len(delivered) > 0 {
 			for _, blk := range selected {
 				if _, ok := delivered[blk.Hash]; ok {
 					sentCount++

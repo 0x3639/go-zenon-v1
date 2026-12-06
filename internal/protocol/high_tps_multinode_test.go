@@ -394,6 +394,71 @@ func TestHighTPS_RebroadcastPartialChunkDeliveryOnlyChargesDeliveredHeads(t *tes
 	}
 }
 
+// TestPreDPRebroadcastEmitsSingleBlockFrames verifies H1 on the rebroadcast
+// path: while DynamicPlasmaSpork is inactive at the frontier (pre-DP mainnet),
+// RebroadcastTxs emits strictly 1 block per TxMsg frame so legacy go-zenon
+// peers never abort trailing blocks in a shared rebroadcast frame.
+func TestPreDPRebroadcastEmitsSingleBlockFrames(t *testing.T) {
+	env := newProtoTestEnv(t, nil) // pre-DP
+	defer env.close()
+
+	pm := newDPLivenessPM(t, env)
+	rw := newGatedPeerRW(64, false)
+	peer := &mockBurstPeer{id: makeNodeID(9305), onClose: rw.close}
+	ctx := context.Background()
+	if err := pm.Start(ctx); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Stop()
+
+	peerTG := common.NewTaskGroup(ctx)
+	statusRW := &statusThenGateRW{
+		statusPayload: protocol.EncodeStatusMsg(protocol.StatusData{
+			ProtocolVersion: uint32(protocol.ProtocolVersion),
+			NetworkID:       uint32(env.params.ChainIdentifier()),
+			TD:              1,
+			CurrentBlock:    env.genesis.Hash,
+			GenesisBlock:    env.genesis.Hash,
+		}),
+		gated: rw,
+	}
+	peerTG.Go(func(_ context.Context) { _ = pm.HandlePeer(peer, statusRW) })
+	defer func() {
+		rw.close()
+		pm.Stop()
+		peerTG.Stop()
+	}()
+	waitCondition(t, 3*time.Second, "peer connected", func() bool {
+		return pm.PeerCount() == 1
+	})
+	<-rw.frames // drain StatusMsg
+
+	blks := make([]*nom.AccountBlock, 6)
+	for i := range blks {
+		blks[i] = makeDummyTxBlock(8800 + i)
+	}
+	if sent := pm.RebroadcastTxs(blks); sent != 1 {
+		t.Fatalf("RebroadcastTxs pre-DP = %d peers, want 1", sent)
+	}
+	for i := 0; i < len(blks); i++ {
+		select {
+		case msg := <-rw.frames:
+			if msg.Code != protocol.TxMsg {
+				t.Fatalf("frame %d code = %#x, want TxMsg", i, msg.Code)
+			}
+			dec, err := protocol.DecodeTxMsg(msg.Payload)
+			if err != nil {
+				t.Fatalf("DecodeTxMsg: %v", err)
+			}
+			if len(dec) != 1 || dec[0].Hash != blks[i].Hash {
+				t.Fatalf("pre-DP rebroadcast frame %d = %d blocks, want 1 block (%s)", i, len(dec), blks[i].Hash)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for pre-DP rebroadcast frame %d/%d", i, len(blks))
+		}
+	}
+}
+
 type statusThenGateRW struct {
 	statusPayload []byte
 	statusRead    bool

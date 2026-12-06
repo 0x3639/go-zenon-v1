@@ -175,7 +175,11 @@ func (pm *ProtocolManager) enqueueTxBatch(blocks []*nom.AccountBlock) {
 		tb.mu.Unlock()
 
 		if len(chunk) > 0 {
-			pm.broadcastTxsNow(chunk)
+			if !pm.isDynamicPlasmaActiveAtFrontier() {
+				pm.broadcastTxsSingleFrames(chunk)
+			} else {
+				pm.broadcastTxsNow(chunk)
+			}
 		}
 	}
 }
@@ -192,16 +196,17 @@ func (pm *ProtocolManager) flushOneTxBatchChunk() {
 	}
 }
 
-func (pm *ProtocolManager) drainTxBatchSingleFrames() {
+func (pm *ProtocolManager) broadcastPreDPSerialized(blocks []*nom.AccountBlock) {
 	pm.txBatch.sendMu.Lock()
 	defer pm.txBatch.sendMu.Unlock()
 	for {
 		chunk := pm.txBatch.popChunk()
 		if len(chunk) == 0 {
-			return
+			break
 		}
 		pm.broadcastTxsSingleFrames(chunk)
 	}
+	pm.broadcastTxsSingleFrames(blocks)
 }
 
 func (tb *txBroadcaster) readyToFlushNow() (hasPending bool, flushNow bool) {
@@ -327,6 +332,13 @@ func (pm *ProtocolManager) runTxBroadcaster(ctx context.Context) {
 // so legacy go-zenon peers (whose AddAccountBlocks aborts a multi-block frame
 // on the first failing block while marking every hash in the frame known) never
 // silently drop valid trailing blocks from unrelated accounts.
+//
+// For single-block calls (len(encoded) == 1), hitting ErrTxQueueOverflow
+// disconnects the stalled peer with DiscUselessPeer (matching rc1). For bulk
+// multi-block calls (e.g., relaying a large inbound TxMsg frame), overflow
+// stops sending remaining blocks to that peer in prefix order WITHOUT
+// disconnecting or marking unsent tail hashes known, preventing a single large
+// inbound pre-DP TxMsg from disconnecting healthy bystander peers.
 func (pm *ProtocolManager) broadcastTxsSingleFrames(blocks []*nom.AccountBlock) {
 	if len(blocks) == 0 {
 		return
@@ -335,6 +347,7 @@ func (pm *ProtocolManager) broadcastTxsSingleFrames(blocks []*nom.AccountBlock) 
 	if len(peers) == 0 {
 		return
 	}
+	encoded := make([]encodedTxItem, 0, len(blocks))
 	var seen map[types.Hash]struct{}
 	if len(blocks) > 1 {
 		seen = make(map[types.Hash]struct{}, len(blocks))
@@ -357,14 +370,27 @@ func (pm *ProtocolManager) broadcastTxsSingleFrames(blocks []*nom.AccountBlock) 
 		if len(payload) > MaxMessageSize {
 			continue
 		}
-		hashes := []types.Hash{blk.Hash}
-		for _, p := range peers {
-			if p.queue.KnownTxs().Has(blk.Hash) {
+		encoded = append(encoded, encodedTxItem{hash: blk.Hash, raw: payload})
+	}
+	if len(encoded) == 0 {
+		return
+	}
+
+	singleBlockCall := len(encoded) == 1
+	for _, p := range peers {
+		known := p.queue.KnownTxs()
+		for _, item := range encoded {
+			if known.Has(item.hash) {
 				continue
 			}
-			if err := p.queue.EnqueueTx(hashes, payload); errors.Is(err, ErrTxQueueOverflow) {
+			err := p.queue.EnqueueTx([]types.Hash{item.hash}, item.raw)
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, ErrTxQueueOverflow) && singleBlockCall {
 				p.Disconnect(p2p.DiscUselessPeer)
 			}
+			break
 		}
 	}
 }

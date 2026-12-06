@@ -14,6 +14,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pillar"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
@@ -176,6 +177,39 @@ func TestNodeHighTPSPlasmaProfileNonAlphanetAndAlphanetGuard(t *testing.T) {
 		_ = n.Stop()
 		if !errors.Is(err, ErrAlphanetPlasmaProfileForbidden) {
 			t.Fatalf("Alphanet start with PlasmaProfile=flat err = %v, want ErrAlphanetPlasmaProfileForbidden", err)
+		}
+
+		// Default Alphanet start MUST succeed and MUST NOT write plasmaProfileMetaKey
+		// into nomStore metadata (zero metadata mutation on Alphanet).
+		okDir := t.TempDir()
+		okCfg := DefaultConfig()
+		okCfg.DataPath = okDir
+		okCfg.WalletPath = filepath.Join(okDir, "wallet")
+		okCfg.LogLevel = "error"
+		okCfg.RPC.EnableHTTP = false
+		okCfg.RPC.EnableWS = false
+		okCfg.Net.PeerstoreDir = &emptyPS
+		okNode, err := New(okCfg, Options{
+			GenesisConfig:       alphanetGen,
+			SharedCacheBytes:    4 << 20,
+			PebbleMemTableBytes: 2 << 20,
+			DisableP2P:          true,
+			DisableDiscovery:    true,
+			DisableAutoSlotLoop: true,
+			LogWriter:           io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("node.New(alphanet default): %v", err)
+		}
+		if err := okNode.Start(context.Background()); err != nil {
+			t.Fatalf("node.Start(alphanet default): %v", err)
+		}
+		if raw, metaErr := okNode.nomStore.GetMetadata([]byte(plasmaProfileMetaKey)); !errors.Is(metaErr, storage.ErrNotFound) {
+			_ = okNode.Stop()
+			t.Fatalf("Alphanet unexpectedly persisted plasmaProfileMetaKey: raw=%q err=%v", string(raw), metaErr)
+		}
+		if err := okNode.Stop(); err != nil {
+			t.Fatalf("okNode.Stop: %v", err)
 		}
 	})
 

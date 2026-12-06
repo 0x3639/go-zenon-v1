@@ -927,6 +927,10 @@ func run(ctx context.Context, opts cliOptions, stdout io.Writer) error {
 		if opts.expectedChain > 0 && fmBefore.ChainIdentifier != opts.expectedChain {
 			return fmt.Errorf("chainId mismatch: node reports %d, expected --chain-id %d", fmBefore.ChainIdentifier, opts.expectedChain)
 		}
+		if !opts.dryRun && fmBefore.ChainIdentifier == common.AlphanetParams().ChainIdentifier() && opts.expectedChain != fmBefore.ChainIdentifier {
+			return fmt.Errorf("refusing to publish Plasma.SetVariables on Alphanet mainnet (chainId=%d) without explicit --chain-id %d",
+				fmBefore.ChainIdentifier, fmBefore.ChainIdentifier)
+		}
 
 		frontierAcct = frontierAccountBlockResp{}
 		if err := client.CallAllowNull(ctx, "ledger.getFrontierAccountBlock", []any{kp.Address.String()}, &frontierAcct); err != nil {

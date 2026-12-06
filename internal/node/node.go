@@ -1015,12 +1015,9 @@ func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig, params *common
 	if err != nil {
 		return fmt.Errorf("node: build genesis: %w", err)
 	}
-	if err := n.nomStore.Add(1, res.GenesisHash, res.MomentumPatch); err != nil {
-		return fmt.Errorf("node: commit genesis height 1: %w", err)
-	}
-	if err := genesis.BindGenesisSporkAddress(n.nomStore, genesis.EffectiveSporkAddress(genCfg)); err != nil {
-		return fmt.Errorf("node: bind genesis spork address: %w", err)
-	}
+	// Persist non-Alphanet PlasmaProfile BEFORE committing genesis height 1 so a
+	// crash between height-1 commit and PutMetadata can never leave an unpinned
+	// non-default datadir that later reopens as "default" (N-L1).
 	if params.ChainIdentifier() != common.AlphanetParams().ChainIdentifier() {
 		prof, err := canonicalPlasmaProfile(n.cfg.PlasmaProfile)
 		if err != nil {
@@ -1029,6 +1026,12 @@ func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig, params *common
 		if err := n.nomStore.PutMetadata([]byte(plasmaProfileMetaKey), []byte(prof)); err != nil {
 			return fmt.Errorf("node: persist plasma profile: %w", err)
 		}
+	}
+	if err := n.nomStore.Add(1, res.GenesisHash, res.MomentumPatch); err != nil {
+		return fmt.Errorf("node: commit genesis height 1: %w", err)
+	}
+	if err := genesis.BindGenesisSporkAddress(n.nomStore, genesis.EffectiveSporkAddress(genCfg)); err != nil {
+		return fmt.Errorf("node: bind genesis spork address: %w", err)
 	}
 	return nil
 }
