@@ -363,3 +363,274 @@ func TestTxBroadcastCoalescingSingleTxPromptFlushAndDedup(t *testing.T) {
 	gated.close()
 	<-doneCh
 }
+
+func makeAccountChainBlocks(n int) []*nom.AccountBlock {
+	var addr, to types.Address
+	addr[0] = 0x33
+	to[0] = 0x44
+	blocks := make([]*nom.AccountBlock, n)
+	prev := types.ZeroHash
+	for i := 0; i < n; i++ {
+		blk := &nom.AccountBlock{
+			Version:         1,
+			ChainIdentifier: 1,
+			BlockType:       nom.BlockTypeUserSend,
+			PreviousHash:    prev,
+			Height:          uint64(i + 1),
+			Address:         addr,
+			ToAddress:       to,
+			Amount:          common.FromUint64(1),
+			TokenStandard:   types.ZnnTokenStandard,
+			FusedPlasma:     21_000,
+		}
+		blk.Hash = blk.ComputeHash()
+		prev = blk.Hash
+		blocks[i] = blk
+	}
+	return blocks
+}
+
+// TestTxBroadcastBulkEnqueueEnforcesPendingLimitAndFIFOOrder verifies that:
+//  1. A single bulk BroadcastTxs call exceeding TxBroadcastMaxPendingBlocks
+//     (20,000 > 16,384) drains enough overflow chunks during admission so the
+//     pending buffer never exceeds the configured cap.
+//  2. Overflow flushes serialize dequeue+transmission with runTxBroadcaster so
+//     a single account chain is delivered in strict monotonic FIFO order (no
+//     reordering that would cause handleTxMsg to drop out-of-order blocks).
+func TestTxBroadcastBulkEnqueueEnforcesPendingLimitAndFIFOOrder(t *testing.T) {
+	t.Run("bulk_20000_blocks_bounded_at_16384_and_fifo", func(t *testing.T) {
+		env := newProtoTestEnv(t, nil)
+		defer env.close()
+
+		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
+			MomentumPool:                           env.mp,
+			NomStore:                               env.nomStore,
+			AccountPool:                            env.ap,
+			Supervisor:                             env.sup,
+			MomentumVM:                             env.mvm,
+			Params:                                 env.params,
+			Clock:                                  env.clock,
+			TxBroadcastFlushWindow:                 25 * time.Millisecond,
+			InsecureSkipSealVerificationForTesting: true,
+		})
+		if err != nil {
+			t.Fatalf("NewProtocolManager: %v", err)
+		}
+		if err := pm.Start(context.Background()); err != nil {
+			t.Fatalf("pm.Start: %v", err)
+		}
+		defer pm.Stop()
+
+		const total = 20_000
+		gated := newGatedPeerRW(4096, false)
+		var pid p2p.NodeID
+		pid[0] = 0xbd
+		peer := &mockBurstPeer{id: pid, onClose: gated.close}
+		statusPayload := protocol.EncodeStatusMsg(protocol.StatusData{
+			ProtocolVersion: uint32(protocol.ProtocolVersion),
+			NetworkID:       uint32(env.params.ChainIdentifier()),
+			TD:              1,
+			CurrentBlock:    env.genesis.Hash,
+			GenesisBlock:    env.genesis.Hash,
+		})
+		rw := &statusThenBlockRW{
+			statusMsg: p2p.Msg{Code: protocol.StatusMsg, Size: uint32(len(statusPayload)), Payload: statusPayload},
+			gated:     gated,
+		}
+
+		doneCh := make(chan error, 1)
+		go func() { doneCh <- pm.HandlePeer(peer, rw) }()
+		deadline := time.Now().Add(3 * time.Second)
+		for pm.PeerCount() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if pm.PeerCount() != 1 {
+			t.Fatal("peer did not register")
+		}
+		<-gated.frames // drain StatusMsg
+
+		blocks := makeAccountChainBlocks(total)
+
+		// Concurrently sample pendingLen during the 20,000-block bulk admission
+		// to verify the buffer never exceeds TxBroadcastMaxPendingBlocks.
+		stopSample := make(chan struct{})
+		sampleDone := make(chan struct{})
+		var maxObserved atomic.Int64
+		go func() {
+			defer close(sampleDone)
+			for {
+				n := int64(pm.TxBatchPendingLenForTest())
+				for {
+					prev := maxObserved.Load()
+					if n <= prev || maxObserved.CompareAndSwap(prev, n) {
+						break
+					}
+				}
+				select {
+				case <-stopSample:
+					return
+				default:
+				}
+			}
+		}()
+
+		pm.BroadcastTxs(blocks)
+		if afterLen := pm.TxBatchPendingLenForTest(); afterLen > protocol.TxBroadcastMaxPendingBlocks {
+			close(stopSample)
+			<-sampleDone
+			t.Fatalf("pendingLen after bulk 20,000-block enqueue = %d, exceeds limit %d", afterLen, protocol.TxBroadcastMaxPendingBlocks)
+		}
+		close(stopSample)
+		<-sampleDone
+		if got := maxObserved.Load(); got > protocol.TxBroadcastMaxPendingBlocks {
+			t.Fatalf("observed pendingLen %d exceeded TxBroadcastMaxPendingBlocks (%d)", got, protocol.TxBroadcastMaxPendingBlocks)
+		}
+
+		expectedHeight := uint64(1)
+		readDeadline := time.After(15 * time.Second)
+		for expectedHeight <= total {
+			select {
+			case msg := <-gated.frames:
+				if msg.Code != protocol.TxMsg {
+					continue
+				}
+				dec, err := protocol.DecodeTxMsg(msg.Payload)
+				if err != nil {
+					t.Fatalf("DecodeTxMsg: %v", err)
+				}
+				for _, b := range dec {
+					if b.Height != expectedHeight {
+						t.Fatalf("out-of-order block delivery: got height %d, want %d", b.Height, expectedHeight)
+					}
+					expectedHeight++
+				}
+			case <-readDeadline:
+				t.Fatalf("timed out waiting for bulk blocks: received %d/%d", expectedHeight-1, total)
+			}
+		}
+
+		if peer.discCalled.Load() {
+			t.Fatalf("unexpected peer disconnect: %v", p2p.DiscReason(peer.discReason.Load()))
+		}
+		gated.close()
+		<-doneCh
+	})
+
+	t.Run("overflow_races_with_worker_preserve_strict_fifo", func(t *testing.T) {
+		env := newProtoTestEnv(t, nil)
+		defer env.close()
+
+		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
+			MomentumPool:                           env.mp,
+			NomStore:                               env.nomStore,
+			AccountPool:                            env.ap,
+			Supervisor:                             env.sup,
+			MomentumVM:                             env.mvm,
+			Params:                                 env.params,
+			Clock:                                  env.clock,
+			TxBroadcastFlushWindow:                 1 * time.Millisecond,
+			InsecureSkipSealVerificationForTesting: true,
+		})
+		if err != nil {
+			t.Fatalf("NewProtocolManager: %v", err)
+		}
+		// Small pending cap forces frequent interleaved inline overflow + worker flushes.
+		const smallCap = 128
+		pm.SetTxBatchMaxPendingForTest(smallCap)
+		if err := pm.Start(context.Background()); err != nil {
+			t.Fatalf("pm.Start: %v", err)
+		}
+		defer pm.Stop()
+
+		const total = 4_096
+		gated := newGatedPeerRW(4096, false)
+		var pid p2p.NodeID
+		pid[0] = 0xbe
+		peer := &mockBurstPeer{id: pid, onClose: gated.close}
+		statusPayload := protocol.EncodeStatusMsg(protocol.StatusData{
+			ProtocolVersion: uint32(protocol.ProtocolVersion),
+			NetworkID:       uint32(env.params.ChainIdentifier()),
+			TD:              1,
+			CurrentBlock:    env.genesis.Hash,
+			GenesisBlock:    env.genesis.Hash,
+		})
+		rw := &statusThenBlockRW{
+			statusMsg: p2p.Msg{Code: protocol.StatusMsg, Size: uint32(len(statusPayload)), Payload: statusPayload},
+			gated:     gated,
+		}
+
+		doneCh := make(chan error, 1)
+		go func() { doneCh <- pm.HandlePeer(peer, rw) }()
+		deadline := time.Now().Add(3 * time.Second)
+		for pm.PeerCount() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if pm.PeerCount() != 1 {
+			t.Fatal("peer did not register")
+		}
+		<-gated.frames // drain StatusMsg
+
+		blocks := makeAccountChainBlocks(total)
+
+		// Drain frames concurrently while pushing mixed bulk and single-block calls
+		// that repeatedly trigger inline overflow racing against runTxBroadcaster.
+		recvErr := make(chan error, 1)
+		go func() {
+			expected := uint64(1)
+			readDeadline := time.After(10 * time.Second)
+			for expected <= total {
+				select {
+				case msg := <-gated.frames:
+					if msg.Code != protocol.TxMsg {
+						continue
+					}
+					dec, err := protocol.DecodeTxMsg(msg.Payload)
+					if err != nil {
+						recvErr <- err
+						return
+					}
+					for _, b := range dec {
+						if b.Height != expected {
+							recvErr <- &orderMismatchErr{got: b.Height, want: expected}
+							return
+						}
+						expected++
+					}
+				case <-readDeadline:
+					recvErr <- &orderMismatchErr{got: expected - 1, want: total}
+					return
+				}
+			}
+			recvErr <- nil
+		}()
+
+		for i := 0; i < total; {
+			step := 256
+			if i%512 == 0 {
+				step = 1
+			}
+			if i+step > total {
+				step = total - i
+			}
+			pm.BroadcastTxs(blocks[i : i+step])
+			if n := pm.TxBatchPendingLenForTest(); n > smallCap {
+				t.Fatalf("pendingLen=%d exceeded cap=%d at i=%d", n, smallCap, i)
+			}
+			i += step
+		}
+
+		if err := <-recvErr; err != nil {
+			t.Fatalf("FIFO ordering violated under overflow/worker race: %v", err)
+		}
+		gated.close()
+		<-doneCh
+	})
+}
+
+type orderMismatchErr struct {
+	got, want uint64
+}
+
+func (e *orderMismatchErr) Error() string {
+	return "out-of-order block delivery: got height " + common.FromUint64(e.got).String() + ", want " + common.FromUint64(e.want).String()
+}

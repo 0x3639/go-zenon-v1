@@ -23,7 +23,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -308,6 +307,8 @@ func wsWriteClientFrame(w io.Writer, opcode byte, payload []byte) error {
 	return nil
 }
 
+const maxWSMessageBytes = 4 << 20
+
 func wsReadServerMessage(conn io.Writer, br *bufio.Reader) ([]byte, error) {
 	var out bytes.Buffer
 	for {
@@ -333,8 +334,16 @@ func wsReadServerMessage(conn io.Writer, br *bufio.Reader) ([]byte, error) {
 			}
 			length = binary.BigEndian.Uint64(b[:])
 		}
-		if length > 4<<20 {
-			return nil, fmt.Errorf("ws frame too large (%d bytes)", length)
+		isControl := opcode >= 0x8
+		if isControl {
+			if length > 125 {
+				return nil, fmt.Errorf("ws control frame too large (%d bytes)", length)
+			}
+		} else {
+			rem := uint64(maxWSMessageBytes - out.Len())
+			if length > rem {
+				return nil, fmt.Errorf("ws message too large (>%d bytes)", maxWSMessageBytes)
+			}
 		}
 		var mask [4]byte
 		if masked {
@@ -360,6 +369,9 @@ func wsReadServerMessage(conn io.Writer, br *bufio.Reader) ([]byte, error) {
 			_ = wsWriteClientFrame(conn, 0xA, buf)
 			continue
 		case 0xA: // pong
+			continue
+		}
+		if isControl {
 			continue
 		}
 		out.Write(buf)
@@ -519,84 +531,201 @@ func readSecret(filePath, envName, label string) (string, error) {
 	return "", fmt.Errorf("missing %s source", label)
 }
 
-func ceilMulDiv(a, b, denom uint64) uint64 {
-	prod, _ := common.FromUint64(a).Mul(common.FromUint64(b))
-	num, _ := prod.Add(common.FromUint64(denom - 1))
-	q, _, _ := num.DivMod(common.FromUint64(denom))
-	if v, ok := q.Uint64(); ok {
-		return v
+// minValidPriceValue computes the exact minimum PriceValue = F*pW + W*pF
+// required to satisfy pow.ValidPrice(F, W*PoWDifficultyPerPlasma, basePlasma, pF, pW, true)
+// without overflow (all intermediates fit within 197 bits).
+func minValidPriceValue(basePlasma, pF, pW uint64) common.Uint256 {
+	numPF, _ := common.FromUint64(pow.AccountBlockBasePlasma).Mul(common.FromUint64(pF))
+	scaledPF, _, _ := numPF.DivMod(common.FromUint64(pow.PriceScaleFactor))
+	rhs1, _ := scaledPF.Mul(common.FromUint64(pW))
+	rhs, _ := rhs1.Mul(common.FromUint64(basePlasma))
+	if rhs.IsZero() {
+		return common.ZeroUint256()
 	}
-	return math.MaxUint64
+	num, _ := rhs.Add(common.FromUint64(pow.AccountBlockBasePlasma - 1))
+	q, _, _ := num.DivMod(common.FromUint64(pow.AccountBlockBasePlasma))
+	return q
+}
+
+// ceilDivU256ByU64 computes ceil(num / denom) for denom > 0, returning (0, false)
+// if the exact quotient does not fit in uint64.
+func ceilDivU256ByU64(num common.Uint256, denom uint64) (uint64, bool) {
+	if num.IsZero() {
+		return 0, true
+	}
+	q, rem, err := num.DivMod(common.FromUint64(denom))
+	if err != nil {
+		return 0, false
+	}
+	if !rem.IsZero() {
+		var ov bool
+		q, ov = q.Add(common.FromUint64(1))
+		if ov {
+			return 0, false
+		}
+	}
+	return q.Uint64()
 }
 
 func computeTxPlasmaAndDifficulty(
 	basePlasma, availablePlasma, rpcReqFused, rpcReqDiff uint64,
 	isDP bool, pF, pW uint64,
 	headroom uint64,
-) (fusedPlasma, difficulty uint64) {
+) (fusedPlasma, difficulty uint64, err error) {
 	if headroom == 0 {
 		headroom = 1
 	}
+
+	maxBlock := pow.MaxPlasmaForAccountBlock(isDP)
+	maxPoW := pow.MaxPoWPlasmaForAccountBlock(isDP)
+	maxAvailF := availablePlasma
+	if maxAvailF > maxBlock {
+		maxAvailF = maxBlock
+	}
+
 	if !isDP {
-		if availablePlasma >= basePlasma {
-			return basePlasma, 0
+		if basePlasma > maxBlock {
+			return 0, 0, fmt.Errorf("basePlasma %d exceeds pre-DP block plasma cap %d", basePlasma, maxBlock)
 		}
-		fused := availablePlasma
+		if maxAvailF >= basePlasma {
+			return basePlasma, 0, nil
+		}
+		fused := maxAvailF
 		rem := basePlasma - fused
-		diff := rem * pow.PoWDifficultyPerPlasma
-		if rpcReqDiff > diff {
-			diff = rpcReqDiff
+		remBudget := maxBlock - fused
+		if maxPoW < remBudget {
+			remBudget = maxPoW
 		}
-		return fused, diff
-	}
-
-	floorFused := ceilMulDiv(basePlasma, pF, pow.PriceScaleFactor)
-	if rpcReqFused > floorFused {
-		floorFused = rpcReqFused
-	}
-	// Ensure exact ValidPrice satisfaction even if integer rounding nudges by 1.
-	for !pow.ValidPrice(floorFused, 0, basePlasma, pF, pW, true) {
-		floorFused++
-	}
-
-	maxBlock := pow.PostDPMaxPlasmaForAccountBlock
-	if availablePlasma >= floorFused {
-		desired := floorFused
-		if headroom > 1 {
-			if floorFused <= maxBlock/headroom {
-				desired = floorFused * headroom
+		if rem > remBudget {
+			return 0, 0, fmt.Errorf("pre-DP work plasma requirement %d exceeds remaining block PoW budget %d (basePlasma=%d, availableFusion=%d)",
+				rem, remBudget, basePlasma, availablePlasma)
+		}
+		diff := rem * pow.PoWDifficultyPerPlasma
+		maxAllowedDiff := remBudget * pow.PoWDifficultyPerPlasma
+		if rpcReqDiff > diff {
+			if rpcReqDiff <= maxAllowedDiff {
+				diff = rpcReqDiff
 			} else {
-				desired = maxBlock
+				diff = maxAllowedDiff
 			}
 		}
-		if desired > availablePlasma {
-			desired = availablePlasma
-		}
-		if desired < floorFused {
-			desired = floorFused
-		}
-		return desired, 0
+		return fused, diff, nil
 	}
 
-	// Insufficient fused plasma: use all available fused plasma + PoW for remainder.
-	fused := availablePlasma
-	workFloor := ceilMulDiv(basePlasma, pW, pow.PriceScaleFactor)
-	if fused > 0 && floorFused > 0 {
-		// Exact remaining work plasma needed so F*pW + W*pF satisfies ValidPrice.
-		remFused := floorFused - fused
-		workFloor = ceilMulDiv(remFused, pW, pF)
+	if pF == 0 || pW == 0 {
+		return 0, 0, fmt.Errorf("invalid Dynamic Plasma resource prices: pF=%d pW=%d", pF, pW)
 	}
-	if headroom > 1 && workFloor <= maxBlock/headroom {
-		workFloor *= headroom
+
+	minPV := minValidPriceValue(basePlasma, pF, pW)
+
+	// Priority 1: pure fusion (zero PoW mining) when feasible within availablePlasma & maxBlock.
+	if minF, ok := ceilDivU256ByU64(minPV, pW); ok && minF <= maxAvailF {
+		floorFused := minF
+		if rpcReqFused > floorFused && rpcReqFused <= maxAvailF {
+			floorFused = rpcReqFused
+		}
+		desired := floorFused
+		if headroom > 1 {
+			if floorFused <= maxAvailF/headroom {
+				desired = floorFused * headroom
+			} else {
+				desired = maxAvailF
+			}
+		}
+		if !pow.ValidPrice(desired, 0, basePlasma, pF, pW, true) || desired > maxBlock {
+			return 0, 0, fmt.Errorf("constructed fusion bid exceeds protocol limits (fused=%d, maxBlock=%d)", desired, maxBlock)
+		}
+		return desired, 0, nil
 	}
-	diff := workFloor * pow.PoWDifficultyPerPlasma
+
+	// Feasibility check across the entire valid polytope:
+	//   0 <= F <= maxAvailF, 0 <= W <= maxPoW, F + W <= maxBlock.
+	var bestF, bestW uint64
+	if pW >= pF {
+		bestF = maxAvailF
+		bestW = maxBlock - bestF
+		if bestW > maxPoW {
+			bestW = maxPoW
+		}
+	} else {
+		bestW = maxPoW
+		if bestW > maxBlock {
+			bestW = maxBlock
+		}
+		bestF = maxBlock - bestW
+		if bestF > maxAvailF {
+			bestF = maxAvailF
+		}
+	}
+	if pow.PriceValue(bestF, bestW, pF, pW).Cmp(minPV) < 0 {
+		return 0, 0, fmt.Errorf("no valid Dynamic Plasma bid exists within block cap %d (basePlasma=%d, availableFusion=%d, pF=%d, pW=%d)",
+			maxBlock, basePlasma, availablePlasma, pF, pW)
+	}
+
+	// Priority 2: mixed fusion + PoW (or pure PoW). Maximize fused plasma (minimizing
+	// PoW mining) while keeping enough room under F + W <= maxBlock for valid work.
+	fused := maxAvailF
+	if pF > pW {
+		// Need F*pW + (maxBlock - F)*pF >= minPV  <=>  F <= floor((maxBlock*pF - minPV) / (pF - pW)).
+		maxBlockTerm, _ := common.FromUint64(maxBlock).Mul(common.FromUint64(pF))
+		surplus, underflow := maxBlockTerm.Sub(minPV)
+		if underflow {
+			return 0, 0, fmt.Errorf("no valid Dynamic Plasma bid exists within block cap %d (basePlasma=%d, pF=%d, pW=%d)",
+				maxBlock, basePlasma, pF, pW)
+		}
+		maxFeasibleF, _, _ := surplus.DivMod(common.FromUint64(pF - pW))
+		if mf, ok := maxFeasibleF.Uint64(); ok && mf < fused {
+			fused = mf
+		}
+	}
+
+	fTerm, _ := common.FromUint64(fused).Mul(common.FromUint64(pW))
+	var minW uint64
+	if minPV.Cmp(fTerm) > 0 {
+		remPV, _ := minPV.Sub(fTerm)
+		w, ok := ceilDivU256ByU64(remPV, pF)
+		if !ok {
+			return 0, 0, fmt.Errorf("required Dynamic Plasma work overflows uint64 (basePlasma=%d, pF=%d, pW=%d)",
+				basePlasma, pF, pW)
+		}
+		minW = w
+	}
+
+	remBudget := maxBlock - fused
+	if maxPoW < remBudget {
+		remBudget = maxPoW
+	}
+	if minW > remBudget {
+		return 0, 0, fmt.Errorf("no valid Dynamic Plasma bid exists within block cap %d (fused=%d, minWork=%d, remBudget=%d)",
+			maxBlock, fused, minW, remBudget)
+	}
+
+	work := minW
+	if headroom > 1 {
+		if work <= remBudget/headroom {
+			work *= headroom
+		} else {
+			work = remBudget
+		}
+	}
+
+	diff := work * pow.PoWDifficultyPerPlasma
+	maxAllowedDiff := remBudget * pow.PoWDifficultyPerPlasma
 	if rpcReqDiff > diff {
-		diff = rpcReqDiff
+		if rpcReqDiff <= maxAllowedDiff {
+			diff = rpcReqDiff
+		} else {
+			diff = maxAllowedDiff
+		}
 	}
-	for !pow.ValidPrice(fused, diff, basePlasma, pF, pW, true) {
-		diff += pow.PoWDifficultyPerPlasma
+
+	if !pow.ValidPrice(fused, diff, basePlasma, pF, pW, true) ||
+		fused+pow.PoWPlasma(diff, true) > maxBlock ||
+		diff > pow.MaxDifficultyForAccountBlock(true) {
+		return 0, 0, fmt.Errorf("constructed Dynamic Plasma bid exceeds protocol limits (fused=%d, diff=%d, maxBlock=%d)",
+			fused, diff, maxBlock)
 	}
-	return fused, diff
+	return fused, diff, nil
 }
 
 func formatVarsSummary(label string, v pow.PlasmaVariables) string {
@@ -715,10 +844,13 @@ func run(ctx context.Context, opts cliOptions, stdout io.Writer) error {
 		// Fallback canonical base plasma for Plasma.SetVariables: 52,500 + 68 * (len(data)-4)
 		basePlasma = pow.EmbeddedSimplePlasma + uint64(len(packedData)-4)*pow.ABByteDataPlasma
 	}
-	fusedPlasma, difficulty := computeTxPlasmaAndDifficulty(
+	fusedPlasma, difficulty, err := computeTxPlasmaAndDifficulty(
 		basePlasma, reqPoW.AvailablePlasma, reqPoW.RequiredFusedPlasma, reqPoW.RequiredDifficulty,
 		fm.Version >= 2, pF, pW, opts.plasmaHeadroom,
 	)
+	if err != nil {
+		return fmt.Errorf("compute tx plasma/difficulty: %w", err)
+	}
 
 	var nonce nom.Nonce
 	if difficulty > 0 {

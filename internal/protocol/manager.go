@@ -1468,9 +1468,7 @@ func (pm *ProtocolManager) BroadcastTxs(blocks []*nom.AccountBlock) {
 		return
 	}
 	if pm.txBatchActive.Load() && pm.txBatch != nil {
-		if overflow := pm.txBatch.enqueue(blocks); len(overflow) > 0 {
-			pm.broadcastTxsNow(overflow)
-		}
+		pm.enqueueTxBatch(blocks)
 		return
 	}
 	pm.broadcastTxsNow(blocks)

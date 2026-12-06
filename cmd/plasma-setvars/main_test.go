@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +17,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pillar"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/rpc"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -48,6 +52,164 @@ func TestResolveTargetVariablesProfilesAndOverrides(t *testing.T) {
 	if _, err := resolveTargetVariables(cliOptions{profile: "unknown"}); err == nil {
 		t.Fatal("expected error for unknown profile")
 	}
+}
+
+func TestComputeTxPlasmaAndDifficulty(t *testing.T) {
+	const setVarsBase uint64 = 63_380
+	maxBlock := pow.PostDPMaxPlasmaForAccountBlock
+	maxDiff := pow.PostDPMaxDifficultyForAccountBlock
+
+	t.Run("zero_fusion_infeasible_work_returns_error", func(t *testing.T) {
+		// At pW=4,000,000,000, SetVariables needs 253,520,000,000 work plasma > 210,000,000,000 cap.
+		if _, _, err := computeTxPlasmaAndDifficulty(setVarsBase, 0, 0, 0, true, 1_000, 4_000_000_000, 2); err == nil {
+			t.Fatal("expected infeasible bid error when required work plasma exceeds PoW cap")
+		}
+	})
+
+	t.Run("extreme_uint64_prices_return_error_without_looping", func(t *testing.T) {
+		if _, _, err := computeTxPlasmaAndDifficulty(setVarsBase, maxBlock, math.MaxUint64, math.MaxUint64, true, math.MaxUint64, math.MaxUint64, 2); err == nil {
+			t.Fatal("expected error when required bid overflows uint64 / exceeds caps")
+		}
+		if _, _, err := computeTxPlasmaAndDifficulty(setVarsBase, maxBlock, 0, 0, true, 0, 1_000, 2); err == nil {
+			t.Fatal("expected error for zero pF")
+		}
+	})
+
+	t.Run("headroom_clamped_to_remaining_budget_after_committed_fusion", func(t *testing.T) {
+		// base=63,380, pF=5e9, pW=1e9, avail=180e9, headroom=2:
+		// naive 2x headroom would exceed 210e9 (180e9 + 54.76e9 = 234.76e9).
+		fused, diff, err := computeTxPlasmaAndDifficulty(
+			setVarsBase, 180_000_000_000, 0, 0,
+			true, 5_000_000_000, 1_000_000_000, 2,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		workPlasma := pow.PoWPlasma(diff, true)
+		if fused+workPlasma > maxBlock {
+			t.Fatalf("total plasma %d + %d = %d exceeds cap %d", fused, workPlasma, fused+workPlasma, maxBlock)
+		}
+		if diff > maxDiff {
+			t.Fatalf("difficulty %d exceeds maxDiff %d", diff, maxDiff)
+		}
+		if !pow.ValidPrice(fused, diff, setVarsBase, 5_000_000_000, 1_000_000_000, true) {
+			t.Fatalf("bid (fused=%d, diff=%d) fails ValidPrice", fused, diff)
+		}
+	})
+
+	t.Run("rebalances_fusion_downward_when_work_cheaper_than_fusion", func(t *testing.T) {
+		// base=63,380, pF=5e9, pW=1e9, avail=205e9:
+		// using all 205e9 fusion requires 22.38e9 work -> 227.38e9 > 210e9 cap.
+		// Rebalancing reduces fusion to 183,275,000,000 + work 26,725,000,000 = 210e9.
+		for _, avail := range []uint64{205_000_000_000, 210_000_000_000} {
+			fused, diff, err := computeTxPlasmaAndDifficulty(
+				setVarsBase, avail, math.MaxUint64, math.MaxUint64,
+				true, 5_000_000_000, 1_000_000_000, 2,
+			)
+			if err != nil {
+				t.Fatalf("avail=%d: unexpected error: %v", avail, err)
+			}
+			workPlasma := pow.PoWPlasma(diff, true)
+			if fused > avail {
+				t.Fatalf("avail=%d: fused=%d exceeds available", avail, fused)
+			}
+			if fused+workPlasma > maxBlock {
+				t.Fatalf("avail=%d: total plasma %d + %d = %d exceeds cap %d", avail, fused, workPlasma, fused+workPlasma, maxBlock)
+			}
+			if !pow.ValidPrice(fused, diff, setVarsBase, 5_000_000_000, 1_000_000_000, true) {
+				t.Fatalf("avail=%d: bid (fused=%d, diff=%d) fails ValidPrice", avail, fused, diff)
+			}
+			if fused != 183_275_000_000 || workPlasma != 26_725_000_000 {
+				t.Fatalf("avail=%d: got (fused=%d, work=%d), want (183275000000, 26725000000)", avail, fused, workPlasma)
+			}
+		}
+	})
+
+	t.Run("pre_dp_infeasible_pow_returns_error", func(t *testing.T) {
+		if _, _, err := computeTxPlasmaAndDifficulty(100_000, 0, 0, 0, false, 1_000, 1_000, 2); err == nil {
+			t.Fatal("expected error when pre-DP PoW exceeds PreDPMaxPoWPlasmaForAccountBlock")
+		}
+		fused, diff, err := computeTxPlasmaAndDifficulty(setVarsBase, 0, 0, math.MaxUint64, false, 1_000, 1_000, 2)
+		if err != nil {
+			t.Fatalf("pre-DP feasible work failed: %v", err)
+		}
+		if fused != 0 || diff > pow.PreDPMaxDifficultyForAccountBlock {
+			t.Fatalf("unexpected pre-DP bid: fused=%d diff=%d", fused, diff)
+		}
+	})
+}
+
+func buildServerWSFrame(fin bool, opcode byte, payload []byte) []byte {
+	var out bytes.Buffer
+	b0 := opcode & 0x0F
+	if fin {
+		b0 |= 0x80
+	}
+	out.WriteByte(b0)
+	n := len(payload)
+	switch {
+	case n < 126:
+		out.WriteByte(byte(n))
+	case n < 65536:
+		out.WriteByte(126)
+		var b [2]byte
+		binary.BigEndian.PutUint16(b[:], uint16(n))
+		out.Write(b[:])
+	default:
+		out.WriteByte(127)
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], uint64(n))
+		out.Write(b[:])
+	}
+	out.Write(payload)
+	return out.Bytes()
+}
+
+func TestWSReadServerMessageCumulativeLimit(t *testing.T) {
+	t.Run("rejects_fragmented_response_exceeding_4MiB", func(t *testing.T) {
+		var wire bytes.Buffer
+		chunk := bytes.Repeat([]byte("a"), 1<<20) // 1 MiB per frame (under per-frame limit)
+		wire.Write(buildServerWSFrame(false, 0x1, chunk))
+		for i := 0; i < 4; i++ {
+			wire.Write(buildServerWSFrame(i == 3, 0x0, chunk)) // 5 MiB total
+		}
+		var reply bytes.Buffer
+		_, err := wsReadServerMessage(&reply, bufio.NewReader(&wire))
+		if err == nil || !strings.Contains(err.Error(), "ws message too large") {
+			t.Fatalf("expected cumulative ws message too large error, got: %v", err)
+		}
+	})
+
+	t.Run("accepts_fragmented_response_at_exact_4MiB_with_interleaved_ping", func(t *testing.T) {
+		var wire bytes.Buffer
+		chunk := bytes.Repeat([]byte("b"), 1<<20)
+		wire.Write(buildServerWSFrame(false, 0x1, chunk))
+		wire.Write(buildServerWSFrame(true, 0x9, []byte("ping"))) // interleaved control frame
+		wire.Write(buildServerWSFrame(false, 0x0, chunk))
+		wire.Write(buildServerWSFrame(false, 0x0, chunk))
+		wire.Write(buildServerWSFrame(true, 0x0, chunk)) // exact 4 MiB total
+
+		var reply bytes.Buffer
+		got, err := wsReadServerMessage(&reply, bufio.NewReader(&wire))
+		if err != nil {
+			t.Fatalf("exact 4 MiB fragmented message failed: %v", err)
+		}
+		if len(got) != maxWSMessageBytes {
+			t.Fatalf("got %d bytes, want %d", len(got), maxWSMessageBytes)
+		}
+		if reply.Len() == 0 {
+			t.Fatal("expected pong reply for interleaved ping frame")
+		}
+	})
+
+	t.Run("rejects_oversized_control_frame", func(t *testing.T) {
+		var wire bytes.Buffer
+		wire.Write(buildServerWSFrame(true, 0x9, bytes.Repeat([]byte("p"), 126)))
+		var reply bytes.Buffer
+		if _, err := wsReadServerMessage(&reply, bufio.NewReader(&wire)); err == nil || !strings.Contains(err.Error(), "control frame too large") {
+			t.Fatalf("expected control frame too large error, got: %v", err)
+		}
+	})
 }
 
 func TestPlasmaSetVarsEndToEndHTTPAndWS(t *testing.T) {

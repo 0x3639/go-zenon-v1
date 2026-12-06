@@ -49,21 +49,51 @@ type encodedTxItem struct {
 }
 
 // txBroadcaster coalesces outbound TxMsg blocks across a bounded flush window.
-// mu is a leaf lock and is NEVER held across peerSetMu, BroadcastQueue, or
-// AccountPool calls.
+//
+// Lock ordering:
+//   - sendMu serializes dequeue+transmission across runTxBroadcaster and inline
+//     overflow flushes in enqueueTxBatch so outbound TxMsg frames preserve
+//     strict FIFO ordering (preventing account-chain reordering under bursts).
+//   - mu is a strict leaf lock (acquired after sendMu when both are needed) and
+//     is NEVER held across sendMu, peerSetMu, BroadcastQueue, or AccountPool.
 type txBroadcaster struct {
-	mu           sync.Mutex
-	pending      []*nom.AccountBlock
-	pendingSeen  map[types.Hash]struct{}
-	pendingBytes int
-	wake         chan struct{}
+	sendMu        sync.Mutex
+	mu            sync.Mutex
+	pending       []*nom.AccountBlock
+	pendingSeen   map[types.Hash]struct{}
+	pendingBytes  int
+	overflowCount int
+	maxPending    int
+	wake          chan struct{}
 }
 
 func newTxBroadcaster() *txBroadcaster {
 	return &txBroadcaster{
 		pendingSeen: make(map[types.Hash]struct{}, TxBroadcastMaxBatchBlocks),
+		maxPending:  TxBroadcastMaxPendingBlocks,
 		wake:        make(chan struct{}, 1),
 	}
+}
+
+func (tb *txBroadcaster) limit() int {
+	if tb.maxPending > 0 {
+		return tb.maxPending
+	}
+	return TxBroadcastMaxPendingBlocks
+}
+
+func (tb *txBroadcaster) signalWake() {
+	select {
+	case tb.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (tb *txBroadcaster) pendingLen() int {
+	tb.mu.Lock()
+	n := len(tb.pending)
+	tb.mu.Unlock()
+	return n
 }
 
 func estimateBlockWireBytes(blk *nom.AccountBlock) int {
@@ -73,34 +103,89 @@ func estimateBlockWireBytes(blk *nom.AccountBlock) int {
 	return estimatedEmptyBlockRLPBytes + len(blk.Data)
 }
 
-func (tb *txBroadcaster) enqueue(blocks []*nom.AccountBlock) (overflowChunk []*nom.AccountBlock) {
-	tb.mu.Lock()
-	for _, blk := range blocks {
+func (tb *txBroadcaster) appendUpToLimitLocked(blocks []*nom.AccountBlock, start int, limit int) int {
+	idx := start
+	for idx < len(blocks) {
+		blk := blocks[idx]
 		if blk == nil {
+			idx++
 			continue
 		}
 		if blk.Hash != types.ZeroHash {
 			if _, dup := tb.pendingSeen[blk.Hash]; dup {
+				idx++
 				continue
 			}
+		}
+		if len(tb.pending) >= limit {
+			break
+		}
+		if blk.Hash != types.ZeroHash {
 			tb.pendingSeen[blk.Hash] = struct{}{}
 		}
 		tb.pending = append(tb.pending, blk)
 		tb.pendingBytes += estimateBlockWireBytes(blk)
+		idx++
 	}
-	if len(tb.pending) > TxBroadcastMaxPendingBlocks {
-		overflowChunk = tb.popChunkLocked()
+	return idx
+}
+
+// enqueueTxBatch admits blocks into the outbound coalescer while enforcing
+// len(pending) <= maxPending at every point during admission. When a burst or
+// bulk call exceeds the pending cap, oldest chunks are drained and transmitted
+// inline under sendMu so strict FIFO ordering is preserved against both
+// runTxBroadcaster and concurrent BroadcastTxs callers.
+func (pm *ProtocolManager) enqueueTxBatch(blocks []*nom.AccountBlock) {
+	tb := pm.txBatch
+	limit := tb.limit()
+
+	tb.mu.Lock()
+	if tb.overflowCount == 0 && len(tb.pending)+len(blocks) <= limit {
+		tb.appendUpToLimitLocked(blocks, 0, limit)
+		hasPending := len(tb.pending) > 0
+		tb.mu.Unlock()
+		if hasPending {
+			tb.signalWake()
+		}
+		return
 	}
-	hasPending := len(tb.pending) > 0
+	tb.overflowCount++
 	tb.mu.Unlock()
 
-	if hasPending {
-		select {
-		case tb.wake <- struct{}{}:
-		default:
+	tb.sendMu.Lock()
+	defer func() {
+		tb.mu.Lock()
+		tb.overflowCount--
+		hasPending := len(tb.pending) > 0
+		tb.mu.Unlock()
+		tb.sendMu.Unlock()
+		if hasPending {
+			tb.signalWake()
+		}
+	}()
+
+	idx := 0
+	for idx < len(blocks) {
+		tb.mu.Lock()
+		idx = tb.appendUpToLimitLocked(blocks, idx, limit)
+		var chunk []*nom.AccountBlock
+		if idx < len(blocks) {
+			chunk = tb.popChunkLocked()
+		}
+		tb.mu.Unlock()
+
+		if len(chunk) > 0 {
+			pm.broadcastTxsNow(chunk)
 		}
 	}
-	return overflowChunk
+}
+
+func (pm *ProtocolManager) flushOneTxBatchChunk() {
+	pm.txBatch.sendMu.Lock()
+	defer pm.txBatch.sendMu.Unlock()
+	if chunk := pm.txBatch.popChunk(); len(chunk) > 0 {
+		pm.broadcastTxsNow(chunk)
+	}
 }
 
 func (tb *txBroadcaster) readyToFlushNow() (hasPending bool, flushNow bool) {
@@ -191,9 +276,7 @@ func (pm *ProtocolManager) runTxBroadcaster(ctx context.Context) {
 			}
 		}
 		if flushNow {
-			if chunk := pm.txBatch.popChunk(); len(chunk) > 0 {
-				pm.broadcastTxsNow(chunk)
-			}
+			pm.flushOneTxBatchChunk()
 			continue
 		}
 
@@ -204,9 +287,7 @@ func (pm *ProtocolManager) runTxBroadcaster(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				if chunk := pm.txBatch.popChunk(); len(chunk) > 0 {
-					pm.broadcastTxsNow(chunk)
-				}
+				pm.flushOneTxBatchChunk()
 				waitDone = true
 			case <-pm.txBatch.wake:
 				_, ready := pm.txBatch.readyToFlushNow()
@@ -217,9 +298,7 @@ func (pm *ProtocolManager) runTxBroadcaster(ctx context.Context) {
 						default:
 						}
 					}
-					if chunk := pm.txBatch.popChunk(); len(chunk) > 0 {
-						pm.broadcastTxsNow(chunk)
-					}
+					pm.flushOneTxBatchChunk()
 					waitDone = true
 				}
 			}
