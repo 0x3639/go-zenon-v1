@@ -376,6 +376,19 @@ func TestPhase6_P6_05_DuplicateHashesDoNotDropHonestOrigin(t *testing.T) {
 	curHsh := genHash
 	canon := map[types.Hash]bool{genHash: true}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Hold Slot 1's async block import in inFlightImportSet until Slot 2's
+	// duplicate header reply is delivered so fast schedulers cannot retire
+	// 2..129 into canon before DeliverHashes evaluates dupQueued.
+	allowImport := make(chan struct{})
+	var allowImportOnce sync.Once
+	releaseImport := func() { allowImportOnce.Do(func() { close(allowImport) }) }
+	defer releaseImport()
+
+	var sentDupOnce atomic.Bool
+
 	var dl *protocol.Downloader
 	dl = protocol.NewDownloader(protocol.DownloaderConfig{
 		CurrentHead: func() (types.Hash, uint64) {
@@ -388,22 +401,30 @@ func TestPhase6_P6_05_DuplicateHashesDoNotDropHonestOrigin(t *testing.T) {
 			defer headMu.Unlock()
 			return canon[h]
 		},
-		ImportBatch: func(_ context.Context, _ protocol.BatchAttribution, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+		ImportBatch: func(impCtx context.Context, _ protocol.BatchAttribution, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+			select {
+			case <-allowImport:
+			case <-impCtx.Done():
+				return protocol.ReorgOutcome{}, impCtx.Err()
+			}
 			headMu.Lock()
-			defer headMu.Unlock()
 			for _, dm := range batch {
 				curH = dm.Momentum.Height
 				curHsh = dm.Momentum.Hash
 				canon[curHsh] = true
 			}
-			return protocol.ReorgOutcome{Imported: len(batch), NewHeight: curH, NewHash: curHsh}, nil
+			newH, newHsh := curH, curHsh
+			headMu.Unlock()
+			if newH >= 513 && sentDupOnce.Load() {
+				cancel()
+			}
+			return protocol.ReorgOutcome{Imported: len(batch), NewHeight: newH, NewHash: newHsh}, nil
 		},
 		Clock: clk,
 	})
 
 	tipHash := hashesByNum[1+totalNew]
 	origin := &trackingSyncPeer{id: makeNodeID(7301), headHash: tipHash, headHeight: 1 + totalNew}
-	var sentDupOnce atomic.Bool
 	origin.onReqHashes = func(from, count uint64) error {
 		// On the 2nd header slot (from=514 > localHeight), first test delivering a duplicate
 		// reply containing already-queued hashes from slot 1 — must NOT drop origin!
@@ -418,6 +439,7 @@ func TestPhase6_P6_05_DuplicateHashesDoNotDropHonestOrigin(t *testing.T) {
 				dupReply[i], dupReply[j] = dupReply[j], dupReply[i]
 			}
 			dl.DeliverHashes(origin.id, dupReply)
+			releaseImport()
 			return nil
 		}
 		out := make([]types.Hash, 0, count)
@@ -444,9 +466,10 @@ func TestPhase6_P6_05_DuplicateHashesDoNotDropHonestOrigin(t *testing.T) {
 	}
 	dl.RegisterPeer(origin)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
 	err := dl.SynchroniseWith(ctx, origin)
+	if !sentDupOnce.Load() {
+		t.Fatalf("duplicate header reply was never exercised (SynchroniseWith err = %v)", err)
+	}
 	if errors.Is(err, protocol.ErrSyncOriginRejected) {
 		t.Fatalf("duplicate queued hashes falsely rejected/dropped honest origin: %v", err)
 	}
