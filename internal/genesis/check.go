@@ -25,6 +25,7 @@ var (
 	ErrInvalidFusion           = errors.New("genesis: invalid fusion entry")
 	ErrDuplicateFusionID       = errors.New("genesis: duplicate fusion id")
 	ErrInvalidFusionAmount     = errors.New("genesis: fusion amount must be >= 10 QSR and a multiple of 1 QSR")
+	ErrInvalidPlasmaVariables  = errors.New("genesis: invalid PlasmaConfig.Variables")
 	ErrPlasmaBalanceMismatch   = errors.New("genesis: PlasmaContract QSR balance does not equal sum of fusions")
 	ErrInvalidPillar           = errors.New("genesis: invalid pillar entry")
 	ErrDuplicatePillarName     = errors.New("genesis: duplicate pillar name")
@@ -121,6 +122,11 @@ func CheckGenesis(cfg *GenesisConfig) error {
 			totalFusedQsr, overflow = totalFusedQsr.Add(f.Amount)
 			if overflow {
 				return fmt.Errorf("%w: fusions", ErrSupplyOverflow)
+			}
+		}
+		if cfg.PlasmaConfig.Variables != nil {
+			if err := cfg.PlasmaConfig.Variables.ToPowVariables().Validate(); err != nil {
+				return fmt.Errorf("%w: %v", ErrInvalidPlasmaVariables, err)
 			}
 		}
 	}

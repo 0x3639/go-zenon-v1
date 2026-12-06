@@ -20,6 +20,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/switcher"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/rpc"
 )
 
@@ -173,6 +174,7 @@ type Config struct {
 	GenesisFile      string          `json:"GenesisFile"`
 	Name             string          `json:"Name"`
 	LogLevel         string          `json:"LogLevel"`
+	PlasmaProfile    string          `json:"PlasmaProfile,omitempty"`
 	SharedCacheBytes int64           `json:"SharedCacheBytes,omitempty"`
 	HotCacheBytes    int64           `json:"HotCacheBytes,omitempty"`
 	Producer         *ProducerConfig `json:"Producer"`
@@ -492,6 +494,11 @@ func (c *Config) Validate() error {
 	}
 	if c.SharedCacheBytes < 0 || c.HotCacheBytes < 0 {
 		return fmt.Errorf("%w: negative cache size", ErrInvalidConfig)
+	}
+	if prof := strings.TrimSpace(c.PlasmaProfile); prof != "" {
+		if _, ok := pow.PlasmaVariablesForProfile(prof); !ok {
+			return fmt.Errorf("%w: unsupported PlasmaProfile %q (want default, flat, stress, or high)", ErrInvalidConfig, c.PlasmaProfile)
+		}
 	}
 	return nil
 }

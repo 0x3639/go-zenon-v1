@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -586,7 +587,7 @@ func (pm *ProtocolManager) hasMomentum(h types.Hash) bool {
 		return false
 	}
 	defer release()
-	m, err := ms.ByHash(h)
+	m, err := ms.HeaderByHash(h)
 	return err == nil && m != nil
 }
 
@@ -1117,6 +1118,111 @@ func deduplicateHashes(hashes []types.Hash) []types.Hash {
 	return out
 }
 
+const (
+	// minParallelGossipPreverifyBlocks is the minimum number of unseen
+	// candidate blocks in a coalesced inbound TxMsg frame before handleTxMsg
+	// fans out stateless SHA3/Ed25519/PoW pre-verification across workers.
+	minParallelGossipPreverifyBlocks = 8
+	// maxParallelGossipPreverifyBlocks bounds per-message parallel pre-verify
+	// work on inbound TxMsg frames.
+	maxParallelGossipPreverifyBlocks = 256
+	// maxGossipPreverifyWorkers caps worker goroutines per inbound TxMsg frame.
+	maxGossipPreverifyWorkers = 8
+)
+
+// preverifyGossipTxBatch screens out already-committed or already-pooled blocks
+// and fans out stateless SHA3/Ed25519/PoW pre-verification across bounded
+// workers for coalesced multi-block inbound TxMsg frames.
+func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []*nom.AccountBlock) map[*nom.AccountBlock]*verifier.PreverifiedBlock {
+	workers := runtime.GOMAXPROCS(0)
+	if workers <= 1 || len(blocks) < minParallelGossipPreverifyBlocks || pm.mp == nil || pm.ap == nil {
+		return nil
+	}
+	if pm.ap.ReorgWindowOpen() {
+		return nil
+	}
+
+	ms, release := pm.mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return nil
+	}
+	var targets []*nom.AccountBlock
+	seen := make(map[*nom.AccountBlock]struct{}, min(len(blocks), maxParallelGossipPreverifyBlocks))
+	for _, blk := range blocks {
+		if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
+			continue
+		}
+		if _, dup := seen[blk]; dup {
+			continue
+		}
+		if !types.IsEmbeddedAddress(blk.Address) && pm.ap.HasUncommittedBlock(blk.Address, blk.Identifier()) {
+			continue
+		}
+		if hdr, err := ms.GetAccountHeaderByHash(blk.Hash); err == nil && hdr != nil {
+			continue
+		}
+		seen[blk] = struct{}{}
+		targets = append(targets, blk)
+		if len(targets) >= maxParallelGossipPreverifyBlocks {
+			break
+		}
+	}
+	release()
+
+	if len(targets) < minParallelGossipPreverifyBlocks {
+		return nil
+	}
+	if workers > maxGossipPreverifyWorkers {
+		workers = maxGossipPreverifyWorkers
+	}
+	if maxUseful := len(targets) / 4; maxUseful < workers {
+		workers = maxUseful
+	}
+	if workers <= 1 {
+		return nil
+	}
+
+	verdicts := make([]*verifier.PreverifiedBlock, len(targets))
+	tg, err := common.NewBoundedTaskGroup(ctx, workers)
+	if err != nil {
+		return nil
+	}
+	chunkSize := (len(targets) + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		start := w * chunkSize
+		if start >= len(targets) {
+			break
+		}
+		end := start + chunkSize
+		if end > len(targets) {
+			end = len(targets)
+		}
+		wg.Add(1)
+		if !tg.Go(func(wctx context.Context) {
+			defer wg.Done()
+			for i := start; i < end; i++ {
+				if wctx.Err() != nil {
+					return
+				}
+				verdicts[i] = verifier.PreverifyAccountBlock(targets[i])
+			}
+		}) {
+			wg.Done()
+		}
+	}
+	wg.Wait()
+	tg.Stop()
+
+	out := make(map[*nom.AccountBlock]*verifier.PreverifiedBlock, len(targets))
+	for i, pv := range verdicts {
+		if pv != nil {
+			out[targets[i]] = pv
+		}
+	}
+	return out
+}
+
 // handleTxMsg admits gossiped TxMsg blocks on the peer read loop WITHOUT ever
 // parking on the AccountPool reorg fence (LUP-196): admissions use a NoWait
 // policy, and the first block that meets an open momentum reorg window is,
@@ -1131,6 +1237,10 @@ func (pm *ProtocolManager) handleTxMsg(ctx context.Context, pp *ProtocolPeer, bl
 			pp.queue.MarkKnownTx(blk.Hash)
 		}
 	}
+	var preverified map[*nom.AccountBlock]*verifier.PreverifiedBlock
+	if pp.deferredPending.Load() == 0 {
+		preverified = pm.preverifyGossipTxBatch(ctx, blocks)
+	}
 	var accepted []*nom.AccountBlock
 	for i, blk := range blocks {
 		if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
@@ -1142,7 +1252,11 @@ func (pm *ProtocolManager) handleTxMsg(ctx context.Context, pp *ProtocolPeer, bl
 			pm.deferTxs(pp, blocks[i:], wireBytes)
 			break
 		}
-		err := pm.admitGossipTx(ctx, blk, chain.AdmissionWaitPolicy{NoWait: true})
+		var pv *verifier.PreverifiedBlock
+		if preverified != nil {
+			pv = preverified[blk]
+		}
+		err := pm.admitGossipTxWithPreverified(ctx, blk, chain.AdmissionWaitPolicy{NoWait: true}, pv)
 		if errors.Is(err, chain.ErrAccountPoolReorgInProgress) {
 			pm.deferTxs(pp, blocks[i:], wireBytes)
 			break
@@ -1265,10 +1379,14 @@ func (pm *ProtocolManager) releaseDeferredTxs(pp *ProtocolPeer) {
 // rolled-back frontier is discarded and re-evaluated after the reorg window,
 // exactly like a validation verdict. Returns errGossipTxFiltered when skipped.
 func (pm *ProtocolManager) admitGossipTx(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy) error {
+	return pm.admitGossipTxWithPreverified(ctx, blk, policy, nil)
+}
+
+func (pm *ProtocolManager) admitGossipTxWithPreverified(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy, pv *verifier.PreverifiedBlock) error {
 	if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
 		return errGossipTxFiltered
 	}
-	return pm.admitAccountBlock(ctx, blk, policy, true)
+	return pm.admitAccountBlockWithPreverified(ctx, blk, policy, true, pv)
 }
 
 // gossipTxFilteredAt reports whether filters 2-3 of admitGossipTx skip blk at
@@ -1303,6 +1421,10 @@ func (pm *ProtocolManager) AdmitAccountBlock(ctx context.Context, blk *nom.Accou
 }
 
 func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy, gossip bool) error {
+	return pm.admitAccountBlockWithPreverified(ctx, blk, policy, gossip, nil)
+}
+
+func (pm *ProtocolManager) admitAccountBlockWithPreverified(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy, gossip bool, pv *verifier.PreverifiedBlock) error {
 	if blk == nil {
 		return ErrNilBlock
 	}
@@ -1344,8 +1466,8 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 			// boundary drop race; ContentSelector and momentum verification
 			// still strictly enforce ValidPrice against the exact momentum prices.
 			if gossip && isDP && frontier.Height > 1 && !types.IsEmbeddedAddress(blk.Address) {
-				if parent, pErr := ms.HeaderByHeight(frontier.Height - 1); pErr == nil && parent != nil && parent.Hash == frontier.PreviousHash {
-					grace.FusionPrice, grace.WorkPrice = pow.ActivePrices(parent.Version, parent.NextFusionPrice, parent.NextWorkPrice)
+				if pPF, pPW, ok, pErr := ms.FrontierParentPrices(); pErr == nil && ok {
+					grace.FusionPrice, grace.WorkPrice = pPF, pPW
 				}
 			}
 		}
@@ -1367,6 +1489,9 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 		}
 
 		vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
+		if pv != nil {
+			vctx = vctx.WithPreverified(pv)
+		}
 		tx, err := pm.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
 			StrictPoW:            true,
 			ContractReceiveRules: true,

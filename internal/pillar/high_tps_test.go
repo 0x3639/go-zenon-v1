@@ -3,6 +3,7 @@ package pillar
 import (
 	"context"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -482,8 +483,8 @@ func TestHighTPS_1200BlocksMomentumBuildImportAndDynamicPlasma(t *testing.T) {
 				dm.Momentum.NextWorkPrice,
 			)
 
-			if totalProduce >= 1500*time.Millisecond {
-				t.Fatalf("build+commit took %s, exceeds 1.5s budget (BroadcastLatenessLimit=%s)", totalProduce, BroadcastLatenessLimit)
+			if totalProduce >= highTPSBuildBudget {
+				t.Fatalf("build+commit took %s, exceeds %s budget (BroadcastLatenessLimit=%s)", totalProduce, highTPSBuildBudget, BroadcastLatenessLimit)
 			}
 		})
 	}
@@ -561,8 +562,8 @@ func TestHighTPS_TwoMomentumSurgeAndDeepAccountChains(t *testing.T) {
 		if got := m4.Momentum.NextFusionPrice; got != 1144 {
 			t.Fatalf("M4 NextFusionPrice = %d, want 1144", got)
 		}
-		if buildDur >= 1500*time.Millisecond {
-			t.Fatalf("M4 build+commit took %s (must stay well below 3s BroadcastLatenessLimit)", buildDur)
+		if buildDur >= highTPSBuildBudget {
+			t.Fatalf("M4 build+commit took %s, exceeds %s budget (BroadcastLatenessLimit=%s)", buildDur, highTPSBuildBudget, BroadcastLatenessLimit)
 		}
 		t.Logf("Consecutive 1,200-block surge: M3 (pF 1000->1070)=%s, M4 (pF 1070->1144)=%s", m3Dur.Round(time.Millisecond), buildDur.Round(time.Millisecond))
 	})
@@ -597,8 +598,8 @@ func TestHighTPS_TwoMomentumSurgeAndDeepAccountChains(t *testing.T) {
 		}
 		t.Logf("Deep chains (3 accts x 400 blocks = 1,200): admit=%s build+commit=%s",
 			admitDur.Round(time.Millisecond), buildDur.Round(time.Millisecond))
-		if buildDur >= 1500*time.Millisecond {
-			t.Fatalf("deep chains build+commit took %s, exceeds 1.5s budget", buildDur)
+		if buildDur >= highTPSBuildBudget {
+			t.Fatalf("deep chains build+commit took %s, exceeds %s budget", buildDur, highTPSBuildBudget)
 		}
 	})
 }
@@ -706,16 +707,19 @@ func BenchmarkHighTPS_1200BlocksBuildAndImport(b *testing.B) {
 
 // TestBuildCandidatePreverifiedBlocksCapsExpandedDescendants verifies that
 // buildCandidatePreverifiedBlocks counts expanded descendant targets against
-// eagerCap and skips eager parallel preverification when root + descendant
-// targets exceed eagerCap (falling back cleanly to lazy verification).
+// eagerCap and caps parallel preverification at <= eagerCap root+descendant
+// targets without exceeding the bound (while keeping parallel preverification
+// active rather than bailing out to an empty map).
 func TestBuildCandidatePreverifiedBlocksCapsExpandedDescendants(t *testing.T) {
 	// maxAccountBlocks=100 => eagerCap = 200.
-	// Queue 70 root contract-receive blocks (passing root checks: 64 <= 70 <= 200),
-	// each with 3 ContractSend descendants => 70 + 210 = 280 > 200 expanded targets.
+	// Queue 70 root contract-receive blocks, each with 3 ContractSend
+	// descendants => 70 * 4 = 280 > 200 expanded targets. Exactly 50 roots
+	// (200 targets) fit atomically inside eagerCap=200.
 	const (
 		rootCount     = 70
 		descPerRoot   = 3
 		maxAcctBlocks = 100
+		eagerCap      = maxAcctBlocks * 2
 	)
 	roots := make([]*nom.AccountBlock, rootCount)
 	for i := 0; i < rootCount; i++ {
@@ -733,8 +737,113 @@ func TestBuildCandidatePreverifiedBlocksCapsExpandedDescendants(t *testing.T) {
 		}
 	}
 	contractQueues := []CandidateQueue{{Address: types.PlasmaContract, Blocks: roots}}
-	pre := buildCandidatePreverifiedBlocks(context.Background(), contractQueues, nil, maxAcctBlocks, true)
-	if len(pre) != 0 {
-		t.Fatalf("expected empty eager preverification map when expanded targets (280) exceed eagerCap (200), got %d entries", len(pre))
+	pre := buildCandidatePreverifiedBlocks(context.Background(), contractQueues, nil, maxAcctBlocks, true, 1000, 1000, true)
+	if len(pre) > eagerCap {
+		t.Fatalf("expected eager preverification map <= eagerCap (%d), got %d entries", eagerCap, len(pre))
 	}
+	if runtime.GOMAXPROCS(0) > 1 && len(pre) != eagerCap {
+		t.Fatalf("expected exactly %d preverified root+descendant targets (50 atomic roots * 4), got %d", eagerCap, len(pre))
+	}
+}
+
+// TestHighTPS_DeepBacklog5000BlocksParallelPreverify verifies that when
+// AccountPool holds a deep backlog (> eagerCap = 2,400 blocks at 120 TPS),
+// buildCandidatePreverifiedBlocks still pre-verifies the top-priority eagerCap
+// candidates in parallel instead of falling back to serial 1-core verification,
+// and SelectAndBuildMomentum selects the highest-priced 1,200 blocks within budget.
+func TestHighTPS_DeepBacklog5000BlocksParallelPreverify(t *testing.T) {
+	const (
+		numAccounts   = 200
+		blocksPerAcct = 25 // 200 * 25 = 5,000 queued blocks (> 2,400 eagerCap)
+		totalQueued   = numAccounts * blocksPerAcct
+		wantSelected  = 1_200
+	)
+	vars, ok := pow.PlasmaVariablesForProfile(pow.PlasmaProfileFlat)
+	if !ok {
+		t.Fatal("missing flat plasma profile")
+	}
+	producer := deriveTestAccounts(t, 1, 1)[0]
+	recipient := deriveTestAccounts(t, 1, 2)[0]
+	accounts := deriveTestAccounts(t, numAccounts, 900)
+
+	node := newHighTPSNode(t, producer, accounts, vars, false)
+	defer node.close()
+
+	_, m2 := node.produceNext(t)
+	ma2 := m2.Momentum.Identifier()
+
+	// Give accounts 0..99 a 2x fused plasma bid (42,000) on their first 6 blocks
+	// (600 high-priority blocks) and floor bid (21,000) on all remaining 4,400 blocks.
+	highPriority := make(map[types.Hash]struct{}, 600)
+	prevs := make([]types.HashHeight, numAccounts)
+	for acctIdx := 0; acctIdx < numAccounts; acctIdx++ {
+		for step := 0; step < blocksPerAcct; step++ {
+			fused := pow.AccountBlockBasePlasma
+			if acctIdx < 100 && step < 6 {
+				fused = pow.AccountBlockBasePlasma * 2
+			}
+			blk := signSendTB(t, node.params.ChainIdentifier(), accounts[acctIdx], recipient.Address, prevs[acctIdx], ma2, fused, 1)
+			prevs[acctIdx] = blk.Identifier()
+			if fused > pow.AccountBlockBasePlasma {
+				highPriority[blk.Hash] = struct{}{}
+			}
+			if err := node.pm.AdmitAccountBlock(context.Background(), blk); err != nil {
+				t.Fatalf("admit acct=%d step=%d: %v", acctIdx, step, err)
+			}
+		}
+	}
+
+	if got := node.ap.UncommittedBlockCount(); got != totalQueued {
+		t.Fatalf("UncommittedBlockCount = %d, want %d", got, totalQueued)
+	}
+
+	// Directly verify buildCandidatePreverifiedBlocks does NOT bail out on 5,000 queued blocks.
+	var userQueues []CandidateQueue
+	for _, addr := range node.ap.GetAllUncommittedAddresses() {
+		blks := node.ap.GetUncommittedAccountBlocksByAddress(addr)
+		if len(blks) > 0 {
+			userQueues = append(userQueues, CandidateQueue{Address: addr, Blocks: blks})
+		}
+	}
+	pre := buildCandidatePreverifiedBlocks(context.Background(), nil, userQueues, wantSelected, true, 1000, 1000, true)
+	const wantCap = wantSelected * 2 // 2,400
+	if len(pre) > wantCap {
+		t.Fatalf("preverified count = %d > eagerCap %d", len(pre), wantCap)
+	}
+	if runtime.GOMAXPROCS(0) > 1 && len(pre) != wantCap {
+		t.Fatalf("expected deep backlog (5,000 queued) to preverify top %d blocks in parallel, got %d", wantCap, len(pre))
+	}
+	// Every one of the 600 high-priority blocks MUST be inside the eager preverified set.
+	if runtime.GOMAXPROCS(0) > 1 {
+		hits := 0
+		for blk := range pre {
+			if _, ok := highPriority[blk.Hash]; ok {
+				hits++
+			}
+		}
+		if hits != len(highPriority) {
+			t.Fatalf("high-priority blocks in eager preverify set = %d, want %d", hits, len(highPriority))
+		}
+	}
+
+	// Build + commit M3 from the 5,000-block backlog.
+	start := time.Now()
+	_, m3 := node.produceNext(t)
+	dur := time.Since(start)
+	if got := len(m3.Momentum.Content); got != wantSelected {
+		t.Fatalf("M3 Content = %d, want %d", got, wantSelected)
+	}
+	highSelected := 0
+	for _, hdr := range m3.Momentum.Content {
+		if _, ok := highPriority[hdr.Hash]; ok {
+			highSelected++
+		}
+	}
+	if highSelected != len(highPriority) {
+		t.Fatalf("selected high-priority blocks = %d, want all %d", highSelected, len(highPriority))
+	}
+	if dur >= highTPSBuildBudget {
+		t.Fatalf("deep backlog (5,000 queued) build+commit took %s, exceeds %s budget", dur, highTPSBuildBudget)
+	}
+	t.Logf("Deep backlog (5,000 queued -> 1,200 selected): build+commit=%s, preverified=%d", dur.Round(time.Millisecond), len(pre))
 }

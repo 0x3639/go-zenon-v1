@@ -205,8 +205,9 @@ func SaveFusedAmount(ctx abi_common.VmContext, beneficiary types.Address, amount
 	return ctx.SetStorage(k[:], packed)
 }
 
-// GetPlasmaVariables loads [0x03] plasmaVariables, returning the canonical
-// defaults (4_200_000, 1_050_000, 1_050_000, 10, 20) when absent (spec/06 §2.1).
+// GetPlasmaVariables loads [0x03] plasmaVariables, returning the configured
+// ProtocolParams defaults (4_200_000, 1_050_000, 1_050_000, 10, 20 on Alphanet)
+// when absent (spec/06 §2.1).
 func GetPlasmaVariables(ctx abi_common.VmContext) (pow.PlasmaVariables, error) {
 	k := PlasmaVariablesKey()
 	raw, ok, err := getRaw(ctx, k[:])
@@ -214,7 +215,7 @@ func GetPlasmaVariables(ctx abi_common.VmContext) (pow.PlasmaVariables, error) {
 		return pow.PlasmaVariables{}, err
 	}
 	if !ok {
-		return pow.DefaultPlasmaVariables(), nil
+		return pow.DefaultPlasmaVariablesFromParams(ctx.Params()), nil
 	}
 	var vars pow.PlasmaVariables
 	if err := ABI().UnpackVariable(&vars, "plasmaVariables", raw); err != nil {

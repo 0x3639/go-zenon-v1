@@ -223,6 +223,10 @@ func DeserializeMomentumProto(b []byte) (*Momentum, error) {
 //
 // Field 8 wire framing (WireBytes + valid length prefix) is still validated so
 // malformed encodings fail closed identically to DeserializeMomentumProto.
+//
+// Callers MUST NOT call ComputeHash() or SerializeProto() on the returned
+// header-only *Momentum (both depend on Content and silently produce
+// mismatched hashes/bytes when Content is omitted).
 func DeserializeMomentumHeaderProto(b []byte) (*Momentum, error) {
 	return deserializeMomentumProto(b, false)
 }

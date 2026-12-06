@@ -12,6 +12,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
@@ -37,14 +38,17 @@ const (
 var ErrHistoricalSporkStateUnavailable = errors.New("chain: historical spork state unavailable for acknowledgement check")
 
 // cachedMomentumHeader pairs a canonical frontier (epoch, Hash, Height) with its
-// decoded header-only Momentum (Content == nil). Scoping hits by the pinned
-// FrontierView's monotonic commit epoch prevents a reader pinned before a Pop
-// from serving stale Signature bytes if the same (Hash, Height) is re-added
-// with a different signature.
+// decoded header-only Momentum (Content == nil) and optional immediate parent
+// Dynamic Plasma resource prices. Scoping hits by the pinned FrontierView's
+// monotonic commit epoch prevents a reader pinned before a Pop from serving
+// stale Signature or price bytes if the same (Hash, Height) is re-added.
 type cachedMomentumHeader struct {
-	epoch uint64
-	hh    types.HashHeight
-	hdr   *nom.Momentum
+	epoch          uint64
+	hh             types.HashHeight
+	hdr            *nom.Momentum
+	hasParentPrice bool
+	parentPF       uint64
+	parentPW       uint64
 }
 
 // MomentumStore provides typed read and staged-write access to global Zenon
@@ -306,24 +310,253 @@ func (r *accountOverrideKVReader) Get(key []byte) ([]byte, io.Closer, error) {
 }
 
 func (r *accountOverrideKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
-	if bytes.HasPrefix(lower, r.addrPrefix[:]) {
-		relLower := lower[len(r.addrPrefix):]
-		var relUpper []byte
-		if len(upper) >= len(r.addrPrefix) && bytes.HasPrefix(upper, r.addrPrefix[:]) {
-			relUpper = upper[len(r.addrPrefix):]
+	if len(lower) > 0 && len(upper) > 0 && bytes.Compare(lower, upper) >= 0 {
+		return emptyIterator{}, nil
+	}
+	addrEnd := storage.PrefixUpperBound(r.addrPrefix[:])
+	// Disjoint from [addrPrefix, addrEnd): delegate directly to parent.
+	if (len(upper) > 0 && bytes.Compare(upper, r.addrPrefix[:]) <= 0) ||
+		(len(addrEnd) > 0 && len(lower) > 0 && bytes.Compare(lower, addrEnd) >= 0) {
+		return r.parent.NewIter(lower, upper)
+	}
+	// Fast path: range contained entirely within [addrPrefix, addrEnd).
+	if bytes.HasPrefix(lower, r.addrPrefix[:]) && len(upper) > 0 && len(addrEnd) > 0 && bytes.Compare(upper, addrEnd) <= 0 {
+		return r.newAccountIter(lower, upper, addrEnd)
+	}
+
+	// Cross-prefix range overlapping [addrPrefix, addrEnd): partition into up to
+	// 3 disjoint ordered segments so ranges starting before or ending after
+	// addrPrefix still observe overlay writes and deletes.
+	segs := make([]concatIterSegment, 0, 3)
+	closeSegs := func() {
+		for _, s := range segs {
+			_ = s.it.Close()
 		}
-		inner, err := r.acctOverlay.NewIter(relLower, relUpper)
+	}
+
+	if len(lower) == 0 || bytes.Compare(lower, r.addrPrefix[:]) < 0 {
+		beforeIt, err := r.parent.NewIter(lower, r.addrPrefix[:])
 		if err != nil {
+			closeSegs()
 			return nil, err
 		}
-		return &accountOverridePrefixIter{
-			inner:  inner,
-			prefix: r.addrPrefix[:],
-			lower:  append([]byte(nil), lower...),
-			upper:  append([]byte(nil), upper...),
-		}, nil
+		segs = append(segs, concatIterSegment{
+			it:    beforeIt,
+			lower: append([]byte(nil), lower...),
+			upper: append([]byte(nil), r.addrPrefix[:]...),
+		})
 	}
-	return r.parent.NewIter(lower, upper)
+
+	midLower := r.addrPrefix[:]
+	if len(lower) > 0 && bytes.Compare(lower, r.addrPrefix[:]) > 0 {
+		midLower = lower
+	}
+	midUpper := addrEnd
+	if len(upper) > 0 && (len(addrEnd) == 0 || bytes.Compare(upper, addrEnd) < 0) {
+		midUpper = upper
+	}
+	midIt, err := r.newAccountIter(midLower, midUpper, addrEnd)
+	if err != nil {
+		closeSegs()
+		return nil, err
+	}
+	segs = append(segs, concatIterSegment{
+		it:    midIt,
+		lower: append([]byte(nil), midLower...),
+		upper: append([]byte(nil), midUpper...),
+	})
+
+	if len(addrEnd) > 0 && (len(upper) == 0 || bytes.Compare(upper, addrEnd) > 0) {
+		afterIt, err := r.parent.NewIter(addrEnd, upper)
+		if err != nil {
+			closeSegs()
+			return nil, err
+		}
+		segs = append(segs, concatIterSegment{
+			it:    afterIt,
+			lower: append([]byte(nil), addrEnd...),
+			upper: append([]byte(nil), upper...),
+		})
+	}
+
+	if len(segs) == 1 {
+		return segs[0].it, nil
+	}
+	return &concatKVIterator{segs: segs, cur: -1}, nil
+}
+
+func (r *accountOverrideKVReader) newAccountIter(lower, upper, addrEnd []byte) (storage.KVIterator, error) {
+	relLower := lower[len(r.addrPrefix):]
+	var relUpper []byte
+	if len(upper) >= len(r.addrPrefix) && bytes.HasPrefix(upper, r.addrPrefix[:]) {
+		relUpper = upper[len(r.addrPrefix):]
+	} else if len(upper) > 0 && (len(addrEnd) == 0 || bytes.Compare(upper, addrEnd) < 0) {
+		// Unreachable for valid bounds >= addrPrefix, defensive empty bound.
+		return emptyIterator{}, nil
+	}
+	inner, err := r.acctOverlay.NewIter(relLower, relUpper)
+	if err != nil {
+		return nil, err
+	}
+	return &accountOverridePrefixIter{
+		inner:  inner,
+		prefix: r.addrPrefix[:],
+		lower:  append([]byte(nil), lower...),
+		upper:  append([]byte(nil), upper...),
+	}, nil
+}
+
+type concatIterSegment struct {
+	it    storage.KVIterator
+	lower []byte
+	upper []byte
+}
+
+type concatKVIterator struct {
+	segs []concatIterSegment
+	cur  int
+}
+
+func (c *concatKVIterator) First() bool {
+	for i := range c.segs {
+		if c.segs[i].it.First() {
+			c.cur = i
+			return true
+		}
+	}
+	c.cur = -1
+	return false
+}
+
+func (c *concatKVIterator) Last() bool {
+	for i := len(c.segs) - 1; i >= 0; i-- {
+		if c.segs[i].it.Last() {
+			c.cur = i
+			return true
+		}
+	}
+	c.cur = -1
+	return false
+}
+
+func (c *concatKVIterator) Next() bool {
+	if c.cur < 0 || c.cur >= len(c.segs) {
+		return false
+	}
+	if c.segs[c.cur].it.Next() {
+		return true
+	}
+	for i := c.cur + 1; i < len(c.segs); i++ {
+		if c.segs[i].it.First() {
+			c.cur = i
+			return true
+		}
+	}
+	c.cur = -1
+	return false
+}
+
+func (c *concatKVIterator) Prev() bool {
+	if c.cur < 0 || c.cur >= len(c.segs) {
+		return false
+	}
+	if c.segs[c.cur].it.Prev() {
+		return true
+	}
+	for i := c.cur - 1; i >= 0; i-- {
+		if c.segs[i].it.Last() {
+			c.cur = i
+			return true
+		}
+	}
+	c.cur = -1
+	return false
+}
+
+func (c *concatKVIterator) SeekGE(key []byte) bool {
+	start := len(c.segs)
+	for i := range c.segs {
+		if len(c.segs[i].upper) == 0 || bytes.Compare(key, c.segs[i].upper) < 0 {
+			start = i
+			break
+		}
+	}
+	for i := start; i < len(c.segs); i++ {
+		var ok bool
+		if i == start && (len(c.segs[i].lower) == 0 || bytes.Compare(key, c.segs[i].lower) >= 0) {
+			ok = c.segs[i].it.SeekGE(key)
+		} else {
+			ok = c.segs[i].it.First()
+		}
+		if ok {
+			c.cur = i
+			return true
+		}
+	}
+	c.cur = -1
+	return false
+}
+
+func (c *concatKVIterator) SeekLT(key []byte) bool {
+	start := -1
+	for i := len(c.segs) - 1; i >= 0; i-- {
+		if len(c.segs[i].lower) == 0 || bytes.Compare(key, c.segs[i].lower) > 0 {
+			start = i
+			break
+		}
+	}
+	for i := start; i >= 0; i-- {
+		var ok bool
+		if i == start && (len(c.segs[i].upper) == 0 || bytes.Compare(key, c.segs[i].upper) <= 0) {
+			ok = c.segs[i].it.SeekLT(key)
+		} else {
+			ok = c.segs[i].it.Last()
+		}
+		if ok {
+			c.cur = i
+			return true
+		}
+	}
+	c.cur = -1
+	return false
+}
+
+func (c *concatKVIterator) Valid() bool {
+	return c.cur >= 0 && c.cur < len(c.segs) && c.segs[c.cur].it.Valid()
+}
+
+func (c *concatKVIterator) Key() []byte {
+	if !c.Valid() {
+		return nil
+	}
+	return c.segs[c.cur].it.Key()
+}
+
+func (c *concatKVIterator) Value() []byte {
+	if !c.Valid() {
+		return nil
+	}
+	return c.segs[c.cur].it.Value()
+}
+
+func (c *concatKVIterator) Error() error {
+	for i := range c.segs {
+		if err := c.segs[i].it.Error(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *concatKVIterator) Close() error {
+	c.cur = -1
+	var firstErr error
+	for i := range c.segs {
+		if err := c.segs[i].it.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 type accountOverridePrefixIter struct {
@@ -686,13 +919,15 @@ func (ms *MomentumStore) Frontier() (*nom.Momentum, error) {
 // FrontierHeader returns the frontier Momentum with Content omitted (nil), or
 // (nil, nil) if empty.
 //
-// On immutable MVCC snapshot stores (read-only FrontierView or WithReader
+// On immutable MVCC snapshot stores (read-only FrontierView or WithAccountOverlay
 // wrappers over one), the decoded header is memoized lock-free keyed by exact
-// frontier (Hash, Height) so repeated hot-path callers (block verification,
+// frontier (epoch, Hash, Height) so repeated hot-path callers (block verification,
 // AccountPool admission, MomentumVM execution) pay zero Content decoding or
 // full-momentum storage read overhead on high-TPS momentums.
 //
-// Callers MUST NOT mutate the returned *nom.Momentum.
+// Callers MUST NOT mutate the returned *nom.Momentum and MUST NOT call
+// ComputeHash() or SerializeProto() on it (both depend on Content and silently
+// produce mismatched hashes/bytes when Content is omitted).
 func (ms *MomentumStore) FrontierHeader() (*nom.Momentum, error) {
 	hh, err := ms.Identifier()
 	if err != nil || hh.Height == 0 {
@@ -721,12 +956,69 @@ func (ms *MomentumStore) FrontierHeader() (*nom.Momentum, error) {
 		entry := &cachedMomentumHeader{epoch: epoch, hh: hh, hdr: hdr}
 		ms.localFrontierHdr.Store(entry)
 		if ms.frontierHdrCache != nil {
-			if cur := ms.frontierHdrCache.Load(); cur == nil || epoch >= cur.epoch {
+			if cur := ms.frontierHdrCache.Load(); cur == nil || epoch > cur.epoch || (epoch == cur.epoch && cur.hh != hh) {
 				ms.frontierHdrCache.CompareAndSwap(cur, entry)
 			}
 		}
 	}
 	return hdr, nil
+}
+
+// FrontierParentPrices returns the active Dynamic Plasma (FusionPrice, WorkPrice)
+// supplied by the immediate parent momentum (frontier.Height - 1) when
+// frontier.Height > 1 and parent.Hash == frontier.PreviousHash.
+//
+// On immutable FrontierView-backed stores, the result is memoized lock-free
+// alongside FrontierHeader() so high-TPS gossip admission never re-reads or
+// decodes the parent momentum on every transaction (including inside
+// AccountPool's write-locked admission path).
+func (ms *MomentumStore) FrontierParentPrices() (pF, pW uint64, ok bool, err error) {
+	hh, err := ms.Identifier()
+	if err != nil || hh.Height <= 1 {
+		return 0, 0, false, err
+	}
+	pv := ms.resolvePinnedView()
+	cacheable := ms.overlay == nil && !ms.hdrCacheDisabled && pv != nil
+	var epoch uint64
+	if cacheable {
+		epoch = pv.Epoch()
+		if c := ms.localFrontierHdr.Load(); c != nil && c.epoch == epoch && c.hh == hh && c.hasParentPrice {
+			return c.parentPF, c.parentPW, true, nil
+		}
+		if ms.frontierHdrCache != nil {
+			if c := ms.frontierHdrCache.Load(); c != nil && c.epoch == epoch && c.hh == hh && c.hasParentPrice {
+				ms.localFrontierHdr.Store(c)
+				return c.parentPF, c.parentPW, true, nil
+			}
+		}
+	}
+
+	fm, err := ms.FrontierHeader()
+	if err != nil || fm == nil || fm.Height <= 1 {
+		return 0, 0, false, err
+	}
+	parent, err := ms.HeaderByHeight(fm.Height - 1)
+	if err != nil || parent == nil || parent.Hash != fm.PreviousHash {
+		return 0, 0, false, err
+	}
+	pF, pW = pow.ActivePrices(parent.Version, parent.NextFusionPrice, parent.NextWorkPrice)
+	if cacheable && fm.Identifier() == hh {
+		entry := &cachedMomentumHeader{
+			epoch:          epoch,
+			hh:             hh,
+			hdr:            fm,
+			hasParentPrice: true,
+			parentPF:       pF,
+			parentPW:       pW,
+		}
+		ms.localFrontierHdr.Store(entry)
+		if ms.frontierHdrCache != nil {
+			if cur := ms.frontierHdrCache.Load(); cur == nil || epoch > cur.epoch || (epoch == cur.epoch && (cur.hh != hh || !cur.hasParentPrice)) {
+				ms.frontierHdrCache.CompareAndSwap(cur, entry)
+			}
+		}
+	}
+	return pF, pW, true, nil
 }
 
 // ByHeight returns the Momentum stored at [0x02] || be_u64(height),
@@ -756,6 +1048,10 @@ func (ms *MomentumStore) ByHeight(height uint64) (*nom.Momentum, error) {
 
 // HeaderByHeight returns the Momentum stored at [0x02] || be_u64(height) with
 // Content omitted (nil), or (nil, nil) if absent or height == 0.
+//
+// Callers MUST NOT call ComputeHash() or SerializeProto() on the returned
+// header-only *nom.Momentum (both depend on Content and silently produce
+// mismatched hashes/bytes when Content is omitted).
 func (ms *MomentumStore) HeaderByHeight(height uint64) (*nom.Momentum, error) {
 	if height == 0 {
 		return nil, nil
@@ -782,22 +1078,42 @@ func (ms *MomentumStore) HeaderByHeight(height uint64) (*nom.Momentum, error) {
 // ByHash looks up the momentum height at [0x01] || hash[32] and returns the
 // corresponding Momentum, or (nil, nil) if absent.
 func (ms *MomentumStore) ByHash(hash types.Hash) (*nom.Momentum, error) {
+	h, ok, err := ms.heightByHash(hash)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return ms.ByHeight(h)
+}
+
+// HeaderByHash looks up the momentum height at [0x01] || hash[32] and returns
+// the corresponding header-only Momentum (Content == nil), or (nil, nil) if absent.
+//
+// Callers MUST NOT call ComputeHash() or SerializeProto() on the returned value.
+func (ms *MomentumStore) HeaderByHash(hash types.Hash) (*nom.Momentum, error) {
+	h, ok, err := ms.heightByHash(hash)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return ms.HeaderByHeight(h)
+}
+
+func (ms *MomentumStore) heightByHash(hash types.Hash) (uint64, bool, error) {
 	var key [1 + types.HashSize]byte
 	key[0] = PrefixHeightByHash
 	copy(key[1:], hash[:])
 
 	raw, ok, err := ms.get(key[:])
 	if err != nil || !ok {
-		return nil, err
+		return 0, false, err
 	}
 	if len(raw) != 8 {
-		return nil, fmt.Errorf("%w: momentum height-by-hash len=%d", ErrCorruptEncoding, len(raw))
+		return 0, false, fmt.Errorf("%w: momentum height-by-hash len=%d", ErrCorruptEncoding, len(raw))
 	}
 	h := binary.BigEndian.Uint64(raw)
 	if h == 0 {
-		return nil, fmt.Errorf("%w: momentum height-by-hash stored zero height", ErrCorruptEncoding)
+		return 0, false, fmt.Errorf("%w: momentum height-by-hash stored zero height", ErrCorruptEncoding)
 	}
-	return ms.ByHeight(h)
+	return h, true, nil
 }
 
 // IsCanonical reports whether hh refers to a canonical momentum present in ms
@@ -849,7 +1165,7 @@ func (ms *MomentumStore) GetMomentumBeforeTime(tUnix uint64) (*nom.Momentum, err
 				if frontierMatched || h == hh.Height {
 					return m, nil
 				}
-				nextM, err := ms.ByHeight(h + 1)
+				nextM, err := ms.HeaderByHeight(h + 1)
 				if err != nil {
 					return nil, err
 				}
@@ -860,7 +1176,7 @@ func (ms *MomentumStore) GetMomentumBeforeTime(tUnix uint64) (*nom.Momentum, err
 		} else if frontierMatched {
 			return nil, nil
 		} else {
-			m1, err := ms.ByHeight(1)
+			m1, err := ms.HeaderByHeight(1)
 			if err != nil {
 				return nil, err
 			}
@@ -875,10 +1191,10 @@ func (ms *MomentumStore) GetMomentumBeforeTime(tUnix uint64) (*nom.Momentum, err
 func (ms *MomentumStore) getMomentumBeforeTimeByStore(tUnix uint64, maxHeight uint64) (*nom.Momentum, error) {
 	lo := uint64(1)
 	hi := maxHeight
-	var best *nom.Momentum
+	var bestHeight uint64
 	for lo <= hi {
 		mid := lo + (hi-lo)/2
-		m, err := ms.ByHeight(mid)
+		m, err := ms.HeaderByHeight(mid)
 		if err != nil {
 			return nil, err
 		}
@@ -886,13 +1202,16 @@ func (ms *MomentumStore) getMomentumBeforeTimeByStore(tUnix uint64, maxHeight ui
 			return nil, fmt.Errorf("%w: missing momentum at height %d", ErrCorruptEncoding, mid)
 		}
 		if m.TimestampUnix < tUnix {
-			best = m
+			bestHeight = mid
 			lo = mid + 1
 		} else {
 			hi = mid - 1
 		}
 	}
-	return best, nil
+	if bestHeight == 0 {
+		return nil, nil
+	}
+	return ms.ByHeight(bestHeight)
 }
 
 // GetAccountStore returns an AccountStore scoped to [0x03] || addr[20].

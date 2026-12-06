@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/p2p/libp2p"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/switcher"
 	"github.com/0x3639/go-zenon-v1/internal/pillar"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/rpc"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
@@ -42,11 +44,47 @@ const (
 
 // Node lifecycle sentinel errors.
 var (
-	ErrNodeAlreadyRunning = errors.New("node: already running")
-	ErrNodeStopped        = errors.New("node: stopped")
-	ErrMissingGenesis     = errors.New("node: genesis config or GenesisFile required for fresh data directory")
-	ErrGenesisMismatch    = errors.New("node: supplied genesis config does not match persisted height-1 genesis")
+	ErrNodeAlreadyRunning             = errors.New("node: already running")
+	ErrNodeStopped                    = errors.New("node: stopped")
+	ErrMissingGenesis                 = errors.New("node: genesis config or GenesisFile required for fresh data directory")
+	ErrGenesisMismatch                = errors.New("node: supplied genesis config does not match persisted height-1 genesis")
+	ErrAlphanetPlasmaProfileForbidden = errors.New("node: non-default PlasmaProfile is forbidden on Alphanet mainnet")
 )
+
+// ResolveBuildCommit returns explicit when it is non-empty and differs from
+// DefaultCommit; otherwise it extracts the Go VCS revision embedded by
+// `go build` (12-char hex + "-dirty" when modified), falling back to
+// DefaultCommit when VCS build metadata is unavailable.
+func ResolveBuildCommit(explicit string) string {
+	trimmed := strings.TrimSpace(explicit)
+	if trimmed != "" && trimmed != DefaultCommit {
+		return trimmed
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info == nil {
+		return DefaultCommit
+	}
+	var rev string
+	var dirty bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = strings.TrimSpace(s.Value)
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return DefaultCommit
+	}
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	if dirty {
+		rev += "-dirty"
+	}
+	return rev
+}
 
 // Options configures optional runtime overrides when constructing a Node.
 type Options struct {
@@ -184,10 +222,7 @@ func New(cfg *Config, opts Options) (*Node, error) {
 	if ver == "" {
 		ver = DefaultVersion
 	}
-	commit := opts.Commit
-	if commit == "" {
-		commit = DefaultCommit
-	}
+	commit := ResolveBuildCommit(opts.Commit)
 
 	return &Node{
 		cfg:     cfg,
@@ -814,6 +849,29 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 				}
 			}
 			view.Release()
+		}
+	}
+	if prof := strings.ToLower(strings.TrimSpace(n.cfg.PlasmaProfile)); prof != "" && prof != pow.PlasmaProfileDefault {
+		if pCfg.ChainIdentifier == common.AlphanetParams().ChainIdentifier() {
+			return nil, fmt.Errorf("%w: PlasmaProfile %q is not allowed on Alphanet (chainIdentifier=%d); use on-chain Plasma.SetVariables",
+				ErrAlphanetPlasmaProfileForbidden, n.cfg.PlasmaProfile, pCfg.ChainIdentifier)
+		}
+		vars, ok := pow.PlasmaVariablesForProfile(prof)
+		if !ok {
+			return nil, fmt.Errorf("%w: unsupported PlasmaProfile %q", ErrInvalidConfig, n.cfg.PlasmaProfile)
+		}
+		pCfg.DefaultMaxBasePlasmaInMomentum = vars.MaxBasePlasmaInMomentum
+		pCfg.DefaultFusedPlasmaTarget = vars.FusedPlasmaTarget
+		pCfg.DefaultPowPlasmaTarget = vars.PowPlasmaTarget
+		pCfg.DefaultMaxPriceChangePercent = vars.MaxPriceChangePercent
+		pCfg.DefaultPriceChangeDenominator = vars.PriceChangeDenominator
+		if n.logger != nil {
+			n.logger.Info("using non-default Dynamic Plasma fallback profile for non-Alphanet chain",
+				"profile", prof,
+				"chainIdentifier", pCfg.ChainIdentifier,
+				"maxBasePlasma", vars.MaxBasePlasmaInMomentum,
+				"fusedTarget", vars.FusedPlasmaTarget,
+			)
 		}
 	}
 	return common.NewProtocolParams(pCfg)

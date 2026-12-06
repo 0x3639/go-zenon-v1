@@ -45,22 +45,67 @@ const (
 	MaxRebroadcastAttempts uint8 = 16
 
 	// MaxRebroadcastBlocksPerAccount bounds the contiguous prefix of price-eligible
-	// uncommitted blocks re-broadcast per user account in a single pass.
+	// uncommitted blocks re-broadcast per user account in a single pass at default
+	// Dynamic Plasma capacity (4.2M base plasma = 20 TPS). Scales proportionally
+	// up to MaxRebroadcastHighTPSBlocksPerAccount when MaxBasePlasmaInMomentum is raised.
 	MaxRebroadcastBlocksPerAccount = 8
 
+	// MaxRebroadcastHighTPSBlocksPerAccount caps scaled per-account re-broadcast
+	// depth when MaxBasePlasmaInMomentum exceeds DefaultMaxBasePlasmaInMomentum.
+	MaxRebroadcastHighTPSBlocksPerAccount = 64
+
 	// MaxRebroadcastBlocksPerPass caps total blocks re-broadcast across all
-	// accounts in a single momentum pass.
+	// accounts in a single momentum pass at default capacity (4.2M base plasma).
+	// Scales proportionally up to MaxRebroadcastHighTPSBlocksPerPass when
+	// MaxBasePlasmaInMomentum is raised.
 	MaxRebroadcastBlocksPerPass = 64
 
+	// MaxRebroadcastHighTPSBlocksPerPass caps scaled total blocks re-broadcast
+	// per momentum pass when MaxBasePlasmaInMomentum exceeds default 4.2M.
+	MaxRebroadcastHighTPSBlocksPerPass = 1024
+
 	// MaxRebroadcastBytesPerPass caps cumulative RLP wire bytes of blocks
-	// re-broadcast in a single momentum pass (well below MaxMessageSize and
-	// BroadcastQueueMaxBytes).
+	// re-broadcast in a single momentum pass at default capacity (scales up to
+	// 4x = 1 MiB when MaxBasePlasmaInMomentum is raised, split across bounded
+	// <= 64-block / 512 KiB TxMsg frames).
 	MaxRebroadcastBytesPerPass = 256 * 1024
 
 	// rebroadcastPeerQueueHeadroomDiv limits best-effort re-broadcast enqueues
 	// to peers below 1/2 of BroadcastQueueMaxMsgs and BroadcastQueueMaxBytes.
 	rebroadcastPeerQueueHeadroomDiv = 2
 )
+
+var rebroadcastPlasmaVarsKey = []byte{0x03}
+
+func rebroadcastPassLimits(ms *chain.MomentumStore, params *common.ProtocolParams, isDP bool) (perAcct, perPass, maxBytes int) {
+	perAcct = MaxRebroadcastBlocksPerAccount
+	perPass = MaxRebroadcastBlocksPerPass
+	maxBytes = MaxRebroadcastBytesPerPass
+	if !isDP || ms == nil {
+		return perAcct, perPass, maxBytes
+	}
+	vars := pow.DefaultPlasmaVariablesFromParams(params)
+	if raw, ok, err := ms.GetAccountStore(types.PlasmaContract).GetStorage(rebroadcastPlasmaVarsKey); err == nil && ok && len(raw) > 0 {
+		if decoded, decErr := pow.DecodeABI(raw); decErr == nil {
+			vars = decoded
+		}
+	}
+	if vars.MaxBasePlasmaInMomentum <= pow.DefaultMaxBasePlasmaInMomentum {
+		return perAcct, perPass, maxBytes
+	}
+	scale := int(vars.MaxBasePlasmaInMomentum / pow.DefaultMaxBasePlasmaInMomentum)
+	if scale < 1 {
+		scale = 1
+	}
+	if scale > 16 {
+		scale = 16
+	}
+	perAcct = min(MaxRebroadcastHighTPSBlocksPerAccount, MaxRebroadcastBlocksPerAccount*scale)
+	perPass = min(MaxRebroadcastHighTPSBlocksPerPass, MaxRebroadcastBlocksPerPass*scale)
+	byteScale := min(scale, 4)
+	maxBytes = MaxRebroadcastBytesPerPass * byteScale
+	return perAcct, perPass, maxBytes
+}
 
 type txRebroadcaster struct {
 	mu         sync.Mutex // leaf lock: NEVER held across AccountPool, MomentumPool, or peerSet calls
@@ -227,9 +272,46 @@ func (pm *ProtocolManager) RebroadcastTxs(blocks []*nom.AccountBlock) int {
 	if len(valid) == 0 {
 		return 0
 	}
-	payload, err := EncodeTxMsg(valid)
-	if err != nil || len(payload) > MaxMessageSize {
-		return 0
+	type rebroadcastChunk struct {
+		hashes  []types.Hash
+		payload []byte
+	}
+	var chunks []rebroadcastChunk
+	if len(valid) <= TxBroadcastMaxBatchBlocks {
+		payload, err := EncodeTxMsg(valid)
+		if err != nil || len(payload) > MaxMessageSize {
+			return 0
+		}
+		chunks = []rebroadcastChunk{{hashes: hashes, payload: payload}}
+	} else {
+		// Split large high-TPS rebroadcast passes into bounded <= 64-block /
+		// <= 512 KiB TxMsg frames so every frame stays small on the wire.
+		start := 0
+		for start < len(valid) {
+			end := start
+			estBytes := 9
+			for end < len(valid) && end-start < TxBroadcastMaxBatchBlocks {
+				blkEst := estimateBlockWireBytes(valid[end])
+				if end > start && estBytes+blkEst > TxBroadcastMaxBatchBytes {
+					break
+				}
+				estBytes += blkEst
+				end++
+			}
+			payload, err := EncodeTxMsg(valid[start:end])
+			if err != nil || len(payload) > MaxMessageSize {
+				start = end
+				continue
+			}
+			chunks = append(chunks, rebroadcastChunk{
+				hashes:  hashes[start:end],
+				payload: payload,
+			})
+			start = end
+		}
+		if len(chunks) == 0 {
+			return 0
+		}
 	}
 
 	peers := pm.snapshotPeers()
@@ -257,7 +339,15 @@ func (pm *ProtocolManager) RebroadcastTxs(blocks []*nom.AccountBlock) int {
 	sentPeers := 0
 	for i := 0; i < targetCount; i++ {
 		p := peers[(startOffset+i)%len(peers)]
-		if p.queue.EnqueueTxBestEffort(hashes, payload, softMsgs, softBytes) {
+		peerSent := false
+		for _, ch := range chunks {
+			if p.queue.EnqueueTxBestEffort(ch.hashes, ch.payload, softMsgs, softBytes) {
+				peerSent = true
+			} else {
+				break
+			}
+		}
+		if peerSent {
 			sentPeers++
 		}
 	}
@@ -310,11 +400,13 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 		parentPF, parentPW uint64
 	)
 	if isDP && frontier.Height > 1 {
-		if parent, pErr := ms.HeaderByHeight(frontier.Height - 1); pErr == nil && parent != nil && parent.Hash == frontier.PreviousHash {
-			parentPF, parentPW = pow.ActivePrices(parent.Version, parent.NextFusionPrice, parent.NextWorkPrice)
+		if pPF, pPW, ok, pErr := ms.FrontierParentPrices(); pErr == nil && ok {
+			parentPF, parentPW = pPF, pPW
 			hasParent = parentPF >= pow.MinResourcePrice && parentPW >= pow.MinResourcePrice
 		}
 	}
+
+	perAcctCap, passMaxBlocks, passMaxBytes := rebroadcastPassLimits(ms, pm.params, isDP)
 
 	ackReq, ackErr := chain.NewAcknowledgementRequirement(ms)
 	if ackErr != nil {
@@ -373,7 +465,7 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 		hitPassCap       bool
 	)
 
-	for step := 0; step < len(addrs) && len(selected) < MaxRebroadcastBlocksPerPass && !hitPassCap; step++ {
+	for step := 0; step < len(addrs) && len(selected) < passMaxBlocks && !hitPassCap; step++ {
 		addr := addrs[(startIdx+step)%len(addrs)]
 
 		// Zero-copy head screening: avoid deep-copying any AccountBlock until we
@@ -424,7 +516,7 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 
 		// Head passed zero-copy screening (or needs BasePlasma fallback): deep-copy
 		// only the bounded contiguous prefix for this account.
-		entries := pm.ap.SnapshotUncommittedUserBlocks(addr, MaxRebroadcastBlocksPerAccount)
+		entries := pm.ap.SnapshotUncommittedUserBlocks(addr, perAcctCap)
 		if len(entries) == 0 || entries[0].Block == nil {
 			continue
 		}
@@ -454,7 +546,7 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 
 		addedForAddr := 0
 		for j, ent := range entries {
-			if len(selected) >= MaxRebroadcastBlocksPerPass {
+			if len(selected) >= passMaxBlocks {
 				hitPassCap = true
 				break
 			}
@@ -484,13 +576,13 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 				break
 			}
 			estBytes := len(enc) + 5
-			if outerRLPHeaderOverhead+estBytes > MaxRebroadcastBytesPerPass {
+			if outerRLPHeaderOverhead+estBytes > passMaxBytes {
 				// Single block cannot fit even an empty pass (e.g. oversized
 				// pre-DP Bridge.SetNetwork metadata): skip this block/account
 				// without ending the pass so smaller accounts behind it are not starved.
 				break
 			}
-			if usedBytes+estBytes > MaxRebroadcastBytesPerPass {
+			if usedBytes+estBytes > passMaxBytes {
 				hitPassCap = true
 				break
 			}

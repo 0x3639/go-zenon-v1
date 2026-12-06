@@ -281,9 +281,11 @@ func TestParseFlagsAndResolveTargetVariablesHardening(t *testing.T) {
 			if _, err := parseFlags([]string{"--index", "4294967298"}); err == nil {
 				t.Fatal("expected parseFlags to reject --index > MaxUint32")
 			}
+			overflowIndex := uint(math.MaxUint32)
+			overflowIndex += 3
 			if _, _, err := loadSporkKeyPair(cliOptions{
 				mnemonicEnv:  "UNUSED",
-				accountIndex: uint(math.MaxUint32) + 3,
+				accountIndex: overflowIndex,
 			}); err == nil {
 				t.Fatal("expected loadSporkKeyPair to reject accountIndex > MaxUint32")
 			}

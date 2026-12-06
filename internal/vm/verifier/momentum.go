@@ -212,7 +212,7 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 	}
 	defer release()
 
-	prevM, err := momentumStore.Frontier()
+	prevM, err := momentumStore.FrontierHeader()
 	if err != nil {
 		return vmerr.InternalError(err)
 	}
@@ -313,13 +313,13 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 	return nil
 }
 
-func loadPlasmaVariables(ms *chain.MomentumStore) (pow.PlasmaVariables, error) {
+func loadPlasmaVariables(ms *chain.MomentumStore, params *common.ProtocolParams) (pow.PlasmaVariables, error) {
 	raw, ok, err := ms.GetAccountStore(types.PlasmaContract).GetStorage(plasmaVariablesStorageKey)
 	if err != nil {
 		return pow.PlasmaVariables{}, err
 	}
 	if !ok {
-		return pow.DefaultPlasmaVariables(), nil
+		return pow.DefaultPlasmaVariablesFromParams(params), nil
 	}
 	return pow.DecodeABI(raw)
 }
@@ -406,7 +406,7 @@ func verifyMomentumContent(
 	maxContent := uint64(params.Config().MaxMomentumContentPreDP)
 	if isDP {
 		var err error
-		vars, err = loadPlasmaVariables(momentumStore)
+		vars, err = loadPlasmaVariables(momentumStore, params)
 		if err != nil {
 			return vmerr.InternalError(err)
 		}

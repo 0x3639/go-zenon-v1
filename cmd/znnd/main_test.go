@@ -152,6 +152,18 @@ func TestExplicitOnlyFlagOverlayPreservesConfigJSON(t *testing.T) {
 	if cfgTrace.LogLevel != "trace" {
 		t.Fatalf("LogLevel=%q, want trace", cfgTrace.LogLevel)
 	}
+
+	// Verify --plasma-profile flag is parsed and invalid profiles are rejected.
+	cfgFlat, _, _, err := buildConfigFromArgs([]string{"--config", cfgPath, "--plasma-profile", "flat"}, &stderr)
+	if err != nil {
+		t.Fatalf("buildConfigFromArgs --plasma-profile flat: %v", err)
+	}
+	if cfgFlat.PlasmaProfile != "flat" {
+		t.Fatalf("PlasmaProfile=%q, want flat", cfgFlat.PlasmaProfile)
+	}
+	if _, _, _, err := buildConfigFromArgs([]string{"--config", cfgPath, "--plasma-profile", "bogus"}, &stderr); err == nil {
+		t.Fatal("expected error for invalid --plasma-profile bogus")
+	}
 }
 
 func TestDataFlagReanchorsDefaultWalletPathWithConfigJSON(t *testing.T) {

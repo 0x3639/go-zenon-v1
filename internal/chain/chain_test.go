@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"testing"
 
@@ -2113,4 +2114,187 @@ func (r *maskHeightRecordReader) Get(key []byte) ([]byte, io.Closer, error) {
 
 func (r *maskHeightRecordReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
 	return r.inner.NewIter(lower, upper)
+}
+
+type countingGetReader struct {
+	inner storage.KVReader
+	gets  int
+}
+
+func (r *countingGetReader) Get(key []byte) ([]byte, io.Closer, error) {
+	r.gets++
+	return r.inner.Get(key)
+}
+
+func (r *countingGetReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	return r.inner.NewIter(lower, upper)
+}
+
+func TestMomentumStoreFrontierParentPricesCacheAndHeaderByHash(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.VersionedOptions{
+		FullDelete:          true,
+		PreserveEmptyValues: true,
+		RollbackLimit:       32,
+	})
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	makeMom := func(height uint64, prev types.Hash, nextPF, nextPW uint64) *nom.Momentum {
+		m := &nom.Momentum{
+			Version:         2,
+			ChainIdentifier: 73404,
+			PreviousHash:    prev,
+			Height:          height,
+			TimestampUnix:   1_770_000_000 + height*10,
+			Content: nom.MomentumContent{
+				{Address: testUserAddr(byte(height)), HashHeight: types.HashHeight{Hash: testHash(byte(height)), Height: 1}},
+			},
+			ChangesHash:     testHash(byte(height + 100)),
+			NextFusionPrice: nextPF,
+			NextWorkPrice:   nextPW,
+		}
+		m.Hash = m.ComputeHash()
+		return m
+	}
+
+	m1 := makeMom(1, types.ZeroHash, 1_000, 1_000)
+	m2 := makeMom(2, m1.Hash, 1_234, 2_345)
+	m3 := makeMom(3, m2.Hash, 1_500, 3_000)
+	for _, m := range []*nom.Momentum{m1, m2, m3} {
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  storage.NewPatch(),
+		}); err != nil {
+			t.Fatalf("AddMomentumTransaction h=%d: %v", m.Height, err)
+		}
+	}
+
+	ms1, rel1 := mp.GetFrontierMomentumStore()
+	defer rel1()
+
+	// HeaderByHash matches ByHash metadata with Content omitted.
+	hbh, err := ms1.HeaderByHash(m2.Hash)
+	if err != nil || hbh == nil || hbh.Identifier() != m2.Identifier() || hbh.NextFusionPrice != 1_234 || len(hbh.Content) != 0 {
+		t.Fatalf("HeaderByHash(m2) = (%+v, %v), want header-only m2", hbh, err)
+	}
+
+	// First FrontierParentPrices populates the pool-level cache with m2's prices.
+	pF, pW, ok, err := ms1.FrontierParentPrices()
+	if err != nil || !ok || pF != 1_234 || pW != 2_345 {
+		t.Fatalf("FrontierParentPrices = (%d, %d, %v, %v), want (1234, 2345, true, nil)", pF, pW, ok, err)
+	}
+
+	// Second FrontierView-backed MomentumStore must hit the shared frontierHdrCache
+	// with zero PrefixEntryByHeight reads.
+	ms2, rel2 := mp.GetFrontierMomentumStore()
+	defer rel2()
+	pF2, pW2, ok2, err := ms2.FrontierParentPrices()
+	if err != nil || !ok2 || pF2 != 1_234 || pW2 != 2_345 {
+		t.Fatalf("cached FrontierParentPrices = (%d, %d, %v, %v), want (1234, 2345, true, nil)", pF2, pW2, ok2, err)
+	}
+
+	// Wrapping ms2 with WithAccountOverlay inherits the cached parent prices.
+	acctOv := storage.NewFlatOverlay(ms2.GetAccountStore(testUserAddr(0x55)).KVReader(), nil, nil)
+	ovMS := ms2.WithAccountOverlay(testUserAddr(0x55), acctOv)
+	pFOv, pWOv, okOv, err := ovMS.FrontierParentPrices()
+	if err != nil || !okOv || pFOv != 1_234 || pWOv != 2_345 {
+		t.Fatalf("WithAccountOverlay FrontierParentPrices = (%d, %d, %v, %v)", pFOv, pWOv, okOv, err)
+	}
+
+	// Arbitrary WithReader masking height 2 MUST NOT inherit the cached parent prices.
+	maskedMS := ms2.WithReader(&maskHeightRecordReader{inner: ms2.KVReader(), maskHeight: 2})
+	if _, _, okMasked, err := maskedMS.FrontierParentPrices(); err != nil || okMasked {
+		t.Fatalf("masked WithReader FrontierParentPrices = (ok=%v, err=%v), want (false, nil)", okMasked, err)
+	}
+
+	// Pop invalidates cached parent prices cleanly (new frontier is m2, parent is m1).
+	if err := mp.Pop(); err != nil {
+		t.Fatalf("Pop: %v", err)
+	}
+	ms3, rel3 := mp.GetFrontierMomentumStore()
+	defer rel3()
+	pF3, pW3, ok3, err := ms3.FrontierParentPrices()
+	if err != nil || !ok3 || pF3 != 1_000 || pW3 != 1_000 {
+		t.Fatalf("FrontierParentPrices after Pop = (%d, %d, %v, %v), want (1000, 1000, true, nil)", pF3, pW3, ok3, err)
+	}
+}
+
+func TestMomentumStoreWithAccountOverlayCrossPrefixIter(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+
+	addrA := testUserAddr(0x10)
+	addrB := testUserAddr(0x20)
+	addrC := testUserAddr(0x30)
+
+	fullKey := func(addr types.Address, suffix byte) []byte {
+		p := AccountStorePrefix(addr)
+		out := make([]byte, len(p)+1)
+		copy(out, p[:])
+		out[len(p)] = suffix
+		return out
+	}
+
+	// Populate base engine across 3 adjacent accounts A < B < C.
+	wb := eng.NewBatch()
+	_ = wb.Set(fullKey(addrA, 0x01), []byte("A1"))
+	_ = wb.Set(fullKey(addrB, 0x01), []byte("B1-base"))
+	_ = wb.Set(fullKey(addrB, 0x02), []byte("B2-base-deleted"))
+	_ = wb.Set(fullKey(addrC, 0x01), []byte("C1"))
+	if err := wb.Commit(false); err != nil {
+		t.Fatalf("Commit base: %v", err)
+	}
+	_ = wb.Close()
+
+	baseMS := NewMomentumStoreReader(eng, nil, nil, nil)
+	acctOv := storage.NewFlatOverlay(baseMS.GetAccountStore(addrB).KVReader(), nil, nil)
+	acctOv.Put([]byte{0x01}, []byte("B1-overlay"))
+	acctOv.Delete([]byte{0x02})
+	acctOv.Put([]byte{0x03}, []byte("B3-overlay"))
+
+	ovMS := baseMS.WithAccountOverlay(addrB, acctOv)
+	kv := ovMS.KVReader()
+
+	// Span across ALL accounts ([0x03]..[0x04]): starts BEFORE addrB and ends AFTER addrB.
+	it, err := kv.NewIter([]byte{PrefixMomentumAccountStore}, []byte{PrefixMomentumAccountStore + 1})
+	if err != nil {
+		t.Fatalf("NewIter cross-prefix: %v", err)
+	}
+	defer it.Close()
+
+	wantVals := []string{"A1", "B1-overlay", "B3-overlay", "C1"}
+	var gotFwd []string
+	for ok := it.First(); ok; ok = it.Next() {
+		gotFwd = append(gotFwd, string(it.Value()))
+	}
+	if !slices.Equal(gotFwd, wantVals) {
+		t.Fatalf("forward cross-prefix iter = %v, want %v", gotFwd, wantVals)
+	}
+
+	var gotRev []string
+	for ok := it.Last(); ok; ok = it.Prev() {
+		gotRev = append(gotRev, string(it.Value()))
+	}
+	wantRev := []string{"C1", "B3-overlay", "B1-overlay", "A1"}
+	if !slices.Equal(gotRev, wantRev) {
+		t.Fatalf("reverse cross-prefix iter = %v, want %v", gotRev, wantRev)
+	}
+
+	if !it.SeekGE(fullKey(addrB, 0x02)) || string(it.Value()) != "B3-overlay" {
+		t.Fatalf("SeekGE(B2) = (valid=%v, val=%q), want B3-overlay", it.Valid(), string(it.Value()))
+	}
+	if !it.SeekLT(fullKey(addrC, 0x01)) || string(it.Value()) != "B3-overlay" {
+		t.Fatalf("SeekLT(C1) = (valid=%v, val=%q), want B3-overlay", it.Valid(), string(it.Value()))
+	}
+	if !it.SeekLT(fullKey(addrB, 0x01)) || string(it.Value()) != "A1" {
+		t.Fatalf("SeekLT(B1) = (valid=%v, val=%q), want A1", it.Valid(), string(it.Value()))
+	}
 }
