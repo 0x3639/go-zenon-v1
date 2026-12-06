@@ -5,10 +5,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,6 +215,294 @@ func TestWSReadServerMessageCumulativeLimit(t *testing.T) {
 			t.Fatalf("expected control frame too large error, got: %v", err)
 		}
 	})
+}
+
+func TestValidateWSHandshakeResponse(t *testing.T) {
+	const wsKey = "dGhlIHNhbXBsZSBub25jZQ=="
+	validAccept := expectedWSAccept(wsKey)
+
+	t.Run("accepts_valid_101_upgrade", func(t *testing.T) {
+		raw := fmt.Sprintf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", validAccept)
+		if err := validateWSHandshakeResponse(bufio.NewReader(strings.NewReader(raw)), wsKey); err != nil {
+			t.Fatalf("valid upgrade rejected: %v", err)
+		}
+	})
+
+	t.Run("rejects_non_101_with_101_in_reason_phrase", func(t *testing.T) {
+		raw := fmt.Sprintf("HTTP/1.1 200 OK 101\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", validAccept)
+		if err := validateWSHandshakeResponse(bufio.NewReader(strings.NewReader(raw)), wsKey); err == nil {
+			t.Fatal("expected rejection of non-101 status line containing '101' in reason phrase")
+		}
+	})
+
+	t.Run("rejects_wrong_accept_or_missing_headers", func(t *testing.T) {
+		cases := []string{
+			"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n",
+			fmt.Sprintf("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", validAccept),
+			fmt.Sprintf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\n\r\n", validAccept),
+		}
+		for i, raw := range cases {
+			if err := validateWSHandshakeResponse(bufio.NewReader(strings.NewReader(raw)), wsKey); err == nil {
+				t.Fatalf("case %d: expected handshake error", i)
+			}
+		}
+	})
+}
+
+func TestParseFlagsAndResolveTargetVariablesHardening(t *testing.T) {
+	t.Run("rejects_unexpected_positional_args", func(t *testing.T) {
+		if _, err := parseFlags([]string{"--wait", "false", "--chain-id", "73404"}); err == nil || !strings.Contains(err.Error(), "--wait=false") {
+			t.Fatalf("expected unexpected positional args error mentioning --wait=false, got: %v", err)
+		}
+	})
+
+	t.Run("rejects_explicit_zero_overrides", func(t *testing.T) {
+		for _, flagName := range []string{"--max-base", "--fused-target", "--pow-target", "--max-pct", "--denom"} {
+			opts, err := parseFlags([]string{"--profile", "stress", flagName, "0"})
+			if err != nil {
+				t.Fatalf("parseFlags(%s 0): %v", flagName, err)
+			}
+			if _, err := resolveTargetVariables(opts); err == nil {
+				t.Fatalf("expected error for explicit %s 0", flagName)
+			}
+		}
+		// Omitting flags keeps profile defaults.
+		opts, err := parseFlags([]string{"--profile", "stress"})
+		if err != nil {
+			t.Fatalf("parseFlags(default): %v", err)
+		}
+		if _, err := resolveTargetVariables(opts); err != nil {
+			t.Fatalf("resolveTargetVariables(omitted): %v", err)
+		}
+	})
+
+	t.Run("rejects_index_overflowing_uint32", func(t *testing.T) {
+		if ^uint(0) > uint(math.MaxUint32) {
+			if _, err := parseFlags([]string{"--index", "4294967298"}); err == nil {
+				t.Fatal("expected parseFlags to reject --index > MaxUint32")
+			}
+			if _, _, err := loadSporkKeyPair(cliOptions{
+				mnemonicEnv:  "UNUSED",
+				accountIndex: uint(math.MaxUint32) + 3,
+			}); err == nil {
+				t.Fatal("expected loadSporkKeyPair to reject accountIndex > MaxUint32")
+			}
+		}
+	})
+}
+
+func TestRPCClientValidationAndCredentialSanitization(t *testing.T) {
+	t.Run("rejects_missing_or_mismatched_response_id_and_null_required_result", func(t *testing.T) {
+		var mode atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				ID uint64 `json:"id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch mode.Load() {
+			case 0: // missing id
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":{"MaxBasePlasmaInMomentum":4200000}}`))
+			case 1: // mismatched id on result
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"MaxBasePlasmaInMomentum":4200000}}`, req.ID+99)
+			case 2: // mismatched id on error
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32000,"message":"boom"}}`, req.ID+99)
+			case 3: // null result
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":null}`, req.ID)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := newRPCClient(srv.URL, 5*time.Second)
+		if err != nil {
+			t.Fatalf("newRPCClient: %v", err)
+		}
+		var v plasmaVariablesRPC
+
+		mode.Store(0)
+		if err := c.Call(context.Background(), "embedded.plasma.getVariables", nil, &v); err == nil || !strings.Contains(err.Error(), "missing JSON-RPC response id") {
+			t.Fatalf("expected missing id error, got: %v", err)
+		}
+		mode.Store(1)
+		if err := c.Call(context.Background(), "embedded.plasma.getVariables", nil, &v); err == nil || !strings.Contains(err.Error(), "id mismatch") {
+			t.Fatalf("expected id mismatch error on result, got: %v", err)
+		}
+		mode.Store(2)
+		if err := c.Call(context.Background(), "embedded.plasma.getVariables", nil, &v); err == nil || !strings.Contains(err.Error(), "id mismatch") {
+			t.Fatalf("expected id mismatch error on error payload, got: %v", err)
+		}
+		mode.Store(3)
+		if err := c.Call(context.Background(), "embedded.plasma.getVariables", nil, &v); err == nil || !strings.Contains(err.Error(), "null JSON-RPC result") {
+			t.Fatalf("expected null result error on Call, got: %v", err)
+		}
+		var acct frontierAccountBlockResp
+		if err := c.CallAllowNull(context.Background(), "ledger.getFrontierAccountBlock", nil, &acct); err != nil {
+			t.Fatalf("CallAllowNull should accept null result, got: %v", err)
+		}
+	})
+
+	t.Run("omits_url_credentials_from_output_and_errors", func(t *testing.T) {
+		var sawAuth atomic.Bool
+		var failHTTP atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if user, pass, ok := r.BasicAuth(); ok && user == "alice" && pass == "super-secret-pw" {
+				sawAuth.Store(true)
+			}
+			if failHTTP.Load() {
+				http.Error(w, "denied", http.StatusUnauthorized)
+				return
+			}
+			var req struct {
+				ID     uint64 `json:"id"`
+				Method string `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch req.Method {
+			case "ledger.getFrontierMomentum":
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"version":2,"chainIdentifier":73404,"hash":"%s","height":10,"nextFusionPrice":1000,"nextWorkPrice":1000}}`, req.ID, types.ZeroHash)
+			case "embedded.plasma.getVariables":
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"MaxBasePlasmaInMomentum":4200000,"FusedPlasmaTarget":1050000,"PowPlasmaTarget":1050000,"MaxPriceChangePercent":10,"PriceChangeDenominator":20}}`, req.ID)
+			}
+		}))
+		defer srv.Close()
+
+		authURL := strings.Replace(srv.URL, "http://", "http://alice:super-secret-pw@", 1)
+		var out bytes.Buffer
+		err := run(context.Background(), cliOptions{
+			rpcURL:  authURL,
+			getOnly: true,
+			timeout: 5 * time.Second,
+		}, &out)
+		if err != nil {
+			t.Fatalf("run(--get) with basic auth failed: %v", err)
+		}
+		if !sawAuth.Load() {
+			t.Fatal("expected HTTP Basic Auth credentials to be transmitted in request")
+		}
+		if strings.Contains(out.String(), "super-secret-pw") || strings.Contains(out.String(), "alice") {
+			t.Fatalf("Connected output leaked URL credentials:\n%s", out.String())
+		}
+
+		failHTTP.Store(true)
+		err = run(context.Background(), cliOptions{
+			rpcURL:  authURL,
+			getOnly: true,
+			timeout: 5 * time.Second,
+		}, &out)
+		if err == nil {
+			t.Fatal("expected HTTP 401 error")
+		}
+		if strings.Contains(err.Error(), "super-secret-pw") || strings.Contains(err.Error(), "alice") {
+			t.Fatalf("HTTP error leaked URL credentials: %v", err)
+		}
+	})
+}
+
+func TestWaitConfirmRequiresSendConfirmationAndConsistentMomentumSnapshot(t *testing.T) {
+	const mnemonic = "abstract affair idle position alien fluid board ordinary exist afraid chapter wood wood guide sun walnut crew perfect place firm poverty model side million"
+	t.Setenv("TEST_SETVARS_MNEMONIC", mnemonic)
+
+	var (
+		fmCalls      atomic.Int32
+		published    atomic.Bool
+		confirmed    atomic.Bool
+		publishedMaH atomic.Uint64
+	)
+	mHash1 := types.Hash{0x01}
+	mHash2 := types.Hash{0x02}
+	stress := Profiles["stress"]
+	defVars := pow.DefaultPlasmaVariables()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     uint64            `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "ledger.getFrontierMomentum":
+			n := fmCalls.Add(1)
+			// Advance momentum between attempt 1's pre-quote (n==2) and post-quote (n==3)
+			// reads so the CLI must retry and lock onto height 11 (mHash2).
+			h := uint64(11)
+			mh := mHash2
+			if n <= 2 {
+				h = 10
+				mh = mHash1
+			}
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"version":2,"chainIdentifier":73404,"hash":"%s","height":%d,"nextFusionPrice":1000,"nextWorkPrice":1000}}`, req.ID, mh, h)
+		case "embedded.plasma.getVariables":
+			v := defVars
+			if published.Load() {
+				// Return targetVars immediately after publish even BEFORE sendConfirmed!
+				v = stress
+			}
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"MaxBasePlasmaInMomentum":%d,"FusedPlasmaTarget":%d,"PowPlasmaTarget":%d,"MaxPriceChangePercent":%d,"PriceChangeDenominator":%d}}`,
+				req.ID, v.MaxBasePlasmaInMomentum, v.FusedPlasmaTarget, v.PowPlasmaTarget, v.MaxPriceChangePercent, v.PriceChangeDenominator)
+		case "ledger.getFrontierAccountBlock":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":null}`, req.ID)
+		case "embedded.plasma.getRequiredPoWForAccountBlock":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"availablePlasma":1000000,"basePlasma":63380,"requiredDifficulty":0,"requiredFusedPlasma":63380}}`, req.ID)
+		case "ledger.publishRawTransaction":
+			var blk struct {
+				MomentumAcknowledged struct {
+					Height uint64 `json:"height"`
+				} `json:"momentumAcknowledged"`
+			}
+			if len(req.Params) > 0 {
+				_ = json.Unmarshal(req.Params[0], &blk)
+			}
+			publishedMaH.Store(blk.MomentumAcknowledged.Height)
+			published.Store(true)
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":null}`, req.ID)
+		case "ledger.getAccountBlockByHash":
+			if confirmed.Load() {
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"hash":"%s","height":1,"confirmationDetail":{"numConfirmations":1}}}`, req.ID, types.Hash{0xaa})
+			} else {
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"hash":"%s","height":1,"confirmationDetail":null}}`, req.ID, types.Hash{0xaa})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Even though getVariables matches target immediately after publish,
+	// --wait MUST time out with sendConfirmed=false when blk.Hash is unconfirmed.
+	var out bytes.Buffer
+	err := run(context.Background(), cliOptions{
+		rpcURL:         srv.URL,
+		profile:        "stress",
+		expectedChain:  73404,
+		mnemonicEnv:    "TEST_SETVARS_MNEMONIC",
+		accountIndex:   2,
+		plasmaHeadroom: 2,
+		waitConfirm:    true,
+		timeout:        250 * time.Millisecond,
+		pollInterval:   25 * time.Millisecond,
+	}, &out)
+	if err == nil || !strings.Contains(err.Error(), "sendConfirmed=false") {
+		t.Fatalf("expected timeout with sendConfirmed=false when send unconfirmed, got: %v", err)
+	}
+	if got := publishedMaH.Load(); got != 11 {
+		t.Fatalf("expected retry to lock onto consistent momentum height 11, got %d", got)
+	}
+
+	// 2. Once blk.Hash is confirmed AND variables match, --wait succeeds.
+	published.Store(false)
+	confirmed.Store(true)
+	out.Reset()
+	if err := run(context.Background(), cliOptions{
+		rpcURL:         srv.URL,
+		profile:        "stress",
+		expectedChain:  73404,
+		mnemonicEnv:    "TEST_SETVARS_MNEMONIC",
+		accountIndex:   2,
+		plasmaHeadroom: 2,
+		waitConfirm:    true,
+		timeout:        2 * time.Second,
+		pollInterval:   25 * time.Millisecond,
+	}, &out); err != nil {
+		t.Fatalf("expected success once send is confirmed, got: %v", err)
+	}
 }
 
 func TestPlasmaSetVarsEndToEndHTTPAndWS(t *testing.T) {

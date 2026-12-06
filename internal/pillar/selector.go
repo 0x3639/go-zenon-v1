@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"runtime"
 	"slices"
@@ -846,7 +845,6 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	if cs.storeLoader != nil {
 		userBaseVctx = userBaseVctx.WithMomentumStoreLoader(cs.storeLoader)
 	}
-	parentReader := parentStore.KVReader()
 	userRemaining := make(map[types.Address]int, len(userQueues))
 	for _, uq := range userQueues {
 		if len(uq.Blocks) > 1 {
@@ -898,12 +896,7 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 
 		blockVctx := userBaseVctx
 		if acctOv, exists := perAccountOverlays[blk.Address]; exists {
-			evalStore := parentStore.WithReader(&selectorAccountOverrideReader{
-				parent:      parentReader,
-				addrPrefix:  chain.AccountStorePrefix(blk.Address),
-				acctOverlay: acctOv,
-			})
-			blockVctx = userBaseVctx.WithMomentumStore(evalStore)
+			blockVctx = userBaseVctx.WithMomentumStore(parentStore.WithAccountOverlay(blk.Address, acctOv))
 		}
 		if len(added) > 0 {
 			blockVctx = blockVctx.WithPreverified(added...)
@@ -1058,7 +1051,7 @@ const (
 	maxEagerPreverifyBlocks    = 4096
 )
 
-func collectPreverifyTargets(targets []*nom.AccountBlock, seen map[*nom.AccountBlock]struct{}, root *nom.AccountBlock, contractRules bool) []*nom.AccountBlock {
+func collectPreverifyTargets(targets []*nom.AccountBlock, seen map[*nom.AccountBlock]struct{}, root *nom.AccountBlock, contractRules bool, capLimit int) []*nom.AccountBlock {
 	if root == nil {
 		return targets
 	}
@@ -1075,6 +1068,9 @@ func collectPreverifyTargets(targets []*nom.AccountBlock, seen map[*nom.AccountB
 		seen[blk] = struct{}{}
 		if blk.BlockType != nom.BlockTypeContractSend || contractRules {
 			targets = append(targets, blk)
+			if capLimit > 0 && len(targets) > capLimit {
+				return targets
+			}
 		}
 		for _, desc := range blk.DescendantBlocks {
 			if desc != nil {
@@ -1148,15 +1144,21 @@ func buildCandidatePreverifiedBlocks(
 	targets := make([]*nom.AccountBlock, 0, totalQueued)
 	for _, q := range contractQueues {
 		for _, blk := range q.Blocks {
-			targets = collectPreverifyTargets(targets, seen, blk, contractRules)
+			targets = collectPreverifyTargets(targets, seen, blk, contractRules, eagerCap)
+			if len(targets) > eagerCap {
+				return preBlocks
+			}
 		}
 	}
 	for _, q := range userQueues {
 		for _, blk := range q.Blocks {
-			targets = collectPreverifyTargets(targets, seen, blk, contractRules)
+			targets = collectPreverifyTargets(targets, seen, blk, contractRules, eagerCap)
+			if len(targets) > eagerCap {
+				return preBlocks
+			}
 		}
 	}
-	if len(targets) < minParallelPreverifyBlocks {
+	if len(targets) < minParallelPreverifyBlocks || len(targets) > eagerCap {
 		return preBlocks
 	}
 	if workers > len(targets) {
@@ -1201,95 +1203,4 @@ func buildCandidatePreverifiedBlocks(
 		}
 	}
 	return preBlocks
-}
-
-type selectorNopCloser struct{}
-
-func (selectorNopCloser) Close() error { return nil }
-
-// selectorAccountOverrideReader redirects reads under [0x03]||addr to an
-// incremental per-account FlatOverlay while delegating all other keys to parent.
-type selectorAccountOverrideReader struct {
-	parent      storage.KVReader
-	addrPrefix  [1 + types.AddressSize]byte
-	acctOverlay *storage.FlatOverlay
-}
-
-func (r *selectorAccountOverrideReader) Get(key []byte) ([]byte, io.Closer, error) {
-	if bytes.HasPrefix(key, r.addrPrefix[:]) {
-		val, ok, err := r.acctOverlay.Get(key[len(r.addrPrefix):])
-		if err != nil {
-			return nil, selectorNopCloser{}, err
-		}
-		if !ok {
-			return nil, selectorNopCloser{}, storage.ErrNotFound
-		}
-		return val, selectorNopCloser{}, nil
-	}
-	return r.parent.Get(key)
-}
-
-func (r *selectorAccountOverrideReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
-	if bytes.HasPrefix(lower, r.addrPrefix[:]) {
-		relLower := lower[len(r.addrPrefix):]
-		var relUpper []byte
-		if len(upper) >= len(r.addrPrefix) && bytes.HasPrefix(upper, r.addrPrefix[:]) {
-			relUpper = upper[len(r.addrPrefix):]
-		}
-		inner, err := r.acctOverlay.NewIter(relLower, relUpper)
-		if err != nil {
-			return nil, err
-		}
-		return &selectorPrefixAddIter{
-			inner:  inner,
-			prefix: r.addrPrefix[:],
-			lower:  append([]byte(nil), lower...),
-			upper:  append([]byte(nil), upper...),
-		}, nil
-	}
-	return r.parent.NewIter(lower, upper)
-}
-
-type selectorPrefixAddIter struct {
-	inner  storage.KVIterator
-	prefix []byte
-	lower  []byte
-	upper  []byte
-	keyBuf []byte
-}
-
-func (it *selectorPrefixAddIter) First() bool   { return it.inner.First() }
-func (it *selectorPrefixAddIter) Last() bool    { return it.inner.Last() }
-func (it *selectorPrefixAddIter) Next() bool    { return it.inner.Next() }
-func (it *selectorPrefixAddIter) Prev() bool    { return it.inner.Prev() }
-func (it *selectorPrefixAddIter) Valid() bool   { return it.inner.Valid() }
-func (it *selectorPrefixAddIter) Value() []byte { return it.inner.Value() }
-func (it *selectorPrefixAddIter) Error() error  { return it.inner.Error() }
-func (it *selectorPrefixAddIter) Close() error  { return it.inner.Close() }
-
-func (it *selectorPrefixAddIter) Key() []byte {
-	k := it.inner.Key()
-	it.keyBuf = append(it.keyBuf[:0], it.prefix...)
-	it.keyBuf = append(it.keyBuf, k...)
-	return it.keyBuf
-}
-
-func (it *selectorPrefixAddIter) SeekGE(key []byte) bool {
-	if bytes.HasPrefix(key, it.prefix) {
-		return it.inner.SeekGE(key[len(it.prefix):])
-	}
-	if bytes.Compare(key, it.prefix) < 0 {
-		return it.inner.First()
-	}
-	return false
-}
-
-func (it *selectorPrefixAddIter) SeekLT(key []byte) bool {
-	if bytes.HasPrefix(key, it.prefix) {
-		return it.inner.SeekLT(key[len(it.prefix):])
-	}
-	if bytes.Compare(key, it.prefix) > 0 {
-		return it.inner.Last()
-	}
-	return false
 }

@@ -703,3 +703,38 @@ func BenchmarkHighTPS_1200BlocksBuildAndImport(b *testing.B) {
 	b.ReportMetric(float64(sumImport.Microseconds())/float64(b.N)/1000.0, "import-ms/op")
 	b.ReportMetric(float64(wireBytes), "wire-bytes")
 }
+
+// TestBuildCandidatePreverifiedBlocksCapsExpandedDescendants verifies that
+// buildCandidatePreverifiedBlocks counts expanded descendant targets against
+// eagerCap and skips eager parallel preverification when root + descendant
+// targets exceed eagerCap (falling back cleanly to lazy verification).
+func TestBuildCandidatePreverifiedBlocksCapsExpandedDescendants(t *testing.T) {
+	// maxAccountBlocks=100 => eagerCap = 200.
+	// Queue 70 root contract-receive blocks (passing root checks: 64 <= 70 <= 200),
+	// each with 3 ContractSend descendants => 70 + 210 = 280 > 200 expanded targets.
+	const (
+		rootCount     = 70
+		descPerRoot   = 3
+		maxAcctBlocks = 100
+	)
+	roots := make([]*nom.AccountBlock, rootCount)
+	for i := 0; i < rootCount; i++ {
+		descs := make([]*nom.AccountBlock, descPerRoot)
+		for j := 0; j < descPerRoot; j++ {
+			descs[j] = &nom.AccountBlock{
+				BlockType: nom.BlockTypeContractSend,
+				Height:    uint64(i*descPerRoot + j + 1),
+			}
+		}
+		roots[i] = &nom.AccountBlock{
+			BlockType:        nom.BlockTypeContractReceive,
+			Height:           uint64(i + 1),
+			DescendantBlocks: descs,
+		}
+	}
+	contractQueues := []CandidateQueue{{Address: types.PlasmaContract, Blocks: roots}}
+	pre := buildCandidatePreverifiedBlocks(context.Background(), contractQueues, nil, maxAcctBlocks, true)
+	if len(pre) != 0 {
+		t.Fatalf("expected empty eager preverification map when expanded targets (280) exceed eagerCap (200), got %d entries", len(pre))
+	}
+}

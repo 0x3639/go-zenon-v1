@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -23,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -70,10 +72,15 @@ type cliOptions struct {
 	rpcURL         string
 	profile        string
 	maxBase        uint64
+	maxBaseSet     bool
 	fusedTarget    uint64
+	fusedTargetSet bool
 	powTarget      uint64
+	powTargetSet   bool
 	maxPct         uint64
+	maxPctSet      bool
 	denom          uint64
+	denomSet       bool
 	expectedChain  uint64
 	keyFile        string
 	passwordEnv    string
@@ -105,9 +112,29 @@ type rpcClient struct {
 	nextID atomic.Uint64
 }
 
+func sanitizeURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	cp := *u
+	cp.User = nil
+	return cp.String()
+}
+
+func (c *rpcClient) displayURL() string {
+	if c == nil {
+		return ""
+	}
+	return sanitizeURL(c.parsed)
+}
+
 func newRPCClient(rawURL string, timeout time.Duration) (*rpcClient, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			ue.URL = "<redacted>"
+		}
 		return nil, fmt.Errorf("parse --rpc URL: %w", err)
 	}
 	switch strings.ToLower(u.Scheme) {
@@ -116,7 +143,7 @@ func newRPCClient(rawURL string, timeout time.Duration) (*rpcClient, error) {
 		return nil, fmt.Errorf("unsupported --rpc scheme %q (want http, https, ws, or wss)", u.Scheme)
 	}
 	if u.Host == "" {
-		return nil, fmt.Errorf("missing host in --rpc URL %q", rawURL)
+		return nil, fmt.Errorf("missing host in --rpc URL %q", sanitizeURL(u))
 	}
 	if timeout <= 0 {
 		timeout = 15 * time.Second
@@ -129,6 +156,14 @@ func newRPCClient(rawURL string, timeout time.Duration) (*rpcClient, error) {
 }
 
 func (c *rpcClient) Call(ctx context.Context, method string, params any, out any) error {
+	return c.call(ctx, method, params, out, false)
+}
+
+func (c *rpcClient) CallAllowNull(ctx context.Context, method string, params any, out any) error {
+	return c.call(ctx, method, params, out, true)
+}
+
+func (c *rpcClient) call(ctx context.Context, method string, params any, out any, allowNull bool) error {
 	if params == nil {
 		params = []any{}
 	}
@@ -157,17 +192,33 @@ func (c *rpcClient) Call(ctx context.Context, method string, params any, out any
 	}
 
 	var env struct {
+		ID     json.RawMessage `json:"id"`
 		Result json.RawMessage `json:"result"`
 		Error  *rpcError       `json:"error"`
 	}
 	if err := json.Unmarshal(respBody, &env); err != nil {
 		return fmt.Errorf("%s: decode JSON-RPC response: %w (raw=%q)", method, err, truncateStr(string(respBody), 200))
 	}
+	trimmedID := bytes.TrimSpace(env.ID)
+	if len(trimmedID) == 0 || bytes.Equal(trimmedID, []byte("null")) {
+		return fmt.Errorf("%s: missing JSON-RPC response id (want %d)", method, id)
+	}
+	var respID uint64
+	if err := json.Unmarshal(trimmedID, &respID); err != nil || respID != id {
+		return fmt.Errorf("%s: JSON-RPC response id mismatch: got %s, want %d", method, string(trimmedID), id)
+	}
 	if env.Error != nil {
 		return fmt.Errorf("%s: %w", method, env.Error)
 	}
-	if out != nil && len(env.Result) > 0 && !bytes.Equal(bytes.TrimSpace(env.Result), []byte("null")) {
-		if err := json.Unmarshal(env.Result, out); err != nil {
+	if out != nil {
+		trimmedRes := bytes.TrimSpace(env.Result)
+		if len(trimmedRes) == 0 || bytes.Equal(trimmedRes, []byte("null")) {
+			if allowNull {
+				return nil
+			}
+			return fmt.Errorf("%s: empty or null JSON-RPC result", method)
+		}
+		if err := json.Unmarshal(trimmedRes, out); err != nil {
 			return fmt.Errorf("%s: unmarshal result: %w", method, err)
 		}
 	}
@@ -177,11 +228,19 @@ func (c *rpcClient) Call(ctx context.Context, method string, params any, out any
 func (c *rpcClient) callHTTP(ctx context.Context, reqBody []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.rawURL, bytes.NewReader(reqBody))
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			ue.URL = c.displayURL()
+		}
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			ue.URL = c.displayURL()
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -190,9 +249,50 @@ func (c *rpcClient) callHTTP(ctx context.Context, reqBody []byte) ([]byte, error
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, c.rawURL, truncateStr(string(body), 200))
+		return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, c.displayURL(), truncateStr(string(body), 200))
 	}
 	return body, nil
+}
+
+const wsAcceptGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+func expectedWSAccept(wsKey string) string {
+	sum := sha1.Sum([]byte(wsKey + wsAcceptGUID))
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func headerContainsToken(h http.Header, key, want string) bool {
+	for _, v := range h.Values(key) {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateWSHandshakeResponse(br *bufio.Reader, wsKey string) error {
+	req, _ := http.NewRequest(http.MethodGet, "/", nil)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		return fmt.Errorf("ws handshake read response: %w", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		return fmt.Errorf("ws handshake failed: HTTP %d %s (want 101 Switching Protocols)", resp.StatusCode, resp.Status)
+	}
+	if !headerContainsToken(resp.Header, "Upgrade", "websocket") {
+		return fmt.Errorf("ws handshake missing Upgrade: websocket header")
+	}
+	if !headerContainsToken(resp.Header, "Connection", "upgrade") {
+		return fmt.Errorf("ws handshake missing Connection: upgrade header")
+	}
+	wantAccept := expectedWSAccept(wsKey)
+	if gotAccept := strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")); gotAccept != wantAccept {
+		return fmt.Errorf("ws handshake Sec-WebSocket-Accept mismatch: got %q, want %q", gotAccept, wantAccept)
+	}
+	return nil
 }
 
 func (c *rpcClient) callWS(ctx context.Context, reqBody []byte) ([]byte, error) {
@@ -237,25 +337,21 @@ func (c *rpcClient) callWS(ctx context.Context, reqBody []byte) ([]byte, error) 
 		return nil, err
 	}
 	wsKey := base64.StdEncoding.EncodeToString(keyBytes[:])
-	upgradeReq := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
-		path, c.parsed.Host, wsKey)
+	authHdr := ""
+	if c.parsed.User != nil {
+		pw, _ := c.parsed.User.Password()
+		cred := base64.StdEncoding.EncodeToString([]byte(c.parsed.User.Username() + ":" + pw))
+		authHdr = "Authorization: Basic " + cred + "\r\n"
+	}
+	upgradeReq := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\n%sUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+		path, c.parsed.Host, authHdr, wsKey)
 	if _, err := conn.Write([]byte(upgradeReq)); err != nil {
 		return nil, err
 	}
 
 	br := bufio.NewReader(conn)
-	statusLine, err := br.ReadString('\n')
-	if err != nil || !strings.Contains(statusLine, "101") {
-		return nil, fmt.Errorf("ws handshake failed: %q (err=%v)", strings.TrimSpace(statusLine), err)
-	}
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			return nil, err
-		}
-		if line == "\r\n" || line == "\n" {
-			break
-		}
+	if err := validateWSHandshakeResponse(br, wsKey); err != nil {
+		return nil, err
 	}
 
 	if err := wsWriteClientFrame(conn, 0x1, reqBody); err != nil {
@@ -438,23 +534,23 @@ func resolveTargetVariables(opts cliOptions) (pow.PlasmaVariables, error) {
 	if !ok {
 		return pow.PlasmaVariables{}, fmt.Errorf("unknown --profile %q (want stress, flat, or default)", opts.profile)
 	}
-	if opts.maxBase > 0 {
+	if opts.maxBaseSet || opts.maxBase > 0 {
 		vars.MaxBasePlasmaInMomentum = opts.maxBase
 	}
-	if opts.fusedTarget > 0 {
+	if opts.fusedTargetSet || opts.fusedTarget > 0 {
 		vars.FusedPlasmaTarget = opts.fusedTarget
 	}
-	if opts.powTarget > 0 {
+	if opts.powTargetSet || opts.powTarget > 0 {
 		vars.PowPlasmaTarget = opts.powTarget
 	}
-	if opts.maxPct > 0 {
-		if opts.maxPct > 100 {
+	if opts.maxPctSet || opts.maxPct > 0 {
+		if opts.maxPct < 1 || opts.maxPct > 100 {
 			return pow.PlasmaVariables{}, fmt.Errorf("--max-pct %d out of range [1, 100]", opts.maxPct)
 		}
 		vars.MaxPriceChangePercent = uint8(opts.maxPct)
 	}
-	if opts.denom > 0 {
-		if opts.denom > 100 {
+	if opts.denomSet || opts.denom > 0 {
+		if opts.denom < 1 || opts.denom > 100 {
 			return pow.PlasmaVariables{}, fmt.Errorf("--denom %d out of range [1, 100]", opts.denom)
 		}
 		vars.PriceChangeDenominator = uint8(opts.denom)
@@ -466,6 +562,9 @@ func resolveTargetVariables(opts cliOptions) (pow.PlasmaVariables, error) {
 }
 
 func loadSporkKeyPair(opts cliOptions) (*wallet.KeyPair, func(), error) {
+	if uint64(opts.accountIndex) > math.MaxUint32 {
+		return nil, nil, fmt.Errorf("--index %d out of uint32 range [0, %d]", opts.accountIndex, uint32(math.MaxUint32))
+	}
 	if opts.keyFile != "" {
 		pw, err := readSecret(opts.passwordFile, opts.passwordEnv, "keyfile password")
 		if err != nil {
@@ -774,7 +873,7 @@ func run(ctx context.Context, opts cliOptions, stdout io.Writer) error {
 	pF, pW := pow.ActivePrices(fm.Version, fm.NextFusionPrice, fm.NextWorkPrice)
 
 	fmt.Fprintf(stdout, "Connected: %s (chainId=%d, height=%d, momentumVersion=%d, activePrices=(pF=%d, pW=%d))\n",
-		opts.rpcURL, fm.ChainIdentifier, fm.Height, fm.Version, pF, pW)
+		client.displayURL(), fm.ChainIdentifier, fm.Height, fm.Version, pF, pW)
 	fmt.Fprintln(stdout, formatVarsSummary("Current On-Chain PlasmaVariables", curVars))
 
 	if opts.getOnly {
@@ -810,9 +909,54 @@ func run(ctx context.Context, opts cliOptions, stdout io.Writer) error {
 		return fmt.Errorf("ABI pack Plasma.SetVariables: %w", err)
 	}
 
-	var frontierAcct frontierAccountBlockResp
-	if err := client.Call(ctx, "ledger.getFrontierAccountBlock", []any{kp.Address.String()}, &frontierAcct); err != nil {
-		return fmt.Errorf("fetch spork account frontier (%s): %w", kp.Address, err)
+	// Read frontier momentum, account frontier, and PoW quote consistently against
+	// a single frontier momentum hash so acknowledgment, prices, and quote cannot
+	// mix two different momentums across a slot boundary.
+	const maxSnapshotAttempts = 5
+	var (
+		frontierAcct frontierAccountBlockResp
+		reqPoW       requiredPoWResp
+		consistent   bool
+	)
+	for attempt := 0; attempt < maxSnapshotAttempts; attempt++ {
+		var fmBefore frontierMomentumResp
+		if err := client.Call(ctx, "ledger.getFrontierMomentum", []any{}, &fmBefore); err != nil {
+			return fmt.Errorf("fetch frontier momentum: %w", err)
+		}
+		if opts.expectedChain > 0 && fmBefore.ChainIdentifier != opts.expectedChain {
+			return fmt.Errorf("chainId mismatch: node reports %d, expected --chain-id %d", fmBefore.ChainIdentifier, opts.expectedChain)
+		}
+
+		frontierAcct = frontierAccountBlockResp{}
+		if err := client.CallAllowNull(ctx, "ledger.getFrontierAccountBlock", []any{kp.Address.String()}, &frontierAcct); err != nil {
+			return fmt.Errorf("fetch spork account frontier (%s): %w", kp.Address, err)
+		}
+
+		reqPoW = requiredPoWResp{}
+		if err := client.Call(ctx, "embedded.plasma.getRequiredPoWForAccountBlock", []any{
+			map[string]any{
+				"address":   kp.Address.String(),
+				"blockType": nom.BlockTypeUserSend,
+				"toAddress": types.PlasmaContract.String(),
+				"data":      base64.StdEncoding.EncodeToString(packedData),
+			},
+		}, &reqPoW); err != nil {
+			return fmt.Errorf("query required plasma/PoW: %w", err)
+		}
+
+		var fmAfter frontierMomentumResp
+		if err := client.Call(ctx, "ledger.getFrontierMomentum", []any{}, &fmAfter); err != nil {
+			return fmt.Errorf("re-fetch frontier momentum: %w", err)
+		}
+		if fmAfter.Hash != "" && fmAfter.Hash == fmBefore.Hash && fmAfter.Height == fmBefore.Height {
+			fm = fmBefore
+			pF, pW = pow.ActivePrices(fm.Version, fm.NextFusionPrice, fm.NextWorkPrice)
+			consistent = true
+			break
+		}
+	}
+	if !consistent {
+		return fmt.Errorf("frontier momentum changed across %d consecutive quote attempts; retry when chain head stabilizes", maxSnapshotAttempts)
 	}
 
 	prevHash := types.ZeroHash
@@ -825,18 +969,6 @@ func run(ctx context.Context, opts cliOptions, stdout io.Writer) error {
 	maHash, err := types.HexToHash(fm.Hash)
 	if err != nil {
 		return fmt.Errorf("parse frontier momentum hash %q: %w", fm.Hash, err)
-	}
-
-	var reqPoW requiredPoWResp
-	if err := client.Call(ctx, "embedded.plasma.getRequiredPoWForAccountBlock", []any{
-		map[string]any{
-			"address":   kp.Address.String(),
-			"blockType": nom.BlockTypeUserSend,
-			"toAddress": types.PlasmaContract.String(),
-			"data":      base64.StdEncoding.EncodeToString(packedData),
-		},
-	}, &reqPoW); err != nil {
-		return fmt.Errorf("query required plasma/PoW: %w", err)
 	}
 
 	basePlasma := reqPoW.BasePlasma
@@ -937,7 +1069,7 @@ func run(ctx context.Context, opts cliOptions, stdout io.Writer) error {
 	for {
 		if !sendConfirmed {
 			var st accountBlockStatusResp
-			if err := client.Call(ctx, "ledger.getAccountBlockByHash", []any{blk.Hash.String()}, &st); err == nil {
+			if err := client.CallAllowNull(ctx, "ledger.getAccountBlockByHash", []any{blk.Hash.String()}, &st); err == nil {
 				if len(st.ConfirmationDetail) > 0 && !bytes.Equal(bytes.TrimSpace(st.ConfirmationDetail), []byte("null")) {
 					sendConfirmed = true
 					fmt.Fprintf(stdout, "Send block %s confirmed on-chain; awaiting PlasmaContract auto-receive...\n", blk.Hash)
@@ -945,11 +1077,13 @@ func run(ctx context.Context, opts cliOptions, stdout io.Writer) error {
 			}
 		}
 
-		var gotRPC plasmaVariablesRPC
-		if err := client.Call(ctx, "embedded.plasma.getVariables", []any{}, &gotRPC); err == nil {
-			if gotRPC.toPow() == targetVars {
-				fmt.Fprintln(stdout, formatVarsSummary("Verified Active On-Chain PlasmaVariables", gotRPC.toPow()))
-				return nil
+		if sendConfirmed {
+			var gotRPC plasmaVariablesRPC
+			if err := client.Call(ctx, "embedded.plasma.getVariables", []any{}, &gotRPC); err == nil {
+				if gotRPC.toPow() == targetVars {
+					fmt.Fprintln(stdout, formatVarsSummary("Verified Active On-Chain PlasmaVariables", gotRPC.toPow()))
+					return nil
+				}
 			}
 		}
 
@@ -986,6 +1120,26 @@ func parseFlags(args []string) (cliOptions, error) {
 	if err := fs.Parse(args); err != nil {
 		return cliOptions{}, err
 	}
+	if fs.NArg() > 0 {
+		return cliOptions{}, fmt.Errorf("unexpected positional arguments %v (use --flag=false for boolean flags, e.g. --wait=false)", fs.Args())
+	}
+	if uint64(opts.accountIndex) > math.MaxUint32 {
+		return cliOptions{}, fmt.Errorf("--index %d out of uint32 range [0, %d]", opts.accountIndex, uint32(math.MaxUint32))
+	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "max-base":
+			opts.maxBaseSet = true
+		case "fused-target":
+			opts.fusedTargetSet = true
+		case "pow-target":
+			opts.powTargetSet = true
+		case "max-pct":
+			opts.maxPctSet = true
+		case "denom":
+			opts.denomSet = true
+		}
+	})
 	return opts, nil
 }
 
