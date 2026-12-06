@@ -106,13 +106,25 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 	if err != nil {
 		return err
 	}
-	if stats == nil || len(stats.Pillars) == 0 {
-		return nil
+	if stats == nil {
+		return vmerr.InternalError(errors.New("pillar: nil epoch stats"))
+	}
+	if len(stats.Pillars) == 0 {
+		for range stats.Pillars {
+		}
 	}
 
 	delegations, err := provider.GetPillarDelegationsByEpoch(ms, epoch)
 	if err != nil {
 		return err
+	}
+	for name := range delegations {
+		if _, ok := stats.Pillars[name]; !ok {
+			return errors.New("pillar " + name + " in delegations missing from epoch stats")
+		}
+	}
+	if len(stats.Pillars) == 0 {
+		return nil
 	}
 
 	delPerMom, prodPerMom := abi_common.ResolveParams(params).PillarRewardPerMomentum(epoch)
@@ -138,7 +150,7 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 		info, err := GetPillarInfo(ctx, name)
 		if err != nil {
 			if errors.Is(err, vmerr.ErrDataNonExistent) {
-				continue
+				return errors.New("pillar " + name + " missing from storage")
 			}
 			return err
 		}
@@ -190,10 +202,10 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 		pillarShareBig := new(big.Int).Sub(totalRewardBig, toGiveBig)
 
 		// Compute backer total weight across GetPillarDelegationsByEpoch(e).
-		detail := delegations[name]
+		detail, hasDetail := delegations[name]
 		backersTotalBig := new(big.Int)
 		var backerAddrs []types.Address
-		if detail != nil && len(detail.Backers) > 0 {
+		if hasDetail && detail != nil && len(detail.Backers) > 0 {
 			backerAddrs = make([]types.Address, 0, len(detail.Backers))
 			for addr, w := range detail.Backers {
 				backerAddrs = append(backerAddrs, addr)
@@ -204,8 +216,19 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 			slices.SortFunc(backerAddrs, func(a, b types.Address) int { return a.Cmp(b) })
 		}
 
-		// Zero-backer fallback (spec/06 §3.2 #6): when backersAmount == 0,
-		// credit toGive_p to RewardWithdrawAddress!
+		// Zero-backer fallback (spec/06 §3.2 #6): when backersAmount == 0
+		// (only when detail entry is present in delegations, matching go-zenon
+		// pillars.go:581-605), credit toGive_p to RewardWithdrawAddress!
+		if !hasDetail {
+			pillarShare, err := common.FromBigInt(pillarShareBig)
+			if err != nil {
+				return err
+			}
+			if err := abi_common.AddReward(ctx, epoch, info.RewardWithdrawAddress, pillarShare, common.ZeroUint256()); err != nil {
+				return err
+			}
+			continue
+		}
 		if backersTotalBig.Sign() == 0 {
 			pillarShareBig.Add(pillarShareBig, toGiveBig)
 			pillarShare, err := common.FromBigInt(pillarShareBig)

@@ -515,18 +515,12 @@ func (m *BurnMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Accou
 		return nil, vmerr.ErrPermissionDenied
 	}
 
-	nextSupply, underflow := info.TotalSupply.Sub(sendBlock.Amount)
-	if underflow {
-		return nil, vmerr.ErrTokenInvalidAmount
-	}
-	info.TotalSupply = nextSupply
+	// Match go-zenon BurnMethod.ReceiveBlock (token.go:335-340) + math.U256 ABI pack:
+	// two's-complement wrap modulo 2^256 (e.g. custom genesis with TotalSupply > MaxSupply).
 	if !info.IsMintable {
-		nextMax, maxUnderflow := info.MaxSupply.Sub(sendBlock.Amount)
-		if maxUnderflow {
-			return nil, vmerr.ErrTokenInvalidAmount
-		}
-		info.MaxSupply = nextMax
+		info.MaxSupply, _ = info.MaxSupply.Sub(sendBlock.Amount)
 	}
+	info.TotalSupply, _ = info.TotalSupply.Sub(sendBlock.Amount)
 	if err := SaveTokenInfo(ctx, info); err != nil {
 		return nil, err
 	}

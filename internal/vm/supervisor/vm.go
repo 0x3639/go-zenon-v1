@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -608,20 +609,18 @@ func (vm *VM) GenerateEmbeddedReceive(
 		maHeight := confHeight
 		if ctx.address == types.TokenContract &&
 			types.IsEmbeddedAddress(sendBlock.Address) &&
-			len(sendBlock.Data) >= len(vmerr.TokenBurnSelector) {
-			var sel [4]byte
-			copy(sel[:], sendBlock.Data[:4])
-			if sel == vmerr.TokenBurnSelector {
-				activeAtSend, err := isSporkActiveAtHeight(ms, confHeight, refundSporkID)
-				if err != nil {
-					return nil, nil, err
-				}
-				if !activeAtSend {
-					if recH, found, recErr := verifier.EmbeddedRefundRecoveryHeightWithParams(ms, confHeight, ctx.Params()); recErr != nil {
-						return nil, nil, recErr
-					} else if found {
-						maHeight = recH
-					}
+			sendBlock.ToAddress == types.TokenContract &&
+			!sendBlock.Amount.IsZero() &&
+			bytes.Equal(sendBlock.Data, vmerr.TokenBurnSelector[:]) {
+			activeAtSend, err := isSporkActiveAtHeight(ms, confHeight, refundSporkID)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !activeAtSend {
+				if recH, found, recErr := verifier.EmbeddedRefundRecoveryHeightWithParams(ms, confHeight, ctx.Params()); recErr != nil {
+					return nil, nil, recErr
+				} else if found {
+					maHeight = recH
 				}
 			}
 		}
@@ -709,6 +708,7 @@ func (vm *VM) GenerateEmbeddedReceive(
 	}
 	if refundActive &&
 		types.IsEmbeddedAddress(sendBlock.Address) &&
+		types.IsEmbeddedAddress(sendBlock.ToAddress) &&
 		len(sendBlock.Data) == 0 {
 		if err := ctx.AddBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
 			return nil, nil, err

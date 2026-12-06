@@ -838,9 +838,10 @@ func TestNextResourcePriceEuclideanFloorDiv(t *testing.T) {
 		t.Fatalf("MinResourcePrice floor at P=1020, U=0: got %d, want 1000", got)
 	}
 
-	// 6. Saturation at MaxUint64 without panic/wrap.
-	if got := NextResourcePrice(math.MaxUint64, 4*1_050_000, 1_050_000, vars); got != math.MaxUint64 {
-		t.Fatalf("MaxUint64 saturation: got %d, want MaxUint64", got)
+	// 6. uint64 overflow matches go-zenon dp.NextResourcePrice ((*big.Int).Uint64() mod 2^64).
+	wantWrap := refNextResourcePriceBig(math.MaxUint64, 4*1_050_000, 1_050_000, vars)
+	if got := NextResourcePrice(math.MaxUint64, 4*1_050_000, 1_050_000, vars); got != wantWrap {
+		t.Fatalf("MaxUint64 step-up parity: got %d, want %d", got, wantWrap)
 	}
 }
 
