@@ -318,8 +318,8 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             file_rel="internal/chain/recency.go",
             replacements=(
                 (
-                    "\tif block.MomentumAcknowledged.Height < r.minAckHeight {",
-                    "\tif false && block.MomentumAcknowledged.Height < r.minAckHeight {",
+                    "\tif ma.Height < r.minAckHeight {",
+                    "\tif false && ma.Height < r.minAckHeight {",
                 ),
                 # Rule 5b (historical enforced-spork set) rejects every ack the
                 # Rule 5 height check rejects once M's spork state is resolved,
@@ -331,7 +331,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             ),
             go_pkg="./test/bend/...",
             test_regex="^TestBendPoolRecency$",
-            description="Disable both Issue #227 ErrABMAStale checks (Rule 5 height, Rule 5b historical spork set) in AcknowledgementRequirement.Check allowing acks predating enforced sporks",
+            description="Disable both Issue #227 ErrABMAStale checks (Rule 5 height, Rule 5b historical spork set) in AcknowledgementRequirement.CheckAcknowledgement allowing acks predating enforced sporks",
         ),
         NodeFault(
             name="sequencer-pop-skips-two",
