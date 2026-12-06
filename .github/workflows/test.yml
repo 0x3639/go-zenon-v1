@@ -4,18 +4,19 @@ name: Test
 # cross-build), full & race test suite, Windows DataPath lock tests, govulncheck
 # vulnerability audit, and release version-script checks.
 #
-# NOTE: Pull requests targeting `develop` or `dev` intentionally do NOT trigger
-# builds. Only PRs and pushes to `main`, `testnet`, and `release/**` (plus
-# manual workflow_dispatch) trigger CI.
+# Runs on PRs and pushes to `main`, `dev`, `testnet`, and `release/**` (plus
+# manual workflow_dispatch).
 on:
   pull_request:
     branches:
       - main
+      - dev
       - testnet
       - "release/**"
   push:
     branches:
       - main
+      - dev
       - testnet
       - "release/**"
   workflow_dispatch:
