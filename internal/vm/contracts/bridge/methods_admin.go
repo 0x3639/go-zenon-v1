@@ -415,7 +415,10 @@ func (*RemoveTokenPairMethod) validateSend(block *nom.AccountBlock, repack bool)
 	if !block.Amount.IsZero() {
 		return p, vmerr.ErrInvalidTokenOrAmount
 	}
-	if !IsHexAddress(p.TokenAddress) || p.TokenStandard == types.ZeroTokenStandard {
+	// Match go-zenon RemoveTokenPairMethod.ValidateSendBlock: only TokenAddress
+	// hex format is checked on send admission; ZeroTokenStandard is accepted on
+	// send (unlike SetTokenPair) and handled on the receive path (issue #151).
+	if !IsHexAddress(p.TokenAddress) {
 		return p, vmerr.ErrForbiddenParam
 	}
 	if repack {
