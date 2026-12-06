@@ -913,9 +913,10 @@ func TestGenesisPlasmaConfigVariablesRoundTripAndValidation(t *testing.T) {
 		t.Fatal("missing flat plasma profile")
 	}
 
-	// Base genesis without Variables produces a distinct hash from one with Variables,
-	// and omitting Variables keeps JSON clean (no "Variables" field).
+	// Base non-Alphanet genesis without Variables produces a distinct hash from
+	// one with Variables, and omitting Variables keeps JSON clean.
 	baseCfg := makeValidConfig(true)
+	baseCfg.ChainIdentifier = 73404
 	baseRes, err := BuildGenesis(baseCfg)
 	if err != nil {
 		t.Fatalf("BuildGenesis(base): %v", err)
@@ -928,9 +929,11 @@ func TestGenesisPlasmaConfigVariablesRoundTripAndValidation(t *testing.T) {
 		t.Fatalf("expected omitted Variables when nil, got JSON: %s", string(baseJSON))
 	}
 
-	// Adding valid PlasmaConfig.Variables passes CheckGenesis, writes canonical
-	// [0x04, 0x03] 160B ABI into PlasmaContract genesis storage, and round-trips JSON.
+	// Adding valid PlasmaConfig.Variables on a non-Alphanet chain passes
+	// CheckGenesis, writes canonical [0x04, 0x03] 160B ABI into PlasmaContract
+	// genesis storage, and round-trips JSON.
 	highCfg := makeValidConfig(true)
+	highCfg.ChainIdentifier = 73404
 	highCfg.PlasmaConfig.Variables = PlasmaVariablesGenesisFromPow(flatVars)
 	if err := CheckGenesis(highCfg); err != nil {
 		t.Fatalf("CheckGenesis(highCfg): %v", err)
@@ -941,6 +944,17 @@ func TestGenesisPlasmaConfigVariablesRoundTripAndValidation(t *testing.T) {
 	}
 	if highRes.GenesisHash == baseRes.GenesisHash {
 		t.Fatalf("expected PlasmaConfig.Variables to commit into GenesisHash")
+	}
+
+	// Defense in depth (L4): PlasmaConfig.Variables is forbidden on Alphanet (chainID == 1).
+	alphanetVarsCfg := makeValidConfig(true)
+	alphanetVarsCfg.ChainIdentifier = 1
+	alphanetVarsCfg.PlasmaConfig.Variables = PlasmaVariablesGenesisFromPow(flatVars)
+	if err := CheckGenesis(alphanetVarsCfg); !errors.Is(err, ErrInvalidPlasmaVariables) {
+		t.Fatalf("CheckGenesis(alphanet + Variables) = %v, want ErrInvalidPlasmaVariables", err)
+	}
+	if _, err := BuildGenesis(alphanetVarsCfg); !errors.Is(err, ErrInvalidPlasmaVariables) {
+		t.Fatalf("BuildGenesis(alphanet + Variables) = %v, want ErrInvalidPlasmaVariables", err)
 	}
 
 	// Verify [0x03] || PlasmaContract || [0x04, 0x03] contains exact 160B ABI.

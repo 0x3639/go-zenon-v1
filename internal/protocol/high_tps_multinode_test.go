@@ -273,6 +273,127 @@ func TestHighTPS_RebroadcastScalesWithMaxBasePlasmaInMomentum(t *testing.T) {
 	}
 }
 
+// TestHighTPS_RebroadcastPartialChunkDeliveryOnlyChargesDeliveredHeads verifies L3:
+// when a paused peer's soft queue headroom admits chunk 0 (64 blocks) and
+// rejects subsequent chunks in a multi-chunk high-TPS rebroadcast pass,
+// RebroadcastEligibleTxs reports only the delivered blocks and charges attempt
+// budgets strictly on the delivered chunk's heads (leaving undelivered heads at
+// 0 attempts for the next pass).
+func TestHighTPS_RebroadcastPartialChunkDeliveryOnlyChargesDeliveredHeads(t *testing.T) {
+	vars, ok := pow.PlasmaVariablesForProfile(pow.PlasmaProfileFlat)
+	if !ok {
+		t.Fatal("missing flat profile")
+	}
+
+	const (
+		numAccounts   = 16
+		blocksPerAcct = 8 // 128 blocks total -> 2 chunks of 64 blocks each
+	)
+	senders := makeUniquePKeys(numAccounts, 0x72)
+	bob := makePKey(0xFE)
+	allKeys := append(append([]pKey(nil), senders...), bob)
+
+	env := newProtoTestEnvWith(t, allKeys, protoTestEnvOptions{
+		extraGenesis: withGenesisDPAndVars(t, vars),
+	})
+	defer env.close()
+	pm := newDPLivenessPM(t, env)
+
+	dm2, _ := produceDPMomentumFromPool(t, env, vars)
+	ma2 := dm2.Momentum.Identifier()
+
+	for i := 0; i < numAccounts; i++ {
+		prev := types.ZeroHashHeight
+		for step := 0; step < blocksPerAcct; step++ {
+			blk := buildSignedUserSendAt(t, env, senders[i], bob.addr, prev, ma2, pow.AccountBlockBasePlasma, 1)
+			prev = blk.Identifier()
+			if err := pm.AdmitAccountBlock(context.Background(), blk); err != nil {
+				t.Fatalf("admit acct=%d step=%d: %v", i, step, err)
+			}
+		}
+	}
+	appendEmptyDPMomentum(t, env, vars)
+	appendEmptyDPMomentum(t, env, vars)
+
+	// Attach a paused peer and pre-fill its broadcast queue so exactly 1 more
+	// message fits under the 50% soft headroom cap (BroadcastQueueMaxMsgs/2 = 512):
+	// chunk 0 succeeds (message #512), chunk 1 fails headroom check!
+	rw := newGatedPeerRW(1024, true)
+	peer := &mockBurstPeer{id: makeNodeID(9302), onClose: rw.close}
+	ctx := context.Background()
+	if err := pm.Start(ctx); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Stop()
+
+	curFrontier := frontierOf(t, env)
+	peerTG := common.NewTaskGroup(ctx)
+	statusRW := &statusThenGateRW{
+		statusPayload: protocol.EncodeStatusMsg(protocol.StatusData{
+			ProtocolVersion: uint32(protocol.ProtocolVersion),
+			NetworkID:       uint32(env.params.ChainIdentifier()),
+			TD:              curFrontier.Height,
+			CurrentBlock:    curFrontier.Hash,
+			GenesisBlock:    dm2.Momentum.PreviousHash,
+		}),
+		gated: rw,
+	}
+	peerTG.Go(func(_ context.Context) { _ = pm.HandlePeer(peer, statusRW) })
+	defer func() {
+		rw.close()
+		pm.Stop()
+		peerTG.Stop()
+	}()
+	waitCondition(t, 3*time.Second, "peer connected", func() bool {
+		return pm.PeerCount() == 1
+	})
+	<-rw.frames // drain StatusMsg
+
+	// Pre-fill peer queue via single-block RebroadcastTxs calls up to 511 queued
+	// messages (soft limit = 512, so exactly 1 chunk of our 2-chunk pass fits).
+	// Wait briefly for the first message to block in WriteMsg on the paused peer,
+	// so the queue itself holds softMsgs - 1 = 511 items.
+	softLimit := protocol.BroadcastQueueMaxMsgs / 2
+	dummyFill := makeDummyTxBlock(7000)
+	if pm.RebroadcastTxs([]*nom.AccountBlock{dummyFill}) != 1 {
+		t.Fatal("initial dummy fill failed")
+	}
+	// Give runWriter a moment to pop that first message and park on gated.WriteMsg.
+	time.Sleep(25 * time.Millisecond)
+	for i := 0; i < softLimit-1; i++ {
+		blk := makeDummyTxBlock(7001 + i)
+		if pm.RebroadcastTxs([]*nom.AccountBlock{blk}) != 1 {
+			t.Fatalf("queue pre-fill stalled early at %d/%d", i, softLimit-1)
+		}
+	}
+
+	sent := pm.RebroadcastEligibleTxs()
+	if sent != protocol.TxBroadcastMaxBatchBlocks {
+		t.Fatalf("partial-delivery RebroadcastEligibleTxs() = %d blocks, want %d (only chunk 0 delivered)", sent, protocol.TxBroadcastMaxBatchBlocks)
+	}
+
+	// Count heads charged an attempt vs left at 0 attempts: exactly half (8 accounts)
+	// should have RebroadcastAttempts == 1 and the remaining 8 MUST stay at 0.
+	charged, uncharged := 0, 0
+	for i := 0; i < numAccounts; i++ {
+		peek, ok := env.ap.PeekUncommittedUserHead(senders[i].addr)
+		if !ok {
+			t.Fatalf("missing head for sender %d", i)
+		}
+		switch peek.RebroadcastAttempts {
+		case 1:
+			charged++
+		case 0:
+			uncharged++
+		default:
+			t.Fatalf("sender %d unexpected RebroadcastAttempts = %d", i, peek.RebroadcastAttempts)
+		}
+	}
+	if charged != 8 || uncharged != 8 {
+		t.Fatalf("head attempt attribution: charged=%d uncharged=%d, want 8 and 8", charged, uncharged)
+	}
+}
+
 type statusThenGateRW struct {
 	statusPayload []byte
 	statusRead    bool

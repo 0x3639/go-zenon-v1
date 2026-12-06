@@ -125,6 +125,10 @@ func CheckGenesis(cfg *GenesisConfig) error {
 			}
 		}
 		if cfg.PlasmaConfig.Variables != nil {
+			if cfg.ChainIdentifier == common.AlphanetParams().ChainIdentifier() {
+				return fmt.Errorf("%w: PlasmaConfig.Variables is forbidden on Alphanet (chainIdentifier=%d)",
+					ErrInvalidPlasmaVariables, cfg.ChainIdentifier)
+			}
 			if err := cfg.PlasmaConfig.Variables.ToPowVariables().Validate(); err != nil {
 				return fmt.Errorf("%w: %v", ErrInvalidPlasmaVariables, err)
 			}

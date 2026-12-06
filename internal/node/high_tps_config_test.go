@@ -309,6 +309,91 @@ func TestNodeHighTPSPlasmaProfileNonAlphanetAndAlphanetGuard(t *testing.T) {
 		if res3.Detailed.Momentum.NextFusionPrice != pow.MinResourcePrice {
 			t.Fatalf("M3 NextFusionPrice = %d, want floor %d (250 sends < 1,000 flat target)", res3.Detailed.Momentum.NextFusionPrice, pow.MinResourcePrice)
 		}
+
+		// Close cleanly and verify M1 persisted PlasmaProfile binding on reopen:
+		// forgetting --plasma-profile (default) or switching to stress MUST fail
+		// closed with ErrPlasmaProfileMismatch, while reopening with flat succeeds.
+		if err := n.Stop(); err != nil {
+			t.Fatalf("n.Stop: %v", err)
+		}
+
+		reopenOpts := Options{
+			GenesisConfig:       genCfg,
+			ProducerKey:         p1,
+			Clock:               clk,
+			SharedCacheBytes:    4 << 20,
+			PebbleMemTableBytes: 2 << 20,
+			DisableP2P:          true,
+			DisableDiscovery:    true,
+			DisableAutoSlotLoop: true,
+			LogWriter:           io.Discard,
+		}
+		for _, badProf := range []string{"", pow.PlasmaProfileDefault, pow.PlasmaProfileStress} {
+			badCfgVal := *cfg
+			badCfgVal.PlasmaProfile = badProf
+			badNode, err := New(&badCfgVal, reopenOpts)
+			if err != nil {
+				t.Fatalf("node.New(reopen %q): %v", badProf, err)
+			}
+			err = badNode.Start(context.Background())
+			if !errors.Is(err, ErrPlasmaProfileMismatch) {
+				_ = badNode.Stop()
+				t.Fatalf("reopen flat DB with PlasmaProfile=%q: got err=%v, want ErrPlasmaProfileMismatch", badProf, err)
+			}
+		}
+
+		okNode, err := New(cfg, reopenOpts)
+		if err != nil {
+			t.Fatalf("node.New(reopen flat): %v", err)
+		}
+		if err := okNode.Start(context.Background()); err != nil {
+			t.Fatalf("reopen flat DB with matching PlasmaProfile=flat failed: %v", err)
+		}
+		if err := okNode.Stop(); err != nil {
+			t.Fatalf("okNode.Stop: %v", err)
+		}
+	})
+
+	t.Run("non_default_profile_with_explicit_options_params_fails_closed", func(t *testing.T) {
+		genCfg, err := BuildTestGenesis(73404, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, users, nil)
+		if err != nil {
+			t.Fatalf("BuildTestGenesis: %v", err)
+		}
+		dir := t.TempDir()
+		emptyPS := ""
+		cfg := DefaultConfig()
+		cfg.DataPath = dir
+		cfg.WalletPath = filepath.Join(dir, "wallet")
+		cfg.LogLevel = "error"
+		cfg.PlasmaProfile = pow.PlasmaProfileFlat
+		cfg.RPC.EnableHTTP = false
+		cfg.RPC.EnableWS = false
+		cfg.Net.PeerstoreDir = &emptyPS
+
+		customParams, err := common.AlphanetParams().With(func(c *common.ProtocolParamsConfig) {
+			c.ChainIdentifier = 73404
+		})
+		if err != nil {
+			t.Fatalf("With: %v", err)
+		}
+		n, err := New(cfg, Options{
+			GenesisConfig:       genCfg,
+			Params:              customParams,
+			SharedCacheBytes:    4 << 20,
+			PebbleMemTableBytes: 2 << 20,
+			DisableP2P:          true,
+			DisableDiscovery:    true,
+			DisableAutoSlotLoop: true,
+			LogWriter:           io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("node.New: %v", err)
+		}
+		err = n.Start(context.Background())
+		if !errors.Is(err, ErrPlasmaProfileConflict) {
+			_ = n.Stop()
+			t.Fatalf("Start with Options.Params + PlasmaProfile=flat: got %v, want ErrPlasmaProfileConflict", err)
+		}
 	})
 }
 

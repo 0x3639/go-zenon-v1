@@ -38,8 +38,9 @@ import (
 
 // Default build metadata (overridable via Options or ldflags).
 const (
-	DefaultVersion = "0.0.1-v1"
-	DefaultCommit  = "clean-room"
+	DefaultVersion       = "0.0.1-v1"
+	DefaultCommit        = "clean-room"
+	plasmaProfileMetaKey = "node:plasma_profile"
 )
 
 // Node lifecycle sentinel errors.
@@ -49,6 +50,8 @@ var (
 	ErrMissingGenesis                 = errors.New("node: genesis config or GenesisFile required for fresh data directory")
 	ErrGenesisMismatch                = errors.New("node: supplied genesis config does not match persisted height-1 genesis")
 	ErrAlphanetPlasmaProfileForbidden = errors.New("node: non-default PlasmaProfile is forbidden on Alphanet mainnet")
+	ErrPlasmaProfileMismatch          = errors.New("node: PlasmaProfile does not match persisted store metadata")
+	ErrPlasmaProfileConflict          = errors.New("node: non-default PlasmaProfile cannot be combined with explicit Options.Params")
 )
 
 // ResolveBuildCommit returns explicit when it is non-empty and differs from
@@ -818,8 +821,26 @@ func (n *Node) loadGenesisConfig() (*genesis.GenesisConfig, error) {
 	return genCfg, nil
 }
 
+func canonicalPlasmaProfile(raw string) (string, error) {
+	prof := strings.ToLower(strings.TrimSpace(raw))
+	if prof == "" {
+		return pow.PlasmaProfileDefault, nil
+	}
+	if _, ok := pow.PlasmaVariablesForProfile(prof); !ok {
+		return "", fmt.Errorf("%w: unsupported PlasmaProfile %q", ErrInvalidConfig, raw)
+	}
+	return prof, nil
+}
+
 func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolParams, error) {
+	prof, err := canonicalPlasmaProfile(n.cfg.PlasmaProfile)
+	if err != nil {
+		return nil, err
+	}
 	if n.opts.Params != nil {
+		if prof != pow.PlasmaProfileDefault {
+			return nil, fmt.Errorf("%w: PlasmaProfile %q", ErrPlasmaProfileConflict, n.cfg.PlasmaProfile)
+		}
 		return n.opts.Params, nil
 	}
 	pCfg := common.AlphanetParams().Config()
@@ -851,15 +872,29 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 			view.Release()
 		}
 	}
-	if prof := strings.ToLower(strings.TrimSpace(n.cfg.PlasmaProfile)); prof != "" && prof != pow.PlasmaProfileDefault {
-		if pCfg.ChainIdentifier == common.AlphanetParams().ChainIdentifier() {
-			return nil, fmt.Errorf("%w: PlasmaProfile %q is not allowed on Alphanet (chainIdentifier=%d); use on-chain Plasma.SetVariables",
-				ErrAlphanetPlasmaProfileForbidden, n.cfg.PlasmaProfile, pCfg.ChainIdentifier)
+	isAlphanet := pCfg.ChainIdentifier == common.AlphanetParams().ChainIdentifier()
+	if prof != pow.PlasmaProfileDefault && isAlphanet {
+		return nil, fmt.Errorf("%w: PlasmaProfile %q is not allowed on Alphanet (chainIdentifier=%d); use on-chain Plasma.SetVariables",
+			ErrAlphanetPlasmaProfileForbidden, n.cfg.PlasmaProfile, pCfg.ChainIdentifier)
+	}
+	// On non-Alphanet chains, bind PlasmaProfile to store metadata so restarting
+	// a node without the same --plasma-profile flag fails closed instead of
+	// silently diverging on fallback Dynamic Plasma consensus parameters.
+	if !isAlphanet && n.nomStore != nil && n.nomStore.Height() >= 1 {
+		stored := pow.PlasmaProfileDefault
+		if rawProf, err := n.nomStore.GetMetadata([]byte(plasmaProfileMetaKey)); err == nil {
+			if s := strings.ToLower(strings.TrimSpace(string(rawProf))); s != "" {
+				stored = s
+			}
+		} else if !errors.Is(err, storage.ErrNotFound) {
+			return nil, fmt.Errorf("node: read persisted plasma profile: %w", err)
 		}
-		vars, ok := pow.PlasmaVariablesForProfile(prof)
-		if !ok {
-			return nil, fmt.Errorf("%w: unsupported PlasmaProfile %q", ErrInvalidConfig, n.cfg.PlasmaProfile)
+		if stored != prof {
+			return nil, fmt.Errorf("%w: configured=%q persisted=%q", ErrPlasmaProfileMismatch, prof, stored)
 		}
+	}
+	if prof != pow.PlasmaProfileDefault {
+		vars, _ := pow.PlasmaVariablesForProfile(prof)
 		pCfg.DefaultMaxBasePlasmaInMomentum = vars.MaxBasePlasmaInMomentum
 		pCfg.DefaultFusedPlasmaTarget = vars.FusedPlasmaTarget
 		pCfg.DefaultPowPlasmaTarget = vars.PowPlasmaTarget
@@ -985,6 +1020,15 @@ func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig, params *common
 	}
 	if err := genesis.BindGenesisSporkAddress(n.nomStore, genesis.EffectiveSporkAddress(genCfg)); err != nil {
 		return fmt.Errorf("node: bind genesis spork address: %w", err)
+	}
+	if params.ChainIdentifier() != common.AlphanetParams().ChainIdentifier() {
+		prof, err := canonicalPlasmaProfile(n.cfg.PlasmaProfile)
+		if err != nil {
+			return err
+		}
+		if err := n.nomStore.PutMetadata([]byte(plasmaProfileMetaKey), []byte(prof)); err != nil {
+			return fmt.Errorf("node: persist plasma profile: %w", err)
+		}
 	}
 	return nil
 }

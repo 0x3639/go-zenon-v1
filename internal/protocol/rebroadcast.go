@@ -257,8 +257,13 @@ func (pm *ProtocolManager) ForgetKnownTx(h types.Hash) {
 // Peers whose queue exceeds half capacity are skipped without disconnecting.
 // Returns the number of peers to which the message was enqueued.
 func (pm *ProtocolManager) RebroadcastTxs(blocks []*nom.AccountBlock) int {
+	sentPeers, _ := pm.rebroadcastTxsWithDelivery(blocks, pm.isDynamicPlasmaActiveAtFrontier())
+	return sentPeers
+}
+
+func (pm *ProtocolManager) rebroadcastTxsWithDelivery(blocks []*nom.AccountBlock, allowBatch bool) (int, map[types.Hash]struct{}) {
 	if len(blocks) == 0 {
-		return 0
+		return 0, nil
 	}
 	valid := make([]*nom.AccountBlock, 0, len(blocks))
 	hashes := make([]types.Hash, 0, len(blocks))
@@ -270,17 +275,35 @@ func (pm *ProtocolManager) RebroadcastTxs(blocks []*nom.AccountBlock) int {
 		hashes = append(hashes, blk.Hash)
 	}
 	if len(valid) == 0 {
-		return 0
+		return 0, nil
 	}
 	type rebroadcastChunk struct {
 		hashes  []types.Hash
 		payload []byte
 	}
 	var chunks []rebroadcastChunk
-	if len(valid) <= TxBroadcastMaxBatchBlocks {
+	if !allowBatch {
+		// Pre-DynamicPlasmaSpork: send single-block TxMsg frames so legacy
+		// go-zenon peers never abort trailing blocks in a multi-block frame
+		// after the first failing block.
+		chunks = make([]rebroadcastChunk, 0, len(valid))
+		for i, blk := range valid {
+			payload, err := EncodeTxMsg([]*nom.AccountBlock{blk})
+			if err != nil || len(payload) > MaxMessageSize {
+				continue
+			}
+			chunks = append(chunks, rebroadcastChunk{
+				hashes:  hashes[i : i+1],
+				payload: payload,
+			})
+		}
+		if len(chunks) == 0 {
+			return 0, nil
+		}
+	} else if len(valid) <= TxBroadcastMaxBatchBlocks {
 		payload, err := EncodeTxMsg(valid)
 		if err != nil || len(payload) > MaxMessageSize {
-			return 0
+			return 0, nil
 		}
 		chunks = []rebroadcastChunk{{hashes: hashes, payload: payload}}
 	} else {
@@ -310,13 +333,13 @@ func (pm *ProtocolManager) RebroadcastTxs(blocks []*nom.AccountBlock) int {
 			start = end
 		}
 		if len(chunks) == 0 {
-			return 0
+			return 0, nil
 		}
 	}
 
 	peers := pm.snapshotPeers()
 	if len(peers) == 0 {
-		return 0
+		return 0, nil
 	}
 
 	targetCount := MomentumBroadcastFanout(len(peers))
@@ -336,13 +359,15 @@ func (pm *ProtocolManager) RebroadcastTxs(blocks []*nom.AccountBlock) int {
 
 	softMsgs := BroadcastQueueMaxMsgs / rebroadcastPeerQueueHeadroomDiv
 	softBytes := BroadcastQueueMaxBytes / rebroadcastPeerQueueHeadroomDiv
+	chunkDelivered := make([]bool, len(chunks))
 	sentPeers := 0
 	for i := 0; i < targetCount; i++ {
 		p := peers[(startOffset+i)%len(peers)]
 		peerSent := false
-		for _, ch := range chunks {
+		for ci, ch := range chunks {
 			if p.queue.EnqueueTxBestEffort(ch.hashes, ch.payload, softMsgs, softBytes) {
 				peerSent = true
+				chunkDelivered[ci] = true
 			} else {
 				break
 			}
@@ -351,7 +376,19 @@ func (pm *ProtocolManager) RebroadcastTxs(blocks []*nom.AccountBlock) int {
 			sentPeers++
 		}
 	}
-	return sentPeers
+	if sentPeers == 0 {
+		return 0, nil
+	}
+	delivered := make(map[types.Hash]struct{}, len(hashes))
+	for ci, ok := range chunkDelivered {
+		if !ok {
+			continue
+		}
+		for _, h := range chunks[ci].hashes {
+			delivered[h] = struct{}{}
+		}
+	}
+	return sentPeers, delivered
 }
 
 // RebroadcastEligibleTxs performs one bounded, round-robin pass over uncommitted
@@ -458,11 +495,10 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 
 	const outerRLPHeaderOverhead = 5
 	var (
-		selected         []*nom.AccountBlock
-		selectedHeads    []chain.UncommittedHeadRef
-		usedBytes        = outerRLPHeaderOverhead
-		lastAdvancedAddr types.Address
-		hitPassCap       bool
+		selected      []*nom.AccountBlock
+		selectedHeads []chain.UncommittedHeadRef
+		usedBytes     = outerRLPHeaderOverhead
+		hitPassCap    bool
 	)
 
 	for step := 0; step < len(addrs) && len(selected) < passMaxBlocks && !hitPassCap; step++ {
@@ -595,7 +631,6 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 				Address: head.Block.Address,
 				Hash:    head.Block.Hash,
 			})
-			lastAdvancedAddr = addr
 		}
 	}
 
@@ -605,17 +640,33 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 
 	sentCount := 0
 	if len(selected) > 0 {
-		if sentPeers := pm.RebroadcastTxs(selected); sentPeers > 0 {
-			sentCount = len(selected)
-			if lastAdvancedAddr != types.ZeroAddress {
+		if sentPeers, delivered := pm.rebroadcastTxsWithDelivery(selected, isDP); sentPeers > 0 && len(delivered) > 0 {
+			for _, blk := range selected {
+				if _, ok := delivered[blk.Hash]; ok {
+					sentCount++
+				}
+			}
+			// Only charge attempt budgets and advance the round-robin cursor for
+			// heads whose chunks actually reached at least one peer.
+			deliveredHeads := make([]chain.UncommittedHeadRef, 0, len(selectedHeads))
+			var deliveredCursor types.Address
+			for _, ref := range selectedHeads {
+				if _, ok := delivered[ref.Hash]; ok {
+					deliveredHeads = append(deliveredHeads, ref)
+					deliveredCursor = ref.Address
+				}
+			}
+			if deliveredCursor != types.ZeroAddress {
 				rb.mu.Lock()
-				rb.cursorAddr = lastAdvancedAddr
+				rb.cursorAddr = deliveredCursor
 				rb.mu.Unlock()
 			}
 			// Record lifetime attempt budget directly on each uncommitted head
 			// entry (holding NO rb.mu or FrontierView), so tail blocks retain
 			// fresh budgets and attempt caps never reset under high account counts.
-			pm.ap.RecordUncommittedHeadRebroadcasts(selectedHeads, frontierHeight, MaxRebroadcastAttempts)
+			if len(deliveredHeads) > 0 {
+				pm.ap.RecordUncommittedHeadRebroadcasts(deliveredHeads, frontierHeight, MaxRebroadcastAttempts)
+			}
 		}
 	}
 

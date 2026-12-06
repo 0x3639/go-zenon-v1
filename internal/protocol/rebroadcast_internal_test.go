@@ -199,3 +199,179 @@ func TestCheapGossipPreCheckRejectsUnderpricedBeforeApplyBlock(t *testing.T) {
 		t.Fatalf("gossip with existing uncommitted entry hit cheap pre-check instead of reaching ApplyBlock: %v", errCase2)
 	}
 }
+
+// TestPreverifyGossipTxBatchPreScreensSpamDedupsByHashAndRespectsSem verifies
+// M2 and L2:
+//  1. 32 distinct-pointer copies of the same block hash collapse to 1 unique
+//     candidate (< minParallelGossipPreverifyBlocks), returning nil without
+//     fanning out Ed25519/PoW workers.
+//  2. Underpriced post-DP user spam and malformed key/signature blocks are
+//     dropped before worker fan-out.
+//  3. When gossipPreverifySem has <= 1 free slot, preverifyGossipTxBatch falls
+//     back cleanly to nil without blocking and releases all acquired slots.
+func TestPreverifyGossipTxBatchPreScreensSpamDedupsByHashAndRespectsSem(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	params := common.AlphanetParams()
+	ap := chain.NewAccountPool(vs)
+	mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
+		NomStore:    vs,
+		AccountPool: ap,
+		Params:      params,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	p1 := storage.NewPatch()
+	rawDP, _ := chain.SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 0}.EncodeABI()
+	kDP := chain.NomSporkKey(types.DynamicPlasmaSpork)
+	p1.Put(kDP[:], rawDP)
+	m1 := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: params.ChainIdentifier(),
+		Height:          1,
+		TimestampUnix:   1_700_000_000,
+	}
+	m1.Hash = m1.ComputeHash()
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m1},
+		Changes:  p1,
+	}); err != nil {
+		t.Fatalf("commit M1: %v", err)
+	}
+
+	m2 := &nom.Momentum{
+		Version:         2,
+		ChainIdentifier: params.ChainIdentifier(),
+		PreviousHash:    m1.Hash,
+		Height:          2,
+		TimestampUnix:   1_700_000_010,
+		NextFusionPrice: 2000,
+		NextWorkPrice:   1000,
+	}
+	m2.Hash = m2.ComputeHash()
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("commit M2: %v", err)
+	}
+
+	// Commit M3 with NextFusionPrice=2000 too so BOTH current pF=2000 AND
+	// 1-step parent grace (M2.NextFusionPrice=2000) require >= 42,000 fused plasma.
+	m3 := &nom.Momentum{
+		Version:         2,
+		ChainIdentifier: params.ChainIdentifier(),
+		PreviousHash:    m2.Hash,
+		Height:          3,
+		TimestampUnix:   1_700_000_020,
+		NextFusionPrice: 2000,
+		NextWorkPrice:   1000,
+	}
+	m3.Hash = m3.ComputeHash()
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m3},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("commit M3: %v", err)
+	}
+
+	reg := supervisor.NewFullRegistry(params)
+	sup := supervisor.NewSupervisor(supervisor.SupervisorConfig{
+		Registry: reg,
+		Params:   params,
+	})
+	mvm := supervisor.NewMomentumVM(sup)
+	pm, err := NewProtocolManager(ManagerConfig{
+		MomentumPool:                           mp,
+		NomStore:                               vs,
+		AccountPool:                            ap,
+		Supervisor:                             sup,
+		MomentumVM:                             mvm,
+		Params:                                 params,
+		InsecureSkipSealVerificationForTesting: true,
+	})
+	if err != nil {
+		t.Fatalf("NewProtocolManager: %v", err)
+	}
+
+	var bob types.Address
+	bob[0], bob[19] = types.UserAddrByte, 0x22
+	makeBlock := func(id byte, fused uint64, pubLen, sigLen int) *nom.AccountBlock {
+		var addr types.Address
+		addr[0], addr[19] = types.UserAddrByte, id
+		b := &nom.AccountBlock{
+			Version:              1,
+			ChainIdentifier:      params.ChainIdentifier(),
+			BlockType:            nom.BlockTypeUserSend,
+			Height:               1,
+			MomentumAcknowledged: m2.Identifier(),
+			Address:              addr,
+			ToAddress:            bob,
+			FusedPlasma:          fused,
+			PublicKey:            make([]byte, pubLen),
+			Signature:            make([]byte, sigLen),
+		}
+		b.Hash = b.ComputeHash()
+		return b
+	}
+
+	// 1. L2: 32 distinct-pointer copies of the same valid-priced hash dedupe to 1
+	//    unique candidate (< minParallelGossipPreverifyBlocks = 8) -> nil.
+	dups := make([]*nom.AccountBlock, 32)
+	for i := range dups {
+		dups[i] = makeBlock(0x01, 42_000, 32, 64)
+	}
+	if pv := pm.preverifyGossipTxBatch(context.Background(), dups); pv != nil {
+		t.Fatalf("expected duplicate-hash batch to dedupe below threshold and return nil, got %d verdicts", len(pv))
+	}
+
+	// 2. M2: 16 distinct-hash blocks that are all underpriced (pF=2000 requires
+	//    42,000 fused plasma, sending 21,000) or malformed key/sig -> nil.
+	spam := make([]*nom.AccountBlock, 0, 24)
+	for i := byte(1); i <= 16; i++ {
+		spam = append(spam, makeBlock(0x40+i, 21_000, 32, 64)) // underpriced at pF=2000
+	}
+	for i := byte(1); i <= 8; i++ {
+		spam = append(spam, makeBlock(0x80+i, 42_000, 0, 0)) // missing pubkey/sig
+	}
+	if pv := pm.preverifyGossipTxBatch(context.Background(), spam); pv != nil {
+		t.Fatalf("expected underpriced/malformed spam batch to be pre-screened out, got %d verdicts", len(pv))
+	}
+
+	// 3. M2: Valid-priced distinct candidates fan out when slots are free, and
+	//    fall back cleanly to nil when manager-wide semaphore is saturated.
+	good := make([]*nom.AccountBlock, 16)
+	for i := range good {
+		good[i] = makeBlock(byte(0xa0+i), 42_000, 32, 64)
+	}
+	// Saturate all but 1 slot in gossipPreverifySem.
+	held := cap(pm.gossipPreverifySem) - 1
+	for i := 0; i < held; i++ {
+		pm.gossipPreverifySem <- struct{}{}
+	}
+	if pv := pm.preverifyGossipTxBatch(context.Background(), good); pv != nil {
+		t.Fatalf("expected nil fallback when semaphore has only 1 free slot, got %d verdicts", len(pv))
+	}
+	if len(pm.gossipPreverifySem) != held {
+		t.Fatalf("semaphore leaked slot on fallback: len=%d, want %d", len(pm.gossipPreverifySem), held)
+	}
+	for i := 0; i < held; i++ {
+		<-pm.gossipPreverifySem
+	}
+
+	// With semaphore free, all 16 distinct well-formed candidates pre-verify
+	// (on multi-core hosts) and release all semaphore slots afterward.
+	_ = pm.preverifyGossipTxBatch(context.Background(), good)
+	if len(pm.gossipPreverifySem) != 0 {
+		t.Fatalf("semaphore leaked slots after preverify: len=%d, want 0", len(pm.gossipPreverifySem))
+	}
+}

@@ -11,9 +11,19 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
+
+// newDPProtoTestEnv creates a protocol test env with DynamicPlasmaSpork active
+// at frontier height 2 (sporks enforce starting at height >= 2 per spec/05 §1.2).
+func newDPProtoTestEnv(t *testing.T) *protoTestEnv {
+	t.Helper()
+	env := newProtoTestEnvWith(t, nil, protoTestEnvOptions{extraGenesis: withGenesisDynamicPlasma(t)})
+	_, _ = produceDPMomentumFromPool(t, env, pow.DefaultPlasmaVariables())
+	return env
+}
 
 type gatedPeerRW struct {
 	mu      sync.Mutex
@@ -154,7 +164,7 @@ func makeDummyTxBlock(i int) *nom.AccountBlock {
 func TestTxBroadcastCoalescingPreventsQueueOverflowOn2000TxBurst(t *testing.T) {
 	runCase := func(t *testing.T, flushWindow time.Duration, burstCount int, expectDisconnect bool) (frames int, blocks int) {
 		t.Helper()
-		env := newProtoTestEnv(t, nil)
+		env := newDPProtoTestEnv(t)
 		defer env.close()
 
 		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
@@ -288,7 +298,7 @@ func TestTxBroadcastCoalescingPreventsQueueOverflowOn2000TxBurst(t *testing.T) {
 }
 
 func TestTxBroadcastCoalescingSingleTxPromptFlushAndDedup(t *testing.T) {
-	env := newProtoTestEnv(t, nil)
+	env := newDPProtoTestEnv(t)
 	defer env.close()
 
 	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
@@ -399,7 +409,7 @@ func makeAccountChainBlocks(n int) []*nom.AccountBlock {
 //     reordering that would cause handleTxMsg to drop out-of-order blocks).
 func TestTxBroadcastBulkEnqueueEnforcesPendingLimitAndFIFOOrder(t *testing.T) {
 	t.Run("bulk_20000_blocks_bounded_at_16384_and_fifo", func(t *testing.T) {
-		env := newProtoTestEnv(t, nil)
+		env := newDPProtoTestEnv(t)
 		defer env.close()
 
 		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
@@ -517,7 +527,7 @@ func TestTxBroadcastBulkEnqueueEnforcesPendingLimitAndFIFOOrder(t *testing.T) {
 	})
 
 	t.Run("overflow_races_with_worker_preserve_strict_fifo", func(t *testing.T) {
-		env := newProtoTestEnv(t, nil)
+		env := newDPProtoTestEnv(t)
 		defer env.close()
 
 		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
@@ -633,4 +643,103 @@ type orderMismatchErr struct {
 
 func (e *orderMismatchErr) Error() string {
 	return "out-of-order block delivery: got height " + common.FromUint64(e.got).String() + ", want " + common.FromUint64(e.want).String()
+}
+
+// TestTxBroadcastPreDPBypassesCoalescerForLegacyInterop verifies H1: while
+// DynamicPlasmaSpork is inactive at the frontier (pre-DP Alphanet mainnet),
+// BroadcastTxs bypasses outbound multi-block coalescing and sends every block
+// in its own single-block TxMsg frame immediately so legacy go-zenon peers
+// never abort valid trailing blocks after a failing block in a shared frame.
+func TestTxBroadcastPreDPBypassesCoalescerForLegacyInterop(t *testing.T) {
+	env := newProtoTestEnv(t, nil) // DynamicPlasmaSpork NOT active!
+	defer env.close()
+
+	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
+		MomentumPool:                           env.mp,
+		NomStore:                               env.nomStore,
+		AccountPool:                            env.ap,
+		Supervisor:                             env.sup,
+		MomentumVM:                             env.mvm,
+		Params:                                 env.params,
+		Clock:                                  env.clock,
+		TxBroadcastFlushWindow:                 250 * time.Millisecond, // deliberately long to prove immediate bypass
+		InsecureSkipSealVerificationForTesting: true,
+	})
+	if err != nil {
+		t.Fatalf("NewProtocolManager: %v", err)
+	}
+	if err := pm.Start(context.Background()); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Stop()
+
+	gated := newGatedPeerRW(64, false)
+	var pid p2p.NodeID
+	pid[0] = 0xbf
+	peer := &mockBurstPeer{id: pid, onClose: gated.close}
+	statusPayload := protocol.EncodeStatusMsg(protocol.StatusData{
+		ProtocolVersion: uint32(protocol.ProtocolVersion),
+		NetworkID:       uint32(env.params.ChainIdentifier()),
+		TD:              1,
+		CurrentBlock:    env.genesis.Hash,
+		GenesisBlock:    env.genesis.Hash,
+	})
+	rw := &statusThenBlockRW{
+		statusMsg: p2p.Msg{Code: protocol.StatusMsg, Size: uint32(len(statusPayload)), Payload: statusPayload},
+		gated:     gated,
+	}
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- pm.HandlePeer(peer, rw) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for pm.PeerCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pm.PeerCount() != 1 {
+		t.Fatal("peer did not register")
+	}
+	<-gated.frames // drain StatusMsg
+
+	// Send both a multi-block slice (4 blocks) and 6 individual calls (10 blocks total).
+	blocks := make([]*nom.AccountBlock, 10)
+	for i := range blocks {
+		blocks[i] = makeDummyTxBlock(1000 + i)
+	}
+	t0 := time.Now()
+	pm.BroadcastTxs(blocks[:4])
+	for i := 4; i < len(blocks); i++ {
+		pm.BroadcastTxs([]*nom.AccountBlock{blocks[i]})
+	}
+
+	if pending := pm.TxBatchPendingLenForTest(); pending != 0 {
+		t.Fatalf("pre-DP BroadcastTxs queued %d blocks in coalescer, want 0", pending)
+	}
+
+	got := make(map[types.Hash]bool, len(blocks))
+	for i := 0; i < len(blocks); i++ {
+		select {
+		case msg := <-gated.frames:
+			if msg.Code != protocol.TxMsg {
+				t.Fatalf("frame %d code = %#x, want TxMsg", i, msg.Code)
+			}
+			dec, err := protocol.DecodeTxMsg(msg.Payload)
+			if err != nil {
+				t.Fatalf("DecodeTxMsg: %v", err)
+			}
+			if len(dec) != 1 {
+				t.Fatalf("pre-DP TxMsg frame %d contained %d blocks, want strictly 1 block/frame", i, len(dec))
+			}
+			got[dec[0].Hash] = true
+		case <-time.After(1 * time.Second):
+			t.Fatalf("timed out waiting for pre-DP single-block frame %d/%d", i, len(blocks))
+		}
+	}
+	if elapsed := time.Since(t0); elapsed >= 200*time.Millisecond {
+		t.Fatalf("pre-DP BroadcastTxs waited %s (appeared delayed by 250ms coalescer window)", elapsed)
+	}
+	if len(got) != len(blocks) {
+		t.Fatalf("got %d unique hashes, want %d", len(got), len(blocks))
+	}
+
+	gated.close()
+	<-doneCh
 }

@@ -184,7 +184,23 @@ func (pm *ProtocolManager) flushOneTxBatchChunk() {
 	pm.txBatch.sendMu.Lock()
 	defer pm.txBatch.sendMu.Unlock()
 	if chunk := pm.txBatch.popChunk(); len(chunk) > 0 {
+		if !pm.isDynamicPlasmaActiveAtFrontier() {
+			pm.broadcastTxsSingleFrames(chunk)
+			return
+		}
 		pm.broadcastTxsNow(chunk)
+	}
+}
+
+func (pm *ProtocolManager) drainTxBatchSingleFrames() {
+	pm.txBatch.sendMu.Lock()
+	defer pm.txBatch.sendMu.Unlock()
+	for {
+		chunk := pm.txBatch.popChunk()
+		if len(chunk) == 0 {
+			return
+		}
+		pm.broadcastTxsSingleFrames(chunk)
 	}
 }
 
@@ -306,6 +322,53 @@ func (pm *ProtocolManager) runTxBroadcaster(ctx context.Context) {
 	}
 }
 
+// broadcastTxsSingleFrames sends each unique block in its own single-block
+// TxMsg (0x12) frame. Used while DynamicPlasmaSpork is inactive at the frontier
+// so legacy go-zenon peers (whose AddAccountBlocks aborts a multi-block frame
+// on the first failing block while marking every hash in the frame known) never
+// silently drop valid trailing blocks from unrelated accounts.
+func (pm *ProtocolManager) broadcastTxsSingleFrames(blocks []*nom.AccountBlock) {
+	if len(blocks) == 0 {
+		return
+	}
+	peers := pm.snapshotPeers()
+	if len(peers) == 0 {
+		return
+	}
+	var seen map[types.Hash]struct{}
+	if len(blocks) > 1 {
+		seen = make(map[types.Hash]struct{}, len(blocks))
+	}
+	for _, blk := range blocks {
+		if blk == nil {
+			continue
+		}
+		if seen != nil && blk.Hash != types.ZeroHash {
+			if _, dup := seen[blk.Hash]; dup {
+				continue
+			}
+			seen[blk.Hash] = struct{}{}
+		}
+		raw, err := blk.EncodeRLP()
+		if err != nil || len(raw)+9 > MaxMessageSize {
+			continue
+		}
+		payload := rlp.AppendList(nil, raw)
+		if len(payload) > MaxMessageSize {
+			continue
+		}
+		hashes := []types.Hash{blk.Hash}
+		for _, p := range peers {
+			if p.queue.KnownTxs().Has(blk.Hash) {
+				continue
+			}
+			if err := p.queue.EnqueueTx(hashes, payload); errors.Is(err, ErrTxQueueOverflow) {
+				p.Disconnect(p2p.DiscUselessPeer)
+			}
+		}
+	}
+}
+
 // broadcastTxsNow encodes blocks' RLP once and enqueues per-peer filtered,
 // frame-bounded TxMsg (0x12) payloads into every connected peer's BroadcastQueue,
 // disconnecting any peer hitting ErrTxQueueOverflow with DiscUselessPeer.
@@ -378,6 +441,7 @@ func (pm *ProtocolManager) broadcastTxsNow(blocks []*nom.AccountBlock) {
 			body = body[:0]
 			if len(payload) <= MaxMessageSize {
 				if err := p.queue.EnqueueTx(hashes, payload); errors.Is(err, ErrTxQueueOverflow) {
+					hashes = hashes[:0]
 					p.Disconnect(p2p.DiscUselessPeer)
 					return false
 				}
@@ -386,6 +450,7 @@ func (pm *ProtocolManager) broadcastTxsNow(blocks []*nom.AccountBlock) {
 			return true
 		}
 
+		aborted := false
 		for _, item := range encoded {
 			if known.Has(item.hash) {
 				continue
@@ -394,12 +459,15 @@ func (pm *ProtocolManager) broadcastTxsNow(blocks []*nom.AccountBlock) {
 				len(body)+len(item.raw)+maxListHeaderBytes > TxBroadcastMaxBatchBytes ||
 				len(body)+len(item.raw)+maxListHeaderBytes > MaxMessageSize) {
 				if !flushPeer() {
+					aborted = true
 					break
 				}
 			}
 			body = append(body, item.raw...)
 			hashes = append(hashes, item.hash)
 		}
-		_ = flushPeer()
+		if !aborted {
+			_ = flushPeer()
+		}
 	}
 }
