@@ -195,7 +195,7 @@ func (ar *AutoReceiver) generateNextForContractFenced(contractAddr types.Address
 	}
 	defer releaseFrontier()
 
-	frontierMom, err := frontierStore.Frontier()
+	frontierMom, err := frontierStore.FrontierHeader()
 	if err != nil || frontierMom == nil {
 		return nil, err
 	}
@@ -433,7 +433,7 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 		cu.afterPlanSnapshot()
 	}
 
-	frontierMom, err := frontierStore.Frontier()
+	frontierMom, err := frontierStore.FrontierHeader()
 	if err != nil {
 		return nil, err
 	}

@@ -11,8 +11,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"runtime"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
@@ -20,6 +23,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
@@ -760,7 +764,7 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	}
 	defer releaseParent()
 
-	parentMom, err := parentStore.Frontier()
+	parentMom, err := parentStore.FrontierHeader()
 	if err != nil {
 		return nil, err
 	}
@@ -822,10 +826,39 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	contractReceiveRules := vmerr.ContractReceiveRulesActiveWithParams(params, nextHeight)
 	sup := cs.mvm.Supervisor()
 
-	vctx := verifier.NewStoreContext(parentStore, cs.mp, cs.ap, params)
+	// Pre-verify candidate account blocks once (in parallel when the queued
+	// set is bounded relative to the momentum budget, otherwise lazily on
+	// selection) so SelectCandidates and MomentumVM.ApplyMomentum share the
+	// same pointer-bound Ed25519/SHA3/PoW verdicts instead of running
+	// verification twice serially under L1 AcquireInsert().
+	preBlocks := buildCandidatePreverifiedBlocks(ctx, contractQueues, userQueues, budgets.MaxAccountBlocks, contractReceiveRules)
+	preMom := &verifier.PreverifiedMomentum{Blocks: preBlocks}
+
+	vctx := verifier.NewStoreContext(parentStore, cs.mp, cs.ap, params).WithPreverifiedMomentum(preMom)
 	if cs.storeLoader != nil {
 		vctx = vctx.WithMomentumStoreLoader(cs.storeLoader)
 	}
+
+	// Incremental per-account overlays for user blocks so multi-block user
+	// accounts validate in O(k) during SelectCandidates instead of replaying
+	// 0..k-1 AccountPool patches per block (O(k^2)) under L1 AcquireInsert().
+	userBaseVctx := verifier.NewStoreContext(parentStore, nil, nil, params).WithPreverifiedMomentum(preMom)
+	if cs.storeLoader != nil {
+		userBaseVctx = userBaseVctx.WithMomentumStoreLoader(cs.storeLoader)
+	}
+	parentReader := parentStore.KVReader()
+	userRemaining := make(map[types.Address]int, len(userQueues))
+	for _, uq := range userQueues {
+		if len(uq.Blocks) > 1 {
+			userRemaining[uq.Address] = len(uq.Blocks)
+		}
+	}
+	var perAccountOverlays map[types.Address]*storage.FlatOverlay
+	defer func() {
+		for _, ov := range perAccountOverlays {
+			storage.ReleaseOverlay(ov)
+		}
+	}()
 
 	resolveBase := func(blk *nom.AccountBlock) (uint64, error) {
 		if types.IsEmbeddedAddress(blk.Address) {
@@ -846,6 +879,7 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	}
 
 	validateBlock := func(blk *nom.AccountBlock) error {
+		added := ensurePreverifiedBlock(preBlocks, blk, contractReceiveRules)
 		applyOpts := supervisor.ApplyOptions{
 			StrictPoW:            false,
 			ContractReceiveRules: contractReceiveRules,
@@ -853,8 +887,55 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 			StoreLoader:          cs.storeLoader,
 			MomentumStore:        parentStore,
 		}
-		_, err := sup.ApplyBlock(vctx, blk, applyOpts)
-		return err
+		if types.IsEmbeddedAddress(blk.Address) {
+			blockVctx := vctx
+			if len(added) > 0 {
+				blockVctx = vctx.WithPreverified(added...)
+			}
+			_, err := sup.ApplyBlock(blockVctx, blk, applyOpts)
+			return err
+		}
+
+		blockVctx := userBaseVctx
+		if acctOv, exists := perAccountOverlays[blk.Address]; exists {
+			evalStore := parentStore.WithReader(&selectorAccountOverrideReader{
+				parent:      parentReader,
+				addrPrefix:  chain.AccountStorePrefix(blk.Address),
+				acctOverlay: acctOv,
+			})
+			blockVctx = userBaseVctx.WithMomentumStore(evalStore)
+		}
+		if len(added) > 0 {
+			blockVctx = blockVctx.WithPreverified(added...)
+		}
+		tx, err := sup.ApplyBlock(blockVctx, blk, applyOpts)
+		if err != nil {
+			return err
+		}
+		if rem := userRemaining[blk.Address] - 1; rem > 0 {
+			userRemaining[blk.Address] = rem
+			if perAccountOverlays == nil {
+				perAccountOverlays = make(map[types.Address]*storage.FlatOverlay)
+			}
+			acctOv, exists := perAccountOverlays[blk.Address]
+			if !exists {
+				acctOv = storage.AcquireOverlay(parentStore.GetAccountStore(blk.Address).KVReader(), nil, nil)
+				perAccountOverlays[blk.Address] = acctOv
+			}
+			if tx.Changes != nil {
+				for _, e := range tx.Changes.Entries() {
+					if e.Deleted {
+						acctOv.Delete(e.Key)
+					} else {
+						acctOv.Put(e.Key, e.Value)
+					}
+				}
+			}
+			if err := chain.NewAccountStoreOverlay(blk.Address, acctOv).SetFrontier(tx.Block); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	sel := SelectCandidates(ctx, SelectionRequest{
@@ -920,6 +1001,7 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	tx, err := cs.mvm.ApplyMomentum(parentStore, detailed, supervisor.ApplyMomentumOptions{
 		NowUnix:          nowUnix,
 		StoreLoader:      cs.storeLoader,
+		Preverified:      preMom,
 		BuildChangesHash: true,
 	})
 	if err != nil {
@@ -969,4 +1051,245 @@ func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.Pr
 		return 0, nil
 	}
 	return ms.SporkMaskAtHeight(height, params)
+}
+
+const (
+	minParallelPreverifyBlocks = 64
+	maxEagerPreverifyBlocks    = 4096
+)
+
+func collectPreverifyTargets(targets []*nom.AccountBlock, seen map[*nom.AccountBlock]struct{}, root *nom.AccountBlock, contractRules bool) []*nom.AccountBlock {
+	if root == nil {
+		return targets
+	}
+	stack := []*nom.AccountBlock{root}
+	for len(stack) > 0 {
+		blk := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if blk == nil {
+			continue
+		}
+		if _, ok := seen[blk]; ok {
+			continue
+		}
+		seen[blk] = struct{}{}
+		if blk.BlockType != nom.BlockTypeContractSend || contractRules {
+			targets = append(targets, blk)
+		}
+		for _, desc := range blk.DescendantBlocks {
+			if desc != nil {
+				stack = append(stack, desc)
+			}
+		}
+	}
+	return targets
+}
+
+func ensurePreverifiedBlock(preBlocks map[*nom.AccountBlock]*verifier.PreverifiedBlock, root *nom.AccountBlock, contractRules bool) []*verifier.PreverifiedBlock {
+	if root == nil {
+		return nil
+	}
+	var added []*verifier.PreverifiedBlock
+	stack := []*nom.AccountBlock{root}
+	for len(stack) > 0 {
+		blk := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if blk == nil {
+			continue
+		}
+		if _, ok := preBlocks[blk]; ok {
+			continue
+		}
+		if blk.BlockType != nom.BlockTypeContractSend || contractRules {
+			pv := verifier.PreverifyAccountBlock(blk)
+			preBlocks[blk] = pv
+			added = append(added, pv)
+		}
+		for _, desc := range blk.DescendantBlocks {
+			if desc != nil {
+				stack = append(stack, desc)
+			}
+		}
+	}
+	return added
+}
+
+func buildCandidatePreverifiedBlocks(
+	ctx context.Context,
+	contractQueues []CandidateQueue,
+	userQueues []CandidateQueue,
+	maxAccountBlocks uint64,
+	contractRules bool,
+) map[*nom.AccountBlock]*verifier.PreverifiedBlock {
+	totalQueued := 0
+	for _, q := range contractQueues {
+		totalQueued += len(q.Blocks)
+	}
+	for _, q := range userQueues {
+		totalQueued += len(q.Blocks)
+	}
+
+	initCap := totalQueued
+	if initCap > maxEagerPreverifyBlocks {
+		initCap = maxEagerPreverifyBlocks
+	}
+	preBlocks := make(map[*nom.AccountBlock]*verifier.PreverifiedBlock, initCap)
+
+	workers := runtime.GOMAXPROCS(0)
+	eagerCap := maxEagerPreverifyBlocks
+	if maxAccountBlocks > 0 && maxAccountBlocks < uint64(maxEagerPreverifyBlocks/2) {
+		eagerCap = int(maxAccountBlocks) * 2
+	}
+	if workers <= 1 || totalQueued < minParallelPreverifyBlocks || totalQueued > eagerCap {
+		return preBlocks
+	}
+
+	seen := make(map[*nom.AccountBlock]struct{}, totalQueued)
+	targets := make([]*nom.AccountBlock, 0, totalQueued)
+	for _, q := range contractQueues {
+		for _, blk := range q.Blocks {
+			targets = collectPreverifyTargets(targets, seen, blk, contractRules)
+		}
+	}
+	for _, q := range userQueues {
+		for _, blk := range q.Blocks {
+			targets = collectPreverifyTargets(targets, seen, blk, contractRules)
+		}
+	}
+	if len(targets) < minParallelPreverifyBlocks {
+		return preBlocks
+	}
+	if workers > len(targets) {
+		workers = len(targets)
+	}
+
+	verdicts := make([]*verifier.PreverifiedBlock, len(targets))
+	tg, err := common.NewBoundedTaskGroup(ctx, workers)
+	if err != nil {
+		return preBlocks
+	}
+	chunkSize := (len(targets) + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		start := w * chunkSize
+		if start >= len(targets) {
+			break
+		}
+		end := start + chunkSize
+		if end > len(targets) {
+			end = len(targets)
+		}
+		wg.Add(1)
+		if !tg.Go(func(wctx context.Context) {
+			defer wg.Done()
+			for i := start; i < end; i++ {
+				if wctx.Err() != nil {
+					return
+				}
+				verdicts[i] = verifier.PreverifyAccountBlock(targets[i])
+			}
+		}) {
+			wg.Done()
+		}
+	}
+	wg.Wait()
+	tg.Stop()
+
+	for i, pv := range verdicts {
+		if pv != nil {
+			preBlocks[targets[i]] = pv
+		}
+	}
+	return preBlocks
+}
+
+type selectorNopCloser struct{}
+
+func (selectorNopCloser) Close() error { return nil }
+
+// selectorAccountOverrideReader redirects reads under [0x03]||addr to an
+// incremental per-account FlatOverlay while delegating all other keys to parent.
+type selectorAccountOverrideReader struct {
+	parent      storage.KVReader
+	addrPrefix  [1 + types.AddressSize]byte
+	acctOverlay *storage.FlatOverlay
+}
+
+func (r *selectorAccountOverrideReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if bytes.HasPrefix(key, r.addrPrefix[:]) {
+		val, ok, err := r.acctOverlay.Get(key[len(r.addrPrefix):])
+		if err != nil {
+			return nil, selectorNopCloser{}, err
+		}
+		if !ok {
+			return nil, selectorNopCloser{}, storage.ErrNotFound
+		}
+		return val, selectorNopCloser{}, nil
+	}
+	return r.parent.Get(key)
+}
+
+func (r *selectorAccountOverrideReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	if bytes.HasPrefix(lower, r.addrPrefix[:]) {
+		relLower := lower[len(r.addrPrefix):]
+		var relUpper []byte
+		if len(upper) >= len(r.addrPrefix) && bytes.HasPrefix(upper, r.addrPrefix[:]) {
+			relUpper = upper[len(r.addrPrefix):]
+		}
+		inner, err := r.acctOverlay.NewIter(relLower, relUpper)
+		if err != nil {
+			return nil, err
+		}
+		return &selectorPrefixAddIter{
+			inner:  inner,
+			prefix: r.addrPrefix[:],
+			lower:  append([]byte(nil), lower...),
+			upper:  append([]byte(nil), upper...),
+		}, nil
+	}
+	return r.parent.NewIter(lower, upper)
+}
+
+type selectorPrefixAddIter struct {
+	inner  storage.KVIterator
+	prefix []byte
+	lower  []byte
+	upper  []byte
+	keyBuf []byte
+}
+
+func (it *selectorPrefixAddIter) First() bool   { return it.inner.First() }
+func (it *selectorPrefixAddIter) Last() bool    { return it.inner.Last() }
+func (it *selectorPrefixAddIter) Next() bool    { return it.inner.Next() }
+func (it *selectorPrefixAddIter) Prev() bool    { return it.inner.Prev() }
+func (it *selectorPrefixAddIter) Valid() bool   { return it.inner.Valid() }
+func (it *selectorPrefixAddIter) Value() []byte { return it.inner.Value() }
+func (it *selectorPrefixAddIter) Error() error  { return it.inner.Error() }
+func (it *selectorPrefixAddIter) Close() error  { return it.inner.Close() }
+
+func (it *selectorPrefixAddIter) Key() []byte {
+	k := it.inner.Key()
+	it.keyBuf = append(it.keyBuf[:0], it.prefix...)
+	it.keyBuf = append(it.keyBuf, k...)
+	return it.keyBuf
+}
+
+func (it *selectorPrefixAddIter) SeekGE(key []byte) bool {
+	if bytes.HasPrefix(key, it.prefix) {
+		return it.inner.SeekGE(key[len(it.prefix):])
+	}
+	if bytes.Compare(key, it.prefix) < 0 {
+		return it.inner.First()
+	}
+	return false
+}
+
+func (it *selectorPrefixAddIter) SeekLT(key []byte) bool {
+	if bytes.HasPrefix(key, it.prefix) {
+		return it.inner.SeekLT(key[len(it.prefix):])
+	}
+	if bytes.Compare(key, it.prefix) > 0 {
+		return it.inner.Last()
+	}
+	return false
 }

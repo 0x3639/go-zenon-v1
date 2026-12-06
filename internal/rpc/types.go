@@ -429,7 +429,7 @@ func (c *rpcVmContext) GetAccountStore() *chain.AccountStore   { return c.as }
 func (c *rpcVmContext) GetMomentumStore() *chain.MomentumStore { return c.ms }
 func (c *rpcVmContext) FrontierMomentum() *nom.Momentum {
 	c.frontierOnce.Do(func() {
-		if m, err := c.ms.Frontier(); err == nil {
+		if m, err := c.ms.FrontierHeader(); err == nil {
 			c.frontier = m
 		}
 	})

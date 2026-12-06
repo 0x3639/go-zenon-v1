@@ -1890,3 +1890,112 @@ func TestSporkIndexBaseHeightAdvancesPastRecentHashWindow(t *testing.T) {
 		t.Fatalf("Identifier after RollbackTo(%d) = %+v, want hash %s", wantBase, idx.Identifier(), hashes[wantBase])
 	}
 }
+
+func TestMomentumStoreFrontierHeaderAndKVReader(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.VersionedOptions{
+		FullDelete:          true,
+		PreserveEmptyValues: true,
+		RollbackLimit:       32,
+	})
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	makeMom := func(height uint64, prev types.Hash, nextPF uint64, headers int) *nom.Momentum {
+		content := make(nom.MomentumContent, headers)
+		for i := range content {
+			var h types.Hash
+			binary.BigEndian.PutUint64(h[:8], height)
+			binary.BigEndian.PutUint64(h[8:16], uint64(i+1))
+			var addr types.Address
+			addr[0] = byte(i%200 + 1)
+			content[i] = types.AccountHeader{
+				Address:    addr,
+				HashHeight: types.HashHeight{Hash: h, Height: uint64(i + 1)},
+			}
+		}
+		m := &nom.Momentum{
+			Version:         2,
+			ChainIdentifier: 73404,
+			PreviousHash:    prev,
+			Height:          height,
+			TimestampUnix:   1_770_000_000 + height*10,
+			Content:         content,
+			ChangesHash:     testHash(byte(height)),
+			NextFusionPrice: nextPF,
+			NextWorkPrice:   1_000,
+		}
+		m.Hash = m.ComputeHash()
+		return m
+	}
+
+	m1 := makeMom(1, types.ZeroHash, 1_000, 0)
+	m2 := makeMom(2, m1.Hash, 1_070, 250)
+	for _, m := range []*nom.Momentum{m1, m2} {
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  storage.NewPatch(),
+		}); err != nil {
+			t.Fatalf("AddMomentumTransaction h=%d: %v", m.Height, err)
+		}
+	}
+
+	ms, rel := mp.GetFrontierMomentumStore()
+	defer rel()
+
+	// FrontierHeader decodes metadata without Content and populates both local and pool caches.
+	hdr, err := ms.FrontierHeader()
+	if err != nil {
+		t.Fatalf("FrontierHeader: %v", err)
+	}
+	if hdr == nil || hdr.Identifier() != m2.Identifier() || hdr.NextFusionPrice != 1_070 || hdr.ChainIdentifier != 73404 {
+		t.Fatalf("unexpected FrontierHeader: %+v", hdr)
+	}
+	if len(hdr.Content) != 0 {
+		t.Fatalf("FrontierHeader populated Content len=%d, want 0", len(hdr.Content))
+	}
+
+	// Second call and WithReader child share the cached header pointer lock-free.
+	hdr2, err := ms.FrontierHeader()
+	if err != nil || hdr2 != hdr {
+		t.Fatalf("expected cached FrontierHeader pointer reuse, got (%p, %v) want %p", hdr2, err, hdr)
+	}
+	wrapped := ms.WithReader(ms.KVReader())
+	hdr3, err := wrapped.FrontierHeader()
+	if err != nil || hdr3 != hdr {
+		t.Fatalf("expected WithReader cached FrontierHeader pointer reuse, got (%p, %v) want %p", hdr3, err, hdr)
+	}
+
+	// KVReader returns raw [0x01]||hash height bytes directly without decoding MomentumProto.
+	var hashKey [1 + types.HashSize]byte
+	hashKey[0] = PrefixHeightByHash
+	copy(hashKey[1:], m2.Hash[:])
+	rawH, closer, err := ms.KVReader().Get(hashKey[:])
+	if err != nil {
+		t.Fatalf("KVReader.Get(HeightByHash): %v", err)
+	}
+	if closer != nil {
+		_ = closer.Close()
+	}
+	if len(rawH) != 8 || binary.BigEndian.Uint64(rawH) != 2 {
+		t.Fatalf("KVReader HeightByHash = %x, want be_u64(2)", rawH)
+	}
+
+	// Pop invalidates MomentumPool's frontier header cache cleanly.
+	if err := mp.Pop(); err != nil {
+		t.Fatalf("Pop: %v", err)
+	}
+	msAfter, relAfter := mp.GetFrontierMomentumStore()
+	defer relAfter()
+	hdrAfter, err := msAfter.FrontierHeader()
+	if err != nil || hdrAfter == nil || hdrAfter.Identifier() != m1.Identifier() || hdrAfter.NextFusionPrice != 1_000 {
+		t.Fatalf("FrontierHeader after Pop = (%+v, %v), want m1", hdrAfter, err)
+	}
+}

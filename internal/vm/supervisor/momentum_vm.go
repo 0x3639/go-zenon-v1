@@ -115,7 +115,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 	}
 
 	// Momentum-level staging overlay over immutable parentStore (pooled; P4-08).
-	parentReader := &momentumStoreKVReader{ms: parentStore}
+	parentReader := parentStore.KVReader()
 	momOverlay := storage.AcquireOverlay(parentReader, nil, nil)
 	defer storage.ReleaseOverlay(momOverlay)
 	momStore := chain.NewMomentumStoreOverlay(momOverlay, nil, nil)
@@ -174,12 +174,9 @@ func (mvm *MomentumVM) ApplyMomentum(
 			evalStore = parentStore.WithReader(ovReader)
 		}
 
-		blockVctx := verifier.NewStoreContext(evalStore, nil, nil, params)
-		if opts.StoreLoader != nil {
-			blockVctx = blockVctx.WithMomentumStoreLoader(opts.StoreLoader)
-		}
-		if opts.Preverified != nil {
-			blockVctx = blockVctx.WithPreverifiedMomentum(opts.Preverified)
+		blockVctx := parentVctx
+		if evalStore != parentStore {
+			blockVctx = parentVctx.WithMomentumStore(evalStore)
 		}
 
 		applyOpts := ApplyOptions{
@@ -212,7 +209,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 				}
 				acctOv, exists := perAccountOverlays[blk.Address]
 				if !exists {
-					acctOv = storage.AcquireOverlay(&accountStoreKVReader{as: parentStore.GetAccountStore(blk.Address)}, nil, nil)
+					acctOv = storage.AcquireOverlay(parentStore.GetAccountStore(blk.Address).KVReader(), nil, nil)
 					perAccountOverlays[blk.Address] = acctOv
 				}
 				applyPatchToOverlay(acctOv, storedAccountPatch)

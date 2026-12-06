@@ -79,7 +79,7 @@ func NewAccountVmContext(cfg AccountVmContextConfig) *AccountVmContext {
 		}
 		var baseReader storage.KVReader
 		if baseAS != nil {
-			baseReader = &accountStoreKVReader{as: baseAS}
+			baseReader = baseAS.KVReader()
 		}
 		ov = storage.AcquireOverlay(baseReader, nil, nil)
 		ownedOverlay = true
@@ -149,12 +149,14 @@ func (c *AccountVmContext) FrontierMomentum() *nom.Momentum {
 	if c.frontierMomentum == nil && !c.frontierResolved && c.momentumStore != nil {
 		c.frontierResolved = true
 		if c.sporkHeight > 0 {
-			if m, err := c.momentumStore.ByHeight(c.sporkHeight); err == nil && m != nil {
+			if fm, err := c.momentumStore.FrontierHeader(); err == nil && fm != nil && fm.Height == c.sporkHeight {
+				c.frontierMomentum = fm
+			} else if m, err := c.momentumStore.HeaderByHeight(c.sporkHeight); err == nil && m != nil {
 				c.frontierMomentum = m
 			}
 		}
 		if c.frontierMomentum == nil {
-			if m, err := c.momentumStore.Frontier(); err == nil {
+			if m, err := c.momentumStore.FrontierHeader(); err == nil {
 				c.frontierMomentum = m
 			}
 		}

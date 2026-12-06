@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sync/atomic"
 
@@ -34,22 +35,33 @@ const (
 // pass, but its sender is not at fault.
 var ErrHistoricalSporkStateUnavailable = errors.New("chain: historical spork state unavailable for acknowledgement check")
 
+// cachedMomentumHeader pairs a canonical frontier (Hash, Height) with its
+// decoded header-only Momentum (Content == nil). Stored immutably behind an
+// atomic.Pointer so concurrent lock-free readers share a single decode per
+// committed frontier without locks, storage copies, or protobuf Content decode.
+type cachedMomentumHeader struct {
+	hh  types.HashHeight
+	hdr *nom.Momentum
+}
+
 // MomentumStore provides typed read and staged-write access to global Zenon
 // momentum state (momentums, account stores, mailboxes, confirmation heights,
 // cached ZNN balances, account headers, sporks, and timestamp binary search).
 type MomentumStore struct {
-	reader      storage.KVReader
-	hot         *storage.HotStateCache
-	overlay     *storage.FlatOverlay
-	sporkIdx    *SporkIndex
-	timeIdx     *TimestampIndex
-	delegIdx    *DelegationIndex
-	chainCache  *cache.ChainCache
-	storeLoader func(types.HashHeight) (*MomentumStore, func(), error)
-	anchorTip   types.HashHeight
-	canonStore  *storage.VersionedStore
-	pinnedView  *storage.FrontierView
-	rollbackSeq *atomic.Uint64
+	reader           storage.KVReader
+	hot              *storage.HotStateCache
+	overlay          *storage.FlatOverlay
+	sporkIdx         *SporkIndex
+	timeIdx          *TimestampIndex
+	delegIdx         *DelegationIndex
+	chainCache       *cache.ChainCache
+	storeLoader      func(types.HashHeight) (*MomentumStore, func(), error)
+	anchorTip        types.HashHeight
+	canonStore       *storage.VersionedStore
+	pinnedView       *storage.FrontierView
+	rollbackSeq      *atomic.Uint64
+	frontierHdrCache *atomic.Pointer[cachedMomentumHeader]
+	localFrontierHdr atomic.Pointer[cachedMomentumHeader]
 }
 
 // NewMomentumStoreReader constructs a read-only MomentumStore over reader
@@ -206,6 +218,16 @@ func (ms *MomentumStore) resolvePinnedView() *storage.FrontierView {
 	return nil
 }
 
+// setFrontierHeaderCache attaches a shared content-addressed frontier header
+// cache (owned by MomentumPool) so repeated FrontierHeader lookups across fresh
+// FrontierView-backed MomentumStores avoid redundant protobuf decoding.
+func (ms *MomentumStore) setFrontierHeaderCache(c *atomic.Pointer[cachedMomentumHeader]) {
+	if ms == nil {
+		return
+	}
+	ms.frontierHdrCache = c
+}
+
 // WithReader returns a read-only MomentumStore over reader that inherits ms's
 // metadata accelerators (SporkIndex, TimestampIndex, DelegationIndex,
 // ChainCache, storeLoader, anchorTip, canonStore, pinnedView, rollbackSeq) without
@@ -215,18 +237,71 @@ func (ms *MomentumStore) WithReader(reader storage.KVReader) *MomentumStore {
 	if ms == nil {
 		return NewMomentumStoreReader(reader, nil, nil, nil)
 	}
-	return &MomentumStore{
-		reader:      reader,
-		sporkIdx:    ms.sporkIdx,
-		timeIdx:     ms.timeIdx,
-		delegIdx:    ms.delegIdx,
-		chainCache:  ms.chainCache,
-		storeLoader: ms.storeLoader,
-		anchorTip:   ms.anchorTip,
-		canonStore:  ms.canonStore,
-		pinnedView:  ms.resolvePinnedView(),
-		rollbackSeq: ms.rollbackSeq,
+	child := &MomentumStore{
+		reader:           reader,
+		sporkIdx:         ms.sporkIdx,
+		timeIdx:          ms.timeIdx,
+		delegIdx:         ms.delegIdx,
+		chainCache:       ms.chainCache,
+		storeLoader:      ms.storeLoader,
+		anchorTip:        ms.anchorTip,
+		canonStore:       ms.canonStore,
+		pinnedView:       ms.resolvePinnedView(),
+		rollbackSeq:      ms.rollbackSeq,
+		frontierHdrCache: ms.frontierHdrCache,
 	}
+	if c := ms.localFrontierHdr.Load(); c != nil {
+		child.localFrontierHdr.Store(c)
+	}
+	return child
+}
+
+// KVReader returns a read-only storage.KVReader over ms's raw logical keyspace
+// (respecting ms's FlatOverlay, HotStateCache, and underlying reader without
+// decoding or re-encoding stored protobuf values).
+func (ms *MomentumStore) KVReader() storage.KVReader {
+	if ms == nil {
+		return emptyKVReader{}
+	}
+	if ms.overlay == nil && ms.hot == nil && ms.reader != nil {
+		return ms.reader
+	}
+	return &momentumStoreRawKVReader{ms: ms}
+}
+
+type emptyKVReader struct{}
+
+func (emptyKVReader) Get([]byte) ([]byte, io.Closer, error) {
+	return nil, nopCloser{}, storage.ErrNotFound
+}
+
+func (emptyKVReader) NewIter(_, _ []byte) (storage.KVIterator, error) {
+	return emptyIterator{}, nil
+}
+
+type momentumStoreRawKVReader struct {
+	ms *MomentumStore
+}
+
+func (r *momentumStoreRawKVReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if r == nil || r.ms == nil {
+		return nil, nopCloser{}, storage.ErrNotFound
+	}
+	val, ok, err := r.ms.get(key)
+	if err != nil {
+		return nil, nopCloser{}, err
+	}
+	if !ok {
+		return nil, nopCloser{}, storage.ErrNotFound
+	}
+	return val, nopCloser{}, nil
+}
+
+func (r *momentumStoreRawKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	if r == nil || r.ms == nil {
+		return emptyIterator{}, nil
+	}
+	return r.ms.newIter(lower, upper)
 }
 
 // HasStoreLoader reports whether ms has a custom storeLoader attached.
@@ -372,6 +447,47 @@ func (ms *MomentumStore) Frontier() (*nom.Momentum, error) {
 	return ms.ByHeight(hh.Height)
 }
 
+// FrontierHeader returns the frontier Momentum with Content omitted (nil), or
+// (nil, nil) if empty.
+//
+// On immutable MVCC snapshot stores (read-only FrontierView or WithReader
+// wrappers over one), the decoded header is memoized lock-free keyed by exact
+// frontier (Hash, Height) so repeated hot-path callers (block verification,
+// AccountPool admission, MomentumVM execution) pay zero Content decoding or
+// full-momentum storage read overhead on high-TPS momentums.
+//
+// Callers MUST NOT mutate the returned *nom.Momentum.
+func (ms *MomentumStore) FrontierHeader() (*nom.Momentum, error) {
+	hh, err := ms.Identifier()
+	if err != nil || hh.Height == 0 {
+		return nil, err
+	}
+	cacheable := ms.overlay == nil && ms.resolvePinnedView() != nil
+	if cacheable {
+		if c := ms.localFrontierHdr.Load(); c != nil && c.hh == hh {
+			return c.hdr, nil
+		}
+		if ms.frontierHdrCache != nil {
+			if c := ms.frontierHdrCache.Load(); c != nil && c.hh == hh {
+				ms.localFrontierHdr.Store(c)
+				return c.hdr, nil
+			}
+		}
+	}
+	hdr, err := ms.HeaderByHeight(hh.Height)
+	if err != nil || hdr == nil {
+		return hdr, err
+	}
+	if cacheable && hdr.Identifier() == hh {
+		entry := &cachedMomentumHeader{hh: hh, hdr: hdr}
+		ms.localFrontierHdr.Store(entry)
+		if ms.frontierHdrCache != nil {
+			ms.frontierHdrCache.Store(entry)
+		}
+	}
+	return hdr, nil
+}
+
 // ByHeight returns the Momentum stored at [0x02] || be_u64(height),
 // or (nil, nil) if absent or height == 0.
 func (ms *MomentumStore) ByHeight(height uint64) (*nom.Momentum, error) {
@@ -382,13 +498,42 @@ func (ms *MomentumStore) ByHeight(height uint64) (*nom.Momentum, error) {
 	key[0] = PrefixEntryByHeight
 	binary.BigEndian.PutUint64(key[1:9], height)
 
-	raw, ok, err := ms.get(key[:])
+	var m *nom.Momentum
+	ok, err := ms.viewValue(key[:], func(raw []byte) error {
+		var decErr error
+		m, decErr = nom.DeserializeMomentumProto(raw)
+		if decErr != nil {
+			return fmt.Errorf("%w: momentum height %d: %v", ErrCorruptEncoding, height, decErr)
+		}
+		return nil
+	})
 	if err != nil || !ok {
 		return nil, err
 	}
-	m, err := nom.DeserializeMomentumProto(raw)
-	if err != nil {
-		return nil, fmt.Errorf("%w: momentum height %d: %v", ErrCorruptEncoding, height, err)
+	return m, nil
+}
+
+// HeaderByHeight returns the Momentum stored at [0x02] || be_u64(height) with
+// Content omitted (nil), or (nil, nil) if absent or height == 0.
+func (ms *MomentumStore) HeaderByHeight(height uint64) (*nom.Momentum, error) {
+	if height == 0 {
+		return nil, nil
+	}
+	var key [9]byte
+	key[0] = PrefixEntryByHeight
+	binary.BigEndian.PutUint64(key[1:9], height)
+
+	var m *nom.Momentum
+	ok, err := ms.viewValue(key[:], func(raw []byte) error {
+		var decErr error
+		m, decErr = nom.DeserializeMomentumHeaderProto(raw)
+		if decErr != nil {
+			return fmt.Errorf("%w: momentum height %d: %v", ErrCorruptEncoding, height, decErr)
+		}
+		return nil
+	})
+	if err != nil || !ok {
+		return nil, err
 	}
 	return m, nil
 }

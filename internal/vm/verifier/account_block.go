@@ -333,6 +333,20 @@ func (c *Context) WithPreverified(blocks ...*PreverifiedBlock) *Context {
 	return &cp
 }
 
+// WithMomentumStore returns a shallow copy of ctx bound to pinnedStore while
+// preserving all other context fields (including any attached storeLoader and
+// preverified verdicts) without re-cloning the preverified block map.
+func (c *Context) WithMomentumStore(ms *chain.MomentumStore) *Context {
+	var cp Context
+	if c != nil {
+		cp = *c
+	} else {
+		cp.params = defaultAlphanetParams
+	}
+	cp.pinnedStore = ms
+	return &cp
+}
+
 // WithPreverifiedMomentum returns a shallow copy of ctx with a Stage-2
 // PreverifiedMomentum (and its nested block verdicts) attached.
 func (c *Context) WithPreverifiedMomentum(pm *PreverifiedMomentum) *Context {
@@ -515,7 +529,7 @@ func getAccountBlockContext(ctx *Context, block *nom.AccountBlock) (*accountBloc
 	ac.frontierHH = frontierHH
 
 	if frontierHH.Height > 0 {
-		fm, err := frontierStore.Frontier()
+		fm, err := frontierStore.FrontierHeader()
 		if err != nil {
 			ac.release()
 			return nil, vmerr.InternalError(err)

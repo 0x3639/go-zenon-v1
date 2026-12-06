@@ -627,8 +627,10 @@ func (vm *VM) GenerateEmbeddedReceive(
 		}
 		if ctx.frontierMomentum != nil && ctx.frontierMomentum.Height == maHeight {
 			maMom = ctx.frontierMomentum
+		} else if fm, fErr := ms.FrontierHeader(); fErr == nil && fm != nil && fm.Height == maHeight {
+			maMom = fm
 		} else {
-			maMom, err = ms.ByHeight(maHeight)
+			maMom, err = ms.HeaderByHeight(maHeight)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -643,8 +645,10 @@ func (vm *VM) GenerateEmbeddedReceive(
 		}
 		if ctx.frontierMomentum != nil && ctx.frontierMomentum.Identifier() == targetMA {
 			maMom = ctx.frontierMomentum
+		} else if fm, fErr := ms.FrontierHeader(); fErr == nil && fm != nil && fm.Identifier() == targetMA {
+			maMom = fm
 		} else {
-			maMom, err = ms.ByHeight(targetMA.Height)
+			maMom, err = ms.HeaderByHeight(targetMA.Height)
 			if err != nil {
 				return nil, nil, err
 			}
