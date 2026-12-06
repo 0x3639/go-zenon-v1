@@ -221,8 +221,14 @@ func DeserializeMomentumProto(b []byte) (*Momentum, error) {
 // while skipping field 8 (repeated AccountHeader Content), returning a
 // *Momentum with all header fields populated and Content == nil.
 //
-// Field 8 wire framing (WireBytes + valid length prefix) is still validated so
-// malformed encodings fail closed identically to DeserializeMomentumProto.
+// Field 8 wire framing (WireBytes + valid length prefix) is validated so
+// truncated or badly framed entries fail closed; individual AccountHeader
+// payloads inside field 8 are skipped rather than decoded, so corrupt
+// AccountHeader contents are caught only by DeserializeMomentumProto.
+//
+// Callers MUST NOT call ComputeHash() or SerializeProto() on the returned
+// header-only *Momentum (both depend on Content and silently produce
+// mismatched hashes/bytes when Content is omitted).
 func DeserializeMomentumHeaderProto(b []byte) (*Momentum, error) {
 	return deserializeMomentumProto(b, false)
 }

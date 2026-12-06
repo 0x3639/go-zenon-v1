@@ -11,9 +11,19 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
+
+// newDPProtoTestEnv creates a protocol test env with DynamicPlasmaSpork active
+// at frontier height 2 (sporks enforce starting at height >= 2 per spec/05 §1.2).
+func newDPProtoTestEnv(t *testing.T) *protoTestEnv {
+	t.Helper()
+	env := newProtoTestEnvWith(t, nil, protoTestEnvOptions{extraGenesis: withGenesisDynamicPlasma(t)})
+	_, _ = produceDPMomentumFromPool(t, env, pow.DefaultPlasmaVariables())
+	return env
+}
 
 type gatedPeerRW struct {
 	mu      sync.Mutex
@@ -154,7 +164,7 @@ func makeDummyTxBlock(i int) *nom.AccountBlock {
 func TestTxBroadcastCoalescingPreventsQueueOverflowOn2000TxBurst(t *testing.T) {
 	runCase := func(t *testing.T, flushWindow time.Duration, burstCount int, expectDisconnect bool) (frames int, blocks int) {
 		t.Helper()
-		env := newProtoTestEnv(t, nil)
+		env := newDPProtoTestEnv(t)
 		defer env.close()
 
 		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
@@ -288,7 +298,7 @@ func TestTxBroadcastCoalescingPreventsQueueOverflowOn2000TxBurst(t *testing.T) {
 }
 
 func TestTxBroadcastCoalescingSingleTxPromptFlushAndDedup(t *testing.T) {
-	env := newProtoTestEnv(t, nil)
+	env := newDPProtoTestEnv(t)
 	defer env.close()
 
 	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
@@ -399,7 +409,7 @@ func makeAccountChainBlocks(n int) []*nom.AccountBlock {
 //     reordering that would cause handleTxMsg to drop out-of-order blocks).
 func TestTxBroadcastBulkEnqueueEnforcesPendingLimitAndFIFOOrder(t *testing.T) {
 	t.Run("bulk_20000_blocks_bounded_at_16384_and_fifo", func(t *testing.T) {
-		env := newProtoTestEnv(t, nil)
+		env := newDPProtoTestEnv(t)
 		defer env.close()
 
 		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
@@ -517,7 +527,7 @@ func TestTxBroadcastBulkEnqueueEnforcesPendingLimitAndFIFOOrder(t *testing.T) {
 	})
 
 	t.Run("overflow_races_with_worker_preserve_strict_fifo", func(t *testing.T) {
-		env := newProtoTestEnv(t, nil)
+		env := newDPProtoTestEnv(t)
 		defer env.close()
 
 		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
@@ -633,4 +643,315 @@ type orderMismatchErr struct {
 
 func (e *orderMismatchErr) Error() string {
 	return "out-of-order block delivery: got height " + common.FromUint64(e.got).String() + ", want " + common.FromUint64(e.want).String()
+}
+
+// TestTxBroadcastPreDPBypassesCoalescerForLegacyInterop verifies H1: while
+// DynamicPlasmaSpork is inactive at the frontier (pre-DP Alphanet mainnet),
+// BroadcastTxs bypasses outbound multi-block coalescing and sends every block
+// in its own single-block TxMsg frame immediately so legacy go-zenon peers
+// never abort valid trailing blocks after a failing block in a shared frame.
+func TestTxBroadcastPreDPBypassesCoalescerForLegacyInterop(t *testing.T) {
+	env := newProtoTestEnv(t, nil) // DynamicPlasmaSpork NOT active!
+	defer env.close()
+
+	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
+		MomentumPool:                           env.mp,
+		NomStore:                               env.nomStore,
+		AccountPool:                            env.ap,
+		Supervisor:                             env.sup,
+		MomentumVM:                             env.mvm,
+		Params:                                 env.params,
+		Clock:                                  env.clock,
+		TxBroadcastFlushWindow:                 250 * time.Millisecond, // deliberately long to prove immediate bypass
+		InsecureSkipSealVerificationForTesting: true,
+	})
+	if err != nil {
+		t.Fatalf("NewProtocolManager: %v", err)
+	}
+	if err := pm.Start(context.Background()); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Stop()
+
+	gated := newGatedPeerRW(64, false)
+	var pid p2p.NodeID
+	pid[0] = 0xbf
+	peer := &mockBurstPeer{id: pid, onClose: gated.close}
+	statusPayload := protocol.EncodeStatusMsg(protocol.StatusData{
+		ProtocolVersion: uint32(protocol.ProtocolVersion),
+		NetworkID:       uint32(env.params.ChainIdentifier()),
+		TD:              1,
+		CurrentBlock:    env.genesis.Hash,
+		GenesisBlock:    env.genesis.Hash,
+	})
+	rw := &statusThenBlockRW{
+		statusMsg: p2p.Msg{Code: protocol.StatusMsg, Size: uint32(len(statusPayload)), Payload: statusPayload},
+		gated:     gated,
+	}
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- pm.HandlePeer(peer, rw) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for pm.PeerCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pm.PeerCount() != 1 {
+		t.Fatal("peer did not register")
+	}
+	<-gated.frames // drain StatusMsg
+
+	// Send both a multi-block slice (4 blocks) and 6 individual calls (10 blocks total).
+	blocks := make([]*nom.AccountBlock, 10)
+	for i := range blocks {
+		blocks[i] = makeDummyTxBlock(1000 + i)
+	}
+	t0 := time.Now()
+	pm.BroadcastTxs(blocks[:4])
+	for i := 4; i < len(blocks); i++ {
+		pm.BroadcastTxs([]*nom.AccountBlock{blocks[i]})
+	}
+
+	if pending := pm.TxBatchPendingLenForTest(); pending != 0 {
+		t.Fatalf("pre-DP BroadcastTxs queued %d blocks in coalescer, want 0", pending)
+	}
+
+	got := make(map[types.Hash]bool, len(blocks))
+	for i := 0; i < len(blocks); i++ {
+		select {
+		case msg := <-gated.frames:
+			if msg.Code != protocol.TxMsg {
+				t.Fatalf("frame %d code = %#x, want TxMsg", i, msg.Code)
+			}
+			dec, err := protocol.DecodeTxMsg(msg.Payload)
+			if err != nil {
+				t.Fatalf("DecodeTxMsg: %v", err)
+			}
+			if len(dec) != 1 {
+				t.Fatalf("pre-DP TxMsg frame %d contained %d blocks, want strictly 1 block/frame", i, len(dec))
+			}
+			got[dec[0].Hash] = true
+		case <-time.After(1 * time.Second):
+			t.Fatalf("timed out waiting for pre-DP single-block frame %d/%d", i, len(blocks))
+		}
+	}
+	if elapsed := time.Since(t0); elapsed >= 200*time.Millisecond {
+		t.Fatalf("pre-DP BroadcastTxs waited %s (appeared delayed by 250ms coalescer window)", elapsed)
+	}
+	if len(got) != len(blocks) {
+		t.Fatalf("got %d unique hashes, want %d", len(got), len(blocks))
+	}
+
+	gated.close()
+	<-doneCh
+}
+
+// TestTxBroadcastPreDPBulkRelayDoesNotDisconnectHealthyPeer verifies N-H1:
+// relaying a large 3,000-block pre-DP batch in a single BroadcastTxs call stops
+// per peer at the 1,024-msg queue cap in prefix order WITHOUT disconnecting the
+// peer and WITHOUT marking unsent tail hashes known, while a single-block call
+// against a full stalled queue still disconnects with DiscUselessPeer.
+func TestTxBroadcastPreDPBulkRelayDoesNotDisconnectHealthyPeer(t *testing.T) {
+	env := newProtoTestEnv(t, nil) // pre-DP
+	defer env.close()
+
+	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
+		MomentumPool:                           env.mp,
+		NomStore:                               env.nomStore,
+		AccountPool:                            env.ap,
+		Supervisor:                             env.sup,
+		MomentumVM:                             env.mvm,
+		Params:                                 env.params,
+		Clock:                                  env.clock,
+		InsecureSkipSealVerificationForTesting: true,
+	})
+	if err != nil {
+		t.Fatalf("NewProtocolManager: %v", err)
+	}
+	if err := pm.Start(context.Background()); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Stop()
+
+	gated := newGatedPeerRW(4096, true) // paused so 3,000 blocks definitely hit 1,024 cap
+	var pid p2p.NodeID
+	pid[0] = 0xc1
+	peer := &mockBurstPeer{id: pid, onClose: gated.close}
+	statusPayload := protocol.EncodeStatusMsg(protocol.StatusData{
+		ProtocolVersion: uint32(protocol.ProtocolVersion),
+		NetworkID:       uint32(env.params.ChainIdentifier()),
+		TD:              1,
+		CurrentBlock:    env.genesis.Hash,
+		GenesisBlock:    env.genesis.Hash,
+	})
+	rw := &statusThenBlockRW{
+		statusMsg: p2p.Msg{Code: protocol.StatusMsg, Size: uint32(len(statusPayload)), Payload: statusPayload},
+		gated:     gated,
+	}
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- pm.HandlePeer(peer, rw) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for pm.PeerCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pm.PeerCount() != 1 {
+		t.Fatal("peer did not register")
+	}
+	<-gated.frames // drain StatusMsg
+
+	// 1. Bulk 3,000-block pre-DP relay MUST NOT disconnect the peer.
+	blocks := makeAccountChainBlocks(3_000)
+	pm.BroadcastTxs(blocks)
+	if peer.discCalled.Load() {
+		t.Fatalf("pre-DP 3,000-block bulk relay disconnected healthy peer: reason=%v", p2p.DiscReason(peer.discReason.Load()))
+	}
+
+	// Resume draining and verify prefix order + strictly 1 block/frame + unsent
+	// tail hashes were NOT marked known (so re-offering tail block #2999 succeeds).
+	gated.resume()
+	var delivered uint64
+	readDeadline := time.After(5 * time.Second)
+	for delivered < uint64(protocol.BroadcastQueueMaxMsgs) {
+		select {
+		case msg := <-gated.frames:
+			if msg.Code != protocol.TxMsg {
+				continue
+			}
+			dec, err := protocol.DecodeTxMsg(msg.Payload)
+			if err != nil {
+				t.Fatalf("DecodeTxMsg: %v", err)
+			}
+			if len(dec) != 1 {
+				t.Fatalf("pre-DP bulk relay frame had %d blocks, want 1", len(dec))
+			}
+			delivered++
+			if dec[0].Height != delivered {
+				t.Fatalf("prefix order violated: got height %d, want %d", dec[0].Height, delivered)
+			}
+		case <-readDeadline:
+			t.Fatalf("timed out draining prefix: got %d/%d", delivered, protocol.BroadcastQueueMaxMsgs)
+		}
+	}
+
+	// Drain any +1 in-flight block that runWriter popped while paused.
+	drainTimer := time.NewTimer(30 * time.Millisecond)
+drainLoop:
+	for {
+		select {
+		case msg := <-gated.frames:
+			if msg.Code == protocol.TxMsg {
+				dec, err := protocol.DecodeTxMsg(msg.Payload)
+				if err != nil {
+					t.Fatalf("DecodeTxMsg: %v", err)
+				}
+				delivered += uint64(len(dec))
+			}
+		case <-drainTimer.C:
+			break drainLoop
+		}
+	}
+	drainTimer.Stop()
+
+	tailBlk := blocks[len(blocks)-1]
+	pm.BroadcastTxs([]*nom.AccountBlock{tailBlk})
+	select {
+	case msg := <-gated.frames:
+		dec, err := protocol.DecodeTxMsg(msg.Payload)
+		if err != nil {
+			t.Fatalf("DecodeTxMsg(tail): %v", err)
+		}
+		if len(dec) != 1 || dec[0].Hash != tailBlk.Hash {
+			t.Fatalf("unsent tail block was dropped/marked known: got %+v, want %s", dec, tailBlk.Hash)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("unsent tail block was marked known on overflow and never re-sent")
+	}
+
+	gated.close()
+	<-doneCh
+}
+
+// TestTxBroadcastMultiBlockOverflowDoesNotEnqueueEmptyFrame verifies L1: when
+// multi-block post-DP BroadcastTxs hits ErrTxQueueOverflow mid-batch, the peer
+// is disconnected without enqueueing a trailing empty TxMsg frame.
+func TestTxBroadcastMultiBlockOverflowDoesNotEnqueueEmptyFrame(t *testing.T) {
+	env := newDPProtoTestEnv(t)
+	defer env.close()
+
+	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
+		MomentumPool:                           env.mp,
+		NomStore:                               env.nomStore,
+		AccountPool:                            env.ap,
+		Supervisor:                             env.sup,
+		MomentumVM:                             env.mvm,
+		Params:                                 env.params,
+		Clock:                                  env.clock,
+		TxBroadcastFlushWindow:                 -1, // immediate broadcastTxsNow multi-block path
+		InsecureSkipSealVerificationForTesting: true,
+	})
+	if err != nil {
+		t.Fatalf("NewProtocolManager: %v", err)
+	}
+	if err := pm.Start(context.Background()); err != nil {
+		t.Fatalf("pm.Start: %v", err)
+	}
+	defer pm.Stop()
+
+	gated := newGatedPeerRW(4096, true)
+	var pid p2p.NodeID
+	pid[0] = 0xc2
+	peer := &mockBurstPeer{id: pid, onClose: gated.close}
+	statusPayload := protocol.EncodeStatusMsg(protocol.StatusData{
+		ProtocolVersion: uint32(protocol.ProtocolVersion),
+		NetworkID:       uint32(env.params.ChainIdentifier()),
+		TD:              1,
+		CurrentBlock:    env.genesis.Hash,
+		GenesisBlock:    env.genesis.Hash,
+	})
+	rw := &statusThenBlockRW{
+		statusMsg: p2p.Msg{Code: protocol.StatusMsg, Size: uint32(len(statusPayload)), Payload: statusPayload},
+		gated:     gated,
+	}
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- pm.HandlePeer(peer, rw) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for pm.PeerCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pm.PeerCount() != 1 {
+		t.Fatal("peer did not register")
+	}
+	<-gated.frames
+
+	// Fill the paused peer queue to BroadcastQueueMaxMsgs-1 with 1-block calls,
+	// then call BroadcastTxs with 200 blocks (4 chunks -> chunk 0 fills cap,
+	// chunk 1 hits ErrTxQueueOverflow and disconnects).
+	for i := 0; i < protocol.BroadcastQueueMaxMsgs; i++ {
+		pm.BroadcastTxs([]*nom.AccountBlock{makeDummyTxBlock(30_000 + i)})
+		if i == 0 {
+			time.Sleep(15 * time.Millisecond) // let runWriter pop #0 and block on WriteMsg
+		}
+	}
+	overflowBatch := make([]*nom.AccountBlock, 200)
+	for i := range overflowBatch {
+		overflowBatch[i] = makeDummyTxBlock(40_000 + i)
+	}
+	pm.BroadcastTxs(overflowBatch)
+	if !peer.discCalled.Load() || p2p.DiscReason(peer.discReason.Load()) != p2p.DiscUselessPeer {
+		t.Fatalf("expected DiscUselessPeer on multi-block overflow, got disc=%v reason=%v",
+			peer.discCalled.Load(), p2p.DiscReason(peer.discReason.Load()))
+	}
+	// Verify any already-written frames contain non-empty TxMsg payloads.
+	for {
+		select {
+		case msg := <-gated.frames:
+			if msg.Code == protocol.TxMsg {
+				dec, err := protocol.DecodeTxMsg(msg.Payload)
+				if err != nil || len(dec) == 0 {
+					t.Fatalf("enqueued empty/invalid TxMsg after overflow: len=%d err=%v", len(dec), err)
+				}
+			}
+		default:
+			<-doneCh
+			return
+		}
+	}
 }

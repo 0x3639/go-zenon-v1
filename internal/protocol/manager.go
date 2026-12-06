@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -310,6 +311,10 @@ type ProtocolManager struct {
 	// deferredTxBytes is the TxMsg wire size currently retained by all peers'
 	// deferred admission queues (bounded by MaxDeferredTxBytes).
 	deferredTxBytes atomic.Int64
+
+	// gossipPreverifySem caps total concurrent stateless Ed25519/PoW pre-verify
+	// workers across all peers combined (manager-wide CPU DoS bound).
+	gossipPreverifySem chan struct{}
 }
 
 // NewProtocolManager constructs a fully wired ProtocolManager.
@@ -404,25 +409,37 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		return nil, err
 	}
 
+	// Reserve half of available cores (clamped to [2, maxGossipPreverifyTotalWorkers])
+	// for inbound gossip pre-verification so Pillar, consensus, RPC, and Pebble
+	// always retain CPU headroom under multi-peer bursts.
+	totalPreverifySlots := runtime.GOMAXPROCS(0) / 2
+	if totalPreverifySlots > maxGossipPreverifyTotalWorkers {
+		totalPreverifySlots = maxGossipPreverifyTotalWorkers
+	}
+	if totalPreverifySlots < 2 {
+		totalPreverifySlots = 2
+	}
+
 	pm = &ProtocolManager{
-		mp:              cfg.MomentumPool,
-		ap:              ap,
-		sup:             sup,
-		mvm:             cfg.MomentumVM,
-		params:          params,
-		genesisHash:     genHash,
-		statusTimeout:   statusTO,
-		clock:           clk,
-		logger:          cfg.Logger,
-		pipe:            pipe,
-		reorg:           reorg,
-		peers:           make(map[p2p.NodeID]*ProtocolPeer, 16),
-		budgetLL:        list.New(),
-		budgets:         make(map[p2p.NodeID]*list.Element, 64),
-		rebroadcastWake: make(chan struct{}, 1),
-		rebroadcaster:   newTxRebroadcaster(),
-		txFlushWindow:   txFlush,
-		txBatch:         newTxBroadcaster(),
+		mp:                 cfg.MomentumPool,
+		ap:                 ap,
+		sup:                sup,
+		mvm:                cfg.MomentumVM,
+		params:             params,
+		genesisHash:        genHash,
+		statusTimeout:      statusTO,
+		clock:              clk,
+		logger:             cfg.Logger,
+		pipe:               pipe,
+		reorg:              reorg,
+		peers:              make(map[p2p.NodeID]*ProtocolPeer, 16),
+		budgetLL:           list.New(),
+		budgets:            make(map[p2p.NodeID]*list.Element, 64),
+		rebroadcastWake:    make(chan struct{}, 1),
+		rebroadcaster:      newTxRebroadcaster(),
+		txFlushWindow:      txFlush,
+		txBatch:            newTxBroadcaster(),
+		gossipPreverifySem: make(chan struct{}, totalPreverifySlots),
 	}
 	pm.rebroadcastListener = &rebroadcastMomentumListener{pm: pm}
 
@@ -586,7 +603,7 @@ func (pm *ProtocolManager) hasMomentum(h types.Hash) bool {
 		return false
 	}
 	defer release()
-	m, err := ms.ByHash(h)
+	m, err := ms.HeaderByHash(h)
 	return err == nil && m != nil
 }
 
@@ -1117,6 +1134,194 @@ func deduplicateHashes(hashes []types.Hash) []types.Hash {
 	return out
 }
 
+const (
+	// minParallelGossipPreverifyBlocks is the minimum number of unseen
+	// candidate blocks in a coalesced inbound TxMsg frame before handleTxMsg
+	// fans out stateless SHA3/Ed25519/PoW pre-verification across workers.
+	minParallelGossipPreverifyBlocks = 8
+	// maxParallelGossipPreverifyBlocks bounds per-message parallel pre-verify
+	// work on inbound TxMsg frames.
+	maxParallelGossipPreverifyBlocks = 256
+	// maxGossipPreverifyWorkers caps worker goroutines per inbound TxMsg frame.
+	maxGossipPreverifyWorkers = 8
+	// maxGossipPreverifyTotalWorkers caps total concurrent inbound gossip
+	// pre-verification workers across all peers combined.
+	maxGossipPreverifyTotalWorkers = 16
+)
+
+func (pm *ProtocolManager) tryAcquireGossipPreverifySlots(want int) int {
+	if pm.gossipPreverifySem == nil || want <= 0 {
+		return 0
+	}
+	acquired := 0
+	for acquired < want {
+		select {
+		case pm.gossipPreverifySem <- struct{}{}:
+			acquired++
+		default:
+			return acquired
+		}
+	}
+	return acquired
+}
+
+func (pm *ProtocolManager) releaseGossipPreverifySlots(n int) {
+	for i := 0; i < n; i++ {
+		<-pm.gossipPreverifySem
+	}
+}
+
+// preverifyGossipTxBatch screens out duplicate hashes, malformed structure,
+// already-committed/pooled blocks, far embedded acks, and underpriced post-DP
+// spam before fanning out stateless SHA3/Ed25519/PoW pre-verification across a
+// manager-wide bounded worker semaphore.
+func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []*nom.AccountBlock) map[*nom.AccountBlock]*verifier.PreverifiedBlock {
+	workers := runtime.GOMAXPROCS(0)
+	if workers <= 1 || len(blocks) < minParallelGossipPreverifyBlocks || pm.mp == nil || pm.ap == nil {
+		return nil
+	}
+	if pm.ap.ReorgWindowOpen() {
+		return nil
+	}
+
+	ms, release := pm.mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return nil
+	}
+	frontier, fErr := ms.FrontierHeader()
+	if fErr != nil {
+		frontier = nil
+	}
+	var (
+		isDP            bool
+		pF, pW          uint64 = pow.MinResourcePrice, pow.MinResourcePrice
+		grace           chain.PriceGrace
+		expectedChainID uint64
+	)
+	if frontier != nil {
+		expectedChainID = frontier.ChainIdentifier
+		if sporkIdx := pm.mp.SporkIndex(); sporkIdx != nil {
+			isDP = sporkIdx.IsSporkActiveAt(frontier.Height, pm.dpSporkID())
+		}
+		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
+		if isDP && frontier.Height > 1 {
+			if pPF, pPW, ok, pErr := ms.FrontierParentPrices(); pErr == nil && ok {
+				grace.FusionPrice, grace.WorkPrice = pPF, pPW
+			}
+		}
+	}
+	if expectedChainID == 0 && pm.params != nil {
+		expectedChainID = pm.params.ChainIdentifier()
+	}
+
+	var targets []*nom.AccountBlock
+	seenHashes := make(map[types.Hash]struct{}, min(len(blocks), maxParallelGossipPreverifyBlocks))
+	for _, blk := range blocks {
+		if blk == nil || blk.BlockType == nom.BlockTypeContractSend || blk.Hash == types.ZeroHash {
+			continue
+		}
+		if blk.Version == 0 || blk.Height == 0 {
+			continue
+		}
+		if expectedChainID != 0 && blk.ChainIdentifier != expectedChainID {
+			continue
+		}
+		if _, dup := seenHashes[blk.Hash]; dup {
+			continue
+		}
+		isEmbedded := types.IsEmbeddedAddress(blk.Address)
+		if !isEmbedded && (len(blk.PublicKey) != 32 || len(blk.Signature) != 64) {
+			continue
+		}
+		if gossipTxFilteredAt(ms, frontier, blk) {
+			continue
+		}
+		if !isEmbedded {
+			if pm.ap.HasUncommittedBlock(blk.Address, blk.Identifier()) {
+				continue
+			}
+			// Cheap post-DP price lower-bound screen matching admitAccountBlockWithPreverified
+			// so underpriced gossip spam is dropped before spending Ed25519/PoW CPU.
+			if isDP && pF >= pow.MinResourcePrice && pW >= pow.MinResourcePrice && !pm.ap.HasUncommittedBlocks(blk.Address) {
+				minBase := minUserBlockBasePlasma(blk)
+				valid := pow.ValidPrice(blk.FusedPlasma, blk.Difficulty, minBase, pF, pW, true)
+				if !valid && grace.FusionPrice >= pow.MinResourcePrice && grace.WorkPrice >= pow.MinResourcePrice {
+					valid = pow.ValidPrice(blk.FusedPlasma, blk.Difficulty, minBase, grace.FusionPrice, grace.WorkPrice, true)
+				}
+				if !valid {
+					continue
+				}
+			}
+		}
+		seenHashes[blk.Hash] = struct{}{}
+		targets = append(targets, blk)
+		if len(targets) >= maxParallelGossipPreverifyBlocks {
+			break
+		}
+	}
+	release()
+
+	if len(targets) < minParallelGossipPreverifyBlocks {
+		return nil
+	}
+	if workers > maxGossipPreverifyWorkers {
+		workers = maxGossipPreverifyWorkers
+	}
+	if maxUseful := len(targets) / 4; maxUseful < workers {
+		workers = maxUseful
+	}
+	if workers <= 1 {
+		return nil
+	}
+	acquired := pm.tryAcquireGossipPreverifySlots(workers)
+	if acquired <= 1 {
+		pm.releaseGossipPreverifySlots(acquired)
+		return nil
+	}
+	defer pm.releaseGossipPreverifySlots(acquired)
+	workers = acquired
+
+	verdicts := make([]*verifier.PreverifiedBlock, len(targets))
+	tg, err := common.NewBoundedTaskGroup(ctx, workers)
+	if err != nil {
+		return nil
+	}
+	chunkSize := (len(targets) + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		start := w * chunkSize
+		if start >= len(targets) {
+			break
+		}
+		end := start + chunkSize
+		if end > len(targets) {
+			end = len(targets)
+		}
+		wg.Add(1)
+		if !tg.Go(func(wctx context.Context) {
+			defer wg.Done()
+			for i := start; i < end; i++ {
+				if wctx.Err() != nil {
+					return
+				}
+				verdicts[i] = verifier.PreverifyAccountBlock(targets[i])
+			}
+		}) {
+			wg.Done()
+		}
+	}
+	wg.Wait()
+	tg.Stop()
+
+	out := make(map[*nom.AccountBlock]*verifier.PreverifiedBlock, len(targets))
+	for i, pv := range verdicts {
+		if pv != nil {
+			out[targets[i]] = pv
+		}
+	}
+	return out
+}
+
 // handleTxMsg admits gossiped TxMsg blocks on the peer read loop WITHOUT ever
 // parking on the AccountPool reorg fence (LUP-196): admissions use a NoWait
 // policy, and the first block that meets an open momentum reorg window is,
@@ -1131,6 +1336,10 @@ func (pm *ProtocolManager) handleTxMsg(ctx context.Context, pp *ProtocolPeer, bl
 			pp.queue.MarkKnownTx(blk.Hash)
 		}
 	}
+	var preverified map[*nom.AccountBlock]*verifier.PreverifiedBlock
+	if pp.deferredPending.Load() == 0 {
+		preverified = pm.preverifyGossipTxBatch(ctx, blocks)
+	}
 	var accepted []*nom.AccountBlock
 	for i, blk := range blocks {
 		if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
@@ -1142,7 +1351,11 @@ func (pm *ProtocolManager) handleTxMsg(ctx context.Context, pp *ProtocolPeer, bl
 			pm.deferTxs(pp, blocks[i:], wireBytes)
 			break
 		}
-		err := pm.admitGossipTx(ctx, blk, chain.AdmissionWaitPolicy{NoWait: true})
+		var pv *verifier.PreverifiedBlock
+		if preverified != nil {
+			pv = preverified[blk]
+		}
+		err := pm.admitGossipTxWithPreverified(ctx, blk, chain.AdmissionWaitPolicy{NoWait: true}, pv)
 		if errors.Is(err, chain.ErrAccountPoolReorgInProgress) {
 			pm.deferTxs(pp, blocks[i:], wireBytes)
 			break
@@ -1265,10 +1478,14 @@ func (pm *ProtocolManager) releaseDeferredTxs(pp *ProtocolPeer) {
 // rolled-back frontier is discarded and re-evaluated after the reorg window,
 // exactly like a validation verdict. Returns errGossipTxFiltered when skipped.
 func (pm *ProtocolManager) admitGossipTx(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy) error {
+	return pm.admitGossipTxWithPreverified(ctx, blk, policy, nil)
+}
+
+func (pm *ProtocolManager) admitGossipTxWithPreverified(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy, pv *verifier.PreverifiedBlock) error {
 	if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
 		return errGossipTxFiltered
 	}
-	return pm.admitAccountBlock(ctx, blk, policy, true)
+	return pm.admitAccountBlockWithPreverified(ctx, blk, policy, true, pv)
 }
 
 // gossipTxFilteredAt reports whether filters 2-3 of admitGossipTx skip blk at
@@ -1303,6 +1520,10 @@ func (pm *ProtocolManager) AdmitAccountBlock(ctx context.Context, blk *nom.Accou
 }
 
 func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy, gossip bool) error {
+	return pm.admitAccountBlockWithPreverified(ctx, blk, policy, gossip, nil)
+}
+
+func (pm *ProtocolManager) admitAccountBlockWithPreverified(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy, gossip bool, pv *verifier.PreverifiedBlock) error {
 	if blk == nil {
 		return ErrNilBlock
 	}
@@ -1337,15 +1558,15 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 			grace  chain.PriceGrace
 		)
 		if frontier != nil {
-			isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
+			isDP = pm.mp.SporkIndex().IsSporkActiveAt(frontier.Height, pm.dpSporkID())
 			pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 			// Allow a 1-step parent-momentum price grace window on P2P TxMsg
 			// gossip admission to eliminate the single-momentum rising-price
 			// boundary drop race; ContentSelector and momentum verification
 			// still strictly enforce ValidPrice against the exact momentum prices.
 			if gossip && isDP && frontier.Height > 1 && !types.IsEmbeddedAddress(blk.Address) {
-				if parent, pErr := ms.HeaderByHeight(frontier.Height - 1); pErr == nil && parent != nil && parent.Hash == frontier.PreviousHash {
-					grace.FusionPrice, grace.WorkPrice = pow.ActivePrices(parent.Version, parent.NextFusionPrice, parent.NextWorkPrice)
+				if pPF, pPW, ok, pErr := ms.FrontierParentPrices(); pErr == nil && ok {
+					grace.FusionPrice, grace.WorkPrice = pPF, pPW
 				}
 			}
 		}
@@ -1367,6 +1588,9 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 		}
 
 		vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
+		if pv != nil {
+			vctx = vctx.WithPreverified(pv)
+		}
 		tx, err := pm.sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
 			StrictPoW:            true,
 			ContractReceiveRules: true,
@@ -1457,14 +1681,60 @@ func (pm *ProtocolManager) BroadcastMomentum(dm *nom.DetailedMomentum, propagate
 	}
 }
 
+// dpSporkID returns the configured DynamicPlasmaSpork ID for pm.
+func (pm *ProtocolManager) dpSporkID() types.Hash {
+	if pm != nil && pm.params != nil {
+		return types.Hash(pm.params.Config().DynamicPlasmaSporkID)
+	}
+	return types.DynamicPlasmaSpork
+}
+
+// isDynamicPlasmaActiveAtFrontier reports whether DynamicPlasmaSpork is active
+// at the current canonical frontier momentum.
+func (pm *ProtocolManager) isDynamicPlasmaActiveAtFrontier() bool {
+	if pm == nil || pm.mp == nil {
+		return false
+	}
+	sporkIdx := pm.mp.SporkIndex()
+	if sporkIdx == nil {
+		return false
+	}
+	ms, release := pm.mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return false
+	}
+	frontier, err := ms.FrontierHeader()
+	release()
+	if err != nil || frontier == nil {
+		return false
+	}
+	return sporkIdx.IsSporkActiveAt(frontier.Height, pm.dpSporkID())
+}
+
 // BroadcastTxs propagates blocks via TxMsg (0x12) to peers that do not yet know
 // them, disconnecting any peer hitting ErrTxQueueOverflow with DiscUselessPeer
-// (spec/08 §2.2, OWNERSHIP.tsv). When ProtocolManager is running with outbound
-// coalescing enabled, blocks are batched across a short flush window (default
-// 25ms, flushing immediately at 64 blocks or 512 KiB) so 100–200+ TPS bursts do
-// not flood BroadcastQueueMaxMsgs (1,024) with single-block frames.
+// (spec/08 §2.2, OWNERSHIP.tsv).
+//
+// While DynamicPlasmaSpork is inactive at the frontier (pre-DP Alphanet
+// mainnet), outbound coalescing is bypassed and each block is sent in its own
+// single-block TxMsg frame so legacy go-zenon peers (whose AddAccountBlocks
+// aborts a multi-block frame on the first failing block while marking every
+// hash in the frame known) never silently drop valid trailing blocks.
+//
+// Once DynamicPlasmaSpork is active and outbound coalescing is enabled, blocks
+// are batched across a short flush window (default 25ms, flushing immediately
+// at 64 blocks or 512 KiB) so 100–200+ TPS bursts do not flood
+// BroadcastQueueMaxMsgs (1,024) with single-block frames.
 func (pm *ProtocolManager) BroadcastTxs(blocks []*nom.AccountBlock) {
 	if len(blocks) == 0 || pm.PeerCount() == 0 {
+		return
+	}
+	if !pm.isDynamicPlasmaActiveAtFrontier() {
+		if pm.txBatch != nil && pm.txBatchActive.Load() {
+			pm.broadcastPreDPSerialized(blocks)
+			return
+		}
+		pm.broadcastTxsSingleFrames(blocks)
 		return
 	}
 	if pm.txBatchActive.Load() && pm.txBatch != nil {

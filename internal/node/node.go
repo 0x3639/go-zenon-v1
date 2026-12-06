@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/p2p/libp2p"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/switcher"
 	"github.com/0x3639/go-zenon-v1/internal/pillar"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/rpc"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
@@ -36,17 +38,56 @@ import (
 
 // Default build metadata (overridable via Options or ldflags).
 const (
-	DefaultVersion = "0.0.1-v1"
-	DefaultCommit  = "clean-room"
+	DefaultVersion       = "0.0.1-v1"
+	DefaultCommit        = "clean-room"
+	plasmaProfileMetaKey = "node:plasma_profile"
 )
 
 // Node lifecycle sentinel errors.
 var (
-	ErrNodeAlreadyRunning = errors.New("node: already running")
-	ErrNodeStopped        = errors.New("node: stopped")
-	ErrMissingGenesis     = errors.New("node: genesis config or GenesisFile required for fresh data directory")
-	ErrGenesisMismatch    = errors.New("node: supplied genesis config does not match persisted height-1 genesis")
+	ErrNodeAlreadyRunning             = errors.New("node: already running")
+	ErrNodeStopped                    = errors.New("node: stopped")
+	ErrMissingGenesis                 = errors.New("node: genesis config or GenesisFile required for fresh data directory")
+	ErrGenesisMismatch                = errors.New("node: supplied genesis config does not match persisted height-1 genesis")
+	ErrAlphanetPlasmaProfileForbidden = errors.New("node: non-default PlasmaProfile is forbidden on Alphanet mainnet")
+	ErrPlasmaProfileMismatch          = errors.New("node: PlasmaProfile does not match persisted store metadata")
+	ErrPlasmaProfileConflict          = errors.New("node: non-default PlasmaProfile cannot be combined with explicit Options.Params")
 )
+
+// ResolveBuildCommit returns explicit when it is non-empty and differs from
+// DefaultCommit; otherwise it extracts the Go VCS revision embedded by
+// `go build` (12-char hex + "-dirty" when modified), falling back to
+// DefaultCommit when VCS build metadata is unavailable.
+func ResolveBuildCommit(explicit string) string {
+	trimmed := strings.TrimSpace(explicit)
+	if trimmed != "" && trimmed != DefaultCommit {
+		return trimmed
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info == nil {
+		return DefaultCommit
+	}
+	var rev string
+	var dirty bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = strings.TrimSpace(s.Value)
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return DefaultCommit
+	}
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	if dirty {
+		rev += "-dirty"
+	}
+	return rev
+}
 
 // Options configures optional runtime overrides when constructing a Node.
 type Options struct {
@@ -184,10 +225,7 @@ func New(cfg *Config, opts Options) (*Node, error) {
 	if ver == "" {
 		ver = DefaultVersion
 	}
-	commit := opts.Commit
-	if commit == "" {
-		commit = DefaultCommit
-	}
+	commit := ResolveBuildCommit(opts.Commit)
 
 	return &Node{
 		cfg:     cfg,
@@ -783,8 +821,26 @@ func (n *Node) loadGenesisConfig() (*genesis.GenesisConfig, error) {
 	return genCfg, nil
 }
 
+func canonicalPlasmaProfile(raw string) (string, error) {
+	prof := strings.ToLower(strings.TrimSpace(raw))
+	if prof == "" {
+		return pow.PlasmaProfileDefault, nil
+	}
+	if _, ok := pow.PlasmaVariablesForProfile(prof); !ok {
+		return "", fmt.Errorf("%w: unsupported PlasmaProfile %q", ErrInvalidConfig, raw)
+	}
+	return prof, nil
+}
+
 func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolParams, error) {
+	prof, err := canonicalPlasmaProfile(n.cfg.PlasmaProfile)
+	if err != nil {
+		return nil, err
+	}
 	if n.opts.Params != nil {
+		if prof != pow.PlasmaProfileDefault {
+			return nil, fmt.Errorf("%w: PlasmaProfile %q", ErrPlasmaProfileConflict, n.cfg.PlasmaProfile)
+		}
 		return n.opts.Params, nil
 	}
 	pCfg := common.AlphanetParams().Config()
@@ -814,6 +870,43 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 				}
 			}
 			view.Release()
+		}
+	}
+	isAlphanet := pCfg.ChainIdentifier == common.AlphanetParams().ChainIdentifier()
+	if prof != pow.PlasmaProfileDefault && isAlphanet {
+		return nil, fmt.Errorf("%w: PlasmaProfile %q is not allowed on Alphanet (chainIdentifier=%d); use on-chain Plasma.SetVariables",
+			ErrAlphanetPlasmaProfileForbidden, n.cfg.PlasmaProfile, pCfg.ChainIdentifier)
+	}
+	// On non-Alphanet chains, bind PlasmaProfile to store metadata so restarting
+	// a node without the same --plasma-profile flag fails closed instead of
+	// silently diverging on fallback Dynamic Plasma consensus parameters.
+	if !isAlphanet && n.nomStore != nil && n.nomStore.Height() >= 1 {
+		stored := pow.PlasmaProfileDefault
+		if rawProf, err := n.nomStore.GetMetadata([]byte(plasmaProfileMetaKey)); err == nil {
+			if s := strings.ToLower(strings.TrimSpace(string(rawProf))); s != "" {
+				stored = s
+			}
+		} else if !errors.Is(err, storage.ErrNotFound) {
+			return nil, fmt.Errorf("node: read persisted plasma profile: %w", err)
+		}
+		if stored != prof {
+			return nil, fmt.Errorf("%w: configured=%q persisted=%q", ErrPlasmaProfileMismatch, prof, stored)
+		}
+	}
+	if prof != pow.PlasmaProfileDefault {
+		vars, _ := pow.PlasmaVariablesForProfile(prof)
+		pCfg.DefaultMaxBasePlasmaInMomentum = vars.MaxBasePlasmaInMomentum
+		pCfg.DefaultFusedPlasmaTarget = vars.FusedPlasmaTarget
+		pCfg.DefaultPowPlasmaTarget = vars.PowPlasmaTarget
+		pCfg.DefaultMaxPriceChangePercent = vars.MaxPriceChangePercent
+		pCfg.DefaultPriceChangeDenominator = vars.PriceChangeDenominator
+		if n.logger != nil {
+			n.logger.Info("using non-default Dynamic Plasma fallback profile for non-Alphanet chain",
+				"profile", prof,
+				"chainIdentifier", pCfg.ChainIdentifier,
+				"maxBasePlasma", vars.MaxBasePlasmaInMomentum,
+				"fusedTarget", vars.FusedPlasmaTarget,
+			)
 		}
 	}
 	return common.NewProtocolParams(pCfg)
@@ -921,6 +1014,18 @@ func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig, params *common
 	res, err := genesis.BuildGenesis(genCfg)
 	if err != nil {
 		return fmt.Errorf("node: build genesis: %w", err)
+	}
+	// Persist non-Alphanet PlasmaProfile BEFORE committing genesis height 1 so a
+	// crash between height-1 commit and PutMetadata can never leave an unpinned
+	// non-default datadir that later reopens as "default" (N-L1).
+	if params.ChainIdentifier() != common.AlphanetParams().ChainIdentifier() {
+		prof, err := canonicalPlasmaProfile(n.cfg.PlasmaProfile)
+		if err != nil {
+			return err
+		}
+		if err := n.nomStore.PutMetadata([]byte(plasmaProfileMetaKey), []byte(prof)); err != nil {
+			return fmt.Errorf("node: persist plasma profile: %w", err)
+		}
 	}
 	if err := n.nomStore.Add(1, res.GenesisHash, res.MomentumPatch); err != nil {
 		return fmt.Errorf("node: commit genesis height 1: %w", err)

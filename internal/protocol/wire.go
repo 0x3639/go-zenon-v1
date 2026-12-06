@@ -518,7 +518,7 @@ func CollectBlockHashesBackward(ms *chain.MomentumStore, origin types.Hash, amou
 	if amount > MaxHashFetch {
 		amount = MaxHashFetch
 	}
-	start, err := ms.ByHash(origin)
+	start, err := ms.HeaderByHash(origin)
 	if err != nil || start == nil || start.Height == 0 {
 		return nil, err
 	}
@@ -529,7 +529,7 @@ func CollectBlockHashesBackward(ms *chain.MomentumStore, origin types.Hash, amou
 	count := start.Height - low + 1
 	out := make([]types.Hash, 0, count)
 	for h := low; h < start.Height; h++ {
-		m, err := ms.ByHeight(h)
+		m, err := ms.HeaderByHeight(h)
 		if err != nil {
 			return nil, err
 		}
@@ -587,7 +587,7 @@ func CollectBlockHashesAscending(ms *chain.MomentumStore, number, amount uint64)
 	avail := stopH - startH + 1
 	out := make([]types.Hash, 0, avail)
 	for h := startH; h <= stopH; h++ {
-		m, err := ms.ByHeight(h)
+		m, err := ms.HeaderByHeight(h)
 		if err != nil {
 			return nil, err
 		}

@@ -75,6 +75,7 @@ type cliOptions struct {
 	wsAddr          string
 	wsPort          int
 	logLevel        string
+	plasmaProfile   string
 }
 
 func bindFlags(fs *flag.FlagSet, opts *cliOptions) {
@@ -101,6 +102,7 @@ func bindFlags(fs *flag.FlagSet, opts *cliOptions) {
 	fs.StringVar(&opts.wsAddr, "ws-addr", "", "WebSocket JSON-RPC listen host")
 	fs.IntVar(&opts.wsPort, "ws-port", 0, "WebSocket JSON-RPC listen port")
 	fs.StringVar(&opts.logLevel, "loglevel", "", "log verbosity (crit, error, warn, info, debug, trace)")
+	fs.StringVar(&opts.plasmaProfile, "plasma-profile", "", "fallback Dynamic Plasma profile for non-Alphanet testnets (default, flat, stress, high; refused on Alphanet)")
 }
 
 // applyExplicitFlags overlays ONLY flags explicitly passed on the command line
@@ -154,6 +156,9 @@ func applyExplicitFlags(cfg *node.Config, opts *cliOptions, isSet map[string]boo
 	}
 	if isSet["loglevel"] {
 		cfg.LogLevel = opts.logLevel
+	}
+	if isSet["plasma-profile"] {
+		cfg.PlasmaProfile = opts.plasmaProfile
 	}
 	cfg.Normalize()
 }
@@ -339,7 +344,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	if opts.showVersion {
-		_, _ = fmt.Fprintf(stdout, "znnd version %s (commit %s)\n", Version, Commit)
+		_, _ = fmt.Fprintf(stdout, "znnd version %s (commit %s)\n", Version, node.ResolveBuildCommit(Commit))
 		return 0
 	}
 
@@ -360,7 +365,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			}
 			switch subcmd {
 			case "version":
-				_, _ = fmt.Fprintf(stdout, "znnd version %s (commit %s)\n", Version, Commit)
+				_, _ = fmt.Fprintf(stdout, "znnd version %s (commit %s)\n", Version, node.ResolveBuildCommit(Commit))
 			case "license":
 				_, _ = fmt.Fprint(stdout, licenseText)
 			case "help", "h":
@@ -418,7 +423,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	n, err := node.New(cfg, node.Options{
 		LogWriter: stderr,
 		Version:   Version,
-		Commit:    Commit,
+		Commit:    node.ResolveBuildCommit(Commit),
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)

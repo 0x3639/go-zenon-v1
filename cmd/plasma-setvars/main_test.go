@@ -281,9 +281,11 @@ func TestParseFlagsAndResolveTargetVariablesHardening(t *testing.T) {
 			if _, err := parseFlags([]string{"--index", "4294967298"}); err == nil {
 				t.Fatal("expected parseFlags to reject --index > MaxUint32")
 			}
+			overflowIndex := uint(math.MaxUint32)
+			overflowIndex += 3
 			if _, _, err := loadSporkKeyPair(cliOptions{
 				mnemonicEnv:  "UNUSED",
-				accountIndex: uint(math.MaxUint32) + 3,
+				accountIndex: overflowIndex,
 			}); err == nil {
 				t.Fatal("expected loadSporkKeyPair to reject accountIndex > MaxUint32")
 			}
@@ -502,6 +504,44 @@ func TestWaitConfirmRequiresSendConfirmationAndConsistentMomentumSnapshot(t *tes
 		pollInterval:   25 * time.Millisecond,
 	}, &out); err != nil {
 		t.Fatalf("expected success once send is confirmed, got: %v", err)
+	}
+}
+
+func TestAlphanetPublishRequiresExplicitChainID1(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     uint64 `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "ledger.getFrontierMomentum":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"version":2,"chainIdentifier":1,"hash":"%s","height":10,"nextFusionPrice":1000,"nextWorkPrice":1000}}`, req.ID, types.ZeroHash)
+		case "embedded.plasma.getVariables":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"MaxBasePlasmaInMomentum":4200000,"FusedPlasmaTarget":1050000,"PowPlasmaTarget":1050000,"MaxPriceChangePercent":10,"PriceChangeDenominator":20}}`, req.ID)
+		}
+	}))
+	defer srv.Close()
+
+	// --get on Alphanet (chainId=1) works without --chain-id 1.
+	var out bytes.Buffer
+	if err := run(context.Background(), cliOptions{
+		rpcURL:  srv.URL,
+		getOnly: true,
+		timeout: 5 * time.Second,
+	}, &out); err != nil {
+		t.Fatalf("--get on chainId=1 failed: %v", err)
+	}
+
+	// Publishing on Alphanet (chainId=1) WITHOUT --chain-id 1 MUST fail closed.
+	out.Reset()
+	err := run(context.Background(), cliOptions{
+		rpcURL:  srv.URL,
+		profile: "flat",
+		timeout: 5 * time.Second,
+	}, &out)
+	if err == nil || !strings.Contains(err.Error(), "Alphanet mainnet") {
+		t.Fatalf("publish on chainId=1 without --chain-id 1 = %v, want Alphanet mainnet refusal", err)
 	}
 }
 

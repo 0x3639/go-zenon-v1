@@ -50,23 +50,20 @@ const (
 )
 
 // Profiles maps named throughput profiles to validated pow.PlasmaVariables.
-var Profiles = map[string]pow.PlasmaVariables{
-	"stress": {
-		MaxBasePlasmaInMomentum: 25_200_000, // 1,200 simple sends / 10s = 120 TPS hard cap
-		FusedPlasmaTarget:       10_500_000, // 500 sends / 10s = 50 TPS target (100 TPS runs at 2x target)
-		PowPlasmaTarget:         1_050_000,  // 50 sends / 10s = 5 TPS target
-		MaxPriceChangePercent:   10,
-		PriceChangeDenominator:  20,
-	},
-	"flat": {
-		MaxBasePlasmaInMomentum: 25_200_000, // 1,200 simple sends / 10s = 120 TPS hard cap
-		FusedPlasmaTarget:       21_000_000, // 1,000 sends / 10s = 100 TPS target (keeps 100 TPS at floor 1000)
-		PowPlasmaTarget:         1_050_000,  // 50 sends / 10s = 5 TPS target
-		MaxPriceChangePercent:   10,
-		PriceChangeDenominator:  20,
-	},
-	"default": pow.DefaultPlasmaVariables(),
-}
+var Profiles = func() map[string]pow.PlasmaVariables {
+	m := make(map[string]pow.PlasmaVariables, 4)
+	for _, name := range []string{
+		pow.PlasmaProfileStress,
+		pow.PlasmaProfileFlat,
+		pow.PlasmaProfileHigh,
+		pow.PlasmaProfileDefault,
+	} {
+		if v, ok := pow.PlasmaVariablesForProfile(name); ok {
+			m[name] = v
+		}
+	}
+	return m
+}()
 
 type cliOptions struct {
 	rpcURL         string
@@ -864,6 +861,10 @@ func run(ctx context.Context, opts cliOptions, stdout io.Writer) error {
 	if opts.expectedChain > 0 && fm.ChainIdentifier != opts.expectedChain {
 		return fmt.Errorf("chainId mismatch: node reports %d, expected --chain-id %d", fm.ChainIdentifier, opts.expectedChain)
 	}
+	if !opts.getOnly && !opts.dryRun && fm.ChainIdentifier == common.AlphanetParams().ChainIdentifier() && opts.expectedChain != fm.ChainIdentifier {
+		return fmt.Errorf("refusing to publish Plasma.SetVariables on Alphanet mainnet (chainId=%d) without explicit --chain-id %d",
+			fm.ChainIdentifier, fm.ChainIdentifier)
+	}
 
 	var curVarsRPC plasmaVariablesRPC
 	if err := client.Call(ctx, "embedded.plasma.getVariables", []any{}, &curVarsRPC); err != nil {
@@ -925,6 +926,10 @@ func run(ctx context.Context, opts cliOptions, stdout io.Writer) error {
 		}
 		if opts.expectedChain > 0 && fmBefore.ChainIdentifier != opts.expectedChain {
 			return fmt.Errorf("chainId mismatch: node reports %d, expected --chain-id %d", fmBefore.ChainIdentifier, opts.expectedChain)
+		}
+		if !opts.dryRun && fmBefore.ChainIdentifier == common.AlphanetParams().ChainIdentifier() && opts.expectedChain != fmBefore.ChainIdentifier {
+			return fmt.Errorf("refusing to publish Plasma.SetVariables on Alphanet mainnet (chainId=%d) without explicit --chain-id %d",
+				fmBefore.ChainIdentifier, fmBefore.ChainIdentifier)
 		}
 
 		frontierAcct = frontierAccountBlockResp{}
@@ -1099,13 +1104,13 @@ func parseFlags(args []string) (cliOptions, error) {
 	fs := flag.NewFlagSet("plasma-setvars", flag.ContinueOnError)
 	var opts cliOptions
 	fs.StringVar(&opts.rpcURL, "rpc", defaultRPCURL, "Node RPC endpoint (http://, https://, ws://, or wss://)")
-	fs.StringVar(&opts.profile, "profile", "stress", "Throughput profile: stress (120 cap / 50 target), flat (120 cap / 100 target), or default (20 cap / 5 target)")
+	fs.StringVar(&opts.profile, "profile", "stress", "Throughput profile: stress (120 cap / 50 target), flat (120 cap / 100 target), high (150 cap / 120 target), or default (20 cap / 5 target)")
 	fs.Uint64Var(&opts.maxBase, "max-base", 0, "Override maxBasePlasmaInMomentum (range [210000, 2100000000])")
 	fs.Uint64Var(&opts.fusedTarget, "fused-target", 0, "Override fusedPlasmaTarget")
 	fs.Uint64Var(&opts.powTarget, "pow-target", 0, "Override powPlasmaTarget")
 	fs.Uint64Var(&opts.maxPct, "max-pct", 0, "Override maxPriceChangePercent (range [1, 100])")
 	fs.Uint64Var(&opts.denom, "denom", 0, "Override priceChangeDenominator (range [1, 100])")
-	fs.Uint64Var(&opts.expectedChain, "chain-id", 0, "Optional safety check: fail if node chainIdentifier differs (e.g. 73404)")
+	fs.Uint64Var(&opts.expectedChain, "chain-id", 0, "Safety check: fail if node chainIdentifier differs (required when publishing to Alphanet chain-id 1; e.g. 73404 for testnet)")
 	fs.StringVar(&opts.keyFile, "keyfile", "", "Path to Zenon encrypted keyfile for SporkAddress")
 	fs.StringVar(&opts.passwordEnv, "password-env", defaultPasswordEnv, "Environment variable containing keyfile password")
 	fs.StringVar(&opts.passwordFile, "password-file", "", "Path to file containing keyfile password (takes precedence over --password-env)")

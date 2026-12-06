@@ -1360,10 +1360,8 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 					effPF, effPW = pow.ActivePrices(fm.Version, fm.NextFusionPrice, fm.NextWorkPrice)
 					if grace.FusionPrice >= pow.MinResourcePrice && grace.WorkPrice >= pow.MinResourcePrice {
 						effGrace = PriceGrace{}
-						if fm.Height > 1 {
-							if pm, pmErr := ms.HeaderByHeight(fm.Height - 1); pmErr == nil && pm != nil && pm.Hash == fm.PreviousHash {
-								effGrace.FusionPrice, effGrace.WorkPrice = pow.ActivePrices(pm.Version, pm.NextFusionPrice, pm.NextWorkPrice)
-							}
+						if pPF, pPW, ok, pErr := ms.FrontierParentPrices(); pErr == nil && ok {
+							effGrace.FusionPrice, effGrace.WorkPrice = pPF, pPW
 						}
 					}
 				}
