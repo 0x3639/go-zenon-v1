@@ -1987,7 +1987,26 @@ func TestRebroadcastLifetimeAttemptCapAcrossHighAccountCount(t *testing.T) {
 	for pass := 0; pass < 90; pass++ {
 		n := pm.RebroadcastEligibleTxs()
 		totalSent += n
-		_ = drainTxMsgs(probe.out)
+		// Wait for the peer writer goroutine to drain this pass's frames from
+		// BroadcastQueue so tight consecutive pre-DP passes (64 single-block
+		// frames/pass) do not transiently saturate the 50% soft headroom cap on
+		// slow CI runners.
+		got := 0
+		drainDeadline := time.After(5 * time.Second)
+		for got < n {
+			select {
+			case msg := <-probe.out:
+				if msg.Code == protocol.TxMsg {
+					blks, err := protocol.DecodeTxMsg(msg.Payload)
+					if err != nil {
+						t.Fatalf("pass %d DecodeTxMsg: %v", pass, err)
+					}
+					got += len(blks)
+				}
+			case <-drainDeadline:
+				t.Fatalf("pass %d timed out draining rebroadcast frames: got %d/%d", pass, got, n)
+			}
+		}
 		if n == 0 {
 			break
 		}
