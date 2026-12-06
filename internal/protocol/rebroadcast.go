@@ -296,7 +296,7 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 		return 0
 	}
 
-	frontier, fErr := ms.Frontier()
+	frontier, fErr := ms.FrontierHeader()
 	if fErr != nil || frontier == nil {
 		release()
 		return 0
@@ -310,7 +310,7 @@ func (pm *ProtocolManager) RebroadcastEligibleTxs() int {
 		parentPF, parentPW uint64
 	)
 	if isDP && frontier.Height > 1 {
-		if parent, pErr := ms.ByHeight(frontier.Height - 1); pErr == nil && parent != nil && parent.Hash == frontier.PreviousHash {
+		if parent, pErr := ms.HeaderByHeight(frontier.Height - 1); pErr == nil && parent != nil && parent.Hash == frontier.PreviousHash {
 			parentPF, parentPW = pow.ActivePrices(parent.Version, parent.NextFusionPrice, parent.NextWorkPrice)
 			hasParent = parentPF >= pow.MinResourcePrice && parentPW >= pow.MinResourcePrice
 		}

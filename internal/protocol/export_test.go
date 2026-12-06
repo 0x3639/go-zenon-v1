@@ -114,3 +114,17 @@ func (d *Downloader) CacheAccountingErr() error {
 	defer d.mu.Unlock()
 	return lup189CacheAccountingErrLocked(d)
 }
+
+// SetTxBatchMaxPendingForTest overrides the outbound TxMsg coalescer's pending
+// block cap so tests can deterministically exercise overflow ordering and bounds.
+func (pm *ProtocolManager) SetTxBatchMaxPendingForTest(limit int) {
+	pm.txBatch.mu.Lock()
+	pm.txBatch.maxPending = limit
+	pm.txBatch.mu.Unlock()
+}
+
+// TxBatchPendingLenForTest reports the current number of pending blocks buffered
+// inside the outbound TxMsg coalescer.
+func (pm *ProtocolManager) TxBatchPendingLenForTest() int {
+	return pm.txBatch.pendingLen()
+}

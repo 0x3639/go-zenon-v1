@@ -1890,3 +1890,227 @@ func TestSporkIndexBaseHeightAdvancesPastRecentHashWindow(t *testing.T) {
 		t.Fatalf("Identifier after RollbackTo(%d) = %+v, want hash %s", wantBase, idx.Identifier(), hashes[wantBase])
 	}
 }
+
+func TestMomentumStoreFrontierHeaderAndKVReader(t *testing.T) {
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.VersionedOptions{
+		FullDelete:          true,
+		PreserveEmptyValues: true,
+		RollbackLimit:       32,
+	})
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer mp.Close()
+
+	makeMom := func(height uint64, prev types.Hash, nextPF uint64, headers int) *nom.Momentum {
+		content := make(nom.MomentumContent, headers)
+		for i := range content {
+			var h types.Hash
+			binary.BigEndian.PutUint64(h[:8], height)
+			binary.BigEndian.PutUint64(h[8:16], uint64(i+1))
+			var addr types.Address
+			addr[0] = byte(i%200 + 1)
+			content[i] = types.AccountHeader{
+				Address:    addr,
+				HashHeight: types.HashHeight{Hash: h, Height: uint64(i + 1)},
+			}
+		}
+		m := &nom.Momentum{
+			Version:         2,
+			ChainIdentifier: 73404,
+			PreviousHash:    prev,
+			Height:          height,
+			TimestampUnix:   1_770_000_000 + height*10,
+			Content:         content,
+			ChangesHash:     testHash(byte(height)),
+			NextFusionPrice: nextPF,
+			NextWorkPrice:   1_000,
+		}
+		m.Hash = m.ComputeHash()
+		return m
+	}
+
+	m1 := makeMom(1, types.ZeroHash, 1_000, 0)
+	m2 := makeMom(2, m1.Hash, 1_070, 250)
+	for _, m := range []*nom.Momentum{m1, m2} {
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  storage.NewPatch(),
+		}); err != nil {
+			t.Fatalf("AddMomentumTransaction h=%d: %v", m.Height, err)
+		}
+	}
+
+	ms, rel := mp.GetFrontierMomentumStore()
+	defer rel()
+
+	// FrontierHeader decodes metadata without Content and populates both local and pool caches.
+	hdr, err := ms.FrontierHeader()
+	if err != nil {
+		t.Fatalf("FrontierHeader: %v", err)
+	}
+	if hdr == nil || hdr.Identifier() != m2.Identifier() || hdr.NextFusionPrice != 1_070 || hdr.ChainIdentifier != 73404 {
+		t.Fatalf("unexpected FrontierHeader: %+v", hdr)
+	}
+	if len(hdr.Content) != 0 {
+		t.Fatalf("FrontierHeader populated Content len=%d, want 0", len(hdr.Content))
+	}
+
+	// Second call and WithAccountOverlay child share the cached header pointer lock-free.
+	hdr2, err := ms.FrontierHeader()
+	if err != nil || hdr2 != hdr {
+		t.Fatalf("expected cached FrontierHeader pointer reuse, got (%p, %v) want %p", hdr2, err, hdr)
+	}
+	ovAddr := testUserAddr(0x55)
+	acctOv := storage.AcquireOverlay(ms.GetAccountStore(ovAddr).KVReader(), nil, nil)
+	defer storage.ReleaseOverlay(acctOv)
+	acctOv.Put([]byte{0x04, 'a'}, []byte("val-a"))
+	acctOv.Put([]byte{0x04, 'b'}, []byte("val-b"))
+	acctOv.Put([]byte{0x04, 'c'}, []byte("val-c"))
+
+	acctWrapped := ms.WithAccountOverlay(ovAddr, acctOv)
+	hdr3, err := acctWrapped.FrontierHeader()
+	if err != nil || hdr3 != hdr {
+		t.Fatalf("expected WithAccountOverlay cached FrontierHeader pointer reuse, got (%p, %v) want %p", hdr3, err, hdr)
+	}
+	// Verify WithAccountOverlay point reads and bounded iteration.
+	ovPref := AccountStorePrefix(ovAddr)
+	kB := append(append([]byte(nil), ovPref[:]...), 0x04, 'b')
+	gotB, cB, err := acctWrapped.KVReader().Get(kB)
+	if err != nil || !bytes.Equal(gotB, []byte("val-b")) {
+		t.Fatalf("WithAccountOverlay.Get(b) = (%q, %v), want val-b", gotB, err)
+	}
+	if cB != nil {
+		_ = cB.Close()
+	}
+	kLower := append(append([]byte(nil), ovPref[:]...), 0x04, 'a')
+	kUpper := append(append([]byte(nil), ovPref[:]...), 0x04, 'c') // excludes 'c'
+	it, err := acctWrapped.KVReader().NewIter(kLower, kUpper)
+	if err != nil {
+		t.Fatalf("WithAccountOverlay.NewIter: %v", err)
+	}
+	var iterKeys []byte
+	for ok := it.First(); ok; ok = it.Next() {
+		k := it.Key()
+		iterKeys = append(iterKeys, k[len(k)-1])
+	}
+	if !bytes.Equal(iterKeys, []byte{'a', 'b'}) {
+		t.Fatalf("WithAccountOverlay forward iter = %q, want ab", iterKeys)
+	}
+	if !it.Last() || it.Key()[len(it.Key())-1] != 'b' {
+		t.Fatalf("WithAccountOverlay Last() = (%v, %x), want 'b'", it.Valid(), it.Key())
+	}
+	if !it.SeekLT(kB) || it.Key()[len(it.Key())-1] != 'a' {
+		t.Fatalf("WithAccountOverlay SeekLT(b) = (%v, %x), want 'a'", it.Valid(), it.Key())
+	}
+	if !it.SeekGE(kB) || it.Key()[len(it.Key())-1] != 'b' {
+		t.Fatalf("WithAccountOverlay SeekGE(b) = (%v, %x), want 'b'", it.Valid(), it.Key())
+	}
+	_ = it.Close()
+
+	// General WithReader MUST NOT inherit cached frontier headers when a replacement
+	// reader masks [0x02]||height while still delegating [0x00] (Identifier).
+	masked := ms.WithReader(&maskHeightRecordReader{inner: ms.KVReader(), maskHeight: m2.Height})
+	hdrMasked, err := masked.FrontierHeader()
+	if err != nil || hdrMasked != nil {
+		t.Fatalf("masked WithReader.FrontierHeader() = (%+v, %v), want (nil, nil) matching HeaderByHeight", hdrMasked, err)
+	}
+	byHMasked, err := masked.HeaderByHeight(m2.Height)
+	if err != nil || byHMasked != nil {
+		t.Fatalf("masked WithReader.HeaderByHeight(%d) = (%+v, %v), want (nil, nil)", m2.Height, byHMasked, err)
+	}
+
+	// KVReader returns raw [0x01]||hash height bytes directly without decoding MomentumProto.
+	var hashKey [1 + types.HashSize]byte
+	hashKey[0] = PrefixHeightByHash
+	copy(hashKey[1:], m2.Hash[:])
+	rawH, closer, err := ms.KVReader().Get(hashKey[:])
+	if err != nil {
+		t.Fatalf("KVReader.Get(HeightByHash): %v", err)
+	}
+	if closer != nil {
+		_ = closer.Close()
+	}
+	if len(rawH) != 8 || binary.BigEndian.Uint64(rawH) != 2 {
+		t.Fatalf("KVReader HeightByHash = %x, want be_u64(2)", rawH)
+	}
+
+	// Scope shared header cache by pinned view epoch: pin a reader BEFORE Pop,
+	// pop M2, re-add M2 with the exact same (Hash, Height) and a DIFFERENT Signature,
+	// then let the old pinned view read FrontierHeader() — a fresh view MUST observe
+	// the new Signature, never the old cached header.
+	m2.Signature = bytes.Repeat([]byte{0x11}, 64)
+	if err := mp.Pop(); err != nil {
+		t.Fatalf("Pop before sig test: %v", err)
+	}
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2.Copy()},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("AddMomentumTransaction m2 sig1: %v", err)
+	}
+	oldMS, relOld := mp.GetFrontierMomentumStore()
+	defer relOld()
+
+	if err := mp.Pop(); err != nil {
+		t.Fatalf("Pop sig1: %v", err)
+	}
+	m2Sig2 := m2.Copy()
+	m2Sig2.Signature = bytes.Repeat([]byte{0x22}, 64)
+	if m2Sig2.ComputeHash() != m2.Hash {
+		t.Fatalf("signature change unexpectedly altered momentum hash")
+	}
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2Sig2},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("AddMomentumTransaction m2 sig2: %v", err)
+	}
+
+	// Old pinned view decodes AFTER the Pop+re-add (attempting to publish old epoch).
+	oldHdr, err := oldMS.FrontierHeader()
+	if err != nil || oldHdr == nil || !bytes.Equal(oldHdr.Signature, bytes.Repeat([]byte{0x11}, 64)) {
+		t.Fatalf("old pinned FrontierHeader signature = %x (err=%v), want 0x11*64", oldHdr.Signature, err)
+	}
+
+	// Fresh view MUST see sig2, never sig1!
+	newMS, relNew := mp.GetFrontierMomentumStore()
+	defer relNew()
+	newHdr, err := newMS.FrontierHeader()
+	if err != nil || newHdr == nil || !bytes.Equal(newHdr.Signature, bytes.Repeat([]byte{0x22}, 64)) {
+		t.Fatalf("new FrontierHeader signature = %x (err=%v), want 0x22*64", newHdr.Signature, err)
+	}
+
+	// Pop invalidates MomentumPool's frontier header cache cleanly.
+	if err := mp.Pop(); err != nil {
+		t.Fatalf("Pop: %v", err)
+	}
+	msAfter, relAfter := mp.GetFrontierMomentumStore()
+	defer relAfter()
+	hdrAfter, err := msAfter.FrontierHeader()
+	if err != nil || hdrAfter == nil || hdrAfter.Identifier() != m1.Identifier() || hdrAfter.NextFusionPrice != 1_000 {
+		t.Fatalf("FrontierHeader after Pop = (%+v, %v), want m1", hdrAfter, err)
+	}
+}
+
+type maskHeightRecordReader struct {
+	inner      storage.KVReader
+	maskHeight uint64
+}
+
+func (r *maskHeightRecordReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if len(key) == 9 && key[0] == PrefixEntryByHeight && binary.BigEndian.Uint64(key[1:9]) == r.maskHeight {
+		return nil, nopCloser{}, storage.ErrNotFound
+	}
+	return r.inner.Get(key)
+}
+
+func (r *maskHeightRecordReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	return r.inner.NewIter(lower, upper)
+}

@@ -30,7 +30,7 @@ func resolveExpectedChainID(b *Backend) uint64 {
 	expected := b.params().ChainIdentifier()
 	if b.MomentumPool != nil {
 		if ms, rel := b.MomentumPool.GetFrontierMomentumStore(); ms != nil {
-			if frontier, err := ms.Frontier(); err == nil && frontier != nil && frontier.ChainIdentifier != 0 {
+			if frontier, err := ms.FrontierHeader(); err == nil && frontier != nil && frontier.ChainIdentifier != 0 {
 				expected = frontier.ChainIdentifier
 			}
 			rel()
@@ -505,7 +505,7 @@ func publishRawTransactionAttempt(ctx context.Context, b *Backend, blk *nom.Acco
 		if err != nil {
 			return err
 		}
-		if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil && frontier.ChainIdentifier != 0 {
+		if frontier, fErr := ms.FrontierHeader(); fErr == nil && frontier != nil && frontier.ChainIdentifier != 0 {
 			expectedChainID = frontier.ChainIdentifier
 		}
 		if blk.TokenStandard != types.ZeroTokenStandard {
@@ -598,7 +598,7 @@ func publishRawTransactionAttempt(ctx context.Context, b *Backend, blk *nom.Acco
 	}
 	isDP := false
 	pF, pW := pow.MinResourcePrice, pow.MinResourcePrice
-	if frontier, fErr := ms.Frontier(); fErr == nil && frontier != nil {
+	if frontier, fErr := ms.FrontierHeader(); fErr == nil && frontier != nil {
 		isDP = b.MomentumPool.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
 		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 	}

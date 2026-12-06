@@ -1,9 +1,11 @@
 package chain
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sync/atomic"
 
@@ -34,22 +36,36 @@ const (
 // pass, but its sender is not at fault.
 var ErrHistoricalSporkStateUnavailable = errors.New("chain: historical spork state unavailable for acknowledgement check")
 
+// cachedMomentumHeader pairs a canonical frontier (epoch, Hash, Height) with its
+// decoded header-only Momentum (Content == nil). Scoping hits by the pinned
+// FrontierView's monotonic commit epoch prevents a reader pinned before a Pop
+// from serving stale Signature bytes if the same (Hash, Height) is re-added
+// with a different signature.
+type cachedMomentumHeader struct {
+	epoch uint64
+	hh    types.HashHeight
+	hdr   *nom.Momentum
+}
+
 // MomentumStore provides typed read and staged-write access to global Zenon
 // momentum state (momentums, account stores, mailboxes, confirmation heights,
 // cached ZNN balances, account headers, sporks, and timestamp binary search).
 type MomentumStore struct {
-	reader      storage.KVReader
-	hot         *storage.HotStateCache
-	overlay     *storage.FlatOverlay
-	sporkIdx    *SporkIndex
-	timeIdx     *TimestampIndex
-	delegIdx    *DelegationIndex
-	chainCache  *cache.ChainCache
-	storeLoader func(types.HashHeight) (*MomentumStore, func(), error)
-	anchorTip   types.HashHeight
-	canonStore  *storage.VersionedStore
-	pinnedView  *storage.FrontierView
-	rollbackSeq *atomic.Uint64
+	reader           storage.KVReader
+	hot              *storage.HotStateCache
+	overlay          *storage.FlatOverlay
+	sporkIdx         *SporkIndex
+	timeIdx          *TimestampIndex
+	delegIdx         *DelegationIndex
+	chainCache       *cache.ChainCache
+	storeLoader      func(types.HashHeight) (*MomentumStore, func(), error)
+	anchorTip        types.HashHeight
+	canonStore       *storage.VersionedStore
+	pinnedView       *storage.FrontierView
+	rollbackSeq      *atomic.Uint64
+	frontierHdrCache *atomic.Pointer[cachedMomentumHeader]
+	localFrontierHdr atomic.Pointer[cachedMomentumHeader]
+	hdrCacheDisabled bool
 }
 
 // NewMomentumStoreReader constructs a read-only MomentumStore over reader
@@ -206,27 +222,322 @@ func (ms *MomentumStore) resolvePinnedView() *storage.FrontierView {
 	return nil
 }
 
+// setFrontierHeaderCache attaches a shared content-addressed frontier header
+// cache (owned by MomentumPool) so repeated FrontierHeader lookups across fresh
+// FrontierView-backed MomentumStores avoid redundant protobuf decoding.
+func (ms *MomentumStore) setFrontierHeaderCache(c *atomic.Pointer[cachedMomentumHeader]) {
+	if ms == nil {
+		return
+	}
+	ms.frontierHdrCache = c
+}
+
 // WithReader returns a read-only MomentumStore over reader that inherits ms's
 // metadata accelerators (SporkIndex, TimestampIndex, DelegationIndex,
 // ChainCache, storeLoader, anchorTip, canonStore, pinnedView, rollbackSeq) without
-// inheriting ms's HotStateCache or FlatOverlay. Used when layering per-account
-// block overrides over an immutable parent MomentumStore.
+// inheriting ms's HotStateCache, FlatOverlay, or cached frontier headers (since
+// an arbitrary replacement reader may mask or override momentum records).
+// Callers overlaying only a single account's keys should use WithAccountOverlay,
+// which preserves momentum keys and reuses the frontier header cache safely.
 func (ms *MomentumStore) WithReader(reader storage.KVReader) *MomentumStore {
 	if ms == nil {
 		return NewMomentumStoreReader(reader, nil, nil, nil)
 	}
 	return &MomentumStore{
-		reader:      reader,
-		sporkIdx:    ms.sporkIdx,
-		timeIdx:     ms.timeIdx,
-		delegIdx:    ms.delegIdx,
-		chainCache:  ms.chainCache,
-		storeLoader: ms.storeLoader,
-		anchorTip:   ms.anchorTip,
-		canonStore:  ms.canonStore,
-		pinnedView:  ms.resolvePinnedView(),
-		rollbackSeq: ms.rollbackSeq,
+		reader:           reader,
+		sporkIdx:         ms.sporkIdx,
+		timeIdx:          ms.timeIdx,
+		delegIdx:         ms.delegIdx,
+		chainCache:       ms.chainCache,
+		storeLoader:      ms.storeLoader,
+		anchorTip:        ms.anchorTip,
+		canonStore:       ms.canonStore,
+		pinnedView:       ms.resolvePinnedView(),
+		rollbackSeq:      ms.rollbackSeq,
+		hdrCacheDisabled: true,
 	}
+}
+
+// WithAccountOverlay returns a read-only MomentumStore that redirects reads
+// under [0x03]||addr to acctOverlay while delegating all other keys (including
+// all momentum headers [0x00]/[0x02] and other accounts) to ms. Because
+// momentum keys are preserved unchanged, read-only snapshot header caches are
+// safely inherited.
+func (ms *MomentumStore) WithAccountOverlay(addr types.Address, acctOverlay *storage.FlatOverlay) *MomentumStore {
+	if ms == nil || acctOverlay == nil {
+		return ms
+	}
+	ovReader := &accountOverrideKVReader{
+		parent:      ms.KVReader(),
+		addrPrefix:  AccountStorePrefix(addr),
+		acctOverlay: acctOverlay,
+	}
+	child := ms.WithReader(ovReader)
+	if !ms.hdrCacheDisabled && ms.overlay == nil {
+		child.hdrCacheDisabled = false
+		child.frontierHdrCache = ms.frontierHdrCache
+		if c := ms.localFrontierHdr.Load(); c != nil {
+			child.localFrontierHdr.Store(c)
+		}
+	}
+	return child
+}
+
+// accountOverrideKVReader redirects reads under [0x03]||addr to an in-momentum
+// per-account FlatOverlay while delegating all other keys to parent.
+type accountOverrideKVReader struct {
+	parent      storage.KVReader
+	addrPrefix  [1 + types.AddressSize]byte
+	acctOverlay *storage.FlatOverlay
+}
+
+func (r *accountOverrideKVReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if bytes.HasPrefix(key, r.addrPrefix[:]) {
+		val, ok, err := r.acctOverlay.Get(key[len(r.addrPrefix):])
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if !ok {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		return val, nopCloser{}, nil
+	}
+	return r.parent.Get(key)
+}
+
+func (r *accountOverrideKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	if bytes.HasPrefix(lower, r.addrPrefix[:]) {
+		relLower := lower[len(r.addrPrefix):]
+		var relUpper []byte
+		if len(upper) >= len(r.addrPrefix) && bytes.HasPrefix(upper, r.addrPrefix[:]) {
+			relUpper = upper[len(r.addrPrefix):]
+		}
+		inner, err := r.acctOverlay.NewIter(relLower, relUpper)
+		if err != nil {
+			return nil, err
+		}
+		return &accountOverridePrefixIter{
+			inner:  inner,
+			prefix: r.addrPrefix[:],
+			lower:  append([]byte(nil), lower...),
+			upper:  append([]byte(nil), upper...),
+		}, nil
+	}
+	return r.parent.NewIter(lower, upper)
+}
+
+type accountOverridePrefixIter struct {
+	inner  storage.KVIterator
+	prefix []byte
+	lower  []byte
+	upper  []byte
+	keyBuf []byte
+	valid  bool
+}
+
+func (it *accountOverridePrefixIter) currentFullKey() []byte {
+	if !it.inner.Valid() {
+		return nil
+	}
+	ik := it.inner.Key()
+	it.keyBuf = append(it.keyBuf[:0], it.prefix...)
+	it.keyBuf = append(it.keyBuf, ik...)
+	return it.keyBuf
+}
+
+func (it *accountOverridePrefixIter) inBounds() bool {
+	if !it.inner.Valid() {
+		return false
+	}
+	k := it.currentFullKey()
+	if len(it.lower) > 0 && bytes.Compare(k, it.lower) < 0 {
+		return false
+	}
+	if len(it.upper) > 0 && bytes.Compare(k, it.upper) >= 0 {
+		return false
+	}
+	return true
+}
+
+func (it *accountOverridePrefixIter) First() bool {
+	if !it.inner.First() {
+		it.valid = false
+		return false
+	}
+	for it.inner.Valid() {
+		k := it.currentFullKey()
+		if len(it.lower) > 0 && bytes.Compare(k, it.lower) < 0 {
+			it.inner.Next()
+			continue
+		}
+		if len(it.upper) > 0 && bytes.Compare(k, it.upper) >= 0 {
+			it.valid = false
+			return false
+		}
+		it.valid = true
+		return true
+	}
+	it.valid = false
+	return false
+}
+
+func (it *accountOverridePrefixIter) Last() bool {
+	if !it.inner.Last() {
+		it.valid = false
+		return false
+	}
+	for it.inner.Valid() {
+		k := it.currentFullKey()
+		if len(it.upper) > 0 && bytes.Compare(k, it.upper) >= 0 {
+			it.inner.Prev()
+			continue
+		}
+		if len(it.lower) > 0 && bytes.Compare(k, it.lower) < 0 {
+			it.valid = false
+			return false
+		}
+		it.valid = true
+		return true
+	}
+	it.valid = false
+	return false
+}
+
+func (it *accountOverridePrefixIter) Next() bool {
+	if !it.valid {
+		return false
+	}
+	if !it.inner.Next() {
+		it.valid = false
+		return false
+	}
+	it.valid = it.inBounds()
+	return it.valid
+}
+
+func (it *accountOverridePrefixIter) Prev() bool {
+	if !it.valid {
+		return false
+	}
+	if !it.inner.Prev() {
+		it.valid = false
+		return false
+	}
+	it.valid = it.inBounds()
+	return it.valid
+}
+
+func (it *accountOverridePrefixIter) SeekGE(key []byte) bool {
+	if len(it.upper) > 0 && bytes.Compare(key, it.upper) >= 0 {
+		it.valid = false
+		return false
+	}
+	if len(it.lower) > 0 && bytes.Compare(key, it.lower) < 0 {
+		key = it.lower
+	}
+	if !bytes.HasPrefix(key, it.prefix) {
+		if bytes.Compare(key, it.prefix) < 0 {
+			return it.First()
+		}
+		it.valid = false
+		return false
+	}
+	if !it.inner.SeekGE(key[len(it.prefix):]) {
+		it.valid = false
+		return false
+	}
+	it.valid = it.inBounds()
+	return it.valid
+}
+
+func (it *accountOverridePrefixIter) SeekLT(key []byte) bool {
+	if len(it.lower) > 0 && bytes.Compare(key, it.lower) <= 0 {
+		it.valid = false
+		return false
+	}
+	if len(it.upper) > 0 && bytes.Compare(key, it.upper) > 0 {
+		key = it.upper
+	}
+	if !bytes.HasPrefix(key, it.prefix) {
+		if bytes.Compare(key, it.prefix) > 0 {
+			return it.Last()
+		}
+		it.valid = false
+		return false
+	}
+	if !it.inner.SeekLT(key[len(it.prefix):]) {
+		it.valid = false
+		return false
+	}
+	it.valid = it.inBounds()
+	return it.valid
+}
+
+func (it *accountOverridePrefixIter) Valid() bool { return it.valid }
+func (it *accountOverridePrefixIter) Key() []byte {
+	if !it.valid {
+		return nil
+	}
+	return it.keyBuf
+}
+func (it *accountOverridePrefixIter) Value() []byte {
+	if !it.valid {
+		return nil
+	}
+	return it.inner.Value()
+}
+func (it *accountOverridePrefixIter) Error() error { return it.inner.Error() }
+func (it *accountOverridePrefixIter) Close() error {
+	it.valid = false
+	return it.inner.Close()
+}
+
+// KVReader returns a read-only storage.KVReader over ms's raw logical keyspace
+// (respecting ms's FlatOverlay, HotStateCache, and underlying reader without
+// decoding or re-encoding stored protobuf values).
+func (ms *MomentumStore) KVReader() storage.KVReader {
+	if ms == nil {
+		return emptyKVReader{}
+	}
+	if ms.overlay == nil && ms.hot == nil && ms.reader != nil {
+		return ms.reader
+	}
+	return &momentumStoreRawKVReader{ms: ms}
+}
+
+type emptyKVReader struct{}
+
+func (emptyKVReader) Get([]byte) ([]byte, io.Closer, error) {
+	return nil, nopCloser{}, storage.ErrNotFound
+}
+
+func (emptyKVReader) NewIter(_, _ []byte) (storage.KVIterator, error) {
+	return emptyIterator{}, nil
+}
+
+type momentumStoreRawKVReader struct {
+	ms *MomentumStore
+}
+
+func (r *momentumStoreRawKVReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if r == nil || r.ms == nil {
+		return nil, nopCloser{}, storage.ErrNotFound
+	}
+	val, ok, err := r.ms.get(key)
+	if err != nil {
+		return nil, nopCloser{}, err
+	}
+	if !ok {
+		return nil, nopCloser{}, storage.ErrNotFound
+	}
+	return val, nopCloser{}, nil
+}
+
+func (r *momentumStoreRawKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
+	if r == nil || r.ms == nil {
+		return emptyIterator{}, nil
+	}
+	return r.ms.newIter(lower, upper)
 }
 
 // HasStoreLoader reports whether ms has a custom storeLoader attached.
@@ -372,6 +683,52 @@ func (ms *MomentumStore) Frontier() (*nom.Momentum, error) {
 	return ms.ByHeight(hh.Height)
 }
 
+// FrontierHeader returns the frontier Momentum with Content omitted (nil), or
+// (nil, nil) if empty.
+//
+// On immutable MVCC snapshot stores (read-only FrontierView or WithReader
+// wrappers over one), the decoded header is memoized lock-free keyed by exact
+// frontier (Hash, Height) so repeated hot-path callers (block verification,
+// AccountPool admission, MomentumVM execution) pay zero Content decoding or
+// full-momentum storage read overhead on high-TPS momentums.
+//
+// Callers MUST NOT mutate the returned *nom.Momentum.
+func (ms *MomentumStore) FrontierHeader() (*nom.Momentum, error) {
+	hh, err := ms.Identifier()
+	if err != nil || hh.Height == 0 {
+		return nil, err
+	}
+	pv := ms.resolvePinnedView()
+	cacheable := ms.overlay == nil && !ms.hdrCacheDisabled && pv != nil
+	if cacheable {
+		epoch := pv.Epoch()
+		if c := ms.localFrontierHdr.Load(); c != nil && c.epoch == epoch && c.hh == hh {
+			return c.hdr, nil
+		}
+		if ms.frontierHdrCache != nil {
+			if c := ms.frontierHdrCache.Load(); c != nil && c.epoch == epoch && c.hh == hh {
+				ms.localFrontierHdr.Store(c)
+				return c.hdr, nil
+			}
+		}
+	}
+	hdr, err := ms.HeaderByHeight(hh.Height)
+	if err != nil || hdr == nil {
+		return hdr, err
+	}
+	if cacheable && hdr.Identifier() == hh {
+		epoch := pv.Epoch()
+		entry := &cachedMomentumHeader{epoch: epoch, hh: hh, hdr: hdr}
+		ms.localFrontierHdr.Store(entry)
+		if ms.frontierHdrCache != nil {
+			if cur := ms.frontierHdrCache.Load(); cur == nil || epoch >= cur.epoch {
+				ms.frontierHdrCache.CompareAndSwap(cur, entry)
+			}
+		}
+	}
+	return hdr, nil
+}
+
 // ByHeight returns the Momentum stored at [0x02] || be_u64(height),
 // or (nil, nil) if absent or height == 0.
 func (ms *MomentumStore) ByHeight(height uint64) (*nom.Momentum, error) {
@@ -382,13 +739,42 @@ func (ms *MomentumStore) ByHeight(height uint64) (*nom.Momentum, error) {
 	key[0] = PrefixEntryByHeight
 	binary.BigEndian.PutUint64(key[1:9], height)
 
-	raw, ok, err := ms.get(key[:])
+	var m *nom.Momentum
+	ok, err := ms.viewValue(key[:], func(raw []byte) error {
+		var decErr error
+		m, decErr = nom.DeserializeMomentumProto(raw)
+		if decErr != nil {
+			return fmt.Errorf("%w: momentum height %d: %v", ErrCorruptEncoding, height, decErr)
+		}
+		return nil
+	})
 	if err != nil || !ok {
 		return nil, err
 	}
-	m, err := nom.DeserializeMomentumProto(raw)
-	if err != nil {
-		return nil, fmt.Errorf("%w: momentum height %d: %v", ErrCorruptEncoding, height, err)
+	return m, nil
+}
+
+// HeaderByHeight returns the Momentum stored at [0x02] || be_u64(height) with
+// Content omitted (nil), or (nil, nil) if absent or height == 0.
+func (ms *MomentumStore) HeaderByHeight(height uint64) (*nom.Momentum, error) {
+	if height == 0 {
+		return nil, nil
+	}
+	var key [9]byte
+	key[0] = PrefixEntryByHeight
+	binary.BigEndian.PutUint64(key[1:9], height)
+
+	var m *nom.Momentum
+	ok, err := ms.viewValue(key[:], func(raw []byte) error {
+		var decErr error
+		m, decErr = nom.DeserializeMomentumHeaderProto(raw)
+		if decErr != nil {
+			return fmt.Errorf("%w: momentum height %d: %v", ErrCorruptEncoding, height, decErr)
+		}
+		return nil
+	})
+	if err != nil || !ok {
+		return nil, err
 	}
 	return m, nil
 }

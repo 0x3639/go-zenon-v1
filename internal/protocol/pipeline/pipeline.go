@@ -234,6 +234,115 @@ func PreverifyDetailedMomentum(dm *nom.DetailedMomentum, params *common.Protocol
 	return out
 }
 
+const minParallelSingleMomentumBlocks = 64
+
+// preverifyDetailedMomentumParallel executes Stage-2 stateless cryptographic
+// checks on a single DetailedMomentum, fanning out per-block PreverifyAccountBlock
+// across up to workers goroutines when the momentum carries many blocks (e.g.
+// 1,000–1,200 blocks under 100+ TPS Dynamic Plasma).
+func preverifyDetailedMomentumParallel(
+	ctx context.Context,
+	dm *nom.DetailedMomentum,
+	params *common.ProtocolParams,
+	workers int,
+) (*PreverifiedDetailed, error) {
+	if workers <= 1 || dm == nil || dm.Momentum == nil || len(dm.AccountBlocks) < minParallelSingleMomentumBlocks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return PreverifyDetailedMomentum(dm, params), nil
+	}
+	if params == nil {
+		params = common.AlphanetParams()
+	}
+
+	out := &PreverifiedDetailed{
+		Detailed:  dm,
+		StructErr: ValidateStructuralCorrespondence(dm),
+	}
+	pm := verifier.PreverifyMomentum(dm.Momentum)
+	contractRules := vmerr.ContractReceiveRulesActiveWithParams(params, dm.Momentum.Height)
+
+	seen := make(map[*nom.AccountBlock]struct{}, len(dm.AccountBlocks))
+	targets := make([]*nom.AccountBlock, 0, len(dm.AccountBlocks))
+	stack := make([]*nom.AccountBlock, 0, len(dm.AccountBlocks))
+	for _, blk := range dm.AccountBlocks {
+		if blk != nil {
+			stack = append(stack, blk)
+		}
+	}
+	for len(stack) > 0 {
+		blk := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, ok := seen[blk]; ok {
+			continue
+		}
+		seen[blk] = struct{}{}
+		if blk.BlockType != nom.BlockTypeContractSend || contractRules {
+			targets = append(targets, blk)
+		}
+		for _, desc := range blk.DescendantBlocks {
+			if desc != nil {
+				stack = append(stack, desc)
+			}
+		}
+	}
+
+	pm.Blocks = make(map[*nom.AccountBlock]*verifier.PreverifiedBlock, len(targets))
+	if len(targets) < minParallelSingleMomentumBlocks {
+		for _, blk := range targets {
+			pm.Blocks[blk] = verifier.PreverifyAccountBlock(blk)
+		}
+		out.Preverified = pm
+		return out, nil
+	}
+
+	if workers > len(targets) {
+		workers = len(targets)
+	}
+	verdicts := make([]*verifier.PreverifiedBlock, len(targets))
+	tg, err := common.NewBoundedTaskGroup(ctx, workers)
+	if err != nil {
+		return nil, err
+	}
+	chunkSize := (len(targets) + workers - 1) / workers
+	var doneWg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		start := w * chunkSize
+		if start >= len(targets) {
+			break
+		}
+		end := start + chunkSize
+		if end > len(targets) {
+			end = len(targets)
+		}
+		doneWg.Add(1)
+		if !tg.Go(func(wctx context.Context) {
+			defer doneWg.Done()
+			for i := start; i < end; i++ {
+				if wctx.Err() != nil {
+					return
+				}
+				verdicts[i] = verifier.PreverifyAccountBlock(targets[i])
+			}
+		}) {
+			doneWg.Done()
+		}
+	}
+	doneWg.Wait()
+	tg.Stop()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for i, pv := range verdicts {
+		if pv != nil {
+			pm.Blocks[targets[i]] = pv
+		}
+	}
+	out.Preverified = pm
+	return out, nil
+}
+
 // PreverifyBatch runs Stage-2 stateless pre-verification across up to workers
 // goroutines managed by a bounded common.TaskGroup (zero detached goroutines).
 func PreverifyBatch(
@@ -253,6 +362,13 @@ func PreverifyBatch(
 	}
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
+	}
+	if len(batch) == 1 {
+		res, err := preverifyDetailedMomentumParallel(ctx, batch[0], params, workers)
+		if err != nil {
+			return nil, err
+		}
+		return []*PreverifiedDetailed{res}, nil
 	}
 	if workers > len(batch) {
 		workers = len(batch)

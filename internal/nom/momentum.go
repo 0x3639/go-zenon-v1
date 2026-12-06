@@ -214,6 +214,20 @@ func (m *Momentum) SerializeProto() ([]byte, error) {
 
 // DeserializeMomentumProto decodes canonical MomentumProto wire bytes (tags 1..13).
 func DeserializeMomentumProto(b []byte) (*Momentum, error) {
+	return deserializeMomentumProto(b, true)
+}
+
+// DeserializeMomentumHeaderProto decodes canonical MomentumProto wire bytes
+// while skipping field 8 (repeated AccountHeader Content), returning a
+// *Momentum with all header fields populated and Content == nil.
+//
+// Field 8 wire framing (WireBytes + valid length prefix) is still validated so
+// malformed encodings fail closed identically to DeserializeMomentumProto.
+func DeserializeMomentumHeaderProto(b []byte) (*Momentum, error) {
+	return deserializeMomentumProto(b, false)
+}
+
+func deserializeMomentumProto(b []byte, includeContent bool) (*Momentum, error) {
 	m := &Momentum{}
 	var hasHash, hasPrev, hasChanges bool
 	pos := 0
@@ -314,11 +328,13 @@ func DeserializeMomentumProto(b []byte) (*Momentum, error) {
 				return nil, err
 			}
 			pos += vn
-			hdr, err := DecodeAccountHeaderProto(raw)
-			if err != nil {
-				return nil, err
+			if includeContent {
+				hdr, err := DecodeAccountHeaderProto(raw)
+				if err != nil {
+					return nil, err
+				}
+				m.Content = append(m.Content, hdr)
 			}
-			m.Content = append(m.Content, hdr)
 		case 9:
 			if typ != proto.WireBytes {
 				return nil, ErrInvalidWireType

@@ -115,7 +115,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 	}
 
 	// Momentum-level staging overlay over immutable parentStore (pooled; P4-08).
-	parentReader := &momentumStoreKVReader{ms: parentStore}
+	parentReader := parentStore.KVReader()
 	momOverlay := storage.AcquireOverlay(parentReader, nil, nil)
 	defer storage.ReleaseOverlay(momOverlay)
 	momStore := chain.NewMomentumStoreOverlay(momOverlay, nil, nil)
@@ -166,20 +166,12 @@ func (mvm *MomentumVM) ApplyMomentum(
 		// earlier block in this same momentum already advanced blk.Address's chain.
 		evalStore := parentStore
 		if acctOv, exists := perAccountOverlays[blk.Address]; exists {
-			ovReader := &accountOverrideKVReader{
-				parent:      parentReader,
-				addrPrefix:  chain.AccountStorePrefix(blk.Address),
-				acctOverlay: acctOv,
-			}
-			evalStore = parentStore.WithReader(ovReader)
+			evalStore = parentStore.WithAccountOverlay(blk.Address, acctOv)
 		}
 
-		blockVctx := verifier.NewStoreContext(evalStore, nil, nil, params)
-		if opts.StoreLoader != nil {
-			blockVctx = blockVctx.WithMomentumStoreLoader(opts.StoreLoader)
-		}
-		if opts.Preverified != nil {
-			blockVctx = blockVctx.WithPreverifiedMomentum(opts.Preverified)
+		blockVctx := parentVctx
+		if evalStore != parentStore {
+			blockVctx = parentVctx.WithMomentumStore(evalStore)
 		}
 
 		applyOpts := ApplyOptions{
@@ -212,7 +204,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 				}
 				acctOv, exists := perAccountOverlays[blk.Address]
 				if !exists {
-					acctOv = storage.AcquireOverlay(&accountStoreKVReader{as: parentStore.GetAccountStore(blk.Address)}, nil, nil)
+					acctOv = storage.AcquireOverlay(parentStore.GetAccountStore(blk.Address).KVReader(), nil, nil)
 					perAccountOverlays[blk.Address] = acctOv
 				}
 				applyPatchToOverlay(acctOv, storedAccountPatch)
@@ -641,47 +633,4 @@ func (r *momentumStoreKVReader) NewIter(lower, upper []byte) (storage.KVIterator
 		}, nil
 	}
 	return emptyKVIterator{}, nil
-}
-
-// accountOverrideKVReader redirects reads under [0x03]||addr to an in-momentum
-// per-account FlatOverlay while delegating all other keys to immutable parent.
-type accountOverrideKVReader struct {
-	parent      storage.KVReader
-	addrPrefix  [1 + types.AddressSize]byte
-	acctOverlay *storage.FlatOverlay
-}
-
-func (r *accountOverrideKVReader) Get(key []byte) ([]byte, io.Closer, error) {
-	if bytes.HasPrefix(key, r.addrPrefix[:]) {
-		val, ok, err := r.acctOverlay.Get(key[len(r.addrPrefix):])
-		if err != nil {
-			return nil, nopCloser{}, err
-		}
-		if !ok {
-			return nil, nopCloser{}, storage.ErrNotFound
-		}
-		return val, nopCloser{}, nil
-	}
-	return r.parent.Get(key)
-}
-
-func (r *accountOverrideKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
-	if bytes.HasPrefix(lower, r.addrPrefix[:]) {
-		relLower := lower[len(r.addrPrefix):]
-		var relUpper []byte
-		if len(upper) >= len(r.addrPrefix) && bytes.HasPrefix(upper, r.addrPrefix[:]) {
-			relUpper = upper[len(r.addrPrefix):]
-		}
-		inner, err := r.acctOverlay.NewIter(relLower, relUpper)
-		if err != nil {
-			return nil, err
-		}
-		return &prefixAddIterator{
-			inner:  inner,
-			prefix: r.addrPrefix[:],
-			lower:  append([]byte(nil), lower...),
-			upper:  append([]byte(nil), upper...),
-		}, nil
-	}
-	return r.parent.NewIter(lower, upper)
 }

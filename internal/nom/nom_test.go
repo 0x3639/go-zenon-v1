@@ -958,6 +958,73 @@ func TestMomentumComputeHashOptionalRLPAndGenesisWireStrip(t *testing.T) {
 	}
 }
 
+func TestDeserializeMomentumHeaderProto(t *testing.T) {
+	content := make(MomentumContent, 1_200)
+	for i := range content {
+		var h types.Hash
+		h[0] = byte(i)
+		h[1] = byte(i >> 8)
+		var addr types.Address
+		addr[0] = byte(i % 200)
+		content[i] = types.AccountHeader{
+			Address:    addr,
+			HashHeight: types.HashHeight{Hash: h, Height: uint64(i + 1)},
+		}
+	}
+	m := &Momentum{
+		Version:         2,
+		ChainIdentifier: 73404,
+		PreviousHash:    sampleHash(0x11),
+		Height:          42,
+		TimestampUnix:   1_770_000_000,
+		Data:            []byte("high-tps"),
+		Content:         content,
+		ChangesHash:     sampleHash(0x22),
+		PublicKey:       bytes.Repeat([]byte{0xab}, 32),
+		Signature:       bytes.Repeat([]byte{0xcd}, 64),
+		NextFusionPrice: 1_070,
+		NextWorkPrice:   1_010,
+	}
+	m.Hash = m.ComputeHash()
+
+	raw, err := m.SerializeProto()
+	if err != nil {
+		t.Fatalf("SerializeProto: %v", err)
+	}
+	full, err := DeserializeMomentumProto(raw)
+	if err != nil {
+		t.Fatalf("DeserializeMomentumProto: %v", err)
+	}
+	hdr, err := DeserializeMomentumHeaderProto(raw)
+	if err != nil {
+		t.Fatalf("DeserializeMomentumHeaderProto: %v", err)
+	}
+	if len(hdr.Content) != 0 {
+		t.Fatalf("DeserializeMomentumHeaderProto populated Content len=%d, want 0", len(hdr.Content))
+	}
+	if hdr.Version != full.Version ||
+		hdr.ChainIdentifier != full.ChainIdentifier ||
+		hdr.Hash != full.Hash ||
+		hdr.PreviousHash != full.PreviousHash ||
+		hdr.Height != full.Height ||
+		hdr.TimestampUnix != full.TimestampUnix ||
+		!bytes.Equal(hdr.Data, full.Data) ||
+		hdr.ChangesHash != full.ChangesHash ||
+		!bytes.Equal(hdr.PublicKey, full.PublicKey) ||
+		!bytes.Equal(hdr.Signature, full.Signature) ||
+		hdr.NextFusionPrice != full.NextFusionPrice ||
+		hdr.NextWorkPrice != full.NextWorkPrice {
+		t.Fatalf("DeserializeMomentumHeaderProto header mismatch: got %+v, want %+v", hdr, full)
+	}
+
+	// Malformed wire type for field 8 (varint instead of bytes) must still fail closed.
+	bad := append([]byte(nil), raw...)
+	bad = append(bad, (8<<3)|byte(0), 0x01) // field 8 with WireVarint
+	if _, err := DeserializeMomentumHeaderProto(bad); !errors.Is(err, ErrInvalidWireType) {
+		t.Fatalf("bad field 8 wire type: got err=%v, want %v", err, ErrInvalidWireType)
+	}
+}
+
 var benchNomHashSink types.Hash
 
 func BenchmarkAccountBlockComputeHash(b *testing.B) {

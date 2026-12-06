@@ -485,7 +485,7 @@ func (c *accountBlockFormatCache) confirmationForHeight(confH uint64) *RPCConfir
 	if cd, ok := c.momConfs[confH]; ok {
 		return cd
 	}
-	m, err := c.ms.ByHeight(confH)
+	m, err := c.ms.HeaderByHeight(confH)
 	if err != nil || m == nil {
 		c.momConfs[confH] = nil
 		return nil

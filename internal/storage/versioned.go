@@ -179,6 +179,15 @@ func newFrontierView(store *VersionedStore, height uint64, hash types.Hash, epoc
 	return v
 }
 
+// Epoch returns the monotonic commit epoch of this FrontierView (0 if nil).
+// Every frontier publication (Commit or Pop) on a VersionedStore bumps its epoch.
+func (v *FrontierView) Epoch() uint64 {
+	if v == nil {
+		return 0
+	}
+	return v.epoch
+}
+
 // Retain increments the reference count on v. Callers must already hold a live
 // reference to v.
 func (v *FrontierView) Retain() {

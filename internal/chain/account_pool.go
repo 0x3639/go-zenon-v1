@@ -312,9 +312,10 @@ type cachedViewRelease struct {
 }
 
 type accountPoolMomentumHelpers struct {
-	sporkIdx    *SporkIndex
-	chainCache  *cache.ChainCache
-	rollbackSeq *atomic.Uint64
+	sporkIdx         *SporkIndex
+	chainCache       *cache.ChainCache
+	rollbackSeq      *atomic.Uint64
+	frontierHdrCache *atomic.Pointer[cachedMomentumHeader]
 }
 
 func noopRelease() {}
@@ -393,13 +394,18 @@ func (ap *AccountPool) attachMomentumHelpers(sporkIdx *SporkIndex, cc *cache.Cha
 }
 
 func (ap *AccountPool) attachMomentumHelpersWithRollbackSeq(sporkIdx *SporkIndex, cc *cache.ChainCache, rollbackSeq *atomic.Uint64) {
+	ap.attachMomentumHelpersWithHeaderCache(sporkIdx, cc, rollbackSeq, nil)
+}
+
+func (ap *AccountPool) attachMomentumHelpersWithHeaderCache(sporkIdx *SporkIndex, cc *cache.ChainCache, rollbackSeq *atomic.Uint64, frontierHdrCache *atomic.Pointer[cachedMomentumHeader]) {
 	if ap == nil {
 		return
 	}
 	ap.momHelpers.Store(&accountPoolMomentumHelpers{
-		sporkIdx:    sporkIdx,
-		chainCache:  cc,
-		rollbackSeq: rollbackSeq,
+		sporkIdx:         sporkIdx,
+		chainCache:       cc,
+		rollbackSeq:      rollbackSeq,
+		frontierHdrCache: frontierHdrCache,
 	})
 }
 
@@ -1315,14 +1321,17 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 		var sporkIdx *SporkIndex
 		var cc *cache.ChainCache
 		var rollbackSeq *atomic.Uint64
+		var frontierHdrCache *atomic.Pointer[cachedMomentumHeader]
 		if h := ap.momHelpers.Load(); h != nil {
 			sporkIdx = h.sporkIdx
 			cc = h.chainCache
 			rollbackSeq = h.rollbackSeq
+			frontierHdrCache = h.frontierHdrCache
 		}
 		ms := NewMomentumStoreReader(view, nil, sporkIdx, nil)
 		ms.SetChainCache(cc)
 		ms.SetRollbackSeq(rollbackSeq)
+		ms.setFrontierHeaderCache(frontierHdrCache)
 		if vs, ok := ap.stable.(*storage.VersionedStore); ok && (sporkIdx != nil || cc != nil) {
 			ms.SetCanonicalStore(vs)
 		}
@@ -1347,12 +1356,12 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 		if sporkIdx != nil {
 			effIsDP = sporkIdx.IsSporkActiveAt(view.Height, types.DynamicPlasmaSpork)
 			if effIsDP {
-				if fm, fmErr := ms.Frontier(); fmErr == nil && fm != nil {
+				if fm, fmErr := ms.FrontierHeader(); fmErr == nil && fm != nil {
 					effPF, effPW = pow.ActivePrices(fm.Version, fm.NextFusionPrice, fm.NextWorkPrice)
 					if grace.FusionPrice >= pow.MinResourcePrice && grace.WorkPrice >= pow.MinResourcePrice {
 						effGrace = PriceGrace{}
 						if fm.Height > 1 {
-							if pm, pmErr := ms.ByHeight(fm.Height - 1); pmErr == nil && pm != nil && pm.Hash == fm.PreviousHash {
+							if pm, pmErr := ms.HeaderByHeight(fm.Height - 1); pmErr == nil && pm != nil && pm.Hash == fm.PreviousHash {
 								effGrace.FusionPrice, effGrace.WorkPrice = pow.ActivePrices(pm.Version, pm.NextFusionPrice, pm.NextWorkPrice)
 							}
 						}

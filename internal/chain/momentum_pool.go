@@ -130,6 +130,12 @@ type MomentumPool struct {
 	// torn or ABA ChainCache spork reads on concurrent pinned views.
 	rollbackSeq atomic.Uint64
 
+	// frontierHdrCache memoizes the latest decoded header-only frontier Momentum
+	// (Content == nil) keyed by exact (Hash, Height) so lock-free readers across
+	// AccountPool, verifier, Pillar, and MomentumVM avoid re-decoding O(|Content|)
+	// protobuf headers on every block.
+	frontierHdrCache atomic.Pointer[cachedMomentumHeader]
+
 	listenersMu          sync.RWMutex
 	listeners            []ChainEventListener
 	hasListeners         atomic.Bool
@@ -241,7 +247,7 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		params:      params,
 	}
 	if cfg.AccountPool != nil {
-		cfg.AccountPool.attachMomentumHelpersWithRollbackSeq(sporkIdx, cfg.ChainCache, &mp.rollbackSeq)
+		cfg.AccountPool.attachMomentumHelpersWithHeaderCache(sporkIdx, cfg.ChainCache, &mp.rollbackSeq, &mp.frontierHdrCache)
 	}
 	if cfg.AccountPool != nil && cfg.AccountPool.UncommittedBlockCount() > 0 {
 		mp.accountPoolNeedsPrune.Store(true)
@@ -469,6 +475,7 @@ func (mp *MomentumPool) GetFrontierMomentumStore() (*MomentumStore, func()) {
 	ms.SetChainCache(mp.chainCache)
 	ms.SetCanonicalStore(mp.nomStore)
 	ms.SetRollbackSeq(&mp.rollbackSeq)
+	ms.setFrontierHeaderCache(&mp.frontierHdrCache)
 	return ms, view.Release
 }
 
@@ -495,6 +502,7 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 		ms.SetChainCache(mp.chainCache)
 		ms.SetCanonicalStore(mp.nomStore)
 		ms.SetRollbackSeq(&mp.rollbackSeq)
+		ms.setFrontierHeaderCache(&mp.frontierHdrCache)
 		return ms, view.Release, nil
 	}
 
@@ -1709,6 +1717,7 @@ func (mp *MomentumPool) loadMomentumAtLocked(height uint64) (*nom.Momentum, erro
 }
 
 func (mp *MomentumPool) syncIndexesAfterPopLocked(targetHeight uint64) error {
+	mp.frontierHdrCache.Store(nil)
 	view := mp.nomStore.AcquireView()
 	if view == nil {
 		return ErrMomentumPoolClosed

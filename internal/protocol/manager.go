@@ -253,6 +253,10 @@ type ManagerConfig struct {
 	// SpillDir is where the Downloader spills a staged reorg candidate
 	// (DownloaderConfig.SpillDir). "" uses os.TempDir().
 	SpillDir string
+	// TxBroadcastFlushWindow configures outbound TxMsg coalescing window
+	// (0 defaults to DefaultTxBroadcastFlushWindow = 25ms; < 0 disables
+	// coalescing and enqueues each BroadcastTxs call immediately).
+	TxBroadcastFlushWindow time.Duration
 }
 
 type peerBudgetEntry struct {
@@ -298,6 +302,11 @@ type ProtocolManager struct {
 	rebroadcastListener *rebroadcastMomentumListener
 	rebroadcaster       *txRebroadcaster
 
+	// txBatch coalesces outbound TxMsg frames over txFlushWindow (owned by tg).
+	txFlushWindow time.Duration
+	txBatch       *txBroadcaster
+	txBatchActive atomic.Bool
+
 	// deferredTxBytes is the TxMsg wire size currently retained by all peers'
 	// deferred admission queues (bounded by MaxDeferredTxBytes).
 	deferredTxBytes atomic.Int64
@@ -338,6 +347,10 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 	statusTO := cfg.StatusTimeout
 	if statusTO <= 0 {
 		statusTO = StatusHandshakeTimeout
+	}
+	txFlush := cfg.TxBroadcastFlushWindow
+	if txFlush == 0 {
+		txFlush = DefaultTxBroadcastFlushWindow
 	}
 
 	genHash := cfg.GenesisHash
@@ -408,6 +421,8 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		budgets:         make(map[p2p.NodeID]*list.Element, 64),
 		rebroadcastWake: make(chan struct{}, 1),
 		rebroadcaster:   newTxRebroadcaster(),
+		txFlushWindow:   txFlush,
+		txBatch:         newTxBroadcaster(),
 	}
 	pm.rebroadcastListener = &rebroadcastMomentumListener{pm: pm}
 
@@ -500,6 +515,10 @@ func (pm *ProtocolManager) Start(ctx context.Context) error {
 		pm.mp.RegisterListener(pm.rebroadcastListener)
 	}
 	tg.Go(pm.runTxRebroadcaster)
+	if pm.txFlushWindow > 0 && pm.txBatch != nil {
+		pm.txBatchActive.Store(true)
+		tg.Go(pm.runTxBroadcaster)
+	}
 	pm.tg = tg
 	return nil
 }
@@ -512,6 +531,7 @@ func (pm *ProtocolManager) Stop() {
 	pm.tg = nil
 	pm.tgMu.Unlock()
 
+	pm.txBatchActive.Store(false)
 	if pm.mp != nil && pm.rebroadcastListener != nil {
 		pm.mp.UnregisterListener(pm.rebroadcastListener)
 	}
@@ -526,6 +546,9 @@ func (pm *ProtocolManager) Stop() {
 	pm.pipe.Stop()
 	if tg != nil {
 		tg.Stop()
+	}
+	if pm.txBatch != nil {
+		pm.txBatch.clear()
 	}
 }
 
@@ -1293,7 +1316,7 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 		}
 		defer release()
 
-		frontier, fErr := ms.Frontier()
+		frontier, fErr := ms.FrontierHeader()
 		if fErr != nil {
 			frontier = nil
 		}
@@ -1321,7 +1344,7 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 			// boundary drop race; ContentSelector and momentum verification
 			// still strictly enforce ValidPrice against the exact momentum prices.
 			if gossip && isDP && frontier.Height > 1 && !types.IsEmbeddedAddress(blk.Address) {
-				if parent, pErr := ms.ByHeight(frontier.Height - 1); pErr == nil && parent != nil && parent.Hash == frontier.PreviousHash {
+				if parent, pErr := ms.HeaderByHeight(frontier.Height - 1); pErr == nil && parent != nil && parent.Hash == frontier.PreviousHash {
 					grace.FusionPrice, grace.WorkPrice = pow.ActivePrices(parent.Version, parent.NextFusionPrice, parent.NextWorkPrice)
 				}
 			}
@@ -1436,31 +1459,17 @@ func (pm *ProtocolManager) BroadcastMomentum(dm *nom.DetailedMomentum, propagate
 
 // BroadcastTxs propagates blocks via TxMsg (0x12) to peers that do not yet know
 // them, disconnecting any peer hitting ErrTxQueueOverflow with DiscUselessPeer
-// (spec/08 §2.2, OWNERSHIP.tsv).
+// (spec/08 §2.2, OWNERSHIP.tsv). When ProtocolManager is running with outbound
+// coalescing enabled, blocks are batched across a short flush window (default
+// 25ms, flushing immediately at 64 blocks or 512 KiB) so 100–200+ TPS bursts do
+// not flood BroadcastQueueMaxMsgs (1,024) with single-block frames.
 func (pm *ProtocolManager) BroadcastTxs(blocks []*nom.AccountBlock) {
-	if len(blocks) == 0 {
+	if len(blocks) == 0 || pm.PeerCount() == 0 {
 		return
 	}
-	peers := pm.snapshotPeers()
-	for _, p := range peers {
-		var toSend []*nom.AccountBlock
-		var hashes []types.Hash
-		for _, blk := range blocks {
-			if blk == nil || p.queue.KnownTxs().Has(blk.Hash) {
-				continue
-			}
-			toSend = append(toSend, blk)
-			hashes = append(hashes, blk.Hash)
-		}
-		if len(toSend) == 0 {
-			continue
-		}
-		payload, err := EncodeTxMsg(toSend)
-		if err != nil {
-			continue
-		}
-		if err := p.queue.EnqueueTx(hashes, payload); errors.Is(err, ErrTxQueueOverflow) {
-			p.Disconnect(p2p.DiscUselessPeer)
-		}
+	if pm.txBatchActive.Load() && pm.txBatch != nil {
+		pm.enqueueTxBatch(blocks)
+		return
 	}
+	pm.broadcastTxsNow(blocks)
 }
