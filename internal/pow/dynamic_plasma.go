@@ -3,7 +3,6 @@ package pow
 import (
 	"encoding/binary"
 	"errors"
-	"math"
 	"math/bits"
 	"strings"
 
@@ -349,10 +348,10 @@ func NextResourcePrice(price, used, target uint64, vars PlasmaVariables) uint64 
 	if p1Hi > pMaxHi || (p1Hi == pMaxHi && p1Lo > pMaxLo) {
 		outHi, outLo = pMaxHi, pMaxLo
 	}
-	if outHi > 0 {
-		return math.MaxUint64
-	}
-	if outLo < MinResourcePrice {
+	// Match go-zenon dp.NextResourcePrice (dp/dp.go:152): nextPriceBig is clamped
+	// >= MinResourcePrice in arbitrary-precision big.Int and converted via
+	// (*big.Int).Uint64() (low 64 bits mod 2^64).
+	if outHi == 0 && outLo < MinResourcePrice {
 		return MinResourcePrice
 	}
 	return outLo

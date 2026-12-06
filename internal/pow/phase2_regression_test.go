@@ -123,9 +123,6 @@ func refNextResourcePriceBig(price, used, target uint64, vars PlasmaVariables) u
 	if p1.Cmp(minRes) < 0 {
 		p1 = minRes
 	}
-	if !p1.IsUint64() {
-		return math.MaxUint64
-	}
 	return p1.Uint64()
 }
 
@@ -161,12 +158,12 @@ func TestPhase2_P212_P214_NextResourcePriceExactDifferentialAndEdgeCases(t *test
 		t.Fatalf("pct=250 step-down = %d, want %d", got, want)
 	}
 
-	// 3. uint64 overflow saturates cleanly at math.MaxUint64 without panic or wrap.
-	if got := NextResourcePrice(math.MaxUint64, 200, 100, vars); got != math.MaxUint64 {
-		t.Fatalf("overflow step-up = %d, want MaxUint64", got)
+	// 3. uint64 overflow matches go-zenon dp.NextResourcePrice ((*big.Int).Uint64() low-64-bit truncation).
+	if got, want := NextResourcePrice(math.MaxUint64, 200, 100, vars), refNextResourcePriceBig(math.MaxUint64, 200, 100, vars); got != want {
+		t.Fatalf("overflow step-up = %d, want %d", got, want)
 	}
-	if got := NextResourcePrice(math.MaxUint64, math.MaxUint64, 1, varsHighPct); got != math.MaxUint64 {
-		t.Fatalf("extreme overflow step-up = %d, want MaxUint64", got)
+	if got, want := NextResourcePrice(math.MaxUint64, math.MaxUint64, 1, varsHighPct), refNextResourcePriceBig(math.MaxUint64, math.MaxUint64, 1, varsHighPct); got != want {
+		t.Fatalf("extreme overflow step-up = %d, want %d", got, want)
 	}
 
 	// 4. Exhaustive edge + randomized differential parity vs exact math/big oracle.

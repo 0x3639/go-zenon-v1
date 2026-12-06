@@ -417,10 +417,8 @@ func (m *CancelFuseMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom
 	if err != nil {
 		return nil, err
 	}
-	nextFused, underflow := curFused.Sub(info.Amount)
-	if underflow {
-		return nil, errPlasmaUnderflow
-	}
+	// Match go-zenon CancelFuseMethod.ReceiveBlock (plasma.go:157-165) + math.U256 ABI pack.
+	nextFused, _ := curFused.Sub(info.Amount)
 	// Deletes [0x02] || beneficiary when nextFused == 0 so ChainCache writes [] zero-marker.
 	if err := SaveFusedAmount(ctx, info.Beneficiary, nextFused); err != nil {
 		return nil, err

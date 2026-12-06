@@ -87,13 +87,10 @@ func AddReward(ctx VmContext, epoch uint64, addr types.Address, znn, qsr common.
 	if err != nil {
 		return err
 	}
-	nextZnn, ov1 := dep.Znn.Add(znn)
-	nextQsr, ov2 := dep.Qsr.Add(qsr)
-	if ov1 || ov2 {
-		return errUint256Overflow
-	}
-	dep.Znn = nextZnn
-	dep.Qsr = nextQsr
+	// Match go-zenon addReward (common.go:127-135) + math.U256 ABI pack:
+	// two's-complement wrap modulo 2^256 rather than failing with rollback.
+	dep.Znn, _ = dep.Znn.Add(znn)
+	dep.Qsr, _ = dep.Qsr.Add(qsr)
 	if err := SaveRewardDeposit(ctx, dep); err != nil {
 		return err
 	}
@@ -102,13 +99,8 @@ func AddReward(ctx VmContext, epoch uint64, addr types.Address, znn, qsr common.
 	if err != nil {
 		return err
 	}
-	histZnn, ov3 := hist.Znn.Add(znn)
-	histQsr, ov4 := hist.Qsr.Add(qsr)
-	if ov3 || ov4 {
-		return errUint256Overflow
-	}
-	hist.Znn = histZnn
-	hist.Qsr = histQsr
+	hist.Znn, _ = hist.Znn.Add(znn)
+	hist.Qsr, _ = hist.Qsr.Add(qsr)
 	return SaveRewardDepositHistory(ctx, hist)
 }
 
@@ -175,7 +167,7 @@ func TimeChallenge(ctx VmContext, methodName string, paramsHash types.Hash, dela
 		}
 		return true, nil
 	}
-	if frontier.Height <= info.ChallengeStartHeight || frontier.Height-info.ChallengeStartHeight <= delay {
+	if info.ChallengeStartHeight+delay >= frontier.Height {
 		return false, vmerr.ErrTimeChallengeNotDue
 	}
 	info.ParamsHash = types.ZeroHash
@@ -305,10 +297,7 @@ func (m DepositQsrMethod) ReceiveBlock(ctx VmContext, sendBlock *nom.AccountBloc
 	if err != nil {
 		return nil, err
 	}
-	next, overflow := dep.Qsr.Add(sendBlock.Amount)
-	if overflow {
-		return nil, errUint256Overflow
-	}
+	next, _ := dep.Qsr.Add(sendBlock.Amount)
 	if err := SaveQsrDeposit(ctx, sendBlock.Address, next); err != nil {
 		return nil, err
 	}
