@@ -107,6 +107,9 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 		return err
 	}
 	if stats == nil {
+		if abi_common.IsConsensusHardeningEnforced(ctx) {
+			return errors.New("pillar: nil epoch stats")
+		}
 		return vmerr.InternalError(errors.New("pillar: nil epoch stats"))
 	}
 	if len(stats.Pillars) == 0 {

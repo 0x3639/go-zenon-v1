@@ -23,8 +23,8 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
-// Canonical 4-byte selectors for the 5 post-DynamicPlasmaSpork send validation
-// gates (spec/05 §4 #2, spec/07 §3, §5, §6).
+// Canonical 4-byte selectors for the 6 post-DynamicPlasmaSpork send validation
+// gates (spec/05 §4 #2, spec/07 §3, §5, §6, and #151 RemoveTokenPair).
 var (
 	selLiquiditySetTokenTuple     = [4]byte{0xf0, 0xad, 0x68, 0xdb} // SetTokenTuple(string[],uint32[],uint32[],uint256[])
 	selHtlcUnlock                 = [4]byte{0xd3, 0x37, 0x91, 0xd3} // Unlock(hash,bytes)
@@ -418,8 +418,8 @@ func (vm *VM) ApplyTransfer(ctx *AccountVmContext, block *nom.AccountBlock) erro
 	return ctx.SubBalance(block.TokenStandard, block.Amount)
 }
 
-// checkSporkGatedSendRules enforces all 5 post-DynamicPlasmaSpork send-block
-// validation rules specified in spec/05 §4 #2 (including PR #347 secp256k1).
+// checkSporkGatedSendRules enforces all 6 post-DynamicPlasmaSpork send-block
+// validation rules specified in spec/05 §4 #2 (including PR #347 secp256k1 and #151).
 func checkSporkGatedSendRules(block *nom.AccountBlock) error {
 	if block == nil || len(block.Data) < 4 {
 		return nil

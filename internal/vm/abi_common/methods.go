@@ -87,28 +87,24 @@ func AddReward(ctx VmContext, epoch uint64, addr types.Address, znn, qsr common.
 	if err != nil {
 		return err
 	}
+	hist, err := GetRewardDepositHistory(ctx, addr, epoch)
+	if err != nil {
+		return err
+	}
 	hardened := IsConsensusHardeningEnforced(ctx)
 	// Pre-spork matches go-zenon addReward + math.U256 ABI pack (mod 2^256 wrap);
-	// post-spork rejects uint256 overflow (#160).
+	// post-spork checks all four sums before writing either record (#160).
 	nextDepZnn, ovDepZnn := dep.Znn.Add(znn)
 	nextDepQsr, ovDepQsr := dep.Qsr.Add(qsr)
-	if hardened && (ovDepZnn || ovDepQsr) {
+	nextHistZnn, ovHistZnn := hist.Znn.Add(znn)
+	nextHistQsr, ovHistQsr := hist.Qsr.Add(qsr)
+	if hardened && (ovDepZnn || ovDepQsr || ovHistZnn || ovHistQsr) {
 		return vmerr.ErrInvalidTokenOrAmount
 	}
 	dep.Znn = nextDepZnn
 	dep.Qsr = nextDepQsr
 	if err := SaveRewardDeposit(ctx, dep); err != nil {
 		return err
-	}
-
-	hist, err := GetRewardDepositHistory(ctx, addr, epoch)
-	if err != nil {
-		return err
-	}
-	nextHistZnn, ovHistZnn := hist.Znn.Add(znn)
-	nextHistQsr, ovHistQsr := hist.Qsr.Add(qsr)
-	if hardened && (ovHistZnn || ovHistQsr) {
-		return vmerr.ErrInvalidTokenOrAmount
 	}
 	hist.Znn = nextHistZnn
 	hist.Qsr = nextHistQsr
