@@ -703,7 +703,18 @@ func TestConsensusHardeningSpork_PostActivationParity(t *testing.T) {
 	}
 	_ = abi_common.AddReward(rewCtx, 0, owner, common.MaxUint256(), common.ZeroUint256())
 	if err := abi_common.AddReward(rewCtx, 0, owner, common.FromUint64(1), common.ZeroUint256()); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
-		t.Fatalf("AddReward uint256 overflow post-spork = %v, want ErrInvalidTokenOrAmount", err)
+		t.Fatalf("AddReward deposit ZNN overflow post-spork = %v, want ErrInvalidTokenOrAmount", err)
+	}
+	// History-only QSR overflow must fail BEFORE mutating RewardDeposit.
+	histOnlyAddr := newKP(0x49).addr
+	_ = abi_common.SaveRewardDepositHistory(rewCtx, &abi_common.RewardDepositHistory{
+		Address: histOnlyAddr, Epoch: 3, Znn: common.ZeroUint256(), Qsr: common.MaxUint256(),
+	})
+	if err := abi_common.AddReward(rewCtx, 3, histOnlyAddr, common.ZeroUint256(), common.FromUint64(1)); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("AddReward history-only QSR overflow post-spork = %v, want ErrInvalidTokenOrAmount", err)
+	}
+	if depAfter, _ := abi_common.GetRewardDeposit(rewCtx, histOnlyAddr); !depAfter.Qsr.IsZero() {
+		t.Fatalf("AddReward mutated RewardDeposit.Qsr (%s) before history overflow rejection", depAfter.Qsr)
 	}
 
 	// 5. #161: RegisterLegacy rejects PillarCount == 0 with ErrNotEnoughSlots.
@@ -749,62 +760,108 @@ func TestConsensusHardeningSpork_PostActivationParity(t *testing.T) {
 		t.Fatalf("TimeChallenge overflow post-spork = %v, want ErrTimeChallengeNotDue", err)
 	}
 
-	// 7. #163: PTLC VerifyWitnessWithMode exercises strict BIP-340 verification.
+	// 7. #163: PTLC VerifyWitnessWithMode exercises strict BIP-340 verification & error precedence.
 	vecPK, _ := hex.DecodeString("F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9")
 	var vecMsg [32]byte
 	vecSig, _ := hex.DecodeString("E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA821525F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0")
 	if err := ptlc.VerifyWitnessWithMode(ptlc.PointTypeBIP340, vecPK, vecMsg, vecSig, true); err != nil {
 		t.Fatalf("VerifyWitnessWithMode(strict=true) = %v, want nil", err)
 	}
+	badSigRGeP, _ := hex.DecodeString("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F69E89B4C5564D00349106B8497785DD7D1D713A8AE82B32FA79D5F7FC407D39B")
+	badPubKey, _ := hex.DecodeString("EEFDEA4CDB677750A420FEE807EACF21EB9898AE79B9768766E4FAA04A2D4A34")
+	if err := ptlc.VerifyWitnessWithMode(ptlc.PointTypeBIP340, badPubKey, vecMsg, badSigRGeP, true); !errors.Is(err, vmerr.ErrInvalidPointSignature) {
+		t.Fatalf("VerifyWitnessWithMode(r>=p + invalid lock) = %v, want ErrInvalidPointSignature", err)
+	}
 
-	// 8. #165: Pillar.Update refunds toGive to RewardWithdrawAddress when delegation detail is absent post-spork.
-	for _, enforced := range []bool{false, true} {
-		uCtx := newParityVmCtx(types.PillarContract, 500, t0+86400+3600+10, params)
-		uCtx.sporks[types.DynamicPlasmaSpork] = enforced
-		uCtx.statsProvider = &stubEpochStatsProvider{
-			ticker: election.NewTicker(t0),
-			stats: map[uint64]*engine.EpochStats{
-				0: {
-					Epoch:       0,
-					TotalWeight: common.FromUint64(1000),
-					Pillars: map[string]*engine.PillarEpochStat{
-						"SoloPillar": {
-							Name:             "SoloPillar",
-							ProducedBlockNum: 10,
-							ExpectedBlockNum: 10,
-							Weight:           common.FromUint64(1000),
+	// 8. #165: Pillar.Update refunds exact toGive to RewardWithdrawAddress when delegation
+	//    detail is absent or nil post-spork, and aligns nil EpochStats failure class.
+	delPerMom, prodPerMom := params.PillarRewardPerMomentum(0)
+	del10, _ := delPerMom.Mul(common.FromUint64(10))
+	prod10, _ := prodPerMom.Mul(common.FromUint64(10))
+	wantEpochTotal, _ := del10.Add(prod10)
+	updPillarM, _ := pillar.NewContract(params).GetMethod(pillar.SelectorUpdate)
+
+	for _, tc := range []struct {
+		name        string
+		delegations map[string]*engine.PillarDelegationDetail
+	}{
+		{"missing_key", map[string]*engine.PillarDelegationDetail{}},
+		{"nil_entry", map[string]*engine.PillarDelegationDetail{"SoloPillar": nil}},
+	} {
+		for _, enforced := range []bool{false, true} {
+			uCtx := newParityVmCtx(types.PillarContract, 500, t0+86400+3600+10, params)
+			uCtx.sporks[types.DynamicPlasmaSpork] = enforced
+			uCtx.statsProvider = &stubEpochStatsProvider{
+				ticker: election.NewTicker(t0),
+				stats: map[uint64]*engine.EpochStats{
+					0: {
+						Epoch:       0,
+						TotalWeight: common.FromUint64(1000),
+						Pillars: map[string]*engine.PillarEpochStat{
+							"SoloPillar": {
+								Name:             "SoloPillar",
+								ProducedBlockNum: 10,
+								ExpectedBlockNum: 10,
+								Weight:           common.FromUint64(1000),
+							},
 						},
 					},
 				},
-			},
-			delegations: map[uint64]map[string]*engine.PillarDelegationDetail{
-				0: {}, // missing entry for "SoloPillar"
-			},
+				delegations: map[uint64]map[string]*engine.PillarDelegationDetail{
+					0: tc.delegations,
+				},
+			}
+			rewAddr := newKP(0x66).addr
+			_ = pillar.SavePillarInfo(uCtx, &pillar.PillarInfo{
+				Name:                         "SoloPillar",
+				BlockProducingAddress:        newKP(0x65).addr,
+				RewardWithdrawAddress:        rewAddr,
+				StakeAddress:                 owner,
+				Amount:                       common.FromUint64(1_500_000_000_000),
+				RegistrationTime:             int64(t0),
+				GiveBlockRewardPercentage:    100,
+				GiveDelegateRewardPercentage: 100,
+				PillarType:                   pillar.PillarTypeNormal,
+			})
+			if _, err := updPillarM.ReceiveBlock(uCtx, &nom.AccountBlock{
+				Address: owner, ToAddress: types.PillarContract, TokenStandard: types.ZnnTokenStandard, Data: abi_common.PackUpdate(),
+			}); err != nil {
+				t.Fatalf("Pillar.Update(%s, enforced=%v): %v", tc.name, enforced, err)
+			}
+			dep, _ := abi_common.GetRewardDeposit(uCtx, rewAddr)
+			hist, _ := abi_common.GetRewardDepositHistory(uCtx, rewAddr, 0)
+			if !enforced {
+				if !dep.Znn.IsZero() || !hist.Znn.IsZero() {
+					t.Fatalf("pre-spork (%s) expected 0 ZNN deposit/history, got dep=%s hist=%s", tc.name, dep.Znn, hist.Znn)
+				}
+			} else {
+				if dep.Znn != wantEpochTotal || hist.Znn != wantEpochTotal {
+					t.Fatalf("post-spork (%s) expected exact %s in deposit (%s) and history (%s)", tc.name, wantEpochTotal, dep.Znn, hist.Znn)
+				}
+			}
 		}
-		rewAddr := newKP(0x66).addr
-		_ = pillar.SavePillarInfo(uCtx, &pillar.PillarInfo{
-			Name:                         "SoloPillar",
-			BlockProducingAddress:        newKP(0x65).addr,
-			RewardWithdrawAddress:        rewAddr,
-			StakeAddress:                 owner,
-			Amount:                       common.FromUint64(1_500_000_000_000),
-			RegistrationTime:             int64(t0),
-			GiveBlockRewardPercentage:    100,
-			GiveDelegateRewardPercentage: 100,
-			PillarType:                   pillar.PillarTypeNormal,
-		})
-		updPillarM, _ := pillar.NewContract(params).GetMethod(pillar.SelectorUpdate)
-		if _, err := updPillarM.ReceiveBlock(uCtx, &nom.AccountBlock{
+	}
+
+	// Nil EpochStats: pre-spork returns vmerr.InternalError (fatal, matching v0.0.10.x);
+	// post-spork returns a plain non-internal rollback error (matching go-zenon).
+	for _, enforced := range []bool{false, true} {
+		nilCtx := newParityVmCtx(types.PillarContract, 500, t0+86400+3600+10, params)
+		nilCtx.sporks[types.DynamicPlasmaSpork] = enforced
+		nilCtx.statsProvider = &stubEpochStatsProvider{
+			ticker: election.NewTicker(t0),
+			stats:  map[uint64]*engine.EpochStats{0: nil},
+		}
+		_, err := updPillarM.ReceiveBlock(nilCtx, &nom.AccountBlock{
 			Address: owner, ToAddress: types.PillarContract, TokenStandard: types.ZnnTokenStandard, Data: abi_common.PackUpdate(),
-		}); err != nil {
-			t.Fatalf("Pillar.Update(enforced=%v): %v", enforced, err)
+		})
+		if err == nil {
+			t.Fatalf("nil EpochStats (enforced=%v) expected error, got nil", enforced)
 		}
-		dep, _ := abi_common.GetRewardDeposit(uCtx, rewAddr)
-		if !enforced && !dep.Znn.IsZero() {
-			t.Fatalf("pre-spork expected 0 ZNN when detail absent with 100/100 give, got %s", dep.Znn)
+		if !enforced && !vmerr.IsInternalError(err) {
+			t.Fatalf("pre-spork nil EpochStats expected InternalError, got %v", err)
 		}
-		if enforced && dep.Znn.IsZero() {
-			t.Fatalf("post-spork expected positive ZNN refund to RewardWithdrawAddress when detail absent, got 0")
+		if enforced && vmerr.IsInternalError(err) {
+			t.Fatalf("post-spork nil EpochStats expected non-internal rollback error, got %v", err)
 		}
 	}
 }
