@@ -52,6 +52,10 @@ const (
 	CacheActionRebuilt        RollbackCacheAction = "rebuilt"
 )
 
+func cacheActionModifies(a RollbackCacheAction) bool {
+	return a == CacheActionPopped || a == CacheActionReset || a == CacheActionRebuilt
+}
+
 // RollbackConsensusAction describes how the auxiliary consensus DB was (or
 // would be, under DryRun) pruned after rolling back nom.
 type RollbackConsensusAction string
@@ -88,9 +92,9 @@ type RollbackOptions struct {
 	// are rejected.
 	ChunkSize uint64
 
-	// DryRun opens nom (and cache, if present) read-only, validates the full
-	// rollback patch and metadata range, computes the reconciliation plan, and
-	// returns without modifying any database.
+	// DryRun opens nom (and cache/consensus, if present) read-only, validates
+	// the full rollback patch and metadata range, computes the reconciliation
+	// plan, and returns without modifying any database contents.
 	DryRun bool
 
 	// RebuildCache forces an immediate ChainCache backfill/rebuild to
@@ -101,7 +105,8 @@ type RollbackOptions struct {
 	RebuildCache bool
 
 	// Compact manually compacts modified Pebble databases after rollback to
-	// reclaim deleted key space immediately.
+	// reclaim deleted key space immediately. Full-range compaction runs
+	// synchronously to completion once started.
 	Compact bool
 
 	// Params optionally overrides the consensus cadence used to compute the
@@ -140,10 +145,11 @@ type RollbackResult struct {
 }
 
 // Rollback rewinds the persisted canonical nom chain in cfg.DataPath offline to
-// an earlier momentum height (down to height 1, genesis).
+// an earlier momentum height (down to height 1, genesis), bypassing the runtime
+// in-memory finality watermark.
 //
 // Safety invariants:
-//   - Never creates missing data directories or empty DBs.
+//   - Never creates missing data directories or empty Pebble databases.
 //   - Acquires the singleton <DataPath>/.lock flock before opening any Pebble
 //     database, failing with ErrDataDirLocked if a znnd daemon is running.
 //   - Validates target momentum existence, height-hash metadata, and the entire
@@ -152,7 +158,8 @@ type RollbackResult struct {
 //     stay memory-bounded and ctx cancellation stops cleanly at an exact height.
 //   - Reconciles auxiliary cache (popping within 100 heights, preserving valid
 //     prefixes, resetting or rebuilding otherwise) and prunes post-target
-//     period/epoch entries from consensus.
+//     period/epoch entries from consensus, including when re-run at the current
+//     frontier after a late interruption.
 func Rollback(ctx context.Context, cfg *Config, opts RollbackOptions) (res *RollbackResult, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -243,8 +250,12 @@ func Rollback(ctx context.Context, cfg *Config, opts RollbackOptions) (res *Roll
 
 	nomCfg := sizing.nomCfg
 	nomCfg.ReadOnly = opts.DryRun
+	nomCfg.ErrorIfNotExists = true
 	nomDB, err := pebble.Open(nomDir, nomCfg)
 	if err != nil {
+		if errors.Is(err, pebble.ErrDBDoesNotExist) {
+			return nil, fmt.Errorf("%w: %q is not an initialized Pebble database", ErrNoChainData, nomDir)
+		}
 		return nil, fmt.Errorf("node: open nom pebble DB: %w", err)
 	}
 	defer func() {
@@ -321,14 +332,11 @@ func Rollback(ctx context.Context, cfg *Config, opts RollbackOptions) (res *Roll
 		ConsensusAction: ConsensusActionUnchanged,
 	}
 
-	if targetHeight == fromHeight {
-		res.NoOp = true
-		return res, nil
-	}
-
 	// Pre-flight integrity verification BEFORE modifying a single byte on disk.
-	if err := nomStore.VerifyRollbackRange(ctx, targetHeight); err != nil {
-		return nil, fmt.Errorf("node: pre-flight rollback verification failed: %w", err)
+	if targetHeight < fromHeight {
+		if err := nomStore.VerifyRollbackRange(ctx, targetHeight); err != nil {
+			return nil, fmt.Errorf("node: pre-flight rollback verification failed: %w", err)
+		}
 	}
 
 	cacheDir := filepath.Join(normCfg.DataPath, "cache")
@@ -343,61 +351,71 @@ func Rollback(ctx context.Context, cfg *Config, opts RollbackOptions) (res *Roll
 	}
 
 	if opts.DryRun {
-		if err := planDryRunAuxActions(ctx, res, nomStore, cacheDir, cacheExists, consensusExists, sizing.auxCfg, opts); err != nil {
+		if err := planDryRunAuxActions(
+			ctx, res, nomStore, cacheDir, cacheExists, consensusDir, consensusExists,
+			sizing.auxCfg, opts, m1, targetMom,
+		); err != nil {
 			return nil, err
 		}
+		res.NoOp = targetHeight == fromHeight &&
+			!cacheActionModifies(res.CacheAction) &&
+			res.ConsensusAction != ConsensusActionPruned &&
+			!opts.Compact
 		return res, nil
 	}
 
-	// Step nom down in bounded atomic SyncWrites=true chunks.
-	totalToRollback := fromHeight - targetHeight
-	for cur := nomStore.Height(); cur > targetHeight; cur = nomStore.Height() {
-		if err := ctx.Err(); err != nil {
+	// Step nom down in bounded atomic SyncWrites=true chunks when rolling back.
+	if targetHeight < fromHeight {
+		totalToRollback := fromHeight - targetHeight
+		for cur := nomStore.Height(); cur > targetHeight; cur = nomStore.Height() {
+			if err := ctx.Err(); err != nil {
+				f := nomStore.Frontier()
+				res.CurrentHeight = f.Height
+				res.CurrentHash = f.Hash
+				res.RolledBack = fromHeight - f.Height
+				return res, err
+			}
+			next := targetHeight
+			if cur-targetHeight > chunkSize {
+				next = cur - chunkSize
+			}
+			if err := nomStore.PopTo(next); err != nil {
+				f := nomStore.Frontier()
+				res.CurrentHeight = f.Height
+				res.CurrentHash = f.Hash
+				res.RolledBack = fromHeight - f.Height
+				return res, fmt.Errorf("node: rollback nom chunk %d -> %d: %w", cur, next, err)
+			}
+			res.ChunksCompleted++
 			f := nomStore.Frontier()
 			res.CurrentHeight = f.Height
 			res.CurrentHash = f.Hash
 			res.RolledBack = fromHeight - f.Height
-			return res, err
+			if opts.OnProgress != nil {
+				opts.OnProgress(RollbackProgress{
+					FromHeight:      fromHeight,
+					TargetHeight:    targetHeight,
+					CurrentHeight:   f.Height,
+					RolledBack:      res.RolledBack,
+					TotalToRollback: totalToRollback,
+					ChunksCompleted: res.ChunksCompleted,
+				})
+			}
 		}
-		next := targetHeight
-		if cur-targetHeight > chunkSize {
-			next = cur - chunkSize
+
+		// Post-rollback canonical frontier verification.
+		postFrontier := nomStore.Frontier()
+		if postFrontier.Height != targetHeight || postFrontier.Hash != targetMom.Hash {
+			return res, fmt.Errorf("%w: nom frontier after rollback is (%d, %s), want (%d, %s)",
+				chain.ErrCanonicalStateUncertain, postFrontier.Height, postFrontier.Hash, targetHeight, targetMom.Hash)
 		}
-		if err := nomStore.PopTo(next); err != nil {
-			f := nomStore.Frontier()
-			res.CurrentHeight = f.Height
-			res.CurrentHash = f.Hash
-			res.RolledBack = fromHeight - f.Height
-			return res, fmt.Errorf("node: rollback nom chunk %d -> %d: %w", cur, next, err)
-		}
-		res.ChunksCompleted++
-		f := nomStore.Frontier()
-		res.CurrentHeight = f.Height
-		res.CurrentHash = f.Hash
-		res.RolledBack = fromHeight - f.Height
-		if opts.OnProgress != nil {
-			opts.OnProgress(RollbackProgress{
-				FromHeight:      fromHeight,
-				TargetHeight:    targetHeight,
-				CurrentHeight:   f.Height,
-				RolledBack:      res.RolledBack,
-				TotalToRollback: totalToRollback,
-				ChunksCompleted: res.ChunksCompleted,
-			})
+		if err := verifyFrontierMomentum(nomStore, targetHeight, targetMom.Hash); err != nil {
+			return res, fmt.Errorf("%w: %v", chain.ErrCanonicalStateUncertain, err)
 		}
 	}
 
-	// Post-rollback canonical frontier verification.
-	postFrontier := nomStore.Frontier()
-	if postFrontier.Height != targetHeight || postFrontier.Hash != targetMom.Hash {
-		return res, fmt.Errorf("%w: nom frontier after rollback is (%d, %s), want (%d, %s)",
-			chain.ErrCanonicalStateUncertain, postFrontier.Height, postFrontier.Hash, targetHeight, targetMom.Hash)
-	}
-	if err := verifyFrontierMomentum(nomStore, targetHeight, targetMom.Hash); err != nil {
-		return res, fmt.Errorf("%w: %v", chain.ErrCanonicalStateUncertain, err)
-	}
-
-	// Reconcile auxiliary ChainCache DB.
+	// Always reconcile auxiliary ChainCache and consensus DBs — including when
+	// re-run at TargetHeight == FromHeight after an earlier late interruption.
 	cacheModified, cacheAlreadyCompacted, err := reconcileCacheAfterRollback(
 		ctx, res, nomStore, cacheDir, cacheExists, sizing.auxCfg, opts,
 	)
@@ -405,7 +423,6 @@ func Rollback(ctx context.Context, cfg *Config, opts RollbackOptions) (res *Roll
 		return res, err
 	}
 
-	// Prune stale post-target period/epoch entries from consensus DB.
 	consensusPruned, err := pruneConsensusAfterRollback(
 		ctx, res, consensusDir, consensusExists, sizing.auxCfg, opts.Params, m1, targetMom,
 	)
@@ -440,6 +457,7 @@ func Rollback(ctx context.Context, cfg *Config, opts RollbackOptions) (res *Roll
 		res.Compacted = true
 	}
 
+	res.NoOp = res.RolledBack == 0 && !cacheModified && !consensusPruned && !res.Compacted
 	return res, nil
 }
 
@@ -579,14 +597,15 @@ func planDryRunAuxActions(
 	nomStore *storage.VersionedStore,
 	cacheDir string,
 	cacheExists bool,
+	consensusDir string,
 	consensusExists bool,
 	auxCfg pebble.Config,
 	opts RollbackOptions,
+	m1 *nom.Momentum,
+	targetMom *nom.Momentum,
 ) (retErr error) {
-	if consensusExists {
-		res.ConsensusAction = ConsensusActionPruned
-	} else {
-		res.ConsensusAction = ConsensusActionAbsent
+	if err := planDryRunConsensusAction(res, consensusDir, consensusExists, auxCfg, opts.Params, m1, targetMom); err != nil {
+		return err
 	}
 
 	if !cacheExists {
@@ -602,8 +621,19 @@ func planDryRunAuxActions(
 
 	roAux := auxCfg
 	roAux.ReadOnly = true
+	roAux.ErrorIfNotExists = true
 	cacheDB, err := pebble.Open(cacheDir, roAux)
 	if err != nil {
+		if errors.Is(err, pebble.ErrDBDoesNotExist) {
+			if opts.RebuildCache {
+				res.CacheAction = CacheActionRebuilt
+				res.CacheFromHeight = 0
+				res.CacheToHeight = res.TargetHeight
+			} else {
+				res.CacheAction = CacheActionAbsent
+			}
+			return nil
+		}
 		return fmt.Errorf("node: open cache pebble DB (read-only): %w", err)
 	}
 	defer func() {
@@ -632,6 +662,54 @@ func planDryRunAuxActions(
 	return nil
 }
 
+func planDryRunConsensusAction(
+	res *RollbackResult,
+	consensusDir string,
+	consensusExists bool,
+	auxCfg pebble.Config,
+	params *common.ProtocolParams,
+	m1 *nom.Momentum,
+	targetMom *nom.Momentum,
+) (retErr error) {
+	if !consensusExists {
+		res.ConsensusAction = ConsensusActionAbsent
+		return nil
+	}
+
+	targetTick, targetEpoch, err := computeConsensusPruneBounds(params, m1, targetMom)
+	if err != nil {
+		return err
+	}
+
+	roAux := auxCfg
+	roAux.ReadOnly = true
+	roAux.ErrorIfNotExists = true
+	consensusDB, err := pebble.Open(consensusDir, roAux)
+	if err != nil {
+		if errors.Is(err, pebble.ErrDBDoesNotExist) {
+			res.ConsensusAction = ConsensusActionAbsent
+			return nil
+		}
+		return fmt.Errorf("node: open consensus pebble DB (read-only): %w", err)
+	}
+	defer func() {
+		if closeErr := consensusDB.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("node: close consensus pebble DB: %w", closeErr))
+		}
+	}()
+
+	hasKeys, err := hasConsensusEntriesToPrune(consensusDB, targetTick, targetEpoch)
+	if err != nil {
+		return fmt.Errorf("node: inspect consensus prune bounds: %w", err)
+	}
+	if hasKeys {
+		res.ConsensusAction = ConsensusActionPruned
+	} else {
+		res.ConsensusAction = ConsensusActionUnchanged
+	}
+	return nil
+}
+
 func reconcileCacheAfterRollback(
 	ctx context.Context,
 	res *RollbackResult,
@@ -649,8 +727,18 @@ func reconcileCacheAfterRollback(
 		return false, false, err
 	}
 
-	cacheDB, err := pebble.Open(cacheDir, auxCfg)
+	openCfg := auxCfg
+	if !opts.RebuildCache {
+		// Never initialize a fresh Pebble DB inside an empty cache/ directory
+		// unless RebuildCache was explicitly requested.
+		openCfg.ErrorIfNotExists = true
+	}
+	cacheDB, err := pebble.Open(cacheDir, openCfg)
 	if err != nil {
+		if !opts.RebuildCache && errors.Is(err, pebble.ErrDBDoesNotExist) {
+			res.CacheAction = CacheActionAbsent
+			return false, false, nil
+		}
 		return false, false, fmt.Errorf("node: open cache pebble DB: %w", err)
 	}
 	defer func() {
@@ -682,29 +770,16 @@ func reconcileCacheAfterRollback(
 		return false, false, nil
 
 	case CacheActionPopped:
-		if popErr := cc.PopTo(res.TargetHeight); popErr == nil && cc.Height() == res.TargetHeight && cc.Hash() == res.TargetHash {
-			res.CacheAction = CacheActionPopped
-			res.CacheToHeight = res.TargetHeight
-			return true, false, nil
-		} else if popErr != nil && !errors.Is(popErr, storage.ErrNotFound) && !errors.Is(popErr, storage.ErrCorruptPatch) && !errors.Is(popErr, types.ErrInvalidHashLength) {
-			return false, false, fmt.Errorf("node: pop ChainCache to %d: %w", res.TargetHeight, popErr)
+		if err := cc.PopTo(res.TargetHeight); err != nil {
+			return false, false, fmt.Errorf("node: pop ChainCache to %d: %w", res.TargetHeight, err)
 		}
-		// Fallback to reset (and optional rebuild) if pop became unavailable.
-		if err := cc.Reset(); err != nil {
-			return false, false, fmt.Errorf("node: reset ChainCache: %w", err)
+		if cc.Height() != res.TargetHeight || cc.Hash() != res.TargetHash {
+			return false, false, fmt.Errorf("node: ChainCache frontier after pop is (%d, %s), want (%d, %s)",
+				cc.Height(), cc.Hash(), res.TargetHeight, res.TargetHash)
 		}
-		if !opts.RebuildCache {
-			res.CacheAction = CacheActionReset
-			res.CacheToHeight = 0
-			return true, false, nil
-		}
-		backfilled, err := cc.InitContext(ctx, chain.NewNomMomentumSource(nomStore))
-		res.CacheAction = CacheActionRebuilt
-		res.CacheToHeight = cc.Height()
-		if err != nil {
-			return true, false, fmt.Errorf("node: rebuild ChainCache: %w", err)
-		}
-		return true, backfilled > 0, nil
+		res.CacheAction = CacheActionPopped
+		res.CacheToHeight = res.TargetHeight
+		return true, false, nil
 
 	case CacheActionReset:
 		if err := cc.Reset(); err != nil {
@@ -733,6 +808,59 @@ func reconcileCacheAfterRollback(
 	}
 }
 
+func computeConsensusPruneBounds(params *common.ProtocolParams, m1, targetMom *nom.Momentum) (targetTick, targetEpoch uint64, err error) {
+	var ticker election.Ticker
+	if params != nil {
+		ticker = election.NewTickerFromParams(params)
+		if ticker.GenesisTs == 0 {
+			ticker.GenesisTs = m1.TimestampUnix
+		}
+	} else {
+		ticker = election.NewTicker(m1.TimestampUnix)
+	}
+
+	targetTick, err = ticker.ToTick(targetMom.TimestampUnix)
+	if errors.Is(err, election.ErrElectionBeforeGenesis) {
+		targetTick = 0
+	} else if err != nil {
+		return 0, 0, fmt.Errorf("node: rollback compute target tick: %w", err)
+	}
+
+	targetEpoch, err = ticker.ToEpoch(targetMom.TimestampUnix)
+	if errors.Is(err, election.ErrElectionBeforeGenesis) {
+		targetEpoch = 0
+	} else if err != nil {
+		return 0, 0, fmt.Errorf("node: rollback compute target epoch: %w", err)
+	}
+	return targetTick, targetEpoch, nil
+}
+
+func hasKeyInRange(db *pebble.DB, start, end []byte) (bool, error) {
+	it, err := db.NewIter(start, end)
+	if err != nil {
+		return false, err
+	}
+	found := it.First()
+	iterErr := it.Error()
+	closeErr := it.Close()
+	if iterErr != nil {
+		return false, iterErr
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	return found, nil
+}
+
+func hasConsensusEntriesToPrune(db *pebble.DB, targetTick, targetEpoch uint64) (bool, error) {
+	startPeriod := points.PeriodPointKey(targetTick)
+	if found, err := hasKeyInRange(db, startPeriod[:], []byte{points.PrefixPeriodPoint + 1}); err != nil || found {
+		return found, err
+	}
+	startEpoch := points.EpochPointKey(targetEpoch)
+	return hasKeyInRange(db, startEpoch[:], []byte{points.PrefixEpochPoint + 1})
+}
+
 func pruneConsensusAfterRollback(
 	ctx context.Context,
 	res *RollbackResult,
@@ -751,32 +879,19 @@ func pruneConsensusAfterRollback(
 		return false, err
 	}
 
-	var ticker election.Ticker
-	if params != nil {
-		ticker = election.NewTickerFromParams(params)
-		if ticker.GenesisTs == 0 {
-			ticker.GenesisTs = m1.TimestampUnix
-		}
-	} else {
-		ticker = election.NewTicker(m1.TimestampUnix)
-	}
-
-	targetTick, err := ticker.ToTick(targetMom.TimestampUnix)
-	if errors.Is(err, election.ErrElectionBeforeGenesis) {
-		targetTick = 0
-	} else if err != nil {
-		return false, fmt.Errorf("node: rollback compute target tick: %w", err)
-	}
-
-	targetEpoch, err := ticker.ToEpoch(targetMom.TimestampUnix)
-	if errors.Is(err, election.ErrElectionBeforeGenesis) {
-		targetEpoch = 0
-	} else if err != nil {
-		return false, fmt.Errorf("node: rollback compute target epoch: %w", err)
-	}
-
-	consensusDB, err := pebble.Open(consensusDir, auxCfg)
+	targetTick, targetEpoch, err := computeConsensusPruneBounds(params, m1, targetMom)
 	if err != nil {
+		return false, err
+	}
+
+	openCfg := auxCfg
+	openCfg.ErrorIfNotExists = true
+	consensusDB, err := pebble.Open(consensusDir, openCfg)
+	if err != nil {
+		if errors.Is(err, pebble.ErrDBDoesNotExist) {
+			res.ConsensusAction = ConsensusActionAbsent
+			return false, nil
+		}
 		return false, fmt.Errorf("node: open consensus pebble DB: %w", err)
 	}
 	defer func() {
@@ -784,6 +899,15 @@ func pruneConsensusAfterRollback(
 			retErr = errors.Join(retErr, fmt.Errorf("node: close consensus pebble DB: %w", closeErr))
 		}
 	}()
+
+	hasKeys, err := hasConsensusEntriesToPrune(consensusDB, targetTick, targetEpoch)
+	if err != nil {
+		return false, fmt.Errorf("node: inspect consensus prune bounds: %w", err)
+	}
+	if !hasKeys {
+		res.ConsensusAction = ConsensusActionUnchanged
+		return false, nil
+	}
 
 	batch := consensusDB.NewBatch()
 	startPeriod := points.PeriodPointKey(targetTick)
@@ -813,7 +937,9 @@ func pruneConsensusAfterRollback(
 }
 
 func compactPebbleDir(dir string, cfg pebble.Config) (retErr error) {
-	db, err := pebble.Open(dir, cfg)
+	openCfg := cfg
+	openCfg.ErrorIfNotExists = true
+	db, err := pebble.Open(dir, openCfg)
 	if err != nil {
 		return err
 	}

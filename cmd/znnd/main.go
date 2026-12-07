@@ -305,16 +305,30 @@ func parseRollbackArgs(
 		return nil, false, fmt.Errorf("--chunk-size %d exceeds maximum %d", subOpts.chunkSize, node.MaxRollbackChunkSize)
 	}
 
-	configPath := globalOpts.configPath
-	if subSet["config"] {
+	configPath := ""
+	if globalSet["config"] {
+		if strings.TrimSpace(globalOpts.configPath) == "" {
+			return nil, false, fmt.Errorf("--config must not be empty")
+		}
+		configPath = globalOpts.configPath
+	} else if subSet["config"] {
+		if strings.TrimSpace(subOpts.configPath) == "" {
+			return nil, false, fmt.Errorf("--config must not be empty")
+		}
 		configPath = subOpts.configPath
 	}
 	dataOverride := ""
 	hasData := false
 	if globalSet["data"] {
+		if strings.TrimSpace(globalOpts.dataPath) == "" {
+			return nil, false, fmt.Errorf("--data must not be empty")
+		}
 		dataOverride = globalOpts.dataPath
 		hasData = true
 	} else if subSet["data"] {
+		if strings.TrimSpace(subOpts.dataPath) == "" {
+			return nil, false, fmt.Errorf("--data must not be empty")
+		}
 		dataOverride = subOpts.dataPath
 		hasData = true
 	}
@@ -386,8 +400,8 @@ func runRollback(ctx context.Context, req *rollbackCLIRequest, stdout, stderr io
 			}
 			if res.CurrentHeight == res.TargetHeight {
 				_, _ = fmt.Fprintf(stderr,
-					"error: nom reached height %d (%s), but post-rollback step failed: %v\n",
-					res.CurrentHeight, res.CurrentHash, err)
+					"error: nom reached height %d (%s), but post-rollback step failed; re-run with --height %d to complete reconciliation: %v\n",
+					res.CurrentHeight, res.CurrentHash, res.TargetHeight, err)
 				return exitCodeForError(err)
 			}
 		}

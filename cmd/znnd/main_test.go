@@ -416,6 +416,11 @@ func TestRollbackSubcommandCLI(t *testing.T) {
 		{"extra_positional", []string{"rollback", "10"}, "unexpected positional argument"},
 		{"duplicate_data", []string{"--data", "/tmp/a", "rollback", "--data", "/tmp/b", "--height", "1"}, "--data specified both before and after rollback"},
 		{"duplicate_config", []string{"--config", "/tmp/a.json", "rollback", "--config", "/tmp/b.json", "--height", "1"}, "--config specified both before and after rollback"},
+		{"empty_data_after", []string{"rollback", "--data", "", "--height", "1"}, "--data must not be empty"},
+		{"empty_data_before", []string{"--data", "", "rollback", "--height", "1"}, "--data must not be empty"},
+		{"empty_data_whitespace", []string{"rollback", "--data", "   ", "--height", "1"}, "--data must not be empty"},
+		{"empty_config_after", []string{"rollback", "--config", "", "--height", "1"}, "--config must not be empty"},
+		{"empty_config_before", []string{"--config", "", "rollback", "--height", "1"}, "--config must not be empty"},
 		{"inapplicable_global_flag", []string{"--pprof", "rollback", "--height", "1"}, "not applicable to rollback"},
 	} {
 		t.Run("validation/"+tc.name, func(t *testing.T) {
@@ -539,4 +544,60 @@ func TestRollbackSubcommandCLI(t *testing.T) {
 	if mn2.MomentumPool().Height() != 4 {
 		t.Fatalf("height after CLI rollback = %d, want 4", mn2.MomentumPool().Height())
 	}
+
+	// 3. Regression: empty --data "" (e.g., --data "$UNSET_VAR") MUST fail and NEVER
+	//    fall back to DefaultDataPath() under HOME!
+	t.Run("empty_data_never_touches_default_home_chain", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+		if runtime.GOOS == "windows" {
+			t.Setenv("LOCALAPPDATA", fakeHome)
+		}
+		defDir := node.DefaultDataPath()
+		mnDef, err := node.NewMockNode(context.Background(), node.MockNodeOptions{
+			Name:          "default-home-node",
+			DataPath:      defDir,
+			GenesisConfig: genCfg,
+			ProducerKey:   p1,
+			Clock:         common.NewMockClock(time.Unix(genesisTs, 0).UTC()),
+			DisableP2P:    true,
+		})
+		if err != nil {
+			t.Fatalf("NewMockNode default home: %v", err)
+		}
+		clkDef := mnDef.Clock.(*common.MockClock)
+		for h := uint64(2); h <= 4; h++ {
+			ts := uint64(genesisTs) + (h-1)*10
+			clkDef.Set(time.Unix(int64(ts)+1, 0).UTC())
+			if _, err := mnDef.ProduceSlotAt(context.Background(), ts); err != nil {
+				_ = mnDef.Stop()
+				t.Fatalf("ProduceSlotAt(%d): %v", h, err)
+			}
+		}
+		if err := mnDef.Stop(); err != nil {
+			t.Fatalf("Stop default home node: %v", err)
+		}
+
+		for _, args := range [][]string{
+			{"rollback", "--data", "", "--height", "1"},
+			{"--data", "", "rollback", "--height", "1"},
+		} {
+			var out, errBuf bytes.Buffer
+			if rc := run(context.Background(), args, &out, &errBuf); rc != 1 {
+				t.Fatalf("args=%v: rc=%d, want 1 (stdout=%q stderr=%q)", args, rc, out.String(), errBuf.String())
+			}
+		}
+
+		// Verify default home chain is STILL untouched at height 4!
+		checkRes, err := node.Rollback(context.Background(), &node.Config{DataPath: defDir}, node.RollbackOptions{
+			TargetHeight: 4,
+			DryRun:       true,
+		})
+		if err != nil {
+			t.Fatalf("verify default home chain: %v", err)
+		}
+		if checkRes.FromHeight != 4 {
+			t.Fatalf("default home chain height changed to %d, want 4", checkRes.FromHeight)
+		}
+	})
 }

@@ -2,8 +2,10 @@ package node
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -190,7 +192,7 @@ func TestRollbackEndToEndStateBalancesConsensusAndRestart(t *testing.T) {
 	}
 
 	// Verify consensus DB pruned tick 0 (unfinished at height 12, ts = T0 + 110s < T0 + 300s),
-	// while keeping hash-keyed ElectionStore entries intact.
+	// while keeping hash-keyed ElectionStore entries ([0x0a]) intact.
 	consDB, err := pebble.Open(filepath.Join(fx.dataDir, "consensus"), pebble.Config{ReadOnly: true})
 	if err != nil {
 		t.Fatalf("open consensus DB: %v", err)
@@ -202,6 +204,15 @@ func TestRollbackEndToEndStateBalancesConsensusAndRestart(t *testing.T) {
 		}
 		t.Fatalf("period point tick 0 still present after rollback to height 12: err=%v", err)
 	}
+	elecIt, err := consDB.NewIter([]byte{election.PrefixElectionResult}, []byte{election.PrefixElectionResult + 1})
+	if err != nil {
+		t.Fatalf("NewIter elections: %v", err)
+	}
+	hasElection := elecIt.First()
+	_ = elecIt.Close()
+	if !hasElection {
+		t.Fatalf("expected hash-keyed election records ([0x0a]) to be retained after consensus prune")
+	}
 	_ = consDB.Close()
 
 	// 3. Re-running rollback to height 12 is a clean no-op.
@@ -211,7 +222,8 @@ func TestRollbackEndToEndStateBalancesConsensusAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no-op Rollback(12): %v", err)
 	}
-	if !noopRes.NoOp || noopRes.RolledBack != 0 || noopRes.CurrentHeight != 12 {
+	if !noopRes.NoOp || noopRes.RolledBack != 0 || noopRes.CurrentHeight != 12 ||
+		noopRes.CacheAction != CacheActionAlreadyAligned || noopRes.ConsensusAction != ConsensusActionUnchanged {
 		t.Fatalf("unexpected no-op result: %+v", noopRes)
 	}
 
@@ -609,4 +621,415 @@ func TestRollbackSafetyGuardsAndErrors(t *testing.T) {
 		_ = vs.Close()
 		_ = nomDB.Close()
 	})
+
+	t.Run("empty_nom_dir_creates_no_files", func(t *testing.T) {
+		dir := t.TempDir()
+		nomDir := filepath.Join(dir, "nom")
+		if err := os.MkdirAll(nomDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll nom: %v", err)
+		}
+
+		for _, dry := range []bool{false, true} {
+			_, err := Rollback(context.Background(), testRollbackConfig(dir), RollbackOptions{
+				TargetHeight: 1,
+				DryRun:       dry,
+			})
+			if !errors.Is(err, ErrNoChainData) {
+				t.Fatalf("dry=%v empty nom dir err = %v, want ErrNoChainData", dry, err)
+			}
+			entries, rErr := os.ReadDir(nomDir)
+			if rErr != nil || len(entries) != 0 {
+				t.Fatalf("dry=%v empty nom dir was populated: entries=%v err=%v", dry, entries, rErr)
+			}
+		}
+	})
+
+	t.Run("target_height_hash_meta_mismatch_fails_before_mutation", func(t *testing.T) {
+		fx := newRollbackTestFixture(t, 6, nil)
+
+		nomDB, err := pebble.Open(filepath.Join(fx.dataDir, "nom"), pebble.DefaultConfig(nil))
+		if err != nil {
+			t.Fatalf("open nom DB: %v", err)
+		}
+		var hk [11]byte
+		hk[0] = storage.PrefixMetadata
+		hk[1] = 0x00
+		hk[2] = 'h'
+		binary.BigEndian.PutUint64(hk[3:11], 3)
+		var bogus [32]byte
+		bogus[0] = 0xbe
+		bogus[31] = 0xef
+		b := nomDB.NewBatch()
+		if err := b.Set(hk[:], bogus[:]); err != nil {
+			t.Fatalf("Set bogus hash meta: %v", err)
+		}
+		if err := b.Commit(true); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		_ = b.Close()
+		_ = nomDB.Close()
+
+		if _, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+			TargetHeight: 3,
+		}); err == nil {
+			t.Fatal("expected error for mismatched target height-hash metadata")
+		}
+
+		// Frontier must remain untouched at height 6.
+		nomDB, err = pebble.Open(filepath.Join(fx.dataDir, "nom"), pebble.Config{ReadOnly: true})
+		if err != nil {
+			t.Fatalf("reopen nom DB: %v", err)
+		}
+		vs, err := storage.NewVersionedStore(nomDB.AsKVEngine(), nomVersionedOptions(nil))
+		if err != nil {
+			_ = nomDB.Close()
+			t.Fatalf("NewVersionedStore: %v", err)
+		}
+		if vs.Height() != 6 || vs.Frontier().Hash != fx.hashes[6] {
+			t.Fatalf("frontier mutated after target meta-hash mismatch: (%d, %s)", vs.Height(), vs.Frontier().Hash)
+		}
+		_ = vs.Close()
+		_ = nomDB.Close()
+	})
+}
+
+func TestRollbackLateCancelReRunReconcilesAuxAndCompacts(t *testing.T) {
+	// Produce 115 momentums (> cache.RollbackCacheSize=100, > 1 tick so consensus has period points).
+	fx := newRollbackTestFixture(t, 115, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Cancel on the FINAL chunk right as nom reaches targetHeight=5, BEFORE cache/consensus reconciliation runs!
+	partial, err := Rollback(ctx, testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 5,
+		ChunkSize:    55, // 2 chunks: 115->60, 60->5
+		RebuildCache: true,
+		Compact:      true,
+		OnProgress: func(p RollbackProgress) {
+			if p.CurrentHeight == p.TargetHeight {
+				cancel()
+			}
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled after final nom chunk, got %v", err)
+	}
+	if partial == nil || partial.CurrentHeight != 5 || partial.RolledBack != 110 {
+		t.Fatalf("unexpected partial result: %+v", partial)
+	}
+
+	// Dry-run at target height 5 MUST report pending cache rebuild & consensus prune (NOT NoOp!).
+	dryPlan, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 5,
+		DryRun:       true,
+		RebuildCache: true,
+		Compact:      true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run resume at height 5: %v", err)
+	}
+	if dryPlan.NoOp || dryPlan.CacheAction != CacheActionRebuilt || dryPlan.CacheFromHeight != 115 ||
+		dryPlan.CacheToHeight != 5 || dryPlan.ConsensusAction != ConsensusActionPruned {
+		t.Fatalf("unexpected dry-run resume plan: %+v", dryPlan)
+	}
+
+	// Re-running with TargetHeight=5, RebuildCache=true, Compact=true MUST reconcile cache, prune consensus, and compact!
+	resumed, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 5,
+		RebuildCache: true,
+		Compact:      true,
+	})
+	if err != nil {
+		t.Fatalf("resume Rollback at height 5: %v", err)
+	}
+	if resumed.NoOp || resumed.RolledBack != 0 || resumed.CurrentHeight != 5 ||
+		resumed.CacheAction != CacheActionRebuilt || resumed.CacheFromHeight != 115 || resumed.CacheToHeight != 5 ||
+		resumed.ConsensusAction != ConsensusActionPruned || !resumed.Compacted {
+		t.Fatalf("unexpected resumed result: %+v", resumed)
+	}
+
+	// A subsequent re-run without Compact is now a genuine NoOp.
+	noop, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 5,
+	})
+	if err != nil {
+		t.Fatalf("post-reconcile Rollback(5): %v", err)
+	}
+	if !noop.NoOp || noop.CacheAction != CacheActionAlreadyAligned || noop.ConsensusAction != ConsensusActionUnchanged {
+		t.Fatalf("expected clean no-op after reconciliation, got %+v", noop)
+	}
+}
+
+func TestRollbackEmptyCacheAndConsensusDirs(t *testing.T) {
+	fx := newRollbackTestFixture(t, 10, nil)
+
+	// Wipe all files inside cache/ and consensus/ while leaving the empty directories in place.
+	for _, sub := range []string{"cache", "consensus"} {
+		dir := filepath.Join(fx.dataDir, sub)
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatalf("RemoveAll %s: %v", sub, err)
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("MkdirAll %s: %v", sub, err)
+		}
+	}
+
+	// 1. Dry-run must succeed (not fail with ErrDBDoesNotExist) and report absent aux DBs.
+	dry, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 6,
+		DryRun:       true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run with empty aux dirs: %v", err)
+	}
+	if dry.CacheAction != CacheActionAbsent || dry.ConsensusAction != ConsensusActionAbsent {
+		t.Fatalf("dry-run empty aux actions = (%s, %s), want (absent, absent)", dry.CacheAction, dry.ConsensusAction)
+	}
+
+	// Dry-run with RebuildCache=true plans CacheActionRebuilt.
+	dryRebuild, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 6,
+		DryRun:       true,
+		RebuildCache: true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run rebuild with empty cache dir: %v", err)
+	}
+	if dryRebuild.CacheAction != CacheActionRebuilt || dryRebuild.CacheToHeight != 6 {
+		t.Fatalf("dry-run rebuild plan = (%s, to %d), want (rebuilt, 6)", dryRebuild.CacheAction, dryRebuild.CacheToHeight)
+	}
+
+	// 2. Real rollback without RebuildCache must succeed and NOT create Pebble files in empty cache/ or consensus/.
+	res, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 6,
+	})
+	if err != nil {
+		t.Fatalf("rollback with empty aux dirs: %v", err)
+	}
+	if res.CurrentHeight != 6 || res.CacheAction != CacheActionAbsent || res.ConsensusAction != ConsensusActionAbsent {
+		t.Fatalf("unexpected rollback result with empty aux dirs: %+v", res)
+	}
+	for _, sub := range []string{"cache", "consensus"} {
+		entries, rErr := os.ReadDir(filepath.Join(fx.dataDir, sub))
+		if rErr != nil || len(entries) != 0 {
+			t.Fatalf("empty %s/ dir was unexpectedly populated: entries=%v err=%v", sub, entries, rErr)
+		}
+	}
+
+	// 3. Real rollback with RebuildCache=true initializes and rebuilds cache/ cleanly to height 4.
+	resRebuilt, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 4,
+		RebuildCache: true,
+	})
+	if err != nil {
+		t.Fatalf("rollback with RebuildCache on empty cache dir: %v", err)
+	}
+	if resRebuilt.CurrentHeight != 4 || resRebuilt.CacheAction != CacheActionRebuilt || resRebuilt.CacheToHeight != 4 {
+		t.Fatalf("unexpected rebuild result: %+v", resRebuilt)
+	}
+}
+
+func TestRollbackConsensusEpochBoundaryCustomParamsAndRetention(t *testing.T) {
+	// Custom fast consensus cadence: BlockTime=10s, NodeCount=3, RandCount=1,
+	// ElectionTickSec=30s (3 slots/tick), EpochDurationSec=60s (2 ticks/epoch).
+	genesisTs := int64(1_700_000_000)
+	pCfg := common.AlphanetParams().Config()
+	pCfg.ChainIdentifier = 779
+	pCfg.GenesisTimestampSec = genesisTs
+	pCfg.BlockTimeSec = 10
+	pCfg.NodeCount = 3
+	pCfg.RandCount = 1
+	pCfg.ElectionTickSec = 30
+	pCfg.EpochDurationSec = 60
+	pCfg.TicksPerEpoch = 2
+	pCfg.MomentumsPerEpoch = 6
+	customParams, err := common.NewProtocolParams(pCfg)
+	if err != nil {
+		t.Fatalf("NewProtocolParams: %v", err)
+	}
+
+	dir := t.TempDir()
+	pillarKP := NewDeterministicKeyPair(0x51)
+	sporkKP := NewDeterministicKeyPair(0x52)
+	genCfg, err := BuildTestGenesis(779, genesisTs, []*wallet.KeyPair{pillarKP}, sporkKP, nil, customParams)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+
+	clk := common.NewMockClock(time.Unix(genesisTs, 0).UTC())
+	mn, err := NewMockNode(context.Background(), MockNodeOptions{
+		Name:          "custom-cadence-node",
+		DataPath:      dir,
+		GenesisConfig: genCfg,
+		Params:        customParams,
+		ProducerKey:   pillarKP,
+		Clock:         clk,
+		DisableP2P:    true,
+	})
+	if err != nil {
+		t.Fatalf("NewMockNode: %v", err)
+	}
+
+	// Produce heights 2..16 (timestamps T0+10 .. T0+150 => ticks 0..5, epochs 0..2).
+	ctx := context.Background()
+	slotTs := uint64(genesisTs)
+	for h := uint64(2); h <= 16; h++ {
+		slotTs += 10
+		clk.Set(time.Unix(int64(slotTs)+1, 0).UTC())
+		if _, err := mn.ProduceSlotAt(ctx, slotTs); err != nil {
+			_ = mn.Stop()
+			t.Fatalf("ProduceSlotAt(%d): %v", h, err)
+		}
+	}
+
+	// Materialize finished period points (ticks 0..4) and finished compound epoch points (epochs 0..1).
+	ms, rel := mn.MomentumPool().GetFrontierMomentumStore()
+	for tick := uint64(0); tick <= 4; tick++ {
+		if pt, err := mn.PointStore().GetPeriodPoint(ms, tick); err != nil || pt == nil {
+			rel()
+			_ = mn.Stop()
+			t.Fatalf("GetPeriodPoint(%d) = (%v, %v)", tick, pt, err)
+		}
+	}
+	for ep := uint64(0); ep <= 1; ep++ {
+		if epPt, err := mn.PointStore().GetCompoundPoint(ms, ep); err != nil || epPt == nil {
+			rel()
+			_ = mn.Stop()
+			t.Fatalf("GetCompoundPoint(%d) = (%v, %v)", ep, epPt, err)
+		}
+	}
+	rel()
+	if err := mn.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	// Roll back to height 10 (ts = T0 + 90s):
+	//   - custom cadence: targetTick = 90/30 = 3, targetEpoch = 90/60 = 1.
+	//   - ticks 0, 1, 2 MUST be RETAINED; ticks 3, 4 MUST be PRUNED.
+	//   - epoch 0 MUST be RETAINED; epoch 1 MUST be PRUNED.
+	//   - election records [0x0a] MUST be RETAINED.
+	res, err := Rollback(context.Background(), testRollbackConfig(dir), RollbackOptions{
+		TargetHeight: 10,
+		Params:       customParams,
+	})
+	if err != nil {
+		t.Fatalf("Rollback with custom Params: %v", err)
+	}
+	if res.ConsensusAction != ConsensusActionPruned || res.CurrentHeight != 10 {
+		t.Fatalf("unexpected custom-cadence rollback result: %+v", res)
+	}
+
+	consDB, err := pebble.Open(filepath.Join(dir, "consensus"), pebble.Config{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("open consensus DB: %v", err)
+	}
+	defer func() { _ = consDB.Close() }()
+
+	mustExist := func(key []byte, label string) {
+		t.Helper()
+		_, closer, err := consDB.Get(key)
+		if err != nil {
+			t.Fatalf("expected %s to be retained, got err=%v", label, err)
+		}
+		_ = closer.Close()
+	}
+	mustAbsent := func(key []byte, label string) {
+		t.Helper()
+		_, closer, err := consDB.Get(key)
+		if !errors.Is(err, pebble.ErrNotFound) {
+			if closer != nil {
+				_ = closer.Close()
+			}
+			t.Fatalf("expected %s to be pruned, got err=%v", label, err)
+		}
+	}
+
+	for _, keptTick := range []uint64{0, 1, 2} {
+		k := points.PeriodPointKey(keptTick)
+		mustExist(k[:], "period tick")
+	}
+	for _, prunedTick := range []uint64{3, 4} {
+		k := points.PeriodPointKey(prunedTick)
+		mustAbsent(k[:], "period tick")
+	}
+	ep0 := points.EpochPointKey(0)
+	ep1 := points.EpochPointKey(1)
+	mustExist(ep0[:], "epoch 0")
+	mustAbsent(ep1[:], "epoch 1")
+
+	elecIt, err := consDB.NewIter([]byte{election.PrefixElectionResult}, []byte{election.PrefixElectionResult + 1})
+	if err != nil {
+		t.Fatalf("NewIter elections: %v", err)
+	}
+	if !elecIt.First() {
+		_ = elecIt.Close()
+		t.Fatal("expected [0x0a] election records to be retained")
+	}
+	_ = elecIt.Close()
+}
+
+func hashTreeFiles(t *testing.T, root string) map[string][32]byte {
+	t.Helper()
+	out := make(map[string][32]byte)
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		out[rel] = sha256.Sum256(raw)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir(%q): %v", root, err)
+	}
+	return out
+}
+
+func TestRollbackDryRunLeavesAllDBBytesIdentical(t *testing.T) {
+	fx := newRollbackTestFixture(t, 12, map[uint64]uint64{5: 1000})
+
+	before := make(map[string]map[string][32]byte, 3)
+	for _, sub := range []string{"nom", "cache", "consensus"} {
+		before[sub] = hashTreeFiles(t, filepath.Join(fx.dataDir, sub))
+	}
+
+	res, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 4,
+		DryRun:       true,
+		RebuildCache: true,
+		Compact:      true,
+	})
+	if err != nil {
+		t.Fatalf("DryRun Rollback: %v", err)
+	}
+	if !res.DryRun || res.RolledBack != 0 || res.CurrentHeight != 12 {
+		t.Fatalf("unexpected dry-run result: %+v", res)
+	}
+
+	for _, sub := range []string{"nom", "cache", "consensus"} {
+		after := hashTreeFiles(t, filepath.Join(fx.dataDir, sub))
+		if len(after) != len(before[sub]) {
+			t.Fatalf("%s file count changed during dry-run: before=%d after=%d", sub, len(before[sub]), len(after))
+		}
+		for rel, wantSum := range before[sub] {
+			gotSum, ok := after[rel]
+			if !ok {
+				t.Fatalf("%s/%s disappeared during dry-run", sub, rel)
+			}
+			if gotSum != wantSum {
+				t.Fatalf("%s/%s bytes mutated during dry-run", sub, rel)
+			}
+		}
+	}
 }

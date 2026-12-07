@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -68,6 +69,86 @@ func TestValidatePatchBytesParityWithDecodePatch(t *testing.T) {
 			t.Fatalf("%s: DecodePatch = %v, want ErrCorruptPatch", tc.name, errD)
 		}
 	}
+}
+
+func TestValidatePatchBytesRandomizedParity(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0x5eed1234, 0x9abcdef0))
+
+	// Valid patches + single-byte mutations / truncations / random blobs.
+	for i := 0; i < 2000; i++ {
+		var raw []byte
+		switch i % 4 {
+		case 0:
+			// Valid random patch.
+			p := NewPatch()
+			n := rng.IntN(8)
+			for j := 0; j < n; j++ {
+				k := make([]byte, 1+rng.IntN(16))
+				for b := range k {
+					k[b] = byte(rng.UintN(256))
+				}
+				if rng.IntN(2) == 0 {
+					p.Delete(k)
+				} else {
+					v := make([]byte, rng.IntN(24))
+					for b := range v {
+						v[b] = byte(rng.UintN(256))
+					}
+					p.Put(k, v)
+				}
+			}
+			raw = p.Dump()
+		case 1:
+			// Mutated valid patch (flip byte, truncate, or append).
+			p := NewPatch()
+			p.Put([]byte("alpha"), []byte("123"))
+			p.Delete([]byte("beta"))
+			p.Put([]byte("gamma"), []byte("4567"))
+			raw = append([]byte(nil), p.Dump()...)
+			switch rng.IntN(3) {
+			case 0:
+				idx := rng.IntN(len(raw))
+				raw[idx] ^= byte(1 + rng.IntN(255))
+			case 1:
+				raw = raw[:rng.IntN(len(raw))]
+			case 2:
+				raw = append(raw, byte(rng.UintN(256)))
+			}
+		default:
+			// Arbitrary random byte slice.
+			raw = make([]byte, rng.IntN(48))
+			for b := range raw {
+				raw[b] = byte(rng.UintN(256))
+			}
+		}
+
+		errV := ValidatePatchBytes(raw)
+		_, errD := DecodePatch(raw)
+		if (errV == nil) != (errD == nil) {
+			t.Fatalf("case %d: parity mismatch for %x: ValidatePatchBytes=%v DecodePatch=%v", i, raw, errV, errD)
+		}
+		if errV != nil && !errors.Is(errV, ErrCorruptPatch) {
+			t.Fatalf("case %d: ValidatePatchBytes=%v, want ErrCorruptPatch", i, errV)
+		}
+	}
+}
+
+func FuzzValidatePatchBytesParityWithDecodePatch(f *testing.F) {
+	p := NewPatch()
+	p.Put([]byte("a"), []byte("1"))
+	p.Delete([]byte("b"))
+	f.Add([]byte(nil))
+	f.Add(p.Dump())
+	f.Add([]byte{patchTagDelete, 0x81, 0x00, 'a'})
+	f.Add([]byte{patchTagPut, 1, 'a', 4, 'x'})
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		errV := ValidatePatchBytes(raw)
+		_, errD := DecodePatch(raw)
+		if (errV == nil) != (errD == nil) {
+			t.Fatalf("parity mismatch for %x: ValidatePatchBytes=%v DecodePatch=%v", raw, errV, errD)
+		}
+	})
 }
 
 func TestVersionedStoreVerifyRollbackRange(t *testing.T) {

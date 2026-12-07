@@ -185,7 +185,7 @@ znnd rollback --data ~/.znn-v1 --height 100000
 znnd rollback --data ~/.znn-v1 --blocks 50 --compact
 ```
 
-`znnd rollback` verifies all inverse rollback patches (`[0x77]`) and height-hash metadata before mutating disk, rolls back `nom` in bounded atomic chunks (`--chunk-size`, default `256`), reconciles `cache` (popping in place within `100` blocks, resetting for automatic rebuild on next start, or rebuilding immediately with `--rebuild-cache`), and prunes stale post-target period/epoch entries from `consensus`.
+`znnd rollback` bypasses the runtime in-memory finality watermark, verifies all inverse rollback patches (`[0x77]`) and height-hash metadata before mutating disk, rolls back `nom` in bounded atomic chunks (`--chunk-size`, default `256`), reconciles `cache` (popping in place within `100` blocks, resetting for automatic rebuild on next start, or rebuilding immediately with `--rebuild-cache`), and prunes stale post-target period/epoch entries from `consensus`. If interrupted, re-run with `--height <target>` (not `--blocks`, which counts from the new intermediate frontier); re-running at the target height also completes any pending cache/consensus/compaction work. Note that `--compact` runs a synchronous full-range Pebble compaction that is uninterruptible until it finishes.
 
 ---
 

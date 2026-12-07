@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -249,6 +250,26 @@ func TestOpenCloseReopenPersistenceAndCompact(t *testing.T) {
 	verifyState(roDB)
 	if err := roDB.Close(); err != nil {
 		t.Fatalf("ReadOnly Close: %v", err)
+	}
+
+	// ErrorIfNotExists must fail with ErrDBDoesNotExist on missing or empty directories
+	// without creating any directory or Pebble files.
+	missingDir := filepath.Join(t.TempDir(), "nonexistent")
+	errCfg := cfg
+	errCfg.ErrorIfNotExists = true
+	if _, err := Open(missingDir, errCfg); !errors.Is(err, ErrDBDoesNotExist) {
+		t.Fatalf("Open(missing, ErrorIfNotExists) = %v, want ErrDBDoesNotExist", err)
+	}
+	if _, statErr := os.Stat(missingDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Open(ErrorIfNotExists) created missing dir %q", missingDir)
+	}
+
+	emptyDir := t.TempDir()
+	if _, err := Open(emptyDir, errCfg); !errors.Is(err, ErrDBDoesNotExist) {
+		t.Fatalf("Open(empty, ErrorIfNotExists) = %v, want ErrDBDoesNotExist", err)
+	}
+	if entries, rErr := os.ReadDir(emptyDir); rErr != nil || len(entries) != 0 {
+		t.Fatalf("Open(empty, ErrorIfNotExists) created files: entries=%v err=%v", entries, rErr)
 	}
 }
 

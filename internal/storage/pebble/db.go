@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -17,6 +19,9 @@ var (
 	ErrNotFound = errors.New("pebble: key not found")
 	// ErrClosed is returned when an operation is attempted on a closed DB, Snapshot, Batch, or Iterator.
 	ErrClosed = errors.New("pebble: closed")
+	// ErrDBDoesNotExist is returned by Open when ReadOnly or ErrorIfNotExists is set
+	// and the target directory does not contain an initialized Pebble database.
+	ErrDBDoesNotExist = cpebble.ErrDBDoesNotExist
 )
 
 const (
@@ -61,9 +66,32 @@ type DB struct {
 
 // Open opens or creates a persistent Pebble v2 database at dir with cfg.
 func Open(dir string, cfg Config) (*DB, error) {
-	if !cfg.ReadOnly {
+	if !cfg.ReadOnly && !cfg.ErrorIfNotExists {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err
+		}
+	}
+	if cfg.ErrorIfNotExists || cfg.ReadOnly {
+		// Pebble creates a LOCK file in dir before checking ErrorIfNotExists/ReadOnly.
+		// Reject missing, empty, or manifest-less directories upfront so neither
+		// ErrorIfNotExists nor ReadOnly ever creates a stray LOCK file.
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("%w: dirname=%q", ErrDBDoesNotExist, dir)
+			}
+			return nil, err
+		}
+		hasManifest := false
+		for _, e := range entries {
+			name := e.Name()
+			if name == "CURRENT" || strings.HasPrefix(name, "MANIFEST-") || strings.HasPrefix(name, "marker.manifest.") {
+				hasManifest = true
+				break
+			}
+		}
+		if !hasManifest {
+			return nil, fmt.Errorf("%w: dirname=%q", ErrDBDoesNotExist, dir)
 		}
 	}
 	opts, cleanup, err := buildPebbleOptions(cfg, false)
