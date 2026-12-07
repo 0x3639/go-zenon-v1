@@ -212,6 +212,9 @@ func (m *UpdateWrapRequestMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlo
 	if err != nil {
 		return nil, err
 	}
+	if abi_common.IsConsensusHardeningEnforced(ctx) && len(p.Signature) > 88 {
+		return nil, vmerr.ErrInvalidECDSASignature
+	}
 	bi, err := CanPerformAction(ctx)
 	if err != nil {
 		return nil, err
@@ -323,6 +326,9 @@ func (m *UnwrapTokenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *no
 	p, err := m.validateSend(sendBlock, false)
 	if err != nil {
 		return nil, err
+	}
+	if abi_common.IsConsensusHardeningEnforced(ctx) && len(p.Signature) > 88 {
+		return nil, vmerr.ErrInvalidECDSASignature
 	}
 	bi, err := CanPerformAction(ctx)
 	if err != nil {
@@ -534,9 +540,16 @@ func (m *RedeemMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	if err != nil {
 		return nil, err
 	}
+	hardened := abi_common.IsConsensusHardeningEnforced(ctx)
 	var pair *TokenPair
 	for i := range net.TokenPairs {
-		if net.TokenPairs[i].TokenStandard == req.TokenStandard ||
+		if hardened {
+			if net.TokenPairs[i].TokenStandard == req.TokenStandard &&
+				net.TokenPairs[i].TokenAddress == req.TokenAddress {
+				pair = &net.TokenPairs[i]
+				break
+			}
+		} else if net.TokenPairs[i].TokenStandard == req.TokenStandard ||
 			net.TokenPairs[i].TokenAddress == req.TokenAddress {
 			pair = &net.TokenPairs[i]
 			break
@@ -545,12 +558,22 @@ func (m *RedeemMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	if pair == nil {
 		return nil, vmerr.ErrTokenNotFound
 	}
+	if hardened && !pair.Redeemable {
+		return nil, vmerr.ErrTokenNotRedeemable
+	}
+	if hardened && frontier.Height < req.RegistrationMomentumHeight {
+		return nil, vmerr.ErrInvalidRedeemPeriod
+	}
 	if frontier.Height-req.RegistrationMomentumHeight < uint64(pair.RedeemDelay) {
 		return nil, vmerr.ErrInvalidRedeemPeriod
 	}
 
+	payoutZTS := pair.TokenStandard
+	if hardened {
+		payoutZTS = req.TokenStandard
+	}
 	if !pair.Owned {
-		bal, err := ctx.Balance(pair.TokenStandard)
+		bal, err := ctx.Balance(payoutZTS)
 		if err != nil {
 			return nil, err
 		}
@@ -565,19 +588,19 @@ func (m *RedeemMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	}
 
 	if pair.Owned {
-		mintData, err := abi_common.PackTokenMint(pair.TokenStandard, req.Amount, req.ToAddress)
+		mintData, err := abi_common.PackTokenMint(payoutZTS, req.Amount, req.ToAddress)
 		if err != nil {
 			return nil, err
 		}
 		mintBlk := ctx.EmitContractSend(
 			types.TokenContract,
-			pair.TokenStandard,
+			payoutZTS,
 			common.ZeroUint256(),
 			mintData,
 		)
 		return []*nom.AccountBlock{mintBlk}, nil
 	}
 
-	sendBlk := ctx.EmitContractSend(req.ToAddress, pair.TokenStandard, req.Amount, nil)
+	sendBlk := ctx.EmitContractSend(req.ToAddress, payoutZTS, req.Amount, nil)
 	return []*nom.AccountBlock{sendBlk}, nil
 }

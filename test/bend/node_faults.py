@@ -783,10 +783,18 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             file_rel="internal/vm/abi_common/methods.go",
             replacements=(
                 (
-                    "\tif info.ChallengeStartHeight+delay >= frontier.Height {\n"
+                    "\t\tif frontier.Height <= info.ChallengeStartHeight || frontier.Height-info.ChallengeStartHeight <= delay {\n"
+                    "\t\t\treturn false, vmerr.ErrTimeChallengeNotDue\n"
+                    "\t\t}",
+                    "\t\tif frontier.Height <= info.ChallengeStartHeight || frontier.Height-info.ChallengeStartHeight < delay {\n"
+                    "\t\t\treturn false, vmerr.ErrTimeChallengeNotDue\n"
+                    "\t\t}",
+                ),
+                (
+                    "\t} else if info.ChallengeStartHeight+delay >= frontier.Height {\n"
                     "\t\treturn false, vmerr.ErrTimeChallengeNotDue\n"
                     "\t}",
-                    "\tif info.ChallengeStartHeight+delay > frontier.Height {\n"
+                    "\t} else if info.ChallengeStartHeight+delay > frontier.Height {\n"
                     "\t\treturn false, vmerr.ErrTimeChallengeNotDue\n"
                     "\t}",
                 ),

@@ -87,10 +87,16 @@ func AddReward(ctx VmContext, epoch uint64, addr types.Address, znn, qsr common.
 	if err != nil {
 		return err
 	}
-	// Match go-zenon addReward (common.go:127-135) + math.U256 ABI pack:
-	// two's-complement wrap modulo 2^256 rather than failing with rollback.
-	dep.Znn, _ = dep.Znn.Add(znn)
-	dep.Qsr, _ = dep.Qsr.Add(qsr)
+	hardened := IsConsensusHardeningEnforced(ctx)
+	// Pre-spork matches go-zenon addReward + math.U256 ABI pack (mod 2^256 wrap);
+	// post-spork rejects uint256 overflow (#160).
+	nextDepZnn, ovDepZnn := dep.Znn.Add(znn)
+	nextDepQsr, ovDepQsr := dep.Qsr.Add(qsr)
+	if hardened && (ovDepZnn || ovDepQsr) {
+		return vmerr.ErrInvalidTokenOrAmount
+	}
+	dep.Znn = nextDepZnn
+	dep.Qsr = nextDepQsr
 	if err := SaveRewardDeposit(ctx, dep); err != nil {
 		return err
 	}
@@ -99,8 +105,13 @@ func AddReward(ctx VmContext, epoch uint64, addr types.Address, znn, qsr common.
 	if err != nil {
 		return err
 	}
-	hist.Znn, _ = hist.Znn.Add(znn)
-	hist.Qsr, _ = hist.Qsr.Add(qsr)
+	nextHistZnn, ovHistZnn := hist.Znn.Add(znn)
+	nextHistQsr, ovHistQsr := hist.Qsr.Add(qsr)
+	if hardened && (ovHistZnn || ovHistQsr) {
+		return vmerr.ErrInvalidTokenOrAmount
+	}
+	hist.Znn = nextHistZnn
+	hist.Qsr = nextHistQsr
 	return SaveRewardDepositHistory(ctx, hist)
 }
 
@@ -167,7 +178,11 @@ func TimeChallenge(ctx VmContext, methodName string, paramsHash types.Hash, dela
 		}
 		return true, nil
 	}
-	if info.ChallengeStartHeight+delay >= frontier.Height {
+	if IsConsensusHardeningEnforced(ctx) {
+		if frontier.Height <= info.ChallengeStartHeight || frontier.Height-info.ChallengeStartHeight <= delay {
+			return false, vmerr.ErrTimeChallengeNotDue
+		}
+	} else if info.ChallengeStartHeight+delay >= frontier.Height {
 		return false, vmerr.ErrTimeChallengeNotDue
 	}
 	info.ParamsHash = types.ZeroHash
@@ -297,7 +312,10 @@ func (m DepositQsrMethod) ReceiveBlock(ctx VmContext, sendBlock *nom.AccountBloc
 	if err != nil {
 		return nil, err
 	}
-	next, _ := dep.Qsr.Add(sendBlock.Amount)
+	next, ov := dep.Qsr.Add(sendBlock.Amount)
+	if IsConsensusHardeningEnforced(ctx) && ov {
+		return nil, vmerr.ErrInvalidTokenOrAmount
+	}
 	if err := SaveQsrDeposit(ctx, sendBlock.Address, next); err != nil {
 		return nil, err
 	}

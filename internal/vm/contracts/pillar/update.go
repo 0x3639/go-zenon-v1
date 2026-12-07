@@ -216,10 +216,10 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 			slices.SortFunc(backerAddrs, func(a, b types.Address) int { return a.Cmp(b) })
 		}
 
-		// Zero-backer fallback (spec/06 §3.2 #6): when backersAmount == 0
-		// (only when detail entry is present in delegations, matching go-zenon
-		// pillars.go:581-605), credit toGive_p to RewardWithdrawAddress!
-		if !hasDetail {
+		// Zero-backer fallback (spec/06 §3.2 #6): pre-spork only refunds toGive_p
+		// when a non-nil detail entry is present in delegations; post-spork also
+		// refunds toGive_p when detail is absent or nil (#165).
+		if (!hasDetail || detail == nil) && !abi_common.IsConsensusHardeningEnforced(ctx) {
 			pillarShare, err := common.FromBigInt(pillarShareBig)
 			if err != nil {
 				return err

@@ -3,13 +3,15 @@ package supervisor
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"math"
-	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
@@ -21,16 +23,18 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/liquidity"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/pillar"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/ptlc"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
 type parityVmCtx struct {
-	addr     types.Address
-	as       *chain.AccountStore
-	frontier *nom.Momentum
-	params   *common.ProtocolParams
-	sporks   map[types.Hash]bool
+	addr          types.Address
+	as            *chain.AccountStore
+	frontier      *nom.Momentum
+	params        *common.ProtocolParams
+	sporks        map[types.Hash]bool
+	statsProvider engine.EpochStatsProvider
 }
 
 func newParityVmCtx(addr types.Address, height, ts uint64, params *common.ProtocolParams) *parityVmCtx {
@@ -52,7 +56,7 @@ func (c *parityVmCtx) GetMomentumStore() *chain.MomentumStore        { return ni
 func (c *parityVmCtx) FrontierMomentum() *nom.Momentum               { return c.frontier }
 func (c *parityVmCtx) GetBlock() *nom.AccountBlock                   { return nil }
 func (c *parityVmCtx) Params() *common.ProtocolParams                { return c.params }
-func (c *parityVmCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
+func (c *parityVmCtx) EpochStatsProvider() engine.EpochStatsProvider { return c.statsProvider }
 func (c *parityVmCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
 func (c *parityVmCtx) SporkMask() uint8                              { return 0 }
 func (c *parityVmCtx) GetStorage(key []byte) ([]byte, error) {
@@ -273,15 +277,12 @@ func TestGoZenonParity_MathWrapTimeChallengeBIP340AndWithGenesisZeroSpork(t *tes
 		t.Fatalf("WithGenesis(ZeroAddress).SporkAddress() = %s, want ZeroAddress", got)
 	}
 
-	// 2. pow.NextResourcePrice wraps low 64 bits via (*big.Int).Uint64() on > MaxUint64 step-up!
+	// 2. pow.NextResourcePrice saturates at math.MaxUint64 on > MaxUint64 step-up (#159)!
 	cur := uint64(math.MaxUint64)
 	vars := pow.DefaultPlasmaVariables()
 	gotPrice := pow.NextResourcePrice(cur, vars.FusedPlasmaTarget*2, vars.FusedPlasmaTarget, vars)
-	bigCur := new(big.Int).SetUint64(cur)
-	change := new(big.Int).Quo(bigCur, big.NewInt(int64(vars.PriceChangeDenominator)))
-	wantPrice := new(big.Int).Add(bigCur, change).Uint64()
-	if gotPrice != wantPrice {
-		t.Fatalf("NextResourcePrice(MaxUint64 step-up) = %d, want big.Int.Uint64() wrap %d", gotPrice, wantPrice)
+	if gotPrice != math.MaxUint64 {
+		t.Fatalf("NextResourcePrice(MaxUint64 step-up) = %d, want MaxUint64 (%d)", gotPrice, uint64(math.MaxUint64))
 	}
 
 	// 3. Token.Burn, Plasma.CancelFuse, AddReward, and DepositQsr wrap modulo 2^256!
@@ -502,5 +503,308 @@ func TestGoZenonParity_AccountPoolPruneAfterRollbackEvictsEmbeddedReceive(t *tes
 	}
 	if errors.Is(vmerr.ErrInvalidArguments, nil) {
 		t.Fatal("unreachable")
+	}
+}
+
+type stubEpochStatsProvider struct {
+	ticker      election.Ticker
+	stats       map[uint64]*engine.EpochStats
+	delegations map[uint64]map[string]*engine.PillarDelegationDetail
+}
+
+func (s *stubEpochStatsProvider) EpochTicker() election.Ticker { return s.ticker }
+func (s *stubEpochStatsProvider) GetPillarWeights(*chain.MomentumStore) (map[string]common.Uint256, error) {
+	return nil, nil
+}
+func (s *stubEpochStatsProvider) EpochStats(_ *chain.MomentumStore, epoch uint64) (*engine.EpochStats, error) {
+	return s.stats[epoch], nil
+}
+func (s *stubEpochStatsProvider) GetPillarDelegationsByEpoch(_ *chain.MomentumStore, epoch uint64) (map[string]*engine.PillarDelegationDetail, error) {
+	return s.delegations[epoch], nil
+}
+
+// TestConsensusHardeningSpork_PostActivationParity verifies that once
+// DynamicPlasmaSpork activates IsConsensusHardeningEnforced(ctx), go-zenon-v1
+// enforces every 0.0.11 consensus-hardening fix identically to go-zenon (#167).
+func TestConsensusHardeningSpork_PostActivationParity(t *testing.T) {
+	t.Parallel()
+
+	const t0 uint64 = 1_700_000_000
+	params := common.AlphanetParams().WithGenesis(int64(t0), types.DefaultSporkAddress)
+	bContract := bridge.NewContract(params)
+
+	newPostSporkCtx := func(addr types.Address, height, ts uint64) *parityVmCtx {
+		ctx := newParityVmCtx(addr, height, ts, params)
+		ctx.sporks[types.DynamicPlasmaSpork] = true
+		return ctx
+	}
+
+	// 1. #151: Bridge.RemoveTokenPair rejects ZeroTokenStandard on both send and receive.
+	remData, err := bridge.ABI().PackMethod(
+		"RemoveTokenPair",
+		uint32(1),
+		uint32(1),
+		types.ZeroTokenStandard,
+		"0x1111111111111111111111111111111111111111",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendRemBlk := &nom.AccountBlock{
+		Address:       newKP(1).addr,
+		ToAddress:     types.BridgeContract,
+		TokenStandard: types.ZnnTokenStandard,
+		Amount:        common.ZeroUint256(),
+		Data:          remData,
+	}
+	if err := checkSporkGatedSendRules(sendRemBlk); !errors.Is(err, vmerr.ErrForbiddenParam) {
+		t.Fatalf("checkSporkGatedSendRules(RemoveTokenPair ZeroZTS) = %v, want ErrForbiddenParam", err)
+	}
+	remM, _ := bContract.GetMethod(bridge.SelectorRemoveTokenPair)
+	if _, err := remM.ReceiveBlock(newPostSporkCtx(types.BridgeContract, 10, t0+100), sendRemBlk); !errors.Is(err, vmerr.ErrForbiddenParam) {
+		t.Fatalf("RemoveTokenPair.ReceiveBlock(ZeroZTS) post-spork = %v, want ErrForbiddenParam", err)
+	}
+
+	// 2. #156: UpdateWrapRequest & UnwrapToken reject > 88-char signature strings in ReceiveBlock.
+	longSig := base64.StdEncoding.EncodeToString(make([]byte, 65)) + strings.Repeat("\n", 8)
+	updM, _ := bContract.GetMethod(bridge.SelectorUpdateWrapRequest)
+	updData, _ := bridge.ABI().PackMethod("UpdateWrapRequest", types.NewHash([]byte("w1")), longSig)
+	if _, err := updM.ReceiveBlock(newPostSporkCtx(types.BridgeContract, 10, t0+100), &nom.AccountBlock{
+		Address: newKP(1).addr, ToAddress: types.BridgeContract, TokenStandard: types.ZnnTokenStandard, Data: updData,
+	}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("UpdateWrapRequest.ReceiveBlock(longSig) post-spork = %v, want ErrInvalidECDSASignature", err)
+	}
+	unwM, _ := bContract.GetMethod(bridge.SelectorUnwrapToken)
+	unwData, _ := bridge.ABI().PackMethod(
+		"UnwrapToken",
+		uint32(1), uint32(1), types.NewHash([]byte("u1")), uint32(0),
+		newKP(2).addr, "0x1111111111111111111111111111111111111111", common.FromUint64(100), longSig,
+	)
+	if _, err := unwM.ReceiveBlock(newPostSporkCtx(types.BridgeContract, 10, t0+100), &nom.AccountBlock{
+		Address: newKP(1).addr, ToAddress: types.BridgeContract, TokenStandard: types.ZnnTokenStandard, Data: unwData,
+	}); !errors.Is(err, vmerr.ErrInvalidECDSASignature) {
+		t.Fatalf("UnwrapToken.ReceiveBlock(longSig) post-spork = %v, want ErrInvalidECDSASignature", err)
+	}
+
+	// 3. #154 & #155: Bridge.Redeem enforces && pair match, Redeemable, and safe height delta.
+	seedReadyBridge := func(ctx *parityVmCtx, pairZTS types.ZenonTokenStandard, tokAddr string, redeemable bool) {
+		_ = bridge.SaveBridgeInfo(ctx, &bridge.BridgeInfo{
+			Administrator:            newKP(1).addr,
+			CompressedTssECDSAPubKey: "02" + "1111111111111111111111111111111111111111111111111111111111111111",
+		})
+		_ = bridge.SaveOrchestratorInfo(ctx, &bridge.OrchestratorInfo{
+			WindowSize: 10, KeyGenThreshold: 1, ConfirmationsToFinality: 1, EstimatedMomentumTime: 10,
+		})
+		minG := params.Config().MinGuardians
+		gList := make([]types.Address, minG)
+		for i := range gList {
+			gList[i] = newKP(byte(0x10 + i)).addr
+		}
+		_ = abi_common.SaveSecurityInfo(ctx, &abi_common.SecurityInfo{
+			Guardians: gList, GuardiansVotes: make([]types.Address, minG),
+		})
+		pairRaw, _ := bridge.ABI().PackVariable("tokenPair",
+			pairZTS, tokAddr, true, redeemable, false, common.FromUint64(1), uint32(0), uint32(5), "{}",
+		)
+		netRaw, _ := bridge.ABI().PackVariable("networkInfo",
+			uint32(2), uint32(1), "eth", "0xbridge", "{}", [][]byte{pairRaw},
+		)
+		nk := bridge.NetworkInfoKey(2, 1)
+		_ = ctx.SetStorage(nk[:], netRaw)
+		_ = ctx.AddBalance(pairZTS, common.FromUint64(1000))
+	}
+
+	redeemM, _ := bContract.GetMethod(bridge.SelectorRedeem)
+	tokAddr := "0x1111111111111111111111111111111111111111"
+	txHash := types.NewHash([]byte("post-spork-redeem"))
+	redeemCall, _ := bridge.ABI().PackMethod("Redeem", txHash, uint32(0))
+	recipient := newKP(3).addr
+
+	// 3a. Mismatched ZTS with same TokenAddress -> ErrTokenNotFound under && match.
+	ctxAnd := newPostSporkCtx(types.BridgeContract, 20, t0+200)
+	seedReadyBridge(ctxAnd, types.QsrTokenStandard, tokAddr, true)
+	_ = bridge.SaveUnwrapTokenRequest(ctxAnd, &bridge.UnwrapTokenRequest{
+		RegistrationMomentumHeight: 10, NetworkClass: 2, ChainId: 1, TransactionHash: txHash,
+		ToAddress: recipient, TokenAddress: tokAddr, TokenStandard: types.ZnnTokenStandard, Amount: common.FromUint64(100),
+	})
+	if _, err := redeemM.ReceiveBlock(ctxAnd, &nom.AccountBlock{
+		Address: recipient, ToAddress: types.BridgeContract, TokenStandard: types.ZnnTokenStandard, Data: redeemCall,
+	}); !errors.Is(err, vmerr.ErrTokenNotFound) {
+		t.Fatalf("Redeem && mismatch post-spork = %v, want ErrTokenNotFound", err)
+	}
+
+	// 3b. Redeemable=false -> ErrTokenNotRedeemable.
+	ctxNotRed := newPostSporkCtx(types.BridgeContract, 20, t0+200)
+	seedReadyBridge(ctxNotRed, types.ZnnTokenStandard, tokAddr, false)
+	_ = bridge.SaveUnwrapTokenRequest(ctxNotRed, &bridge.UnwrapTokenRequest{
+		RegistrationMomentumHeight: 10, NetworkClass: 2, ChainId: 1, TransactionHash: txHash,
+		ToAddress: recipient, TokenAddress: tokAddr, TokenStandard: types.ZnnTokenStandard, Amount: common.FromUint64(100),
+	})
+	if _, err := redeemM.ReceiveBlock(ctxNotRed, &nom.AccountBlock{
+		Address: recipient, ToAddress: types.BridgeContract, TokenStandard: types.ZnnTokenStandard, Data: redeemCall,
+	}); !errors.Is(err, vmerr.ErrTokenNotRedeemable) {
+		t.Fatalf("Redeem Redeemable=false post-spork = %v, want ErrTokenNotRedeemable", err)
+	}
+
+	// 3c. frontier.Height < RegistrationMomentumHeight -> ErrInvalidRedeemPeriod.
+	ctxUnder := newPostSporkCtx(types.BridgeContract, 5, t0+200)
+	seedReadyBridge(ctxUnder, types.ZnnTokenStandard, tokAddr, true)
+	_ = bridge.SaveUnwrapTokenRequest(ctxUnder, &bridge.UnwrapTokenRequest{
+		RegistrationMomentumHeight: 10, NetworkClass: 2, ChainId: 1, TransactionHash: txHash,
+		ToAddress: recipient, TokenAddress: tokAddr, TokenStandard: types.ZnnTokenStandard, Amount: common.FromUint64(100),
+	})
+	if _, err := redeemM.ReceiveBlock(ctxUnder, &nom.AccountBlock{
+		Address: recipient, ToAddress: types.BridgeContract, TokenStandard: types.ZnnTokenStandard, Data: redeemCall,
+	}); !errors.Is(err, vmerr.ErrInvalidRedeemPeriod) {
+		t.Fatalf("Redeem height underflow post-spork = %v, want ErrInvalidRedeemPeriod", err)
+	}
+
+	// 4. #160: Token.Burn, Plasma.CancelFuse, DepositQsr, and AddReward reject underflow/overflow.
+	owner := newKP(0x41).addr
+	tokCtx := newPostSporkCtx(types.TokenContract, 10, t0+100)
+	_ = token.SaveTokenInfo(tokCtx, &token.TokenInfo{
+		Owner: owner, TokenName: "Zenon", TokenSymbol: "ZNN", TokenDomain: "zenon.network",
+		TotalSupply: common.FromUint64(5), MaxSupply: common.FromUint64(3), Decimals: 8,
+		IsMintable: false, IsBurnable: true, IsUtility: true, TokenStandard: types.ZnnTokenStandard,
+	})
+	burnM, _ := token.NewContract(params).GetMethod(token.SelectorBurn)
+	if _, err := burnM.ReceiveBlock(tokCtx, &nom.AccountBlock{
+		Address: owner, ToAddress: types.TokenContract, TokenStandard: types.ZnnTokenStandard,
+		Amount: common.FromUint64(4), Data: abi_common.PackTokenBurn(),
+	}); !errors.Is(err, vmerr.ErrTokenInvalidAmount) {
+		t.Fatalf("Token.Burn supply underflow post-spork = %v, want ErrTokenInvalidAmount", err)
+	}
+
+	plCtx := newPostSporkCtx(types.PlasmaContract, 100, t0+1000)
+	fuseID := types.NewHash([]byte("post-fuse-id"))
+	benef := newKP(0x42).addr
+	fRaw, _ := plasma.ABI().PackVariable("fusionInfo", common.FromUint64(50), uint64(10), benef)
+	fk := plasma.FusionInfoKey(owner, fuseID)
+	_ = plCtx.SetStorage(fk[:], fRaw)
+	faRaw, _ := plasma.ABI().PackVariable("fusedAmount", common.FromUint64(20))
+	fak := plasma.FusedAmountKey(benef)
+	_ = plCtx.SetStorage(fak[:], faRaw)
+	cancelM, _ := plasma.NewContract(params, true).GetMethod(plasma.SelectorCancelFuse)
+	cancelData, _ := plasma.ABI().PackMethod("CancelFuse", fuseID)
+	if _, err := cancelM.ReceiveBlock(plCtx, &nom.AccountBlock{
+		Address: owner, ToAddress: types.PlasmaContract, TokenStandard: types.ZnnTokenStandard, Data: cancelData,
+	}); !errors.Is(err, vmerr.ErrInsufficientBalance) {
+		t.Fatalf("Plasma.CancelFuse underflow post-spork = %v, want ErrInsufficientBalance", err)
+	}
+
+	rewCtx := newPostSporkCtx(types.PillarContract, 10, t0+100)
+	_ = abi_common.SaveQsrDeposit(rewCtx, owner, common.MaxUint256())
+	depQsrM, _ := pillar.NewContract(params).GetMethod(pillar.SelectorDepositQsr)
+	if _, err := depQsrM.ReceiveBlock(rewCtx, &nom.AccountBlock{
+		Address: owner, ToAddress: types.PillarContract, TokenStandard: types.QsrTokenStandard,
+		Amount: common.FromUint64(1), Data: abi_common.PackDepositQsr(),
+	}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("DepositQsr uint256 overflow post-spork = %v, want ErrInvalidTokenOrAmount", err)
+	}
+	_ = abi_common.AddReward(rewCtx, 0, owner, common.MaxUint256(), common.ZeroUint256())
+	if err := abi_common.AddReward(rewCtx, 0, owner, common.FromUint64(1), common.ZeroUint256()); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("AddReward uint256 overflow post-spork = %v, want ErrInvalidTokenOrAmount", err)
+	}
+
+	// 5. #161: RegisterLegacy rejects PillarCount == 0 with ErrNotEnoughSlots.
+	legCtx := newPostSporkCtx(types.PillarContract, 10, t0+100)
+	var secpPriv [32]byte
+	secpPriv[31] = 7
+	pub65, _ := crypto.ScalarBaseMult(secpPriv)
+	pubStr := base64.StdEncoding.EncodeToString(pub65[:])
+	body := "ZNN swap retrieve legacy pillar " + pubStr + " " + owner.String()
+	hdr := "Zenon secp256k1 signature:"
+	preimage := append([]byte{byte(len(hdr))}, hdr...)
+	preimage = append(preimage, uint8(len(body)&0xff))
+	preimage = append(preimage, body...)
+	h1 := sha256.Sum256(preimage)
+	digest := sha256.Sum256(h1[:])
+	recSig, _ := crypto.SignRecoverable(digest[:], secpPriv[:])
+	var btcSig [65]byte
+	btcSig[0] = 31 + recSig[64]
+	copy(btcSig[1:65], recSig[0:64])
+	sigStr := base64.StdEncoding.EncodeToString(btcSig[:])
+	comp33, _ := crypto.CompressPubkey(pub65[:])
+	h160 := crypto.Hash160(comp33[:])
+	keyID := types.Hash(sha256.Sum256(h160[:]))
+	lpeZeroRaw, _ := pillar.ABI().PackVariable("LegacyPillarEntry", uint8(0))
+	lpeKey := pillar.LegacyPillarEntryKey(keyID)
+	_ = legCtx.SetStorage(lpeKey[:], lpeZeroRaw)
+	_ = abi_common.SaveQsrDeposit(legCtx, owner, common.FromUint64(15_000_000_000_000))
+	regLegM, _ := pillar.NewContract(params).GetMethod(pillar.SelectorRegisterLegacy)
+	regData, _ := pillar.ABI().PackMethod("RegisterLegacy", "LegPost", newKP(0x52).addr, newKP(0x53).addr, uint8(0), uint8(0), pubStr, sigStr)
+	if _, err := regLegM.ReceiveBlock(legCtx, &nom.AccountBlock{
+		Address: owner, TokenStandard: types.ZnnTokenStandard, Amount: common.FromUint64(1_500_000_000_000), Data: regData,
+	}); !errors.Is(err, vmerr.ErrNotEnoughSlots) {
+		t.Fatalf("RegisterLegacy(PillarCount=0) post-spork = %v, want ErrNotEnoughSlots", err)
+	}
+
+	// 6. #162: TimeChallenge rejects uint64 ChallengeStartHeight + delay overflow.
+	tcCtx := newPostSporkCtx(types.BridgeContract, 100, t0+100)
+	ph := types.NewHash([]byte("tc-post"))
+	_ = abi_common.SaveTimeChallengeInfo(tcCtx, &abi_common.TimeChallengeInfo{
+		MethodName: "ChangeAdministrator", ParamsHash: ph, ChallengeStartHeight: math.MaxUint64 - 5,
+	})
+	if _, err := abi_common.TimeChallenge(tcCtx, "ChangeAdministrator", ph, 10); !errors.Is(err, vmerr.ErrTimeChallengeNotDue) {
+		t.Fatalf("TimeChallenge overflow post-spork = %v, want ErrTimeChallengeNotDue", err)
+	}
+
+	// 7. #163: PTLC VerifyWitnessWithMode exercises strict BIP-340 verification.
+	vecPK, _ := hex.DecodeString("F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9")
+	var vecMsg [32]byte
+	vecSig, _ := hex.DecodeString("E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA821525F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0")
+	if err := ptlc.VerifyWitnessWithMode(ptlc.PointTypeBIP340, vecPK, vecMsg, vecSig, true); err != nil {
+		t.Fatalf("VerifyWitnessWithMode(strict=true) = %v, want nil", err)
+	}
+
+	// 8. #165: Pillar.Update refunds toGive to RewardWithdrawAddress when delegation detail is absent post-spork.
+	for _, enforced := range []bool{false, true} {
+		uCtx := newParityVmCtx(types.PillarContract, 500, t0+86400+3600+10, params)
+		uCtx.sporks[types.DynamicPlasmaSpork] = enforced
+		uCtx.statsProvider = &stubEpochStatsProvider{
+			ticker: election.NewTicker(t0),
+			stats: map[uint64]*engine.EpochStats{
+				0: {
+					Epoch:       0,
+					TotalWeight: common.FromUint64(1000),
+					Pillars: map[string]*engine.PillarEpochStat{
+						"SoloPillar": {
+							Name:             "SoloPillar",
+							ProducedBlockNum: 10,
+							ExpectedBlockNum: 10,
+							Weight:           common.FromUint64(1000),
+						},
+					},
+				},
+			},
+			delegations: map[uint64]map[string]*engine.PillarDelegationDetail{
+				0: {}, // missing entry for "SoloPillar"
+			},
+		}
+		rewAddr := newKP(0x66).addr
+		_ = pillar.SavePillarInfo(uCtx, &pillar.PillarInfo{
+			Name:                         "SoloPillar",
+			BlockProducingAddress:        newKP(0x65).addr,
+			RewardWithdrawAddress:        rewAddr,
+			StakeAddress:                 owner,
+			Amount:                       common.FromUint64(1_500_000_000_000),
+			RegistrationTime:             int64(t0),
+			GiveBlockRewardPercentage:    100,
+			GiveDelegateRewardPercentage: 100,
+			PillarType:                   pillar.PillarTypeNormal,
+		})
+		updPillarM, _ := pillar.NewContract(params).GetMethod(pillar.SelectorUpdate)
+		if _, err := updPillarM.ReceiveBlock(uCtx, &nom.AccountBlock{
+			Address: owner, ToAddress: types.PillarContract, TokenStandard: types.ZnnTokenStandard, Data: abi_common.PackUpdate(),
+		}); err != nil {
+			t.Fatalf("Pillar.Update(enforced=%v): %v", enforced, err)
+		}
+		dep, _ := abi_common.GetRewardDeposit(uCtx, rewAddr)
+		if !enforced && !dep.Znn.IsZero() {
+			t.Fatalf("pre-spork expected 0 ZNN when detail absent with 100/100 give, got %s", dep.Znn)
+		}
+		if enforced && dep.Znn.IsZero() {
+			t.Fatalf("post-spork expected positive ZNN refund to RewardWithdrawAddress when detail absent, got 0")
+		}
 	}
 }

@@ -1346,16 +1346,24 @@ func TestAuditRemoveTokenPairZeroZTS(t *testing.T) {
 			rmSend.FusedPlasma = rmBasePlasma
 			signAB(rmSend, attacker)
 
-			// 1. Send admission through Supervisor.ApplyBlock MUST accept.
+			// 1. Pre-DynamicPlasmaSpork send admission accepts ZeroZTS; post-DynamicPlasmaSpork
+			//    checkSporkGatedSendRules rejects ZeroZTS with ErrForbiddenParam (#151, #167).
 			vctx1 := verifier.NewPoolContext(h.mp, h.ap, h.params)
 			sendTx, err := sup.ApplyBlock(vctx1, rmSend, ApplyOptions{External: true})
-			if err != nil {
-				rel2()
-				t.Fatalf("ApplyBlock(RemoveTokenPair ZeroZTS): got %v, want nil", err)
+			if tc.enableDP {
+				if !errors.Is(err, vmerr.ErrForbiddenParam) {
+					rel2()
+					t.Fatalf("ApplyBlock(RemoveTokenPair ZeroZTS) post-DP: got %v, want ErrForbiddenParam", err)
+				}
+			} else {
+				if err != nil {
+					rel2()
+					t.Fatalf("ApplyBlock(RemoveTokenPair ZeroZTS) pre-DP: got %v, want nil", err)
+				}
+				assertZeroZTSBalanceEntryInPatch(t, tc.name+"/RemoveTokenPair(ZeroZTS)", sendTx.Changes)
 			}
-			assertZeroZTSBalanceEntryInPatch(t, tc.name+"/RemoveTokenPair(ZeroZTS)", sendTx.Changes)
 
-			// 2. SetTokenPair with ZeroTokenStandard MUST still be rejected on send admission.
+			// 2. SetTokenPair with ZeroTokenStandard MUST always be rejected on send admission.
 			setSend := &nom.AccountBlock{
 				Version:              1,
 				ChainIdentifier:      1,
@@ -1380,7 +1388,8 @@ func TestAuditRemoveTokenPairZeroZTS(t *testing.T) {
 				t.Fatalf("ApplyBlock(SetTokenPair ZeroZTS): got %v, want ErrForbiddenParam", err)
 			}
 
-			// 3. One-block momentum containing the zero-ZTS RemoveTokenPair send MUST be valid.
+			// 3. One-block momentum containing the zero-ZTS RemoveTokenPair send:
+			//    valid pre-DP, rejected with ErrForbiddenParam post-DP.
 			m3Blocks := []*nom.AccountBlock{rmSend}
 			m3Cand := &nom.Momentum{
 				Version:         1,
@@ -1403,8 +1412,14 @@ func TestAuditRemoveTokenPairZeroZTS(t *testing.T) {
 				BuildChangesHash: true,
 			})
 			rel2()
+			if tc.enableDP {
+				if !errors.Is(err, vmerr.ErrForbiddenParam) {
+					t.Fatalf("ApplyMomentum(1-block RemoveTokenPair ZeroZTS) post-DP: got %v, want ErrForbiddenParam", err)
+				}
+				return
+			}
 			if err != nil {
-				t.Fatalf("ApplyMomentum(1-block RemoveTokenPair ZeroZTS): got %v, want nil", err)
+				t.Fatalf("ApplyMomentum(1-block RemoveTokenPair ZeroZTS) pre-DP: got %v, want nil", err)
 			}
 			signMom(m3Tx.Detailed.Momentum, h.producer)
 			if err := h.mp.AddMomentumTransaction(m3Tx); err != nil {

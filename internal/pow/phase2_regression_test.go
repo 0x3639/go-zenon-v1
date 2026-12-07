@@ -123,6 +123,9 @@ func refNextResourcePriceBig(price, used, target uint64, vars PlasmaVariables) u
 	if p1.Cmp(minRes) < 0 {
 		p1 = minRes
 	}
+	if !p1.IsUint64() {
+		return math.MaxUint64
+	}
 	return p1.Uint64()
 }
 

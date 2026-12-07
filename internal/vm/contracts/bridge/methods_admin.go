@@ -441,6 +441,9 @@ func (m *RemoveTokenPairMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock
 	if err != nil {
 		return nil, err
 	}
+	if abi_common.IsConsensusHardeningEnforced(ctx) && p.TokenStandard == types.ZeroTokenStandard {
+		return nil, vmerr.ErrForbiddenParam
+	}
 	bi, err := GetBridgeInfo(ctx)
 	if err != nil {
 		return nil, err
