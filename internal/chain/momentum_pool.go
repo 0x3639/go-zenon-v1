@@ -1795,6 +1795,16 @@ func ensureMomentumFrontierPatch(m *nom.Momentum, changes *storage.Patch) (*stor
 }
 
 // nomMomentumSource adapts *storage.VersionedStore to cache.MomentumSource.
+// NewNomMomentumSource returns a cache.MomentumSource (also implementing
+// cache.PruneTargetSource) backed by store for offline/startup ChainCache
+// reconciliation and backfill. Returns nil when store is nil.
+func NewNomMomentumSource(store *storage.VersionedStore) cache.MomentumSource {
+	if store == nil {
+		return nil
+	}
+	return &nomMomentumSource{store: store}
+}
+
 type nomMomentumSource struct {
 	store *storage.VersionedStore
 }

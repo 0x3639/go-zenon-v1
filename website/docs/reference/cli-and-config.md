@@ -10,7 +10,7 @@ sidebar_position: 3
 ## `znnd` Command-Line Interface
 
 ```bash
-znnd [FLAGS] [version | license | help [topic]]
+znnd [FLAGS] [rollback | version | license | help [topic]]
 ```
 
 | Flag | Default | Description |
@@ -38,6 +38,27 @@ znnd [FLAGS] [version | license | help [topic]]
 | `--help`, `-h` | — | Print CLI usage help and exit |
 
 Explicit CLI flags override only the fields passed on the command line (`IsSet` discipline), preserving all other settings from `config.json`.
+
+### Offline Rollback (`znnd rollback`)
+
+Rewind a stopped node's canonical `nom` database to any earlier momentum height down to height `1` (genesis). `znnd rollback` acquires `<DataPath>/.lock` and refuses to run while `znnd` is active.
+
+```bash
+znnd [--config FILE] [--data DIR] rollback [OPTIONS]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--height <N>` | — | Exact target momentum height (`>= 1`; mutually exclusive with `--blocks`) |
+| `--blocks <N>` | — | Number of momentums to roll back from the current frontier (`> 0`; mutually exclusive with `--height`) |
+| `--data <DIR>` | Platform default / `config.json` | Node data directory (may be passed before or after `rollback`) |
+| `--config <FILE>` | `<DataPath>/config.json` | Explicit path to `config.json` (may be passed before or after `rollback`) |
+| `--chunk-size <N>` | `256` | Momentums popped per atomic `SyncWrites: true` Pebble batch (`1..65536`) |
+| `--dry-run` | `false` | Open `nom`/`cache` read-only, validate all rollback patches and metadata, and print the plan without writing |
+| `--rebuild-cache` | `false` | Rebuild `ChainCache` immediately when rollback exceeds the 100-block cache window (otherwise `cache` is reset and rebuilt automatically on next `znnd` start) |
+| `--compact` | `false` | Compact modified Pebble databases after rollback to reclaim deleted key space |
+
+`znnd rollback` pre-validates the target momentum, height-hash metadata, and every `[0x77]` rollback patch across `(target, frontier]` before mutating any database. Interrupting a multi-chunk rollback (`SIGINT`/`SIGTERM`) stops cleanly at the last committed chunk boundary so re-running with the same `--height` resumes cleanly.
 
 ## Helper Binaries
 

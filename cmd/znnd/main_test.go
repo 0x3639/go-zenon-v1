@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/node"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
@@ -34,9 +35,15 @@ func TestSubcommandsVersionLicenseHelp(t *testing.T) {
 		{[]string{"license"}, 0, "MIT License"},
 		{[]string{"license", "extra"}, 0, "MIT License"},
 		{[]string{"help"}, 0, "Usage: znnd"},
+		{[]string{"help", "rollback"}, 0, "Usage: znnd [--config FILE] [--data DIR] rollback"},
 		{[]string{"help", "version"}, 0, "Usage: znnd version"},
 		{[]string{"h"}, 0, "Usage: znnd"},
+		{[]string{"h", "rollback"}, 0, "Usage: znnd [--config FILE] [--data DIR] rollback"},
 		{[]string{"h", "version"}, 0, "Usage: znnd version"},
+		{[]string{"rollback", "-h"}, 0, "Usage: znnd [--config FILE] [--data DIR] rollback"},
+		{[]string{"rollback", "--help"}, 0, "Usage: znnd [--config FILE] [--data DIR] rollback"},
+		{[]string{"rollback", "--help", "extra"}, 1, ""},
+		{[]string{"rollback", "--nope"}, 1, ""},
 		{[]string{"h", "bogus"}, 3, ""},
 		{[]string{"--help"}, 0, "Usage: znnd"},
 		{[]string{"-h"}, 0, "Usage: znnd"},
@@ -63,7 +70,7 @@ func TestSubcommandsVersionLicenseHelp(t *testing.T) {
 			t.Fatalf("args=%v: expected error message on stderr for exit %d", tc.args, tc.wantRC)
 		}
 		// Reject unknown flags on subcommands and unknown help topics in buildConfigFromArgs as well (P7-39).
-		if tc.wantRC != 0 && len(tc.args) > 1 && (tc.args[0] == "version" || tc.args[0] == "license" || tc.args[0] == "help") {
+		if tc.wantRC != 0 && len(tc.args) > 1 && (tc.args[0] == "rollback" || tc.args[0] == "version" || tc.args[0] == "license" || tc.args[0] == "help") {
 			if out.Len() != 0 {
 				t.Fatalf("args=%v: expected empty stdout on rejected subcommand args, got %q", tc.args, out.String())
 			}
@@ -391,4 +398,145 @@ func TestSignalHandlerGracefulThenForceQuitOnSecondSignal(t *testing.T) {
 			t.Fatalf("second signal did not trigger immediate forceExit")
 		}
 	})
+}
+
+func TestRollbackSubcommandCLI(t *testing.T) {
+	// 1. CLI argument validation cases.
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"missing_target", []string{"rollback"}, "either --height or --blocks is required"},
+		{"mutually_exclusive", []string{"rollback", "--height", "5", "--blocks", "2"}, "mutually exclusive"},
+		{"height_zero", []string{"rollback", "--height", "0"}, "--height must be >= 1"},
+		{"blocks_zero", []string{"rollback", "--blocks", "0"}, "--blocks must be > 0"},
+		{"chunk_zero", []string{"rollback", "--height", "1", "--chunk-size", "0"}, "--chunk-size must be > 0"},
+		{"chunk_too_large", []string{"rollback", "--height", "1", "--chunk-size", "999999"}, "exceeds maximum"},
+		{"extra_positional", []string{"rollback", "10"}, "unexpected positional argument"},
+		{"duplicate_data", []string{"--data", "/tmp/a", "rollback", "--data", "/tmp/b", "--height", "1"}, "--data specified both before and after rollback"},
+		{"duplicate_config", []string{"--config", "/tmp/a.json", "rollback", "--config", "/tmp/b.json", "--height", "1"}, "--config specified both before and after rollback"},
+		{"inapplicable_global_flag", []string{"--pprof", "rollback", "--height", "1"}, "not applicable to rollback"},
+	} {
+		t.Run("validation/"+tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			rc := run(context.Background(), tc.args, &out, &errBuf)
+			if rc != 1 {
+				t.Fatalf("args=%v: rc=%d, want 1 (stdout=%q stderr=%q)", tc.args, rc, out.String(), errBuf.String())
+			}
+			if out.Len() != 0 {
+				t.Fatalf("args=%v: expected empty stdout, got %q", tc.args, out.String())
+			}
+			if !strings.Contains(errBuf.String(), tc.wantErr) {
+				t.Fatalf("args=%v: stderr %q missing %q", tc.args, errBuf.String(), tc.wantErr)
+			}
+			var buildErr bytes.Buffer
+			if _, _, _, err := buildConfigFromArgs(tc.args, &buildErr); err == nil {
+				t.Fatalf("buildConfigFromArgs(%v): expected error", tc.args)
+			}
+		})
+	}
+
+	// 2. End-to-end CLI rollback against a real multi-momentum node data directory.
+	dir := t.TempDir()
+	p1 := node.NewDeterministicKeyPair(0x71)
+	sporkKP := node.NewDeterministicKeyPair(0x72)
+	genesisTs := int64(1_700_000_000)
+	genCfg, err := node.BuildTestGenesis(991, genesisTs, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+
+	clk := common.NewMockClock(time.Unix(genesisTs, 0).UTC())
+	mn, err := node.NewMockNode(context.Background(), node.MockNodeOptions{
+		Name:          "cli-rollback-node",
+		DataPath:      dir,
+		GenesisConfig: genCfg,
+		ProducerKey:   p1,
+		Clock:         clk,
+		DisableP2P:    true,
+	})
+	if err != nil {
+		t.Fatalf("NewMockNode: %v", err)
+	}
+
+	slotTs := uint64(genesisTs)
+	for h := uint64(2); h <= 8; h++ {
+		slotTs += 10
+		clk.Set(time.Unix(int64(slotTs)+1, 0).UTC())
+		if _, err := mn.ProduceSlotAt(context.Background(), slotTs); err != nil {
+			_ = mn.Stop()
+			t.Fatalf("ProduceSlotAt(%d): %v", h, err)
+		}
+	}
+
+	// While node is running, CLI rollback must fail with ErrDataDirLocked.
+	{
+		var out, errBuf bytes.Buffer
+		rc := run(context.Background(), []string{"rollback", "--data", dir, "--height", "4"}, &out, &errBuf)
+		if rc != 1 || !strings.Contains(errBuf.String(), "locked") {
+			_ = mn.Stop()
+			t.Fatalf("expected locked error while running: rc=%d stderr=%q", rc, errBuf.String())
+		}
+	}
+	if err := mn.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	// Write config.json pointing to dir and test --config before rollback + --dry-run.
+	cfgPath := filepath.Join(dir, "config.json")
+	cfgRaw := fmt.Sprintf(`{"DataPath": %q, "SharedCacheBytes": 4194304, "RPC": {"EnableHTTP": false, "EnableWS": false}}`, dir)
+	if err := os.WriteFile(cfgPath, []byte(cfgRaw), 0o600); err != nil {
+		t.Fatalf("WriteFile config: %v", err)
+	}
+
+	{
+		var out, errBuf bytes.Buffer
+		rc := run(context.Background(), []string{"--config", cfgPath, "rollback", "--height", "4", "--dry-run"}, &out, &errBuf)
+		if rc != 0 {
+			t.Fatalf("dry-run rc=%d stderr=%q", rc, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "dry-run: no databases were modified") ||
+			!strings.Contains(out.String(), "rollback:  4 momentum(s)") {
+			t.Fatalf("unexpected dry-run stdout: %q", out.String())
+		}
+	}
+
+	// Execute real rollback with --data BEFORE rollback and --blocks 4 (8 -> 4), --chunk-size 2, --compact.
+	{
+		var out, errBuf bytes.Buffer
+		rc := run(context.Background(), []string{"--data", dir, "rollback", "--blocks", "4", "--chunk-size", "2", "--compact"}, &out, &errBuf)
+		if rc != 0 {
+			t.Fatalf("rollback rc=%d stderr=%q", rc, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "rollback complete") ||
+			!strings.Contains(out.String(), "to:        height 4 ") ||
+			!strings.Contains(out.String(), "removed:   4 momentum(s) in 2 batch(es)") ||
+			!strings.Contains(out.String(), "compacted: true") {
+			t.Fatalf("unexpected rollback stdout: %q", out.String())
+		}
+	}
+
+	// Re-running --height 4 reports clean no-op with exit 0.
+	{
+		var out, errBuf bytes.Buffer
+		rc := run(context.Background(), []string{"rollback", "--data", dir, "--height", "4"}, &out, &errBuf)
+		if rc != 0 || !strings.Contains(out.String(), "already at height 4") {
+			t.Fatalf("no-op rc=%d stdout=%q stderr=%q", rc, out.String(), errBuf.String())
+		}
+	}
+
+	// Verify MockNode restarts cleanly at height 4.
+	mn2, err := node.NewMockNode(context.Background(), node.MockNodeOptions{
+		Name:       "post-cli-rollback",
+		DataPath:   dir,
+		DisableP2P: true,
+	})
+	if err != nil {
+		t.Fatalf("restart after CLI rollback: %v", err)
+	}
+	defer func() { _ = mn2.Stop() }()
+	if mn2.MomentumPool().Height() != 4 {
+		t.Fatalf("height after CLI rollback = %d, want 4", mn2.MomentumPool().Height())
+	}
 }

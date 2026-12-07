@@ -355,6 +355,59 @@ func (p *Patch) Dump() []byte {
 	return buf
 }
 
+// ValidatePatchBytes strictly validates a canonical binary Patch.Dump() payload
+// without allocating a Patch map or copying keys/values. It enforces the exact
+// same wire invariants as DecodePatch: valid tags, canonical minimal LEB128
+// uvarints, remaining byte bounds, strictly ascending unique keys, and exact EOF.
+func ValidatePatchBytes(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	var prevKey []byte
+	hasPrev := false
+
+	off := 0
+	for off < len(data) {
+		tag := data[off]
+		off++
+		if tag != patchTagDelete && tag != patchTagPut {
+			return ErrCorruptPatch
+		}
+
+		kLen, n := binary.Uvarint(data[off:])
+		if n <= 0 || n != uvarintLen(kLen) {
+			return ErrCorruptPatch
+		}
+		off += n
+		if kLen > uint64(len(data)-off) {
+			return ErrCorruptPatch
+		}
+		key := data[off : off+int(kLen)]
+		off += int(kLen)
+
+		if hasPrev && bytes.Compare(prevKey, key) >= 0 {
+			return ErrCorruptPatch
+		}
+		hasPrev = true
+		prevKey = key
+
+		if tag == patchTagDelete {
+			continue
+		}
+
+		vLen, n := binary.Uvarint(data[off:])
+		if n <= 0 || n != uvarintLen(vLen) {
+			return ErrCorruptPatch
+		}
+		off += n
+		if vLen > uint64(len(data)-off) {
+			return ErrCorruptPatch
+		}
+		off += int(vLen)
+	}
+	return nil
+}
+
 // DecodePatch decodes a canonical binary Patch.Dump() payload, strictly
 // validating tags, canonical minimal LEB128 uvarint encodings, remaining byte
 // bounds (preventing OOM on forged lengths), strictly ascending unique key

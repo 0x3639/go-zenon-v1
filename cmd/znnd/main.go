@@ -167,6 +167,7 @@ func printUsage(w io.Writer, fs *flag.FlagSet) {
 	_, _ = fmt.Fprintln(w, "Usage: znnd [global options] [command]")
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Commands:")
+	_, _ = fmt.Fprintln(w, "  rollback  Roll back local canonical chain (nom) offline to an earlier height")
 	_, _ = fmt.Fprintln(w, "  version   Print version and commit information")
 	_, _ = fmt.Fprintln(w, "  license   Print MIT license text")
 	_, _ = fmt.Fprintln(w, "  help      Show this help message")
@@ -176,8 +177,49 @@ func printUsage(w io.Writer, fs *flag.FlagSet) {
 	fs.PrintDefaults()
 }
 
+type rollbackCLIOptions struct {
+	showHelp     bool
+	configPath   string
+	dataPath     string
+	targetHeight uint64
+	blocks       uint64
+	chunkSize    uint64
+	dryRun       bool
+	rebuildCache bool
+	compact      bool
+}
+
+func bindRollbackFlags(fs *flag.FlagSet, opts *rollbackCLIOptions) {
+	fs.BoolVar(&opts.showHelp, "help", false, "show help for rollback and exit")
+	fs.BoolVar(&opts.showHelp, "h", false, "show help for rollback and exit")
+	fs.Uint64Var(&opts.targetHeight, "height", 0, "target canonical momentum height to roll back to (>= 1; mutually exclusive with --blocks)")
+	fs.Uint64Var(&opts.blocks, "blocks", 0, "number of momentums to roll back from current frontier (> 0; mutually exclusive with --height)")
+	fs.StringVar(&opts.dataPath, "data", "", "path to node data directory (overrides config.json DataPath)")
+	fs.StringVar(&opts.configPath, "config", "", "path to config.json")
+	fs.Uint64Var(&opts.chunkSize, "chunk-size", node.DefaultRollbackChunkSize, "momentums rolled back per atomic Pebble batch")
+	fs.BoolVar(&opts.dryRun, "dry-run", false, "validate rollback range and print plan without modifying any database")
+	fs.BoolVar(&opts.rebuildCache, "rebuild-cache", false, "rebuild ChainCache immediately when rollback exceeds the 100-block cache window")
+	fs.BoolVar(&opts.compact, "compact", false, "compact modified Pebble databases after rollback to reclaim disk space")
+}
+
+func printRollbackUsage(w io.Writer) {
+	var opts rollbackCLIOptions
+	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
+	fs.SetOutput(w)
+	bindRollbackFlags(fs, &opts)
+	_, _ = fmt.Fprintln(w, "Usage: znnd [--config FILE] [--data DIR] rollback [options]")
+	_, _ = fmt.Fprintln(w, "")
+	_, _ = fmt.Fprintln(w, "Roll back the local canonical chain (nom) offline to an earlier momentum height.")
+	_, _ = fmt.Fprintln(w, "Stop any running znnd daemon for the target data directory first.")
+	_, _ = fmt.Fprintln(w, "")
+	_, _ = fmt.Fprintln(w, "Options:")
+	fs.PrintDefaults()
+}
+
 func printSubcommandHelp(w io.Writer, fs *flag.FlagSet, subcmd string) {
 	switch subcmd {
+	case "rollback":
+		printRollbackUsage(w)
 	case "version":
 		_, _ = fmt.Fprintln(w, "Usage: znnd version")
 		_, _ = fmt.Fprintln(w, "Print version and commit information.")
@@ -187,6 +229,199 @@ func printSubcommandHelp(w io.Writer, fs *flag.FlagSet, subcmd string) {
 	default:
 		printUsage(w, fs)
 	}
+}
+
+type rollbackCLIRequest struct {
+	cfg  *node.Config
+	opts node.RollbackOptions
+}
+
+func parseRollbackArgs(
+	globalOpts cliOptions,
+	globalSet map[string]bool,
+	subArgs []string,
+	stderr io.Writer,
+) (*rollbackCLIRequest, bool, error) {
+	var subOpts rollbackCLIOptions
+	subFS := flag.NewFlagSet("rollback", flag.ContinueOnError)
+	subFS.SetOutput(io.Discard)
+	subFS.Usage = func() {}
+	bindRollbackFlags(subFS, &subOpts)
+
+	if err := subFS.Parse(subArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+
+	if subOpts.showHelp {
+		if subFS.NArg() > 0 {
+			return nil, false, fmt.Errorf("unexpected argument %q after --help", subFS.Arg(0))
+		}
+		return nil, true, nil
+	}
+
+	if subFS.NArg() > 0 {
+		return nil, false, fmt.Errorf("unexpected positional argument %q", subFS.Arg(0))
+	}
+
+	for name := range globalSet {
+		if name != "config" && name != "data" {
+			return nil, false, fmt.Errorf("global flag --%s is not applicable to rollback", name)
+		}
+	}
+
+	subSet := make(map[string]bool)
+	subFS.Visit(func(f *flag.Flag) {
+		subSet[f.Name] = true
+	})
+
+	if globalSet["config"] && subSet["config"] {
+		return nil, false, fmt.Errorf("--config specified both before and after rollback")
+	}
+	if globalSet["data"] && subSet["data"] {
+		return nil, false, fmt.Errorf("--data specified both before and after rollback")
+	}
+
+	hasHeight := subSet["height"]
+	hasBlocks := subSet["blocks"]
+	if !hasHeight && !hasBlocks {
+		return nil, false, fmt.Errorf("either --height or --blocks is required")
+	}
+	if hasHeight && hasBlocks {
+		return nil, false, fmt.Errorf("--height and --blocks are mutually exclusive")
+	}
+	if hasHeight && subOpts.targetHeight == 0 {
+		return nil, false, fmt.Errorf("--height must be >= 1 (height 1 is genesis)")
+	}
+	if hasBlocks && subOpts.blocks == 0 {
+		return nil, false, fmt.Errorf("--blocks must be > 0")
+	}
+	if subSet["chunk-size"] && subOpts.chunkSize == 0 {
+		return nil, false, fmt.Errorf("--chunk-size must be > 0")
+	}
+	if subOpts.chunkSize > node.MaxRollbackChunkSize {
+		return nil, false, fmt.Errorf("--chunk-size %d exceeds maximum %d", subOpts.chunkSize, node.MaxRollbackChunkSize)
+	}
+
+	configPath := globalOpts.configPath
+	if subSet["config"] {
+		configPath = subOpts.configPath
+	}
+	dataOverride := ""
+	hasData := false
+	if globalSet["data"] {
+		dataOverride = globalOpts.dataPath
+		hasData = true
+	} else if subSet["data"] {
+		dataOverride = subOpts.dataPath
+		hasData = true
+	}
+
+	cfg, err := node.LoadConfig(configPath, dataOverride)
+	if err != nil {
+		return nil, false, err
+	}
+	if hasData {
+		cfg.DataPath = dataOverride
+		cfg.Normalize()
+	}
+
+	return &rollbackCLIRequest{
+		cfg: cfg,
+		opts: node.RollbackOptions{
+			TargetHeight: subOpts.targetHeight,
+			Blocks:       subOpts.blocks,
+			ChunkSize:    subOpts.chunkSize,
+			DryRun:       subOpts.dryRun,
+			RebuildCache: subOpts.rebuildCache,
+			Compact:      subOpts.compact,
+			LogWriter:    stderr,
+		},
+	}, false, nil
+}
+
+func formatRollbackCacheSummary(res *node.RollbackResult) string {
+	switch res.CacheAction {
+	case node.CacheActionPopped:
+		return fmt.Sprintf("popped (%d -> %d)", res.CacheFromHeight, res.CacheToHeight)
+	case node.CacheActionReset:
+		return fmt.Sprintf("reset (%d -> 0; will rebuild automatically on next znnd start)", res.CacheFromHeight)
+	case node.CacheActionRebuilt:
+		return fmt.Sprintf("rebuilt (%d -> %d)", res.CacheFromHeight, res.CacheToHeight)
+	case node.CacheActionKeptPrefix:
+		return fmt.Sprintf("kept-prefix (height %d; will backfill on next znnd start)", res.CacheFromHeight)
+	case node.CacheActionAlreadyAligned:
+		return fmt.Sprintf("already-aligned (height %d)", res.CacheFromHeight)
+	default:
+		return string(res.CacheAction)
+	}
+}
+
+func runRollback(ctx context.Context, req *rollbackCLIRequest, stdout, stderr io.Writer) int {
+	var lastProgress time.Time
+	req.opts.OnProgress = func(p node.RollbackProgress) {
+		if stderr == nil || p.TotalToRollback <= req.opts.ChunkSize {
+			return
+		}
+		now := time.Now()
+		if p.CurrentHeight != p.TargetHeight && !lastProgress.IsZero() && now.Sub(lastProgress) < 2*time.Second {
+			return
+		}
+		lastProgress = now
+		pct := float64(p.RolledBack) * 100 / float64(p.TotalToRollback)
+		_, _ = fmt.Fprintf(stderr, "rollback progress: height %d (rolled back %d/%d momentums, %.1f%%)\n",
+			p.CurrentHeight, p.RolledBack, p.TotalToRollback, pct)
+	}
+
+	res, err := node.Rollback(ctx, req.cfg, req.opts)
+	if err != nil {
+		if res != nil && !res.DryRun && !res.NoOp {
+			if res.RolledBack > 0 && res.CurrentHeight > res.TargetHeight {
+				_, _ = fmt.Fprintf(stderr,
+					"error: rollback stopped at height %d (%s; rolled back %d/%d momentums); re-run with --height %d to resume: %v\n",
+					res.CurrentHeight, res.CurrentHash, res.RolledBack, res.FromHeight-res.TargetHeight, res.TargetHeight, err)
+				return exitCodeForError(err)
+			}
+			if res.CurrentHeight == res.TargetHeight {
+				_, _ = fmt.Fprintf(stderr,
+					"error: nom reached height %d (%s), but post-rollback step failed: %v\n",
+					res.CurrentHeight, res.CurrentHash, err)
+				return exitCodeForError(err)
+			}
+		}
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitCodeForError(err)
+	}
+
+	if res.NoOp {
+		_, _ = fmt.Fprintf(stdout, "already at height %d (%s); nothing to roll back\n", res.FromHeight, res.FromHash)
+		return 0
+	}
+
+	if res.DryRun {
+		_, _ = fmt.Fprintln(stdout, "dry-run: no databases were modified")
+		_, _ = fmt.Fprintf(stdout, "  data:      %s\n", res.DataPath)
+		_, _ = fmt.Fprintf(stdout, "  from:      height %d (%s)\n", res.FromHeight, res.FromHash)
+		_, _ = fmt.Fprintf(stdout, "  target:    height %d (%s)\n", res.TargetHeight, res.TargetHash)
+		_, _ = fmt.Fprintf(stdout, "  rollback:  %d momentum(s)\n", res.FromHeight-res.TargetHeight)
+		_, _ = fmt.Fprintf(stdout, "  cache:     %s\n", formatRollbackCacheSummary(res))
+		_, _ = fmt.Fprintf(stdout, "  consensus: %s\n", res.ConsensusAction)
+		return 0
+	}
+
+	_, _ = fmt.Fprintln(stdout, "rollback complete")
+	_, _ = fmt.Fprintf(stdout, "  data:      %s\n", res.DataPath)
+	_, _ = fmt.Fprintf(stdout, "  from:      height %d (%s)\n", res.FromHeight, res.FromHash)
+	_, _ = fmt.Fprintf(stdout, "  to:        height %d (%s)\n", res.CurrentHeight, res.CurrentHash)
+	_, _ = fmt.Fprintf(stdout, "  removed:   %d momentum(s) in %d batch(es)\n", res.RolledBack, res.ChunksCompleted)
+	_, _ = fmt.Fprintf(stdout, "  cache:     %s\n", formatRollbackCacheSummary(res))
+	_, _ = fmt.Fprintf(stdout, "  consensus: %s\n", res.ConsensusAction)
+	if res.Compacted {
+		_, _ = fmt.Fprintln(stdout, "  compacted: true")
+	}
+	return 0
 }
 
 func isAllowedPprofHost(hostHeader string) bool {
@@ -264,6 +499,20 @@ func buildConfigFromArgs(args []string, stderr io.Writer) (*node.Config, *cliOpt
 	if fs.NArg() > 0 {
 		subcmd = fs.Arg(0)
 	}
+	if subcmd == "rollback" {
+		globalSet := make(map[string]bool)
+		fs.Visit(func(f *flag.Flag) {
+			globalSet[f.Name] = true
+		})
+		req, showHelp, err := parseRollbackArgs(opts, globalSet, fs.Args()[1:], stderr)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		if showHelp {
+			return nil, &opts, "rollback", nil
+		}
+		return req.cfg, &opts, "rollback", nil
+	}
 	if subcmd == "version" || subcmd == "license" || subcmd == "help" || subcmd == "h" {
 		subFS := flag.NewFlagSet(subcmd, flag.ContinueOnError)
 		subFS.SetOutput(stderr)
@@ -273,7 +522,7 @@ func buildConfigFromArgs(args []string, stderr io.Writer) (*node.Config, *cliOpt
 		}
 		if (subcmd == "help" || subcmd == "h") && subFS.NArg() > 0 {
 			switch subFS.Arg(0) {
-			case "version", "license", "help", "h":
+			case "rollback", "version", "license", "help", "h":
 			default:
 				return nil, nil, "", fmt.Errorf("unknown help topic %q", subFS.Arg(0))
 			}
@@ -284,7 +533,7 @@ func buildConfigFromArgs(args []string, stderr io.Writer) (*node.Config, *cliOpt
 		return nil, &opts, subcmd, nil
 	}
 	if subcmd != "" {
-		return nil, nil, "", fmt.Errorf("unknown subcommand %q (supported: version, license, help)", subcmd)
+		return nil, nil, "", fmt.Errorf("unknown subcommand %q (supported: rollback, version, license, help)", subcmd)
 	}
 
 	isSet := make(map[string]bool)
@@ -351,6 +600,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() > 0 {
 		subcmd := fs.Arg(0)
 		switch subcmd {
+		case "rollback":
+			globalSet := make(map[string]bool)
+			fs.Visit(func(f *flag.Flag) {
+				globalSet[f.Name] = true
+			})
+			req, showHelp, err := parseRollbackArgs(opts, globalSet, fs.Args()[1:], stderr)
+			if err != nil {
+				_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+				printRollbackUsage(stderr)
+				return 1
+			}
+			if showHelp {
+				printRollbackUsage(stdout)
+				return 0
+			}
+			return runRollback(ctx, req, stdout, stderr)
 		case "version", "license", "help", "h":
 			subFS := flag.NewFlagSet(subcmd, flag.ContinueOnError)
 			subFS.SetOutput(stderr)
@@ -372,7 +637,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				if subFS.NArg() > 0 {
 					topic := subFS.Arg(0)
 					switch topic {
-					case "version", "license", "help", "h":
+					case "rollback", "version", "license", "help", "h":
 						printSubcommandHelp(stdout, fs, topic)
 						return 0
 					default:

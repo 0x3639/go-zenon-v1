@@ -778,7 +778,9 @@ func resolvePebbleSizing(cfg *Config, opts Options, shared *pebble.SharedCache, 
 	}
 	nomCfg.MemTableStopWritesThreshold = DefaultNomMemTableStopWritesThreshold
 	nomCfg.MaxOpenFiles = DefaultNomMaxOpenFiles
-	nomCfg.Logger = logger
+	if logger != nil {
+		nomCfg.Logger = logger
+	}
 
 	// Auxiliary DBs (cache, consensus, network, libp2p-peerstore): 4 MiB memtable
 	// (clamped when Options.PebbleMemTableBytes is smaller), stop-writes threshold 2,
@@ -790,7 +792,9 @@ func resolvePebbleSizing(cfg *Config, opts Options, shared *pebble.SharedCache, 
 	}
 	auxCfg.MemTableStopWritesThreshold = DefaultAuxMemTableStopWritesThreshold
 	auxCfg.MaxOpenFiles = DefaultAuxMaxOpenFiles
-	auxCfg.Logger = logger
+	if logger != nil {
+		auxCfg.Logger = logger
+	}
 
 	return pebbleSizing{
 		sharedCacheBytes: cacheBytes,

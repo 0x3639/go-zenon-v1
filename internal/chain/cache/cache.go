@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -546,6 +547,28 @@ func (c *ChainCache) PopTo(targetHeight uint64) error {
 	return nil
 }
 
+// VerifyRollbackRange checks without mutating state whether ChainCache holds
+// all rollback patches and height-hash metadata needed to pop to targetHeight.
+func (c *ChainCache) VerifyRollbackRange(ctx context.Context, targetHeight uint64) error {
+	return c.store.VerifyRollbackRange(ctx, targetHeight)
+}
+
+// Reset wipes all persisted ChainCache state back to height 0 and clears the
+// in-RAM plasma dedup map so the cache can be cleanly rebuilt on demand or at
+// next startup.
+func (c *ChainCache) Reset() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return storage.ErrClosed
+	}
+	if err := c.store.ResetAll(); err != nil {
+		return err
+	}
+	clear(c.lastPlasma)
+	return nil
+}
+
 // Close releases the ChainCache's VersionedStore frontier view reference
 // (idempotent; does not close the caller-owned KVEngine).
 func (c *ChainCache) Close() error {
@@ -839,8 +862,20 @@ func (c *ChainCache) PruneAccountCache(addr types.Address, ackHeight uint64) err
 //     wipes the cache cleanly via ResetAll() and rebuilds from height 1.
 //  4. If backfilled > 0, invokes engine.Compact(nil, nil) strictly once (PR #344).
 func (c *ChainCache) Init(src MomentumSource) (uint64, error) {
+	return c.InitContext(context.Background(), src)
+}
+
+// InitContext behaves identically to Init while honoring ctx cancellation
+// between 256-momentum backfill chunks and before final compaction.
+func (c *ChainCache) InitContext(ctx context.Context, src MomentumSource) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if src == nil {
 		return 0, ErrNilSource
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 
 	c.mu.Lock()
@@ -866,6 +901,9 @@ func (c *ChainCache) Init(src MomentumSource) (uint64, error) {
 
 		if startH >= minReachable {
 			for h := startH; ; h-- {
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
 				if h == 0 {
 					ancestor = 0
 					found = true
@@ -914,13 +952,16 @@ func (c *ChainCache) Init(src MomentumSource) (uint64, error) {
 	var backfilled uint64
 	if srcHeight > ancestor {
 		var err error
-		backfilled, err = c.backfillLocked(src, ancestor+1, srcHeight)
+		backfilled, err = c.backfillLocked(ctx, src, ancestor+1, srcHeight)
 		if err != nil {
 			return backfilled, err
 		}
 	}
 
 	if backfilled > 0 {
+		if err := ctx.Err(); err != nil {
+			return backfilled, err
+		}
 		if err := c.engine.Compact(nil, nil); err != nil {
 			return backfilled, err
 		}
@@ -928,11 +969,14 @@ func (c *ChainCache) Init(src MomentumSource) (uint64, error) {
 	return backfilled, nil
 }
 
-func (c *ChainCache) backfillLocked(src MomentumSource, fromHeight, toHeight uint64) (uint64, error) {
+func (c *ChainCache) backfillLocked(ctx context.Context, src MomentumSource, fromHeight, toHeight uint64) (uint64, error) {
 	pruneSrc, hasPruneSrc := src.(PruneTargetSource)
 	var backfilled uint64
 	h := fromHeight
 	for h <= toHeight {
+		if err := ctx.Err(); err != nil {
+			return backfilled, err
+		}
 		bc, err := c.store.NewBatchCommitter()
 		if err != nil {
 			return backfilled, err

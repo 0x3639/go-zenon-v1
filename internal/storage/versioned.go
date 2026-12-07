@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -1473,6 +1475,145 @@ func (s *VersionedStore) GetForwardPatch(height uint64) (*Patch, error) {
 // GetRollbackPatch retrieves and decodes [PrefixRollback] || be_u64(height).
 func (s *VersionedStore) GetRollbackPatch(height uint64) (*Patch, error) {
 	return s.getPatchByPrefix(PrefixRollback, height)
+}
+
+// VerifyRollbackRange checks without mutating any state that the store holds
+// every inverse rollback patch [PrefixRollback] for (targetHeight, Height()]
+// with valid canonical patch encoding and every height-hash metadata record for
+// [max(1, targetHeight), Height()-1] with valid 32-byte hashes.
+//
+// Callers (such as offline CLI rollback and dry-run verification) can invoke
+// this before mutating the store to detect missing/pruned rollback history or
+// corrupt patches atomically upfront.
+func (s *VersionedStore) VerifyRollbackRange(ctx context.Context, targetHeight uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	view := s.AcquireView()
+	if view == nil {
+		return ErrClosed
+	}
+	defer view.Release()
+
+	if targetHeight > view.Height {
+		return ErrHeightMismatch
+	}
+	if targetHeight < s.finalizedHeight.Load() {
+		return ErrBelowFinalizedHeight
+	}
+	if targetHeight == view.Height {
+		return nil
+	}
+
+	// 1. Verify contiguous [PrefixRollback] || be_u64(h) patches for
+	//    h in [targetHeight+1, view.Height] and validate their wire encoding.
+	rbLower := makeHeightKey(PrefixRollback, targetHeight+1)
+	var rbUpper []byte
+	if view.Height == math.MaxUint64 {
+		rbUpper = []byte{PrefixRollback + 1}
+	} else {
+		u := makeHeightKey(PrefixRollback, view.Height+1)
+		rbUpper = u[:]
+	}
+
+	rbIt, err := view.snap.NewIter(rbLower[:], rbUpper)
+	if err != nil {
+		return err
+	}
+	expected := targetHeight + 1
+	verified := uint64(0)
+	wantCount := view.Height - targetHeight
+	for ok := rbIt.First(); ok && verified < wantCount; ok = rbIt.Next() {
+		if verified&0x3ff == 0 {
+			if err := ctx.Err(); err != nil {
+				_ = rbIt.Close()
+				return err
+			}
+		}
+		k := rbIt.Key()
+		if len(k) != 9 || k[0] != PrefixRollback {
+			continue
+		}
+		got := binary.BigEndian.Uint64(k[1:9])
+		if got != expected {
+			_ = rbIt.Close()
+			return fmt.Errorf("%w: missing rollback patch at height %d", ErrNotFound, expected)
+		}
+		if err := ValidatePatchBytes(rbIt.Value()); err != nil {
+			_ = rbIt.Close()
+			return fmt.Errorf("%w: corrupt rollback patch at height %d", err, expected)
+		}
+		verified++
+		expected++
+	}
+	if err := rbIt.Error(); err != nil {
+		_ = rbIt.Close()
+		return err
+	}
+	if err := rbIt.Close(); err != nil {
+		return err
+	}
+	if verified < wantCount {
+		return fmt.Errorf("%w: missing rollback patch at height %d", ErrNotFound, expected)
+	}
+
+	// 2. Verify contiguous height-hash metadata [PrefixMetadata, 0x00, 'h'] || be_u64(h)
+	//    for h in [max(1, targetHeight), view.Height-1]. Each height in this
+	//    range is needed when PopTo steps down chunk-by-chunk to restore metaFrontierKey.
+	startHashH := targetHeight
+	if startHashH == 0 {
+		startHashH = 1
+	}
+	if startHashH < view.Height {
+		hLower := makeHeightHashMetaKey(startHashH)
+		hUpper := makeHeightHashMetaKey(view.Height)
+		hIt, err := view.snap.NewIter(hLower[:], hUpper[:])
+		if err != nil {
+			return err
+		}
+		expectedH := startHashH
+		verifiedH := uint64(0)
+		wantHashCount := view.Height - startHashH
+		for ok := hIt.First(); ok && verifiedH < wantHashCount; ok = hIt.Next() {
+			if verifiedH&0x3ff == 0 {
+				if err := ctx.Err(); err != nil {
+					_ = hIt.Close()
+					return err
+				}
+			}
+			k := hIt.Key()
+			if len(k) != 11 || k[0] != PrefixMetadata || k[1] != 0x00 || k[2] != 'h' {
+				continue
+			}
+			got := binary.BigEndian.Uint64(k[3:11])
+			if got != expectedH {
+				_ = hIt.Close()
+				return fmt.Errorf("%w: missing height hash metadata at height %d", ErrNotFound, expectedH)
+			}
+			if len(hIt.Value()) != types.HashSize {
+				_ = hIt.Close()
+				return fmt.Errorf("%w: invalid height hash metadata at height %d (len=%d)", types.ErrInvalidHashLength, expectedH, len(hIt.Value()))
+			}
+			verifiedH++
+			expectedH++
+		}
+		if err := hIt.Error(); err != nil {
+			_ = hIt.Close()
+			return err
+		}
+		if err := hIt.Close(); err != nil {
+			return err
+		}
+		if verifiedH < wantHashCount {
+			return fmt.Errorf("%w: missing height hash metadata at height %d", ErrNotFound, expectedH)
+		}
+	}
+
+	return nil
 }
 
 // HashAtHeight returns the committed hash recorded for height if still retained
