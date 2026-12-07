@@ -853,7 +853,7 @@ func (m *RegisterLegacyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 	if err != nil {
 		return nil, err
 	}
-	if legacyEntry == nil {
+	if legacyEntry == nil || (abi_common.IsConsensusHardeningEnforced(ctx) && legacyEntry.PillarCount == 0) {
 		return nil, vmerr.ErrNotEnoughSlots
 	}
 

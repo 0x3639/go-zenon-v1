@@ -32,6 +32,7 @@ var (
 	selBridgeUnwrapToken          = [4]byte{0xb6, 0x06, 0x94, 0x01} // UnwrapToken(uint32,uint32,hash,uint32,address,string,uint256,string)
 	selNominateGuardians          = [4]byte{0x68, 0x8a, 0xc6, 0x08} // NominateGuardians(address[])
 	selBridgeChangeTssECDSAPubKey = [4]byte{0x15, 0xa0, 0xc6, 0x41} // ChangeTssECDSAPubKey(string,string,string)
+	selBridgeRemoveTokenPair      = [4]byte{0xb4, 0x97, 0xbf, 0x39} // RemoveTokenPair(uint32,uint32,tokenStandard,string)
 )
 
 const sporkGatedSendABISchemaJSON = `[
@@ -66,6 +67,12 @@ const sporkGatedSendABISchemaJSON = `[
 		{"name":"pubKey","type":"string"},
 		{"name":"oldPubKeySignature","type":"string"},
 		{"name":"newPubKeySignature","type":"string"}
+	]},
+	{"type":"function","name":"RemoveTokenPair","inputs":[
+		{"name":"networkClass","type":"uint32"},
+		{"name":"chainId","type":"uint32"},
+		{"name":"tokenStandard","type":"tokenStandard"},
+		{"name":"tokenAddress","type":"string"}
 	]}
 ]`
 
@@ -531,6 +538,21 @@ func checkSporkGatedSendRules(block *nom.AccountBlock) error {
 		}
 		if _, err := crypto.DecompressPubkey(raw); err != nil {
 			return vmerr.ErrInvalidCompressedECDSAPubKey
+		}
+
+	// 6. Bridge.RemoveTokenPair (#151): ZeroTokenStandard is rejected post-DynamicPlasmaSpork.
+	case block.ToAddress == types.BridgeContract && sel == selBridgeRemoveTokenPair:
+		var param struct {
+			NetworkClass  uint32
+			ChainId       uint32
+			TokenStandard types.ZenonTokenStandard
+			TokenAddress  string
+		}
+		if err := schema.UnpackMethod(&param, "RemoveTokenPair", block.Data); err != nil {
+			return vmerr.ErrUnpackError
+		}
+		if param.TokenStandard == types.ZeroTokenStandard {
+			return vmerr.ErrForbiddenParam
 		}
 	}
 

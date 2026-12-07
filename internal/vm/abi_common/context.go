@@ -98,6 +98,13 @@ func DynamicPlasmaSporkID(ctx VmContext, fallback *common.ProtocolParams) types.
 	return types.Hash(resolveContextParams(ctx, fallback).Config().DynamicPlasmaSporkID)
 }
 
+// IsConsensusHardeningEnforced reports whether the 0.0.11 consensus-hardening
+// validation rules are active at ctx's momentum (backed on-chain by
+// DynamicPlasmaSpork; see 0x3639/go-zenon-v1#167 and zenon-network/go-zenon#358).
+func IsConsensusHardeningEnforced(ctx VmContext) bool {
+	return ctx != nil && ctx.IsSporkActive(DynamicPlasmaSporkID(ctx, nil))
+}
+
 // EmbeddedRefundSporkID returns the configured EmbeddedRefundSpork ID from ctx/fallback params.
 func EmbeddedRefundSporkID(ctx VmContext, fallback *common.ProtocolParams) types.Hash {
 	return types.Hash(resolveContextParams(ctx, fallback).Config().EmbeddedRefundSporkID)
