@@ -8,14 +8,17 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/points"
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/storage/pebble"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -730,11 +733,12 @@ func TestRollbackLateCancelReRunReconcilesAuxAndCompacts(t *testing.T) {
 		t.Fatalf("dry-run resume at height 5: %v", err)
 	}
 	if dryPlan.NoOp || dryPlan.CacheAction != CacheActionRebuilt || dryPlan.CacheFromHeight != 115 ||
-		dryPlan.CacheToHeight != 5 || dryPlan.ConsensusAction != ConsensusActionPruned {
+		dryPlan.CacheToHeight != 5 || dryPlan.ConsensusAction != ConsensusActionPruned ||
+		!slices.Equal(dryPlan.CompactTargets, []string{"nom", "cache", "consensus"}) {
 		t.Fatalf("unexpected dry-run resume plan: %+v", dryPlan)
 	}
 
-	// Re-running with TargetHeight=5, RebuildCache=true, Compact=true MUST reconcile cache, prune consensus, and compact!
+	// Re-running with TargetHeight=5, RebuildCache=true, Compact=true MUST reconcile cache, prune consensus, and compact all 3 DBs (including rebuilt cache after cc.Close)!
 	resumed, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
 		TargetHeight: 5,
 		RebuildCache: true,
@@ -745,7 +749,8 @@ func TestRollbackLateCancelReRunReconcilesAuxAndCompacts(t *testing.T) {
 	}
 	if resumed.NoOp || resumed.RolledBack != 0 || resumed.CurrentHeight != 5 ||
 		resumed.CacheAction != CacheActionRebuilt || resumed.CacheFromHeight != 115 || resumed.CacheToHeight != 5 ||
-		resumed.ConsensusAction != ConsensusActionPruned || !resumed.Compacted {
+		resumed.ConsensusAction != ConsensusActionPruned || !resumed.Compacted ||
+		!slices.Equal(resumed.CompactTargets, []string{"nom", "cache", "consensus"}) {
 		t.Fatalf("unexpected resumed result: %+v", resumed)
 	}
 
@@ -1030,6 +1035,189 @@ func TestRollbackDryRunLeavesAllDBBytesIdentical(t *testing.T) {
 			if gotSum != wantSum {
 				t.Fatalf("%s/%s bytes mutated during dry-run", sub, rel)
 			}
+		}
+	}
+}
+
+func assertTreeUnchanged(t *testing.T, root string, before map[string][32]byte, label string) {
+	t.Helper()
+	after := hashTreeFiles(t, root)
+	if len(after) != len(before) {
+		t.Fatalf("%s: file count changed: before=%d after=%d", label, len(before), len(after))
+	}
+	for rel, wantSum := range before {
+		gotSum, ok := after[rel]
+		if !ok {
+			t.Fatalf("%s: file %s disappeared", label, rel)
+		}
+		if gotSum != wantSum {
+			t.Fatalf("%s: file %s mutated", label, rel)
+		}
+	}
+}
+
+func TestRollbackPreflightRejectsEmptyAndIncompleteCanonicalInverseWithoutTouchingNomFiles(t *testing.T) {
+	t.Run("empty_canonical_inverse_patch", func(t *testing.T) {
+		fx := newRollbackTestFixture(t, 8, nil)
+
+		// Replace height-8 inverse patch with an empty (0-byte) patch: valid generic
+		// Patch encoding, but invalid canonical nom inverse (never restores [0x00] or
+		// deletes [0x01]/[0x02]).
+		nomDir := filepath.Join(fx.dataDir, "nom")
+		nomDB, err := pebble.Open(nomDir, pebble.DefaultConfig(nil))
+		if err != nil {
+			t.Fatalf("open nom DB: %v", err)
+		}
+		var rk [9]byte
+		rk[0] = storage.PrefixRollback
+		binary.BigEndian.PutUint64(rk[1:9], 8)
+		b := nomDB.NewBatch()
+		if err := b.Set(rk[:], nil); err != nil {
+			t.Fatalf("Set empty inverse: %v", err)
+		}
+		if err := b.Commit(true); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		_ = b.Close()
+		_ = nomDB.Close()
+
+		beforeNom := hashTreeFiles(t, nomDir)
+		_, err = Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+			TargetHeight: 7,
+		})
+		if !errors.Is(err, storage.ErrCorruptPatch) {
+			t.Fatalf("empty canonical inverse err = %v, want ErrCorruptPatch", err)
+		}
+		// Because preflight opens nom read-only, EVERY file in nom/ (including WAL/OPTIONS) must be untouched!
+		assertTreeUnchanged(t, nomDir, beforeNom, "nom after rejected empty inverse")
+	})
+
+	t.Run("incomplete_canonical_inverse_missing_height_index_delete", func(t *testing.T) {
+		fx := newRollbackTestFixture(t, 8, nil)
+
+		nomDir := filepath.Join(fx.dataDir, "nom")
+		nomDB, err := pebble.Open(nomDir, pebble.DefaultConfig(nil))
+		if err != nil {
+			t.Fatalf("open nom DB: %v", err)
+		}
+		// Build a patch that restores [0x00] and deletes [0x01]||hash, but omits [0x02]||8.
+		p := storage.NewPatch()
+		p.Put([]byte{chain.KeyFrontierIdentifier}, nom.SerializeHashHeightProto(types.HashHeight{Hash: fx.hashes[7], Height: 7}))
+		var hashKey [1 + types.HashSize]byte
+		hashKey[0] = chain.PrefixHeightByHash
+		h8 := fx.hashes[8]
+		copy(hashKey[1:], h8[:])
+		p.Delete(hashKey[:])
+
+		var rk [9]byte
+		rk[0] = storage.PrefixRollback
+		binary.BigEndian.PutUint64(rk[1:9], 8)
+		b := nomDB.NewBatch()
+		if err := b.Set(rk[:], p.Dump()); err != nil {
+			t.Fatalf("Set incomplete inverse: %v", err)
+		}
+		if err := b.Commit(true); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		_ = b.Close()
+		_ = nomDB.Close()
+
+		beforeNom := hashTreeFiles(t, nomDir)
+		_, err = Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+			TargetHeight: 7,
+		})
+		if !errors.Is(err, storage.ErrCorruptPatch) {
+			t.Fatalf("incomplete canonical inverse err = %v, want ErrCorruptPatch", err)
+		}
+		assertTreeUnchanged(t, nomDir, beforeNom, "nom after rejected incomplete inverse")
+	})
+}
+
+func TestRollbackSameHeightRetryRejectsUncertainLogicalFrontier(t *testing.T) {
+	fx := newRollbackTestFixture(t, 6, nil)
+
+	// Corrupt logical application frontier [0x55, 0x00] to point to height 5 while
+	// VersionedStore's metadata frontier stays at height 6.
+	nomDir := filepath.Join(fx.dataDir, "nom")
+	nomDB, err := pebble.Open(nomDir, pebble.DefaultConfig(nil))
+	if err != nil {
+		t.Fatalf("open nom DB: %v", err)
+	}
+	b := nomDB.NewBatch()
+	physFrontier := []byte{storage.PrefixFrontier, chain.KeyFrontierIdentifier}
+	if err := b.Set(physFrontier, nom.SerializeHashHeightProto(types.HashHeight{Hash: fx.hashes[5], Height: 5})); err != nil {
+		t.Fatalf("Set mismatched logical frontier: %v", err)
+	}
+	if err := b.Commit(true); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	_ = b.Close()
+	_ = nomDB.Close()
+
+	beforeNom := hashTreeFiles(t, nomDir)
+	_, err = Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 6,
+	})
+	if !errors.Is(err, chain.ErrCanonicalStateUncertain) {
+		t.Fatalf("same-height retry on uncertain frontier err = %v, want ErrCanonicalStateUncertain", err)
+	}
+	assertTreeUnchanged(t, nomDir, beforeNom, "nom after uncertain frontier check")
+}
+
+func TestRollbackAtTargetCompactResumesAuxCompactionAndSkipsAbsent(t *testing.T) {
+	fx := newRollbackTestFixture(t, 10, nil)
+
+	// First roll back cleanly without --compact (simulating reconciliation committed, compaction skipped/canceled).
+	if _, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 6,
+	}); err != nil {
+		t.Fatalf("initial Rollback(10->6): %v", err)
+	}
+
+	// Dry-run at target height 6 with --compact must plan compaction for nom, cache, and consensus!
+	dry, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 6,
+		Compact:      true,
+		DryRun:       true,
+	})
+	if err != nil {
+		t.Fatalf("at-target compact dry-run: %v", err)
+	}
+	if dry.NoOp || !slices.Equal(dry.CompactTargets, []string{"nom", "cache", "consensus"}) {
+		t.Fatalf("unexpected at-target compact dry-run: NoOp=%v CompactTargets=%v", dry.NoOp, dry.CompactTargets)
+	}
+
+	// Real at-target --compact run must compact nom, cache, and consensus!
+	res, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 6,
+		Compact:      true,
+	})
+	if err != nil {
+		t.Fatalf("at-target compact run: %v", err)
+	}
+	if res.NoOp || !res.Compacted || !slices.Equal(res.CompactTargets, []string{"nom", "cache", "consensus"}) {
+		t.Fatalf("unexpected at-target compact result: %+v", res)
+	}
+
+	// Now remove cache/ and consensus/ and verify at-target --compact compacts ONLY nom and never creates aux DBs.
+	for _, sub := range []string{"cache", "consensus"} {
+		if err := os.RemoveAll(filepath.Join(fx.dataDir, sub)); err != nil {
+			t.Fatalf("RemoveAll %s: %v", sub, err)
+		}
+	}
+	resNomOnly, err := Rollback(context.Background(), testRollbackConfig(fx.dataDir), RollbackOptions{
+		TargetHeight: 6,
+		Compact:      true,
+	})
+	if err != nil {
+		t.Fatalf("at-target compact with absent aux: %v", err)
+	}
+	if !resNomOnly.Compacted || !slices.Equal(resNomOnly.CompactTargets, []string{"nom"}) {
+		t.Fatalf("unexpected nom-only compact result: %+v", resNomOnly)
+	}
+	for _, sub := range []string{"cache", "consensus"} {
+		if _, statErr := os.Stat(filepath.Join(fx.dataDir, sub)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("at-target compact unexpectedly created %s/", sub)
 		}
 	}
 }

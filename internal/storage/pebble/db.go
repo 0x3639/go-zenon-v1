@@ -7,11 +7,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 
 	cpebble "github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/cockroachdb/pebble/v2/vfs/atomicfs"
 )
 
 var (
@@ -73,8 +74,9 @@ func Open(dir string, cfg Config) (*DB, error) {
 	}
 	if cfg.ErrorIfNotExists || cfg.ReadOnly {
 		// Pebble creates a LOCK file in dir before checking ErrorIfNotExists/ReadOnly.
-		// Reject missing, empty, or manifest-less directories upfront so neither
-		// ErrorIfNotExists nor ReadOnly ever creates a stray LOCK file.
+		// Match Pebble v2's active manifest-marker requirement upfront so neither
+		// ErrorIfNotExists nor ReadOnly creates a stray LOCK file on missing, empty,
+		// or orphan-MANIFEST directories.
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -82,16 +84,26 @@ func Open(dir string, cfg Config) (*DB, error) {
 			}
 			return nil, err
 		}
-		hasManifest := false
-		for _, e := range entries {
+		ls := make([]string, len(entries))
+		hasLegacyCurrent := false
+		for i, e := range entries {
 			name := e.Name()
-			if name == "CURRENT" || strings.HasPrefix(name, "MANIFEST-") || strings.HasPrefix(name, "marker.manifest.") {
-				hasManifest = true
-				break
+			ls[i] = name
+			if name == "CURRENT" {
+				hasLegacyCurrent = true
 			}
 		}
-		if !hasManifest {
-			return nil, fmt.Errorf("%w: dirname=%q", ErrDBDoesNotExist, dir)
+		if !hasLegacyCurrent {
+			marker, manifestFilename, err := atomicfs.LocateMarkerInListing(vfs.Default, dir, "manifest", ls)
+			if marker != nil {
+				_ = marker.Close()
+			}
+			if err != nil {
+				return nil, err
+			}
+			if manifestFilename == "" {
+				return nil, fmt.Errorf("%w: dirname=%q", ErrDBDoesNotExist, dir)
+			}
 		}
 	}
 	opts, cleanup, err := buildPebbleOptions(cfg, false)

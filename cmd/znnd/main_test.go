@@ -17,6 +17,10 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/node"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/storage/pebble"
+	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
 
@@ -507,6 +511,25 @@ func TestRollbackSubcommandCLI(t *testing.T) {
 		}
 	}
 
+	// Verify --dry-run --compact shows planned compaction both when rolling back and at current height.
+	{
+		var out, errBuf bytes.Buffer
+		rc := run(context.Background(), []string{"--config", cfgPath, "rollback", "--height", "8", "--compact", "--dry-run"}, &out, &errBuf)
+		if rc != 0 {
+			t.Fatalf("at-height compact dry-run rc=%d stderr=%q", rc, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "compact:   nom, cache, consensus (planned synchronous compaction)") {
+			t.Fatalf("expected planned compaction in at-height dry-run stdout, got %q", out.String())
+		}
+	}
+	{
+		var out, errBuf bytes.Buffer
+		rc := run(context.Background(), []string{"rollback", "--help"}, &out, &errBuf)
+		if rc != 0 || !strings.Contains(out.String(), "backfill a behind cache") || !strings.Contains(out.String(), "resume with --height") {
+			t.Fatalf("unexpected rollback --help output: rc=%d stdout=%q", rc, out.String())
+		}
+	}
+
 	// Execute real rollback with --data BEFORE rollback and --blocks 4 (8 -> 4), --chunk-size 2, --compact.
 	{
 		var out, errBuf bytes.Buffer
@@ -598,6 +621,61 @@ func TestRollbackSubcommandCLI(t *testing.T) {
 		}
 		if checkRes.FromHeight != 4 {
 			t.Fatalf("default home chain height changed to %d, want 4", checkRes.FromHeight)
+		}
+	})
+
+	// 4. Regression: ErrCanonicalStateUncertain must exit 2 and MUST NOT recommend a same-height retry.
+	t.Run("uncertain_canonical_state_exits_2_without_retry_advice", func(t *testing.T) {
+		corruptDir := t.TempDir()
+		mnC, err := node.NewMockNode(context.Background(), node.MockNodeOptions{
+			Name:          "uncertain-cli-node",
+			DataPath:      corruptDir,
+			GenesisConfig: genCfg,
+			ProducerKey:   p1,
+			Clock:         common.NewMockClock(time.Unix(genesisTs, 0).UTC()),
+			DisableP2P:    true,
+		})
+		if err != nil {
+			t.Fatalf("NewMockNode: %v", err)
+		}
+		clkC := mnC.Clock.(*common.MockClock)
+		ts := uint64(genesisTs) + 10
+		clkC.Set(time.Unix(int64(ts)+1, 0).UTC())
+		if _, err := mnC.ProduceSlotAt(context.Background(), ts); err != nil {
+			_ = mnC.Stop()
+			t.Fatalf("ProduceSlotAt: %v", err)
+		}
+		h1Hash := mnC.GenesisHash()
+		if err := mnC.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+
+		// Corrupt logical application frontier [0x55, 0x00] to height 1 while metadata stays at height 2.
+		nomDB, err := pebble.Open(filepath.Join(corruptDir, "nom"), pebble.DefaultConfig(nil))
+		if err != nil {
+			t.Fatalf("open nom DB: %v", err)
+		}
+		b := nomDB.NewBatch()
+		if err := b.Set([]byte{storage.PrefixFrontier, chain.KeyFrontierIdentifier},
+			nom.SerializeHashHeightProto(types.HashHeight{Hash: h1Hash, Height: 1})); err != nil {
+			t.Fatalf("Set corrupted frontier: %v", err)
+		}
+		if err := b.Commit(true); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		_ = b.Close()
+		_ = nomDB.Close()
+
+		var out, errBuf bytes.Buffer
+		rc := run(context.Background(), []string{"rollback", "--data", corruptDir, "--height", "2"}, &out, &errBuf)
+		if rc != 2 {
+			t.Fatalf("uncertain canonical state rc = %d, want 2 (stderr=%q)", rc, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "canonical state is uncertain") {
+			t.Fatalf("expected uncertain state error message, got %q", errBuf.String())
+		}
+		if strings.Contains(errBuf.String(), "re-run with --height") {
+			t.Fatalf("must not recommend same-height retry on uncertain canonical state: %q", errBuf.String())
 		}
 	})
 }

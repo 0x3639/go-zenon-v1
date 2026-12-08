@@ -313,4 +313,45 @@ func TestVersionedStoreVerifyRollbackRange(t *testing.T) {
 			t.Fatalf("closed VerifyRollbackRange = %v, want ErrClosed", err)
 		}
 	})
+
+	t.Run("with_check_receives_exact_adjacent_hashes_and_stops_on_error", func(t *testing.T) {
+		_, s := makeStore(t, 6, 0)
+		var seen []uint64
+		if err := s.VerifyRollbackRangeWithCheck(context.Background(), 0, func(height uint64, curHash, prevHash types.Hash, rawPatch []byte) error {
+			seen = append(seen, height)
+			var wantCur, wantPrev types.Hash
+			binary.BigEndian.PutUint64(wantCur[24:], height)
+			if height > 1 {
+				binary.BigEndian.PutUint64(wantPrev[24:], height-1)
+			}
+			if curHash != wantCur || prevHash != wantPrev {
+				t.Fatalf("height %d: hashes=(%s,%s) want (%s,%s)", height, curHash, prevHash, wantCur, wantPrev)
+			}
+			if len(rawPatch) == 0 {
+				t.Fatalf("height %d: unexpected empty patch", height)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("VerifyRollbackRangeWithCheck(0): %v", err)
+		}
+		if len(seen) != 6 || seen[0] != 1 || seen[5] != 6 {
+			t.Fatalf("seen heights = %v, want [1..6]", seen)
+		}
+
+		sentinel := errors.New("reject height 4")
+		var stoppedAt []uint64
+		err := s.VerifyRollbackRangeWithCheck(context.Background(), 2, func(height uint64, _, _ types.Hash, _ []byte) error {
+			stoppedAt = append(stoppedAt, height)
+			if height == 4 {
+				return sentinel
+			}
+			return nil
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("VerifyRollbackRangeWithCheck err = %v, want %v", err, sentinel)
+		}
+		if len(stoppedAt) != 2 || stoppedAt[0] != 3 || stoppedAt[1] != 4 {
+			t.Fatalf("stoppedAt = %v, want [3 4]", stoppedAt)
+		}
+	})
 }

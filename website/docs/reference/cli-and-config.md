@@ -54,11 +54,11 @@ znnd [--config FILE] [--data DIR] rollback [OPTIONS]
 | `--data <DIR>` | Platform default / `config.json` | Node data directory (may be passed before or after `rollback`) |
 | `--config <FILE>` | `<DataPath>/config.json` | Explicit path to `config.json` (may be passed before or after `rollback`) |
 | `--chunk-size <N>` | `256` | Momentums popped per atomic `SyncWrites: true` Pebble batch (`1..65536`) |
-| `--dry-run` | `false` | Open `nom`/`cache` read-only, validate all rollback patches and metadata, and print the plan without writing |
-| `--rebuild-cache` | `false` | Rebuild `ChainCache` immediately when rollback exceeds the 100-block cache window (otherwise `cache` is reset and rebuilt automatically on next `znnd` start) |
-| `--compact` | `false` | Compact modified Pebble databases after rollback to reclaim deleted key space (uninterruptible full-range compaction once started) |
+| `--dry-run` | `false` | Open `nom`, `cache`, and `consensus` read-only, validate all rollback patches and metadata, and print the plan (including planned compaction) without modifying database contents (on Unix, acquiring `<DataPath>/.lock` may still create `.lock` and set `<DataPath>` permissions to `0700`) |
+| `--rebuild-cache` | `false` | Backfill a behind `ChainCache` or rebuild an absent/non-poppable cache (including rollbacks exceeding the 100-block cache window); otherwise an unreachable `cache` is reset and rebuilt automatically on next `znnd` start |
+| `--compact` | `false` | Compact Pebble databases after rollback to reclaim deleted key space (`nom` plus reconciled auxiliary DBs, or `nom` plus existing initialized auxiliary DBs on at-target retries; uninterruptible full-range compaction once started) |
 
-`znnd rollback` bypasses the runtime in-memory finality watermark and pre-validates the target momentum, height-hash metadata, and every `[0x77]` rollback patch across `(target, frontier]` before mutating any database. Interrupting a multi-chunk rollback (`SIGINT`/`SIGTERM`) stops cleanly at the last committed chunk boundary so re-running with `--height <target>` resumes cleanly (avoid re-running `--blocks`, which counts from the new intermediate frontier). Re-running at the target height after a late failure also completes any pending cache reconciliation, consensus pruning, or compaction.
+`znnd rollback` bypasses the runtime in-memory finality watermark and validates the logical frontier, target momentum, height-hash metadata, and every canonical `[0x77]` inverse rollback patch read-only before opening `nom` writable or committing the first canonical rollback batch (note: on Unix, lock acquisition may still create `<DataPath>/.lock` and set `<DataPath>` mode to `0700` even if preflight rejects the rollback). Interrupting a multi-chunk rollback (`SIGINT`/`SIGTERM`) stops cleanly at the last committed chunk boundary so re-running with `--height <target>` resumes cleanly (avoid re-running `--blocks`, which counts from the new intermediate frontier). Re-running at the target height after a non-fatal late failure also completes any pending cache reconciliation, consensus pruning, or compaction.
 
 ## Helper Binaries
 

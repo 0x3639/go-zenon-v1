@@ -868,6 +868,18 @@ func (c *ChainCache) Init(src MomentumSource) (uint64, error) {
 // InitContext behaves identically to Init while honoring ctx cancellation
 // between 256-momentum backfill chunks and before final compaction.
 func (c *ChainCache) InitContext(ctx context.Context, src MomentumSource) (uint64, error) {
+	return c.initContext(ctx, src, true)
+}
+
+// InitContextNoCompact behaves identically to InitContext but skips the final
+// c.engine.Compact call so offline callers (such as znnd rollback --compact)
+// can close ChainCache to drain all pending MVCC snapshots before compacting
+// the backing Pebble database.
+func (c *ChainCache) InitContextNoCompact(ctx context.Context, src MomentumSource) (uint64, error) {
+	return c.initContext(ctx, src, false)
+}
+
+func (c *ChainCache) initContext(ctx context.Context, src MomentumSource, compact bool) (uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -958,7 +970,7 @@ func (c *ChainCache) InitContext(ctx context.Context, src MomentumSource) (uint6
 		}
 	}
 
-	if backfilled > 0 {
+	if compact && backfilled > 0 {
 		if err := ctx.Err(); err != nil {
 			return backfilled, err
 		}

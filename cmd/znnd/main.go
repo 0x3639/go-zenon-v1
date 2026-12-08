@@ -197,9 +197,9 @@ func bindRollbackFlags(fs *flag.FlagSet, opts *rollbackCLIOptions) {
 	fs.StringVar(&opts.dataPath, "data", "", "path to node data directory (overrides config.json DataPath)")
 	fs.StringVar(&opts.configPath, "config", "", "path to config.json")
 	fs.Uint64Var(&opts.chunkSize, "chunk-size", node.DefaultRollbackChunkSize, "momentums rolled back per atomic Pebble batch")
-	fs.BoolVar(&opts.dryRun, "dry-run", false, "validate rollback range and print plan without modifying any database")
-	fs.BoolVar(&opts.rebuildCache, "rebuild-cache", false, "rebuild ChainCache immediately when rollback exceeds the 100-block cache window")
-	fs.BoolVar(&opts.compact, "compact", false, "compact modified Pebble databases after rollback to reclaim disk space")
+	fs.BoolVar(&opts.dryRun, "dry-run", false, "validate rollback range and print plan without modifying database contents")
+	fs.BoolVar(&opts.rebuildCache, "rebuild-cache", false, "backfill a behind cache or rebuild an absent/non-poppable cache (including rollbacks beyond 100 blocks)")
+	fs.BoolVar(&opts.compact, "compact", false, "compact Pebble databases after rollback to reclaim disk space (uninterruptible once started)")
 }
 
 func printRollbackUsage(w io.Writer) {
@@ -211,6 +211,7 @@ func printRollbackUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Roll back the local canonical chain (nom) offline to an earlier momentum height.")
 	_, _ = fmt.Fprintln(w, "Stop any running znnd daemon for the target data directory first.")
+	_, _ = fmt.Fprintln(w, "If interrupted, resume with --height <target> (avoid --blocks, which counts from the intermediate frontier).")
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Options:")
 	fs.PrintDefaults()
@@ -391,6 +392,10 @@ func runRollback(ctx context.Context, req *rollbackCLIRequest, stdout, stderr io
 
 	res, err := node.Rollback(ctx, req.cfg, req.opts)
 	if err != nil {
+		if node.IsFatalStateError(err) {
+			_, _ = fmt.Fprintf(stderr, "error: canonical state is uncertain: %v\n", err)
+			return exitCodeForError(err)
+		}
 		if res != nil && !res.DryRun && !res.NoOp {
 			if res.RolledBack > 0 && res.CurrentHeight > res.TargetHeight {
 				_, _ = fmt.Fprintf(stderr,
@@ -422,6 +427,15 @@ func runRollback(ctx context.Context, req *rollbackCLIRequest, stdout, stderr io
 		_, _ = fmt.Fprintf(stdout, "  rollback:  %d momentum(s)\n", res.FromHeight-res.TargetHeight)
 		_, _ = fmt.Fprintf(stdout, "  cache:     %s\n", formatRollbackCacheSummary(res))
 		_, _ = fmt.Fprintf(stdout, "  consensus: %s\n", res.ConsensusAction)
+		if len(res.CompactTargets) > 0 {
+			if res.FromHeight > res.TargetHeight {
+				_, _ = fmt.Fprintf(stdout, "  compact:   %s (planned synchronous compaction; auxiliary DBs compacted only if reconciled)\n",
+					strings.Join(res.CompactTargets, ", "))
+			} else {
+				_, _ = fmt.Fprintf(stdout, "  compact:   %s (planned synchronous compaction)\n",
+					strings.Join(res.CompactTargets, ", "))
+			}
+		}
 		return 0
 	}
 
@@ -433,7 +447,11 @@ func runRollback(ctx context.Context, req *rollbackCLIRequest, stdout, stderr io
 	_, _ = fmt.Fprintf(stdout, "  cache:     %s\n", formatRollbackCacheSummary(res))
 	_, _ = fmt.Fprintf(stdout, "  consensus: %s\n", res.ConsensusAction)
 	if res.Compacted {
-		_, _ = fmt.Fprintln(stdout, "  compacted: true")
+		if len(res.CompactTargets) > 0 {
+			_, _ = fmt.Fprintf(stdout, "  compacted: true (%s)\n", strings.Join(res.CompactTargets, ", "))
+		} else {
+			_, _ = fmt.Fprintln(stdout, "  compacted: true")
+		}
 	}
 	return 0
 }

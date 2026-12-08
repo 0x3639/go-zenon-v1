@@ -355,11 +355,16 @@ func (p *Patch) Dump() []byte {
 	return buf
 }
 
-// ValidatePatchBytes strictly validates a canonical binary Patch.Dump() payload
-// without allocating a Patch map or copying keys/values. It enforces the exact
-// same wire invariants as DecodePatch: valid tags, canonical minimal LEB128
-// uvarints, remaining byte bounds, strictly ascending unique keys, and exact EOF.
-func ValidatePatchBytes(data []byte) error {
+// ForEachPatchBytes streams every entry in a canonical binary Patch.Dump()
+// payload in strictly ascending key order while enforcing the exact same wire
+// invariants as DecodePatch: valid tags, canonical minimal LEB128 uvarints,
+// remaining byte bounds, strictly ascending unique keys, and exact EOF.
+//
+// Keys and values alias data directly (zero allocations) and must not be
+// retained past fn's return. Passing fn == nil performs pure wire validation.
+// Returning a non-nil error from fn stops iteration immediately and returns
+// that error to the caller.
+func ForEachPatchBytes(data []byte, fn func(key, value []byte, deleted bool) error) error {
 	if len(data) == 0 {
 		return nil
 	}
@@ -392,6 +397,11 @@ func ValidatePatchBytes(data []byte) error {
 		prevKey = key
 
 		if tag == patchTagDelete {
+			if fn != nil {
+				if err := fn(key, nil, true); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 
@@ -403,9 +413,24 @@ func ValidatePatchBytes(data []byte) error {
 		if vLen > uint64(len(data)-off) {
 			return ErrCorruptPatch
 		}
+		val := data[off : off+int(vLen)]
 		off += int(vLen)
+
+		if fn != nil {
+			if err := fn(key, val, false); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+// ValidatePatchBytes strictly validates a canonical binary Patch.Dump() payload
+// without allocating a Patch map or copying keys/values. It enforces the exact
+// same wire invariants as DecodePatch: valid tags, canonical minimal LEB128
+// uvarints, remaining byte bounds, strictly ascending unique keys, and exact EOF.
+func ValidatePatchBytes(data []byte) error {
+	return ForEachPatchBytes(data, nil)
 }
 
 // DecodePatch decodes a canonical binary Patch.Dump() payload, strictly
