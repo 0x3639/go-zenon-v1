@@ -157,7 +157,7 @@ By default, `znnd` uses the same platform defaults and ports as `go-zenon`:
 ### CLI Flags & Subcommands
 
 ```sh
-znnd [FLAGS] [version | license | help]
+znnd [FLAGS] [rollback | version | license | help]
 ```
 
 | Flag | Description |
@@ -174,6 +174,18 @@ znnd [FLAGS] [version | license | help]
 | `--loglevel <LVL>` | Log verbosity (`crit`, `error`, `warn`, `info`, `debug`, `trace`) |
 | `--pprof`, `--pprof.addr`, `--pprof.port` | Optional `net/http/pprof` diagnostics endpoint (default: `127.0.0.1:6060`) |
 | `--version`, `-v` / `--help`, `-h` | Print version/commit or usage help |
+
+#### Offline Chain Rollback
+
+Stop `znnd` first (enforced via `<DataPath>/.lock`), then rewind the canonical `nom` database to any earlier height down to genesis (`1`):
+
+```sh
+znnd rollback --data ~/.znn-v1 --height 100000 --dry-run
+znnd rollback --data ~/.znn-v1 --height 100000
+znnd rollback --data ~/.znn-v1 --blocks 50 --compact
+```
+
+`znnd rollback` bypasses the runtime in-memory finality watermark, validates the logical frontier, height-hash metadata, and canonical inverse rollback patches (`[0x77]`) read-only before opening `nom` writable or committing the first canonical rollback batch (note: acquiring `<DataPath>/.lock` on Unix may still create `.lock` and set `<DataPath>` mode to `0700` even if preflight validation rejects the rollback), rolls back `nom` in bounded atomic chunks (`--chunk-size`, default `256`), reconciles `cache` (popping in place within `100` blocks, keeping a valid prefix, resetting for automatic rebuild on next start, or backfilling/rebuilding immediately with `--rebuild-cache`), and prunes stale post-target period/epoch entries from `consensus`. If interrupted, re-run with `--height <target>` (not `--blocks`, which counts from the new intermediate frontier); re-running at the target height also completes any pending cache/consensus reconciliation or compaction. Note that `--compact` runs a synchronous full-range Pebble compaction that is uninterruptible until it finishes.
 
 ---
 

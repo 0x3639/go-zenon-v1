@@ -10,7 +10,7 @@ sidebar_position: 3
 ## `znnd` Command-Line Interface
 
 ```bash
-znnd [FLAGS] [version | license | help [topic]]
+znnd [FLAGS] [rollback | version | license | help [topic]]
 ```
 
 | Flag | Default | Description |
@@ -38,6 +38,27 @@ znnd [FLAGS] [version | license | help [topic]]
 | `--help`, `-h` | — | Print CLI usage help and exit |
 
 Explicit CLI flags override only the fields passed on the command line (`IsSet` discipline), preserving all other settings from `config.json`.
+
+### Offline Rollback (`znnd rollback`)
+
+Rewind a stopped node's canonical `nom` database to any earlier momentum height down to height `1` (genesis). `znnd rollback` acquires `<DataPath>/.lock` and refuses to run while `znnd` is active.
+
+```bash
+znnd [--config FILE] [--data DIR] rollback [OPTIONS]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--height <N>` | — | Exact target momentum height (`>= 1`; mutually exclusive with `--blocks`) |
+| `--blocks <N>` | — | Number of momentums to roll back from the current frontier (`> 0`; mutually exclusive with `--height`) |
+| `--data <DIR>` | Platform default / `config.json` | Node data directory (may be passed before or after `rollback`) |
+| `--config <FILE>` | `<DataPath>/config.json` | Explicit path to `config.json` (may be passed before or after `rollback`) |
+| `--chunk-size <N>` | `256` | Momentums popped per atomic `SyncWrites: true` Pebble batch (`1..65536`) |
+| `--dry-run` | `false` | Open `nom`, `cache`, and `consensus` read-only, validate all rollback patches and metadata, and print the plan (including planned compaction) without modifying database contents (on Unix, acquiring `<DataPath>/.lock` may still create `.lock` and set `<DataPath>` permissions to `0700`) |
+| `--rebuild-cache` | `false` | Backfill a behind `ChainCache` or rebuild an absent/non-poppable cache (including rollbacks exceeding the 100-block cache window); otherwise an unreachable `cache` is reset and rebuilt automatically on next `znnd` start |
+| `--compact` | `false` | Compact Pebble databases after rollback to reclaim deleted key space (`nom` plus reconciled auxiliary DBs, or `nom` plus existing initialized auxiliary DBs on at-target retries; uninterruptible full-range compaction once started) |
+
+`znnd rollback` bypasses the runtime in-memory finality watermark and validates the logical frontier, target momentum, height-hash metadata, and every canonical `[0x77]` inverse rollback patch read-only before opening `nom` writable or committing the first canonical rollback batch (note: on Unix, lock acquisition may still create `<DataPath>/.lock` and set `<DataPath>` mode to `0700` even if preflight rejects the rollback). Interrupting a multi-chunk rollback (`SIGINT`/`SIGTERM`) stops cleanly at the last committed chunk boundary so re-running with `--height <target>` resumes cleanly (avoid re-running `--blocks`, which counts from the new intermediate frontier). Re-running at the target height after a non-fatal late failure also completes any pending cache reconciliation, consensus pruning, or compaction.
 
 ## Helper Binaries
 

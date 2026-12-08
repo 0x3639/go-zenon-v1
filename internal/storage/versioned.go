@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -1473,6 +1475,218 @@ func (s *VersionedStore) GetForwardPatch(height uint64) (*Patch, error) {
 // GetRollbackPatch retrieves and decodes [PrefixRollback] || be_u64(height).
 func (s *VersionedStore) GetRollbackPatch(height uint64) (*Patch, error) {
 	return s.getPatchByPrefix(PrefixRollback, height)
+}
+
+// RollbackPatchCheck validates a single height's inverse rollback patch raw
+// bytes (already verified as canonical Patch.Dump() wire format) against its
+// recorded hash curHash and immediate predecessor hash prevHash (ZeroHash when
+// height == 1). rawPatch aliases the iterator buffer and must not be retained.
+type RollbackPatchCheck func(height uint64, curHash, prevHash types.Hash, rawPatch []byte) error
+
+// VerifyRollbackRange checks without mutating any state that the store holds
+// every inverse rollback patch [PrefixRollback] for (targetHeight, Height()]
+// with valid canonical patch encoding and every height-hash metadata record for
+// [max(1, targetHeight), Height()-1] with valid 32-byte hashes.
+//
+// Callers (such as offline CLI rollback and dry-run verification) can invoke
+// this before mutating the store to detect missing/pruned rollback history or
+// corrupt patches atomically upfront.
+func (s *VersionedStore) VerifyRollbackRange(ctx context.Context, targetHeight uint64) error {
+	return s.VerifyRollbackRangeWithCheck(ctx, targetHeight, nil)
+}
+
+// VerifyRollbackRangeWithCheck runs VerifyRollbackRange and, when check is
+// non-nil, invokes check in ascending height order for every height in
+// (targetHeight, Height()] with its validated raw rollback patch and adjacent
+// hashes (curHash, prevHash).
+func (s *VersionedStore) VerifyRollbackRangeWithCheck(ctx context.Context, targetHeight uint64, check RollbackPatchCheck) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	view := s.AcquireView()
+	if view == nil {
+		return ErrClosed
+	}
+	defer view.Release()
+
+	if targetHeight > view.Height {
+		return ErrHeightMismatch
+	}
+	if targetHeight < s.finalizedHeight.Load() {
+		return ErrBelowFinalizedHeight
+	}
+	if targetHeight == view.Height {
+		return nil
+	}
+
+	// Open rollback-patch iterator for [targetHeight+1, view.Height].
+	rbLower := makeHeightKey(PrefixRollback, targetHeight+1)
+	var rbUpper []byte
+	if view.Height == math.MaxUint64 {
+		rbUpper = []byte{PrefixRollback + 1}
+	} else {
+		u := makeHeightKey(PrefixRollback, view.Height+1)
+		rbUpper = u[:]
+	}
+
+	rbIt, err := view.snap.NewIter(rbLower[:], rbUpper)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rbIt != nil {
+			_ = rbIt.Close()
+		}
+	}()
+
+	// Open height-hash metadata iterator for [max(1, targetHeight), view.Height-1]
+	// when needed (every height in this range is required to restore metaFrontierKey
+	// across chunked PopTo and to supply adjacent hashes to check).
+	startHashH := targetHeight
+	if startHashH == 0 {
+		startHashH = 1
+	}
+	var hIt KVIterator
+	var hStarted bool
+	if startHashH < view.Height {
+		hLower := makeHeightHashMetaKey(startHashH)
+		hUpper := makeHeightHashMetaKey(view.Height)
+		hIt, err = view.snap.NewIter(hLower[:], hUpper[:])
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if hIt != nil {
+				_ = hIt.Close()
+			}
+		}()
+	}
+
+	nextHashMeta := func(wantH uint64) (types.Hash, error) {
+		var ok bool
+		if !hStarted {
+			hStarted = true
+			ok = hIt.First()
+		} else {
+			ok = hIt.Next()
+		}
+		for ok {
+			k := hIt.Key()
+			if len(k) == 11 && k[0] == PrefixMetadata && k[1] == 0x00 && k[2] == 'h' {
+				got := binary.BigEndian.Uint64(k[3:11])
+				if got != wantH {
+					return types.ZeroHash, fmt.Errorf("%w: missing height hash metadata at height %d", ErrNotFound, wantH)
+				}
+				val := hIt.Value()
+				if len(val) != types.HashSize {
+					return types.ZeroHash, fmt.Errorf("%w: invalid height hash metadata at height %d (len=%d)", types.ErrInvalidHashLength, wantH, len(val))
+				}
+				var out types.Hash
+				copy(out[:], val)
+				return out, nil
+			}
+			ok = hIt.Next()
+		}
+		if err := hIt.Error(); err != nil {
+			return types.ZeroHash, err
+		}
+		return types.ZeroHash, fmt.Errorf("%w: missing height hash metadata at height %d", ErrNotFound, wantH)
+	}
+
+	var prevHash types.Hash
+	if targetHeight > 0 {
+		prevHash, err = nextHashMeta(targetHeight)
+		if err != nil {
+			return err
+		}
+	}
+
+	expected := targetHeight + 1
+	wantCount := view.Height - targetHeight
+	rbStarted := false
+	for verified := uint64(0); verified < wantCount; verified++ {
+		if verified&0x3ff == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+
+		var ok bool
+		if !rbStarted {
+			rbStarted = true
+			ok = rbIt.First()
+		} else {
+			ok = rbIt.Next()
+		}
+		var rawPatch []byte
+		found := false
+		for ok {
+			k := rbIt.Key()
+			if len(k) == 9 && k[0] == PrefixRollback {
+				got := binary.BigEndian.Uint64(k[1:9])
+				if got != expected {
+					return fmt.Errorf("%w: missing rollback patch at height %d", ErrNotFound, expected)
+				}
+				rawPatch = rbIt.Value()
+				found = true
+				break
+			}
+			ok = rbIt.Next()
+		}
+		if !found {
+			if err := rbIt.Error(); err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: missing rollback patch at height %d", ErrNotFound, expected)
+		}
+
+		if err := ValidatePatchBytes(rawPatch); err != nil {
+			return fmt.Errorf("%w: corrupt rollback patch at height %d", err, expected)
+		}
+
+		var curHash types.Hash
+		if expected == view.Height {
+			curHash = view.Hash
+		} else {
+			curHash, err = nextHashMeta(expected)
+			if err != nil {
+				return err
+			}
+		}
+
+		if check != nil {
+			if err := check(expected, curHash, prevHash, rawPatch); err != nil {
+				return err
+			}
+		}
+
+		prevHash = curHash
+		expected++
+	}
+
+	if err := rbIt.Error(); err != nil {
+		return err
+	}
+	rbCloseErr := rbIt.Close()
+	rbIt = nil
+	if rbCloseErr != nil {
+		return rbCloseErr
+	}
+	if hIt != nil {
+		if err := hIt.Error(); err != nil {
+			return err
+		}
+		hCloseErr := hIt.Close()
+		hIt = nil
+		if hCloseErr != nil {
+			return hCloseErr
+		}
+	}
+	return nil
 }
 
 // HashAtHeight returns the committed hash recorded for height if still retained
