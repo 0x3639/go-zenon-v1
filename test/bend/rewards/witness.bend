@@ -158,6 +158,16 @@ def w_31_add_reward_skips_zero_write() -> Bool:
   s0 = M.add_reward(M.empty_rewards_sys(), M.CPillar{}, 0n, 1n, 0n, 0n)
   M.dep_has(M.led_deps(M.get_ledger(s0, M.CPillar{})), 1n)
 
+# 32. add-reward-ignores-u256-overflow (PR #359 guard)
+def w_32_add_reward_ignores_u256_overflow() -> Bool:
+  +s0 = M.add_reward(M.empty_rewards_sys(), M.CPillar{}, 0n, 1n, 90n, 10n)
+  +r1 = M.add_reward_checked(100n, s0, M.CPillar{}, 0n, 1n, 15n, 0n)
+  s1 = M.cres_sys(M.collect_reward(s0, M.CPillar{}, 1n))
+  +r2 = M.add_reward_checked(100n, s1, M.CPillar{}, 0n, 1n, 15n, 0n)
+  Bool.and(
+    Bool.and(Bool.not(M.ares_ok(r1)), Nat.is_eq(M.dep_get_znn(M.led_deps(M.get_ledger(M.ares_sys(r1), M.CPillar{})), 1n), 90n)),
+    Bool.and(Bool.not(M.ares_ok(r2)), Nat.is_eq(M.hist_get_znn(M.led_hist(M.get_ledger(M.ares_sys(r2), M.CPillar{})), 1n, 0n), 90n)))
+
 def main() -> Bool:
   Bool.and(w_01_znn_tail_emission_zeroed(),
   Bool.and(w_02_qsr_tail_emission_inflated(),
@@ -189,4 +199,5 @@ def main() -> Bool:
   Bool.and(w_28_update_post_dp_ignores_50_cap(),
   Bool.and(w_29_update_epoch_skips_settle_delay(),
   Bool.and(w_30_collect_reward_allows_double_claim(),
-           w_31_add_reward_skips_zero_write()))))))))))))))))))))))))))))))
+  Bool.and(w_31_add_reward_skips_zero_write(),
+           w_32_add_reward_ignores_u256_overflow())))))))))))))))))))))))))))))))

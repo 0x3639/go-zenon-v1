@@ -6,7 +6,7 @@
 
 A clean-room, ground-up modern Go (`Go 1.26+`) full-node and Pillar validator implementation of the **Zenon Network of Momentum (`Alphanet`, `chainId = 1`)** — engineered for multi-core sync throughput, minimal dependencies, crash-safe Pebble v2 storage, Bend 2.0.40 + Lean 4.34.0 formal verification, and byte-for-byte consensus parity with [`zenon-network/go-zenon`](https://github.com/zenon-network/go-zenon) and [`0x3639/zenon-rs`](https://github.com/0x3639/zenon-rs).
 
-> **Early Beta Status:** `go-zenon-v1` has synced live Zenon Alphanet end-to-end (`14.77M+` momentums), passed 3-way local differential hashing against both `go-zenon` and `zenon-rs`, passed `300` machine-checked Bend 2.0.40 + Lean 4.34.0 laws, and cleared 10-phase mixed-validator adversarial fuzzing in both 2-way and 3-way clusters with `0` splits. Exercise standard operator caution and keep verified cold backups before deploying production Pillar keys.
+> **Early Beta Status:** `go-zenon-v1` has synced live Zenon Alphanet end-to-end (`14.77M+` momentums), passed 3-way local differential hashing against both `go-zenon` and `zenon-rs`, passed `163` machine-checked Bend 2.0.40 + Lean 4.34.0 laws, and cleared 10-phase mixed-validator adversarial fuzzing in both 2-way and 3-way clusters with `0` splits. Exercise standard operator caution and keep verified cold backups before deploying production Pillar keys.
 
 ---
 
@@ -26,7 +26,7 @@ A clean-room, ground-up modern Go (`Go 1.26+`) full-node and Pillar validator im
   - `LegacyDposV1` is isolated behind `ConsensusSwitcher` and explicit engine interfaces in `internal/consensus`, ready for a future spork-gated DAG/BFT upgrade without rewriting the VM, embedded contracts, storage layer, or RPC API.
 - **Four Layers of Independent Verification**
   - **Live Alphanet Sync:** Synced live Alphanet genesis-to-tip (`14,769,798` momentums), with `2,096,937` consecutive momentums (`872,264` tx headers) independently hash-verified 3-way locally against `go-zenon` and `zenon-rs` (`0` diffs), plus `1,752/1,752` sampled momentums across `1 → 14,769,776` verified against live peers (`0` diffs).
-  - **Bend 2.0.40 + Lean 4.34.0 Formal Verification:** **11 suites**, **300 universal laws**, **1,662 proofs/lemmas**, **195 witnessed mutants** (`195/195` caught), and **48 Go `-overlay` fault-injection checks** (`48/48` caught; zero fault code shipped in production binaries).
+  - **Bend 2.0.40 + Lean 4.34.0 Formal Verification:** **11 suites**, **163 universal laws**, **1,624 proofs/lemmas**, **196 witnessed mutants** (`196/196` caught), and **48 Go `-overlay` fault-injection checks** (`48/48` caught; zero fault code shipped in production binaries).
   - **Native Go Coverage-Guided Fuzzing:** **12 `testing.F` fuzz targets** across wire codecs, crypto, verifier, all 12 embedded contracts × 32 spork masks, `"eth"/61` + libp2p frames, and live HTTP JSON-RPC dispatch (`52.67M+` executions, `0` crashes).
   - **6-Node Mixed-Validator Adversarial Fuzzing:** Passed **10/10 phases** with `0` findings and `0` chain splits in both **2-way (`3 go-zenon + 3 go-zenon-v1`)** and unbroken **3-way (`2 go-zenon + 2 go-zenon-v1 + 2 zenon-rs`)** clusters.
 
@@ -215,14 +215,14 @@ go test -race -count=1 \
 
 ### Bend 2.0.40 + Lean 4.34.0 Formal Verification (`test/bend/`)
 
-`test/bend/` implements **11 phase-gated formal verification suites** (`arith_abi`, `storage_overlay`, `plasma`, `pool_recency`, `elections_index`, `ledger`, `rewards`, `escrow`, `bridge_swap`, `sync_reorg`, `selector_rpc`) covering **300 universal laws**, **1,662 proofs/lemmas**, **195 witnessed model mutants**, and **48 compile-time Go `-overlay` fault-injection checks** (zero fault-injection code ever compiles into production binaries):
+`test/bend/` implements **11 phase-gated formal verification suites** (`arith_abi`, `storage_overlay`, `plasma`, `pool_recency`, `elections_index`, `ledger`, `rewards`, `escrow`, `bridge_swap`, `sync_reorg`, `selector_rpc`) covering **163 universal laws**, **1,624 proofs/lemmas**, **196 witnessed model mutants**, and **48 compile-time Go `-overlay` fault-injection checks** (zero fault-injection code ever compiles into production binaries):
 
 ```sh
 # Fast Go differential trace execution (all 11 suites, 580 scenarios, 10,793 steps)
 go test -tags bendrules -count=1 ./test/bend/...
 
 # Full 6-step pipeline (version pin, Bend proofs, Lean 4.34.0 --verdict,
-# 195 witnessed mutants, Go differential traces, 48 -overlay faults)
+# 196 witnessed mutants, Go differential traces, 48 -overlay faults)
 test/bend/run.sh
 ```
 
@@ -247,7 +247,7 @@ Actively attacks `go-zenon-v1` alongside reference `go-zenon` (and optionally `z
 | Layer | Scope | Verified Result |
 |---|---|---|
 | **Live Alphanet Sync** | Genesis-to-tip sync (`14,769,798` momentums) + 3-way local hash check against `go-zenon` & `zenon-rs` + sampled live tip check | `2,096,937` consecutive 3-way momentums (`872,264` tx headers) + `1,752/1,752` sampled across `1 → 14.77M` · **`0` diffs** |
-| **Bend 2.0.40 + Lean 4.34.0** | 11 formal protocol suites, witnessed mutants, Go `-tags bendrules` traces, and compile-time `-overlay` fault injection | **`300` laws · `1,662` proofs · `195/195` mutants · `48/48` Go faults** |
+| **Bend 2.0.40 + Lean 4.34.0** | 11 formal protocol suites, witnessed mutants, Go `-tags bendrules` traces, and compile-time `-overlay` fault injection | **`163` laws · `1,624` proofs · `196/196` mutants · `48/48` Go faults** |
 | **Go Native Fuzzing** | 12 coverage-guided `testing.F` targets (`test/fuzz`) | **`52.67M+` execs · `0` crashes** |
 | **Mixed-Validator Adversarial Fuzzing** | 10-phase 6-node clusters: 2-way (`3 go-zenon + 3 go-zenon-v1`, `335` momentums) & unbroken 3-way (`2 go-zenon + 2 go-zenon-v1 + 2 zenon-rs`, `252` momentums) | **`10/10` phases PASS · `0` findings · `0` chain splits** |
 
@@ -257,7 +257,7 @@ Actively attacks `go-zenon-v1` alongside reference `go-zenon` (and optionally `z
 
 - **GitHub Actions (`.github/workflows/`):** All workflows enforce full 40-char SHA-pinned actions via `harden_security`:
   - [`test.yml`](.github/workflows/test.yml) — `gofmt`, `go vet`, acyclic DAG test, full & `c-shared` build, all 53 test packages, `-race` suite, `govulncheck`, and release version-script tests.
-  - [`bend.yml`](.github/workflows/bend.yml) — Pinned Bend 2.0.40 & Lean 4.34.0 `--verdict` Docker containers running all 11 suites, 195 mutants, Go differential traces, and 48 `-overlay` faults.
+  - [`bend.yml`](.github/workflows/bend.yml) — Pinned Bend 2.0.40 & Lean 4.34.0 `--verdict` Docker containers running all 11 suites, 196 mutants, Go differential traces, and 48 `-overlay` faults.
   - [`docs.yml`](.github/workflows/docs.yml) — Builds and deploys the Syrius-styled Docusaurus site (`website/`) to GitHub Pages.
   - [`znn_builder.yml`](.github/workflows/znn_builder.yml) — Tag / manual cross-platform Early Beta release builder (`linux-amd64/arm64`, `darwin-amd64/arm64/universal`, `windows-amd64`) for `znnd` + `libznn` with `SHA256CHECKSUMS.txt`.
 - **Docusaurus Documentation Site (`website/`):**
@@ -279,7 +279,7 @@ Actively attacks `go-zenon-v1` alongside reference `go-zenon` (and optionally `z
 | [`spec/06-EMBEDDED-CONTRACTS-CORE.md`](spec/06-EMBEDDED-CONTRACTS-CORE.md) | Byte-exact specs for `Plasma`, `Pillar`, `Token`, `Sentinel`, `Stake`, and `Spork`. |
 | [`spec/07-EMBEDDED-CONTRACTS-EXTENDED.md`](spec/07-EMBEDDED-CONTRACTS-EXTENDED.md) | Byte-exact specs for `Accelerator`, `Swap`, `HTLC`, `PTLC`, `Bridge` (20 methods), and `Liquidity` (15 methods). |
 | [`spec/08-NETWORK-SYNC-PILLAR-RPC-CLI.md`](spec/08-NETWORK-SYNC-PILLAR-RPC-CLI.md) | DevP2P, libp2p, live switcher, `"eth"/61` wire protocol, 4-stage downloader, Pillar producer, 15 RPC namespaces, CLI, and `libznn` C-ABI. |
-| [`spec/09-BEND-FORMAL-VERIFICATION.md`](spec/09-BEND-FORMAL-VERIFICATION.md) | 6-step Bend 2.0.40 + Lean 4.34.0 verification architecture across all 11 suites (`300` laws, `195` mutants, `48` Go `-overlay` faults). |
+| [`spec/09-BEND-FORMAL-VERIFICATION.md`](spec/09-BEND-FORMAL-VERIFICATION.md) | 6-step Bend 2.0.40 + Lean 4.34.0 verification architecture across all 11 suites (`163` laws, `196` mutants, `48` Go `-overlay` faults). |
 | [`spec/10-CLEAN-ROOM-REWRITE-PLAYBOOK.md`](spec/10-CLEAN-ROOM-REWRITE-PLAYBOOK.md) | Clean-room workflow, adversarial review gates, and the 8-phase / 24-work-package implementation record. |
 | [`OWNERSHIP.tsv`](OWNERSHIP.tsv) | Concurrency ownership, lock ranks (`L0`–`L7`), memory/channel bounds, and shutdown invariants across every subsystem. |
 | [`docs/MIXED_TESTNET_FUZZING.md`](docs/MIXED_TESTNET_FUZZING.md) | Reproducible 2-way & 3-way 6-node mixed-validator adversarial fuzzing guide and bug-discovery log. |

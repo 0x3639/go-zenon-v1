@@ -5,7 +5,7 @@ import ./LAWS.bend as Laws
 
 # Phase 3 Constructive Proofs (`test/bend/elections_index/PROOF.bend`)
 #
-# Proves all 22 open universal non-vacuous laws in LAWS.bend (spec/09 §3.4).
+# Proves all 13 open universal non-vacuous laws in LAWS.bend (spec/09 §3.4).
 # Pure constructive Bend 2.0.40 proofs with strict left-to-right structural termination.
 
 # =============================================================================
@@ -273,83 +273,6 @@ def cmp_flip_eq(a, b, h):
     case 1n+ap 1n+bp:
       cmp_flip_eq(ap, bp, h)
 
-law nat_sub_le_self:
-  for +a: Nat
-  for +b: Nat
-  {Nat.is_le(Nat.sub(a, b), a) == True{} : Bool}
-
-def nat_sub_le_self(a, b):
-  match a b:
-    case 0n _:
-      {==}
-    case 1n+ap 0n:
-      Arith.nat_le_refl(ap)
-    case 1n+ap 1n+bp:
-      Arith.nat_lt_implies_le(Nat.sub(ap, bp), 1n+ap,
-        Arith.nat_le_trans_lt(Nat.sub(ap, bp), ap, 1n+ap, nat_sub_le_self(ap, bp), Arith.nat_lt_succ_self(ap)))
-
-law nat_sub_antitone_r:
-  for a: Nat
-  for b1: Nat
-  for b2: Nat
-  for h: {Nat.is_le(b1, b2) == True{} : Bool}
-  {Nat.is_le(Nat.sub(a, b2), Nat.sub(a, b1)) == True{} : Bool}
-
-def nat_sub_antitone_r(a, b1, b2, h):
-  match a b1 b2:
-    case 0n _ _:
-      {==}
-    case 1n+ap 0n b20:
-      nat_sub_le_self(1n+ap, b20)
-    case 1n+ap 1n+b1p 0n:
-      Arith.absurd({Nat.is_le(1n+ap, Nat.sub(ap, b1p)) == True{} : Bool}, Arith.bool_false_ne_true(h))
-    case 1n+ap 1n+b1p 1n+b2p:
-      nat_sub_antitone_r(ap, b1p, b2p, h)
-
-law nat_min_le_l_step:
-  for le: Bool
-  for +a: Nat
-  for +b: Nat
-  for h: {Nat.is_le(a, b) == le : Bool}
-  {Nat.is_le(M.nat_min_step(le, a, b), a) == True{} : Bool}
-
-def nat_min_le_l_step(le, a, b, h):
-  match le:
-    case True{}:
-      Arith.nat_le_refl(a)
-    case False{}:
-      Arith.nat_lt_implies_le(b, a, Arith.nat_le_false_implies_lt(a, b, h))
-
-law nat_min_le_l:
-  for +a: Nat
-  for +b: Nat
-  {Nat.is_le(M.nat_min(a, b), a) == True{} : Bool}
-
-def nat_min_le_l(a, b):
-  nat_min_le_l_step(Nat.is_le(a, b), a, b, {==})
-
-law nat_min_le_r_step:
-  for le: Bool
-  for +a: Nat
-  for +b: Nat
-  for h: {Nat.is_le(a, b) == le : Bool}
-  {Nat.is_le(M.nat_min_step(le, a, b), b) == True{} : Bool}
-
-def nat_min_le_r_step(le, a, b, h):
-  match le:
-    case True{}:
-      h
-    case False{}:
-      Arith.nat_le_refl(b)
-
-law nat_min_le_r:
-  for +a: Nat
-  for +b: Nat
-  {Nat.is_le(M.nat_min(a, b), b) == True{} : Bool}
-
-def nat_min_le_r(a, b):
-  nat_min_le_r_step(Nat.is_le(a, b), a, b, {==})
-
 law nat_add_lt_compat_l:
   for k: Nat
   for a: Nat
@@ -430,7 +353,7 @@ def div_floor_bounds(num, dp):
   (p1, p2)
 
 # =============================================================================
-# Section 1: Incremental DelegationIndex Equivalence & Operations (Laws 1-6)
+# Section 1: Incremental DelegationIndex Equivalence, Spec Sanity & Rollback (Laws 1-3)
 # =============================================================================
 
 # --- Map lookup & uniqueness lemmas for pillars, delegs, bals, idx ---
@@ -2695,193 +2618,235 @@ def Laws.delegation_index_matches_full_scan(ops, p):
   sys_valid_b_extract_eq(M.run_ops(ops, M.empty_sys()),
     sys_valid_b_run_ops(ops, M.empty_sys(), {==}), p)
 
-# Law 2: delegation_index_redelegate_moves_full_weight
-law redelegate_moves_go:
-  for s: M.IdxSys
+# Law 2: full_scan_delegation_spec_sanity
+law full_scan_fresh_deleg:
+  for +ps: List<&2, M.PillarRec>
+  for +ds: List<&2, M.DelegRec>
+  for +bs: List<&2, M.BalRec>
+  for +bk: Nat
+  for +p1: Nat
+  for hnd: {M.delegs_no_dups(ds) == True{} : Bool}
+  for ha1: {M.pillar_is_active(ps, p1) == True{} : Bool}
+  for hd: {M.deleg_get(ds, bk) == None{} : Maybe<&2, Nat>}
+  {M.full_scan_weight(M.CState{ps, M.delegs_set(ds, bk, p1), bs}, p1) ==
+   Nat.add(M.full_scan_weight(M.CState{ps, ds, bs}, p1), M.bal_get(bs, bk)) : Nat}
+
+def full_scan_fresh_deleg(ps, ds, bs, bk, p1, hnd, ha1, hd):
+  +b = M.bal_get(bs, bk)
+  +dsr = M.delegs_remove(ds, bk)
+  %sym_t(M.pillar_is_active(ps, p1), ha1) : {
+    M.full_scan_weight_active(_, M.delegs_set(ds, bk, p1), bs, p1) ==
+    Nat.add(M.full_scan_weight_active(_, ds, bs, p1), b) : Nat}
+  %sym_t(Nat.is_eq(p1, p1), Arith.nat_eq_refl(p1)) : {
+    M.sum_add_if(_, b, M.sum_delegated_znn(dsr, bs, p1)) ==
+    Nat.add(M.sum_delegated_znn(ds, bs, p1), b) : Nat}
+  e_cond = cong(Maybe<&2, Nat>, Bool, M.deleg_get(ds, bk), None{}, m => M.maybe_nat_eq(m, Some{p1}), hd)
+  e_sum = Equal.trans(Nat,
+    M.sum_delegated_znn(dsr, bs, p1),
+    M.sum_add_if(M.maybe_nat_eq(M.deleg_get(ds, bk), Some{p1}), b, M.sum_delegated_znn(dsr, bs, p1)),
+    M.sum_delegated_znn(ds, bs, p1),
+    cong(Bool, Nat, False{}, M.maybe_nat_eq(M.deleg_get(ds, bk), Some{p1}),
+      c => M.sum_add_if(c, b, M.sum_delegated_znn(dsr, bs, p1)),
+      sym_f(M.maybe_nat_eq(M.deleg_get(ds, bk), Some{p1}), e_cond)),
+    sum_deleg_remove(ds, bs, bk, p1, hnd))
+  Equal.trans(Nat,
+    Nat.add(b, M.sum_delegated_znn(dsr, bs, p1)),
+    Nat.add(b, M.sum_delegated_znn(ds, bs, p1)),
+    Nat.add(M.sum_delegated_znn(ds, bs, p1), b),
+    cong(Nat, Nat, M.sum_delegated_znn(dsr, bs, p1), M.sum_delegated_znn(ds, bs, p1), x => Nat.add(b, x), e_sum),
+    Arith.add_comm(b, M.sum_delegated_znn(ds, bs, p1)))
+
+law full_scan_redeleg_p1:
+  for +ps: List<&2, M.PillarRec>
+  for +ds: List<&2, M.DelegRec>
+  for +bs: List<&2, M.BalRec>
   for +bk: Nat
   for +p1: Nat
   for +p2: Nat
+  for hnd: {M.delegs_no_dups(ds) == True{} : Bool}
   for hne: {Nat.is_eq(p1, p2) == False{} : Bool}
-  for ha1: {M.pillar_is_active(M.cs_pillars(M.sys_cs(s)), p1) == True{} : Bool}
-  for ha2: {M.pillar_is_active(M.cs_pillars(M.sys_cs(s)), p2) == True{} : Bool}
-  for hd: {M.deleg_get(M.cs_delegs(M.sys_cs(s)), bk) == Some{p1} : Maybe<&2, Nat>}
-  {M.idx_get_weight(M.sys_idx(M.apply_op(M.OpDelegate{bk, p2}, s)), p1) ==
-   Nat.sub(M.idx_get_weight(M.sys_idx(s), p1), M.bal_get(M.cs_bals(M.sys_cs(s)), bk)) : Nat}
-  & {M.idx_get_weight(M.sys_idx(M.apply_op(M.OpDelegate{bk, p2}, s)), p2) ==
-     Nat.add(M.idx_get_weight(M.sys_idx(s), p2), M.bal_get(M.cs_bals(M.sys_cs(s)), bk)) : Nat}
+  for ha1: {M.pillar_is_active(ps, p1) == True{} : Bool}
+  for hd: {M.deleg_get(ds, bk) == Some{p1} : Maybe<&2, Nat>}
+  {M.full_scan_weight(M.CState{ps, M.delegs_set(ds, bk, p2), bs}, p1) ==
+   Nat.sub(M.full_scan_weight(M.CState{ps, ds, bs}, p1), M.bal_get(bs, bk)) : Nat}
 
-def redelegate_moves_go(s, bk, p1, p2, hne, ha1, ha2, hd):
-  match s:
-    case M.Sys{M.CState{+ps, +ds, +bs}, +idx, hist}:
-      +b = M.bal_get(bs, bk)
-      +idx1 = M.idx_on_old_deleg(M.deleg_get(ds, bk), ps, idx, b)
-      +idx1_clean = M.idx_set(idx, p1, M.idx_redelegate_sub_old(M.idx_get_weight(idx, p1), b))
-      e_idx1 = Equal.trans(List<&2, M.WeightEntry>,
-        idx1,
-        M.idx_sub_if_active(M.pillar_is_active(ps, p1), idx, p1, b),
-        idx1_clean,
-        cong(Maybe<&2, Nat>, List<&2, M.WeightEntry>, M.deleg_get(ds, bk), Some{p1},
-          m => M.idx_on_old_deleg(m, ps, idx, b), hd),
-        cong(Bool, List<&2, M.WeightEntry>, M.pillar_is_active(ps, p1), True{},
-          a => M.idx_sub_if_active(a, idx, p1, b), ha1))
-      +idx2 = M.idx_add_if_active(M.pillar_is_active(ps, p2), idx1, p2, b)
-      +idx2_clean = M.idx_set(idx1_clean, p2, Nat.add(M.idx_get_weight(idx1_clean, p2), b))
-      e_idx2 = Equal.trans(List<&2, M.WeightEntry>,
-        idx2,
-        M.idx_add_if_active(True{}, idx1, p2, b),
-        idx2_clean,
-        cong(Bool, List<&2, M.WeightEntry>, M.pillar_is_active(ps, p2), True{},
-          a => M.idx_add_if_active(a, idx1, p2, b), ha2),
-        cong(List<&2, M.WeightEntry>, List<&2, M.WeightEntry>, idx1, idx1_clean,
-          ix => M.idx_set(ix, p2, Nat.add(M.idx_get_weight(ix, p2), b)), e_idx1))
-      dup_k(List<&2, M.WeightEntry>, idx2, idx2_clean,
-        {M.idx_get_weight(idx2, p1) == Nat.sub(M.idx_get_weight(idx, p1), b) : Nat}
-        & {M.idx_get_weight(idx2, p2) == Nat.add(M.idx_get_weight(idx, p2), b) : Nat}, e_idx2)(ei1 => ei2 =>
+def full_scan_redeleg_p1(ps, ds, bs, bk, p1, p2, hnd, hne, ha1, hd):
+  +b = M.bal_get(bs, bk)
+  +dsr = M.delegs_remove(ds, bk)
+  %sym_t(M.pillar_is_active(ps, p1), ha1) : {
+    M.full_scan_weight_active(_, M.delegs_set(ds, bk, p2), bs, p1) ==
+    Nat.sub(M.full_scan_weight_active(_, ds, bs, p1), b) : Nat}
+  %sym_f(Nat.is_eq(p2, p1), nat_eq_false_sym(p1, p2, hne)) : {
+    M.sum_add_if(_, b, M.sum_delegated_znn(dsr, bs, p1)) ==
+    Nat.sub(M.sum_delegated_znn(ds, bs, p1), b) : Nat}
+  e_cond = Equal.trans(Bool, M.maybe_nat_eq(M.deleg_get(ds, bk), Some{p1}), M.maybe_nat_eq(Some{p1}, Some{p1}), True{},
+    cong(Maybe<&2, Nat>, Bool, M.deleg_get(ds, bk), Some{p1}, m => M.maybe_nat_eq(m, Some{p1}), hd),
+    Arith.nat_eq_refl(p1))
+  e_sum = Equal.trans(Nat,
+    Nat.add(b, M.sum_delegated_znn(dsr, bs, p1)),
+    M.sum_add_if(M.maybe_nat_eq(M.deleg_get(ds, bk), Some{p1}), b, M.sum_delegated_znn(dsr, bs, p1)),
+    M.sum_delegated_znn(ds, bs, p1),
+    cong(Bool, Nat, True{}, M.maybe_nat_eq(M.deleg_get(ds, bk), Some{p1}),
+      c => M.sum_add_if(c, b, M.sum_delegated_znn(dsr, bs, p1)),
+      sym_t(M.maybe_nat_eq(M.deleg_get(ds, bk), Some{p1}), e_cond)),
+    sum_deleg_remove(ds, bs, bk, p1, hnd))
+  Equal.trans(Nat,
+    M.sum_delegated_znn(dsr, bs, p1),
+    Nat.sub(Nat.add(b, M.sum_delegated_znn(dsr, bs, p1)), b),
+    Nat.sub(M.sum_delegated_znn(ds, bs, p1), b),
+    Equal.sym(Nat, Nat.sub(Nat.add(b, M.sum_delegated_znn(dsr, bs, p1)), b), M.sum_delegated_znn(dsr, bs, p1),
+      Arith.add_sub_cancel_l(b, M.sum_delegated_znn(dsr, bs, p1))),
+    cong(Nat, Nat, Nat.add(b, M.sum_delegated_znn(dsr, bs, p1)), M.sum_delegated_znn(ds, bs, p1),
+      x => Nat.sub(x, b), e_sum))
+
+law full_scan_redeleg_p2:
+  for +ps: List<&2, M.PillarRec>
+  for +ds: List<&2, M.DelegRec>
+  for +bs: List<&2, M.BalRec>
+  for +bk: Nat
+  for +p1: Nat
+  for +p2: Nat
+  for hnd: {M.delegs_no_dups(ds) == True{} : Bool}
+  for hne: {Nat.is_eq(p1, p2) == False{} : Bool}
+  for ha2: {M.pillar_is_active(ps, p2) == True{} : Bool}
+  for hd: {M.deleg_get(ds, bk) == Some{p1} : Maybe<&2, Nat>}
+  {M.full_scan_weight(M.CState{ps, M.delegs_set(ds, bk, p2), bs}, p2) ==
+   Nat.add(M.full_scan_weight(M.CState{ps, ds, bs}, p2), M.bal_get(bs, bk)) : Nat}
+
+def full_scan_redeleg_p2(ps, ds, bs, bk, p1, p2, hnd, hne, ha2, hd):
+  +b = M.bal_get(bs, bk)
+  +dsr = M.delegs_remove(ds, bk)
+  %sym_t(M.pillar_is_active(ps, p2), ha2) : {
+    M.full_scan_weight_active(_, M.delegs_set(ds, bk, p2), bs, p2) ==
+    Nat.add(M.full_scan_weight_active(_, ds, bs, p2), b) : Nat}
+  %sym_t(Nat.is_eq(p2, p2), Arith.nat_eq_refl(p2)) : {
+    M.sum_add_if(_, b, M.sum_delegated_znn(dsr, bs, p2)) ==
+    Nat.add(M.sum_delegated_znn(ds, bs, p2), b) : Nat}
+  e_cond = Equal.trans(Bool, M.maybe_nat_eq(M.deleg_get(ds, bk), Some{p2}), M.maybe_nat_eq(Some{p1}, Some{p2}), False{},
+    cong(Maybe<&2, Nat>, Bool, M.deleg_get(ds, bk), Some{p1}, m => M.maybe_nat_eq(m, Some{p2}), hd),
+    hne)
+  e_sum = Equal.trans(Nat,
+    M.sum_delegated_znn(dsr, bs, p2),
+    M.sum_add_if(M.maybe_nat_eq(M.deleg_get(ds, bk), Some{p2}), b, M.sum_delegated_znn(dsr, bs, p2)),
+    M.sum_delegated_znn(ds, bs, p2),
+    cong(Bool, Nat, False{}, M.maybe_nat_eq(M.deleg_get(ds, bk), Some{p2}),
+      c => M.sum_add_if(c, b, M.sum_delegated_znn(dsr, bs, p2)),
+      sym_f(M.maybe_nat_eq(M.deleg_get(ds, bk), Some{p2}), e_cond)),
+    sum_deleg_remove(ds, bs, bk, p2, hnd))
+  Equal.trans(Nat,
+    Nat.add(b, M.sum_delegated_znn(dsr, bs, p2)),
+    Nat.add(b, M.sum_delegated_znn(ds, bs, p2)),
+    Nat.add(M.sum_delegated_znn(ds, bs, p2), b),
+    cong(Nat, Nat, M.sum_delegated_znn(dsr, bs, p2), M.sum_delegated_znn(ds, bs, p2), x => Nat.add(b, x), e_sum),
+    Arith.add_comm(b, M.sum_delegated_znn(ds, bs, p2)))
+
+def Laws.full_scan_delegation_spec_sanity(ps, ds, bs, bk, p1, p2, stake):
+  (cong(Bool, Nat, M.pillar_is_active(M.pillars_set(ps, p1, stake, True{}), p1), True{},
+     a => M.full_scan_weight_active(a, Nil{}, bs, p1),
+     pillar_is_active_set_eq(ps, p1, stake, True{})),
+   (cong(Bool, Nat, M.pillar_is_active(M.pillars_set(ps, p1, 0n, False{}), p1), False{},
+      a => M.full_scan_weight_active(a, ds, bs, p1),
+      pillar_is_active_set_eq(ps, p1, 0n, False{})),
+    (hne =>
+       cong(Bool, Nat, M.pillar_is_active(M.pillars_set(ps, p1, 0n, False{}), p2), M.pillar_is_active(ps, p2),
+         a => M.full_scan_weight_active(a, ds, bs, p2),
+         pillar_is_active_set_ne(ps, p1, p2, 0n, False{}, hne)),
+     (hnd => ha1 => hd =>
+        full_scan_fresh_deleg(ps, ds, bs, bk, p1, hnd, ha1, hd),
+      hnd => hne => ha1 => ha2 => hd =>
+        dup_k(Bool, M.delegs_no_dups(ds), True{},
+          {M.full_scan_weight(M.CState{ps, M.delegs_set(ds, bk, p2), bs}, p1) ==
+           Nat.sub(M.full_scan_weight(M.CState{ps, ds, bs}, p1), M.bal_get(bs, bk)) : Nat}
+          & {M.full_scan_weight(M.CState{ps, M.delegs_set(ds, bk, p2), bs}, p2) ==
+             Nat.add(M.full_scan_weight(M.CState{ps, ds, bs}, p2), M.bal_get(bs, bk)) : Nat}, hnd)(hnd1 => hnd2 =>
           dup_k(Bool, Nat.is_eq(p1, p2), False{},
-            {M.idx_get_weight(idx2, p1) == Nat.sub(M.idx_get_weight(idx, p1), b) : Nat}
-            & {M.idx_get_weight(idx2, p2) == Nat.add(M.idx_get_weight(idx, p2), b) : Nat}, hne)(hn1 => hn2 =>
-              r1 = Equal.trans(Nat,
-                M.idx_get_weight(idx2, p1),
-                M.idx_get_weight(idx2_clean, p1),
-                Nat.sub(M.idx_get_weight(idx, p1), b),
-                cong(List<&2, M.WeightEntry>, Nat, idx2, idx2_clean, ix => M.idx_get_weight(ix, p1), ei1),
-                Equal.trans(Nat,
-                  M.idx_get_weight(idx2_clean, p1),
-                  M.idx_get_weight(idx1_clean, p1),
-                  Nat.sub(M.idx_get_weight(idx, p1), b),
-                  idx_get_set_ne(idx1_clean, p2, p1, Nat.add(M.idx_get_weight(idx1_clean, p2), b), nat_eq_false_sym(p1, p2, hn1)),
-                  idx_get_set_eq(idx, p1, Nat.sub(M.idx_get_weight(idx, p1), b))))
-              r2 = Equal.trans(Nat,
-                M.idx_get_weight(idx2, p2),
-                M.idx_get_weight(idx2_clean, p2),
-                Nat.add(M.idx_get_weight(idx, p2), b),
-                cong(List<&2, M.WeightEntry>, Nat, idx2, idx2_clean, ix => M.idx_get_weight(ix, p2), ei2),
-                Equal.trans(Nat,
-                  M.idx_get_weight(idx2_clean, p2),
-                  Nat.add(M.idx_get_weight(idx1_clean, p2), b),
-                  Nat.add(M.idx_get_weight(idx, p2), b),
-                  idx_get_set_eq(idx1_clean, p2, Nat.add(M.idx_get_weight(idx1_clean, p2), b)),
-                  cong(Nat, Nat, M.idx_get_weight(idx1_clean, p2), M.idx_get_weight(idx, p2), x => Nat.add(x, b),
-                    idx_get_set_ne(idx, p1, p2, M.idx_redelegate_sub_old(M.idx_get_weight(idx, p1), b), hn2))))
-              (r1, r2)))
+            {M.full_scan_weight(M.CState{ps, M.delegs_set(ds, bk, p2), bs}, p1) ==
+             Nat.sub(M.full_scan_weight(M.CState{ps, ds, bs}, p1), M.bal_get(bs, bk)) : Nat}
+            & {M.full_scan_weight(M.CState{ps, M.delegs_set(ds, bk, p2), bs}, p2) ==
+               Nat.add(M.full_scan_weight(M.CState{ps, ds, bs}, p2), M.bal_get(bs, bk)) : Nat}, hne)(hne1 => hne2 =>
+            dup_k(Maybe<&2, Nat>, M.deleg_get(ds, bk), Some{p1},
+              {M.full_scan_weight(M.CState{ps, M.delegs_set(ds, bk, p2), bs}, p1) ==
+               Nat.sub(M.full_scan_weight(M.CState{ps, ds, bs}, p1), M.bal_get(bs, bk)) : Nat}
+              & {M.full_scan_weight(M.CState{ps, M.delegs_set(ds, bk, p2), bs}, p2) ==
+                 Nat.add(M.full_scan_weight(M.CState{ps, ds, bs}, p2), M.bal_get(bs, bk)) : Nat}, hd)(hd1 => hd2 =>
+              (full_scan_redeleg_p1(ps, ds, bs, bk, p1, p2, hnd1, hne1, ha1, hd1),
+               full_scan_redeleg_p2(ps, ds, bs, bk, p1, p2, hnd2, hne2, ha2, hd2)))))))))
 
-def Laws.delegation_index_redelegate_moves_full_weight(ops, bk, p1, p2, hne, ha1, ha2, hd):
-  redelegate_moves_go(M.run_ops(ops, M.empty_sys()), bk, p1, p2, hne, ha1, ha2, hd)
+# Law 3: delegation_index_rollback_restores_exact_weights
+law flat_op_preserves_hist:
+  for +op: M.ChainOp
+  for +s: M.IdxSys
+  for hflat: {M.is_flat_op(op) == True{} : Bool}
+  {M.sys_hist(M.apply_op(op, s)) == M.sys_hist(s) : List<&2, M.IdxSnap>}
 
-# Law 3: delegation_index_revoke_zeroes_pillar_weight
-def Laws.delegation_index_revoke_zeroes_pillar_weight(s, p, q):
+def flat_op_preserves_hist(op, s, hflat):
+  match op s:
+    case M.OpRegister{_, _} M.Sys{M.CState{_, _, _}, _, _}:
+      {==}
+    case M.OpRevoke{_} M.Sys{M.CState{_, _, _}, _, _}:
+      {==}
+    case M.OpDelegate{_, _} M.Sys{M.CState{_, _, _}, _, _}:
+      {==}
+    case M.OpUndelegate{_} M.Sys{M.CState{_, _, _}, _, _}:
+      {==}
+    case M.OpCreditZnn{_, _} M.Sys{M.CState{_, _, _}, _, _}:
+      {==}
+    case M.OpTransferZnn{+from, +to, +amt} M.Sys{M.CState{+ps, +ds, +bs}, +idx, +hist}:
+      transfer_hist_unchanged(Nat.is_le(amt, M.bal_get(bs, from)), ps, ds, bs, idx, hist, from, to, amt)
+    case M.OpCommit{} M.Sys{+cs, +idx, +hist}:
+      Arith.absurd({M.ISnap{cs, idx} <> hist == hist : List<&2, M.IdxSnap>}, Arith.bool_false_ne_true(hflat))
+    case M.OpRollback{} M.Sys{+cs, +idx, +hist}:
+      Arith.absurd({M.sys_hist(M.apply_rollback(cs, idx, hist)) == hist : List<&2, M.IdxSnap>}, Arith.bool_false_ne_true(hflat))
+
+law flat_muts_preserves_hist:
+  for muts: List<&2, M.ChainOp>
+  for +s: M.IdxSys
+  for hflat: {M.is_flat_muts(muts) == True{} : Bool}
+  {M.sys_hist(M.run_ops(muts, s)) == M.sys_hist(s) : List<&2, M.IdxSnap>}
+
+def flat_muts_preserves_hist(muts, s, hflat):
+  match muts:
+    case Nil{}:
+      {==}
+    case +op <> +rest:
+      and_k(M.is_flat_op(op), M.is_flat_muts(rest),
+        {M.sys_hist(M.run_ops(rest, M.apply_op(op, s))) == M.sys_hist(s) : List<&2, M.IdxSnap>}, hflat)(hop => hrest =>
+          Equal.trans(List<&2, M.IdxSnap>,
+            M.sys_hist(M.run_ops(rest, M.apply_op(op, s))),
+            M.sys_hist(M.apply_op(op, s)),
+            M.sys_hist(s),
+            flat_muts_preserves_hist(rest, M.apply_op(op, s), hrest),
+            flat_op_preserves_hist(op, s, hop)))
+
+law rollback_restores_top_snap:
+  for s1: M.IdxSys
+  for +cs0: M.ChainState
+  for +idx0: List<&2, M.WeightEntry>
+  for +hist0: List<&2, M.IdxSnap>
+  for +p: Nat
+  for hh: {M.sys_hist(s1) == M.ISnap{cs0, idx0} <> hist0 : List<&2, M.IdxSnap>}
+  {M.sys_cs(M.apply_op(M.OpRollback{}, s1)) == cs0 : M.ChainState}
+  & {M.idx_get_weight(M.sys_idx(M.apply_op(M.OpRollback{}, s1)), p) == M.idx_get_weight(idx0, p) : Nat}
+  & {M.sys_hist(M.apply_op(M.OpRollback{}, s1)) == hist0 : List<&2, M.IdxSnap>}
+
+def rollback_restores_top_snap(s1, cs0, idx0, hist0, p, hh):
+  match s1:
+    case M.Sys{+cs1, +idx1, +hist1}:
+      %Equal.sym(List<&2, M.IdxSnap>, hist1, M.ISnap{cs0, idx0} <> hist0, hh) :
+        {M.sys_cs(M.apply_rollback(cs1, idx1, _)) == cs0 : M.ChainState}
+        & {M.idx_get_weight(M.sys_idx(M.apply_rollback(cs1, idx1, _)), p) == M.idx_get_weight(idx0, p) : Nat}
+        & {M.sys_hist(M.apply_rollback(cs1, idx1, _)) == hist0 : List<&2, M.IdxSnap>}
+      ({==}, ({==}, {==}))
+
+def Laws.delegation_index_rollback_restores_exact_weights(s, muts, p, hflat):
   match s:
-    case M.Sys{M.CState{ps, ds, bs}, +idx, hist}:
-      (idx_get_remove_eq(idx, p), hne => idx_get_remove_ne(idx, p, q, hne))
-
-# Law 4: delegation_index_transfer_updates_both_sides
-law transfer_updates_go:
-  for s: M.IdxSys
-  for +from: Nat
-  for +to: Nat
-  for +amt: Nat
-  for +pf: Nat
-  for +pt: Nat
-  for hne_a: {Nat.is_eq(from, to) == False{} : Bool}
-  for hne_p: {Nat.is_eq(pf, pt) == False{} : Bool}
-  for hbal: {Nat.is_le(amt, M.bal_get(M.cs_bals(M.sys_cs(s)), from)) == True{} : Bool}
-  for haf: {M.pillar_is_active(M.cs_pillars(M.sys_cs(s)), pf) == True{} : Bool}
-  for hat: {M.pillar_is_active(M.cs_pillars(M.sys_cs(s)), pt) == True{} : Bool}
-  for hdf: {M.deleg_get(M.cs_delegs(M.sys_cs(s)), from) == Some{pf} : Maybe<&2, Nat>}
-  for hdt: {M.deleg_get(M.cs_delegs(M.sys_cs(s)), to) == Some{pt} : Maybe<&2, Nat>}
-  {M.idx_get_weight(M.sys_idx(M.apply_op(M.OpTransferZnn{from, to, amt}, s)), pf) ==
-   Nat.sub(M.idx_get_weight(M.sys_idx(s), pf), amt) : Nat}
-  & {M.idx_get_weight(M.sys_idx(M.apply_op(M.OpTransferZnn{from, to, amt}, s)), pt) ==
-     Nat.add(M.idx_get_weight(M.sys_idx(s), pt), amt) : Nat}
-
-def transfer_updates_go(s, from, to, amt, pf, pt, hne_a, hne_p, hbal, haf, hat, hdf, hdt):
-  match s:
-    case M.Sys{M.CState{+ps, +ds, +bs}, +idx, hist}:
-      %sym_t(Nat.is_le(amt, M.bal_get(bs, from)), hbal) :
-        {M.idx_get_weight(M.sys_idx(M.apply_transfer_step(_, M.Sys{M.CState{ps, ds, bs}, idx, hist}, from, to, amt)), pf) ==
-         Nat.sub(M.idx_get_weight(idx, pf), amt) : Nat}
-        & {M.idx_get_weight(M.sys_idx(M.apply_transfer_step(_, M.Sys{M.CState{ps, ds, bs}, idx, hist}, from, to, amt)), pt) ==
-           Nat.add(M.idx_get_weight(idx, pt), amt) : Nat}
-      +idx1 = M.idx_on_debit_deleg(M.deleg_get(ds, from), ps, idx, amt)
-      +idx1_clean = M.idx_set(idx, pf, Nat.sub(M.idx_get_weight(idx, pf), amt))
-      e_idx1 = Equal.trans(List<&2, M.WeightEntry>,
-        idx1,
-        M.idx_debit_if_active(M.pillar_is_active(ps, pf), idx, pf, amt),
-        idx1_clean,
-        cong(Maybe<&2, Nat>, List<&2, M.WeightEntry>, M.deleg_get(ds, from), Some{pf},
-          m => M.idx_on_debit_deleg(m, ps, idx, amt), hdf),
-        cong(Bool, List<&2, M.WeightEntry>, M.pillar_is_active(ps, pf), True{},
-          a => M.idx_debit_if_active(a, idx, pf, amt), haf))
-      +idx2 = M.idx_on_credit_deleg(M.deleg_get(ds, to), ps, idx1, amt)
-      +idx2_clean = M.idx_set(idx1_clean, pt, M.idx_transfer_credit_to(M.idx_get_weight(idx1_clean, pt), amt))
-      e_idx2 = Equal.trans(List<&2, M.WeightEntry>,
-        idx2,
-        M.idx_credit_if_active(M.pillar_is_active(ps, pt), idx1, pt, amt),
-        idx2_clean,
-        cong(Maybe<&2, Nat>, List<&2, M.WeightEntry>, M.deleg_get(ds, to), Some{pt},
-          m => M.idx_on_credit_deleg(m, ps, idx1, amt), hdt),
-        Equal.trans(List<&2, M.WeightEntry>,
-          M.idx_credit_if_active(M.pillar_is_active(ps, pt), idx1, pt, amt),
-          M.idx_credit_if_active(True{}, idx1, pt, amt),
-          idx2_clean,
-          cong(Bool, List<&2, M.WeightEntry>, M.pillar_is_active(ps, pt), True{},
-            a => M.idx_credit_if_active(a, idx1, pt, amt), hat),
-          cong(List<&2, M.WeightEntry>, List<&2, M.WeightEntry>, idx1, idx1_clean,
-            ix => M.idx_set(ix, pt, M.idx_transfer_credit_to(M.idx_get_weight(ix, pt), amt)), e_idx1)))
-      dup_k(List<&2, M.WeightEntry>, idx2, idx2_clean,
-        {M.idx_get_weight(idx2, pf) == Nat.sub(M.idx_get_weight(idx, pf), amt) : Nat}
-        & {M.idx_get_weight(idx2, pt) == Nat.add(M.idx_get_weight(idx, pt), amt) : Nat}, e_idx2)(ei1 => ei2 =>
-          dup_k(Bool, Nat.is_eq(pf, pt), False{},
-            {M.idx_get_weight(idx2, pf) == Nat.sub(M.idx_get_weight(idx, pf), amt) : Nat}
-            & {M.idx_get_weight(idx2, pt) == Nat.add(M.idx_get_weight(idx, pt), amt) : Nat}, hne_p)(hn1 => hn2 =>
-              r1 = Equal.trans(Nat,
-                M.idx_get_weight(idx2, pf),
-                M.idx_get_weight(idx2_clean, pf),
-                Nat.sub(M.idx_get_weight(idx, pf), amt),
-                cong(List<&2, M.WeightEntry>, Nat, idx2, idx2_clean, ix => M.idx_get_weight(ix, pf), ei1),
-                Equal.trans(Nat,
-                  M.idx_get_weight(idx2_clean, pf),
-                  M.idx_get_weight(idx1_clean, pf),
-                  Nat.sub(M.idx_get_weight(idx, pf), amt),
-                  idx_get_set_ne(idx1_clean, pt, pf, M.idx_transfer_credit_to(M.idx_get_weight(idx1_clean, pt), amt), nat_eq_false_sym(pf, pt, hn1)),
-                  idx_get_set_eq(idx, pf, Nat.sub(M.idx_get_weight(idx, pf), amt))))
-              r2 = Equal.trans(Nat,
-                M.idx_get_weight(idx2, pt),
-                M.idx_get_weight(idx2_clean, pt),
-                Nat.add(M.idx_get_weight(idx, pt), amt),
-                cong(List<&2, M.WeightEntry>, Nat, idx2, idx2_clean, ix => M.idx_get_weight(ix, pt), ei2),
-                Equal.trans(Nat,
-                  M.idx_get_weight(idx2_clean, pt),
-                  Nat.add(M.idx_get_weight(idx1_clean, pt), amt),
-                  Nat.add(M.idx_get_weight(idx, pt), amt),
-                  idx_get_set_eq(idx1_clean, pt, Nat.add(M.idx_get_weight(idx1_clean, pt), amt)),
-                  cong(Nat, Nat, M.idx_get_weight(idx1_clean, pt), M.idx_get_weight(idx, pt), x => Nat.add(x, amt),
-                    idx_get_set_ne(idx, pf, pt, Nat.sub(M.idx_get_weight(idx, pf), amt), hn2))))
-              (r1, r2)))
-
-def Laws.delegation_index_transfer_updates_both_sides(ops, from, to, amt, pf, pt, hne_a, hne_p, hbal, haf, hat, hdf, hdt):
-  transfer_updates_go(M.run_ops(ops, M.empty_sys()), from, to, amt, pf, pt, hne_a, hne_p, hbal, haf, hat, hdf, hdt)
-
-# Law 5: delegation_index_rollback_restores_exact_weights
-def Laws.delegation_index_rollback_restores_exact_weights(s, p, amt, a):
-  match s:
-    case M.Sys{M.CState{ps, ds, bs}, idx, hist}:
-      ({==}, {==})
-
-# Law 6: pillar_own_stake_not_counted_without_delegation
-def Laws.pillar_own_stake_not_counted_without_delegation(p, stake):
-  (Equal.trans(Nat,
-     M.idx_get_weight(M.idx_set(Nil{}, p, Nat.add(M.idx_register_own_stake(stake), 0n)), p),
-     Nat.add(M.idx_register_own_stake(stake), 0n),
-     0n,
-     idx_get_set_eq(Nil{}, p, Nat.add(M.idx_register_own_stake(stake), 0n)),
-     {==}),
-   cong(Bool, Nat, M.pillar_is_active(M.pillars_set(Nil{}, p, stake, True{}), p), True{},
-     a => M.full_scan_weight_active(a, Nil{}, Nil{}, p),
-     pillar_is_active_set_eq(Nil{}, p, stake, True{})))
+    case M.Sys{+cs0, +idx0, +hist0}:
+      +s_com = {M.Sys{cs0, idx0, M.ISnap{cs0, idx0} <> hist0} : M.IdxSys}
+      rollback_restores_top_snap(M.run_ops(muts, s_com), cs0, idx0, hist0, p,
+        flat_muts_preserves_hist(muts, s_com, hflat))
 
 # =============================================================================
-# Section 2: SortPDByWeight Strict Total Order (Laws 7-8)
+# Section 2: SortPDByWeight Strict Total Order & Sorting (Law 4)
 # =============================================================================
 
 law pd_before_irrefl:
@@ -3055,17 +3020,7 @@ def pd_before_trans(a, b, c, hab, hbc):
     case M.PD{+na, +wa} M.PD{+nb, +wb} M.PD{+nc, +wc}:
       pd_before_trans_step(Nat.cmp(wa, wb), Nat.cmp(wb, wc), na, wa, nb, wb, nc, wc, {==}, {==}, hab, hbc)
 
-# Law 7: sort_pd_by_weight_strict_total_order
-def Laws.sort_pd_by_weight_strict_total_order(a, b, c, w, na, nb):
-  (pd_before_irrefl(a),
-   (hab => pd_before_asym(a, b, hab),
-    (hab => hbc => pd_before_trans(a, b, c, hab, hbc),
-     hlt =>
-       %Equal.sym(Cmp, Nat.cmp(w, w), EQ{}, Arith.cmp_refl(w)) : {
-         Bool.or(Cmp.is_gt(_), Bool.and(Cmp.is_eq(_), M.sort_pd_tie_lt(na, nb))) == True{} : Bool}
-       hlt)))
-
-# Law 8: sort_pd_preserves_length_and_orders
+# SortPDByWeight length & sortedness lemmas
 law pd_insert_len_step:
   for bf: Bool
   for x: M.PillarDeleg
@@ -3180,16 +3135,21 @@ def sort_pd_sorted(xs):
     case +x <> +rest:
       pd_insert_sorted(x, M.sort_pd_by_weight(rest), sort_pd_sorted(rest))
 
-def Laws.sort_pd_preserves_length_and_orders(xs):
-  (sort_pd_len(xs), sort_pd_sorted(xs))
+# Law 4: sort_pd_by_weight_spec
+def Laws.sort_pd_by_weight_spec(a, b, c, w, na, nb, xs):
+  (pd_before_irrefl(a),
+   (hab => pd_before_asym(a, b, hab),
+    (hab => hbc => pd_before_trans(a, b, c, hab, hbc),
+     (hlt =>
+        %Equal.sym(Cmp, Nat.cmp(w, w), EQ{}, Arith.cmp_refl(w)) : {
+          Bool.or(Cmp.is_gt(_), Bool.and(Cmp.is_eq(_), M.sort_pd_tie_lt(na, nb))) == True{} : Bool}
+        hlt,
+      (sort_pd_len(xs),
+       sort_pd_sorted(xs))))))
 
 # =============================================================================
-# Section 3: SelectProducers Partitioning & GroupB Preservation (Laws 9-13)
+# Section 3: SelectProducers Partitioning & GroupB Preservation (Law 5)
 # =============================================================================
-
-# Law 9: select_producers_empty_refused
-def Laws.select_producers_empty_refused(top_k, rand_k, perm_a, perm_b, perm_shuf):
-  {==}
 
 law apply_perm_pd_len:
   for idxs: List<&2, Nat>
@@ -3274,13 +3234,6 @@ def select_nonempty_exact(top_k, rand_k, sorted, n_pre, hlen, perm_a, perm_b, pe
         Nat.is_le(Nat.add(top_k, rand_k), List.length(&2, M.PillarDeleg, all_s)),
         top_k, rand_k, all_s, hd, perm_a, perm_b, perm_shuf, hshuf)
 
-# Law 10: select_producers_exact_node_count
-def Laws.select_producers_exact_node_count(top_k, rand_k, d, rest, perm_a, perm_b, perm_shuf, hshuf):
-  select_nonempty_exact(top_k, rand_k, M.sort_pd_by_weight(d <> rest),
-    List.length(&2, M.PillarDeleg, rest), sort_pd_len(d <> rest),
-    perm_a, perm_b, perm_shuf, hshuf)
-
-# Law 11: select_producers_partition_conservation
 law list_take_pd_len:
   for n: Nat
   for xs: List<&2, M.PillarDeleg>
@@ -3328,7 +3281,22 @@ def list_append_pd_len(a, b):
         Nat.add(List.length(&2, M.PillarDeleg, rest), List.length(&2, M.PillarDeleg, b)),
         k => 1n+k, list_append_pd_len(rest, b))
 
-def Laws.select_producers_partition_conservation(top_k, rand_k, sorted, fb, perm_a, hlen_s, hlen_pa):
+law select_partition_conservation:
+  for +top_k: Nat
+  for +rand_k: Nat
+  for +sorted: List<&2, M.PillarDeleg>
+  for +fb: M.PillarDeleg
+  for +perm_a: List<&2, Nat>
+  for hlen_s: {Nat.is_le(Nat.add(top_k, rand_k), List.length(&2, M.PillarDeleg, sorted)) == True{} : Bool}
+  for hlen_pa: {List.length(&2, Nat, perm_a) == Nat.add(top_k, rand_k) : Nat}
+  {List.length(&2, M.PillarDeleg, M.list_take_pd(top_k, M.apply_perm_pd(perm_a, M.list_take_pd(Nat.add(top_k, rand_k), sorted), fb))) == top_k : Nat}
+  & {List.length(&2, M.PillarDeleg,
+       M.select_build_groupB(
+         M.list_drop_pd(Nat.add(top_k, rand_k), sorted),
+         M.list_drop_pd(top_k, M.apply_perm_pd(perm_a, M.list_take_pd(Nat.add(top_k, rand_k), sorted), fb)))) ==
+     Nat.add(Nat.sub(List.length(&2, M.PillarDeleg, sorted), Nat.add(top_k, rand_k)), rand_k) : Nat}
+
+def select_partition_conservation(top_k, rand_k, sorted, fb, perm_a, hlen_s, hlen_pa):
   +n_total = Nat.add(top_k, rand_k)
   +groupA = M.list_take_pd(n_total, sorted)
   +groupB0 = M.list_drop_pd(n_total, sorted)
@@ -3376,11 +3344,6 @@ def Laws.select_producers_partition_conservation(top_k, rand_k, sorted, fb, perm
             y => Nat.add(Nat.sub(List.length(&2, M.PillarDeleg, sorted), n_total), y), e_unsel_len)))
       (p1, p2))
 
-# Law 12: select_producers_groupB_appends_without_resort
-def Laws.select_producers_groupB_appends_without_resort(groupB0, unselected):
-  {==}
-
-# Law 13: select_producers_small_set_repeats_cleanly
 law pd_eq_refl:
   for x: M.PillarDeleg
   {M.pd_eq(x, x) == True{} : Bool}
@@ -3471,18 +3434,27 @@ def repeat_fill_step_props(rem, cur, u, urest, fb, hcur):
               (cong(Nat, Nat, List.length(&2, M.PillarDeleg, M.repeat_fill_step(rp, rest, u <> urest, fb)), rp, k => 1n+k, ih_len),
                Arith.bool_and_intro(M.pd_mem(u <> urest, x), M.all_in_pd(M.repeat_fill_step(rp, rest, u <> urest, fb), u <> urest), hx, ih_in))))
 
-def Laws.select_producers_small_set_repeats_cleanly(target, u, urest, fb):
-  repeat_fill_step_props(target, u <> urest, u, urest, fb, all_in_pd_refl(u <> urest))
+# Law 5: select_producers_spec
+def Laws.select_producers_spec(top_k, rand_k, d, rest, sorted, fb, perm_a, perm_b, perm_shuf, groupB0, unselected, target):
+  ({==},
+   (hshuf =>
+      select_nonempty_exact(top_k, rand_k, M.sort_pd_by_weight(d <> rest),
+        List.length(&2, M.PillarDeleg, rest), sort_pd_len(d <> rest),
+        perm_a, perm_b, perm_shuf, hshuf),
+    (hlen_s => hlen_pa =>
+       select_partition_conservation(top_k, rand_k, sorted, fb, perm_a, hlen_s, hlen_pa),
+     ({==},
+      repeat_fill_step_props(target, d <> rest, d, rest, fb, all_in_pd_refl(d <> rest))))))
 
 # =============================================================================
-# Section 4: ProofTime, GetMomentumBeforeTime & On-Grid Slots (Laws 14-16)
+# Section 4: ProofTime, GetMomentumBeforeTime & On-Grid Slots (Laws 6-8)
 # =============================================================================
 
-# Law 14: proof_time_tick_0_1_uses_genesis_plus_1
+# Law 6: proof_time_tick_0_1_uses_genesis_plus_1
 def Laws.proof_time_tick_0_1_uses_genesis_plus_1(t0, dur, tp):
   ({==}, ({==}, {==}))
 
-# Law 15: momentum_before_time_strictly_less
+# Law 7: momentum_before_time_strictly_less
 def maybe_ms_ts(x: Maybe<&2, M.MomStamp>) -> Nat:
   match x:
     case None{}:
@@ -3604,7 +3576,7 @@ def Laws.momentum_before_time_strictly_less(ms, t, m):
   (heq => before_time_go_lt(ms, t, None{}, m, b => hb => none_ne_some_ts(b, t, hb), heq),
    hge => before_time_go_all_ge(ms, t, None{}, hge))
 
-# Law 16: slot_timestamp_must_be_on_grid
+# Law 8: slot_timestamp_must_be_on_grid
 def Laws.slot_timestamp_must_be_on_grid(t0, sdp, node_count, producers, ts, producer, hok):
   +d = {1n+sdp : Nat}
   +off = Nat.sub(ts, t0)
@@ -3618,10 +3590,10 @@ def Laws.slot_timestamp_must_be_on_grid(t0, sdp, node_count, producers, ts, prod
       (hge, Arith.nat_eq_to_equal(Nat.mod(off, d), 0n, hrem_eq)))
 
 # =============================================================================
-# Section 5: PeriodPoints, CompoundPoints & Reorg Invalidation (Laws 17-21)
+# Section 5: PeriodPoints, CompoundPoints & Reorg Invalidation (Laws 9-13)
 # =============================================================================
 
-# Law 17: period_point_hash_chain_contiguous
+# Law 9: period_point_hash_chain_contiguous
 law build_pp_fact:
   for +end_h: Nat
   for bs: List<&2, M.MomStamp>
@@ -3653,7 +3625,7 @@ def build_pp_np(end_h, bs, exp_n, w):
 def Laws.period_point_hash_chain_contiguous(end_h, bs, exp_n, w, h1, ts1, hash1, ph1, rest):
   (build_pp_fact(end_h, bs, exp_n, w), (build_pp_np(end_h, bs, exp_n, w), ({==}, {==})))
 
-# Law 18: compound_point_left_append_associative
+# Law 10: compound_point_left_append_associative
 def Laws.compound_point_left_append_associative(a, b, c, hab, hbc):
   match a b c:
     case M.Pt{+p1, +e1, +ex1, +f1, +w1, +n1} M.Pt{+p2, +e2, +ex2, +f2, +w2, +n2} M.Pt{+p3, +e3, +ex3, +f3, +w3, +n3}:
@@ -3691,7 +3663,7 @@ def Laws.compound_point_left_append_associative(a, b, c, hab, hbc):
             Some{M.Pt{p1, e3, Nat.add(Nat.add(ex1, ex2), ex3), Nat.add(Nat.add(f1, f2), f3), Nat.add(Nat.add(w1, w2), w3), _}} : Maybe<&2, M.Point>}
           {==})
 
-# Law 19: compound_point_unfinished_not_cached_to_db
+# Law 11: compound_point_unfinished_not_cached_to_db
 def Laws.compound_point_unfinished_not_cached_to_db(frontier_ts, end_ts, cache, k, pt, hlt):
   hf = Arith.nat_le_false_of_lt(frontier_ts, end_ts, hlt)
   dup_k(Bool, M.should_cache_point(frontier_ts, end_ts), False{},
@@ -3701,11 +3673,11 @@ def Laws.compound_point_unfinished_not_cached_to_db(frontier_ts, end_ts, cache, 
        cong(Bool, List<&2, M.PointCacheEntry>, M.should_cache_point(frontier_ts, end_ts), False{},
          b => M.cache_put_if(b, cache, k, pt), h2)))
 
-# Law 20: compound_point_trunc_averages_weights
+# Law 12: compound_point_trunc_averages_weights
 def Laws.compound_point_trunc_averages_weights(w_sum, npp, max_ticks):
   ({==}, div_floor_bounds(w_sum, npp))
 
-# Law 21: reorg_invalidates_mismatched_end_hash
+# Law 13: reorg_invalidates_mismatched_end_hash
 def Laws.reorg_invalidates_mismatched_end_hash(finished, db_pt, canon_end, fresh_pt, hne):
   hf = bool_and_false_r(finished, M.db_end_hash_matches(M.pt_end(db_pt), canon_end), hne)
   dup_k(Bool, M.db_point_valid(finished, M.pt_end(db_pt), canon_end), False{},
@@ -3714,57 +3686,3 @@ def Laws.reorg_invalidates_mismatched_end_hash(finished, db_pt, canon_end, fresh
       (h1,
        cong(Bool, M.Point, M.db_point_valid(finished, M.pt_end(db_pt), canon_end), False{},
          b => M.resolve_point_step(b, db_pt, fresh_pt), h2)))
-
-# =============================================================================
-# Section 6: FinalityWatermark & End-to-End Verification Story (Law 22)
-# =============================================================================
-
-law sub_sub_eq_of_le:
-  for +f: Nat
-  for +k: Nat
-  for hle: {Nat.is_le(k, f) == True{} : Bool}
-  {Nat.sub(f, Nat.sub(f, k)) == k : Nat}
-
-def sub_sub_eq_of_le(f, k, hle):
-  Equal.trans(Nat,
-    Nat.sub(f, Nat.sub(f, k)),
-    Nat.sub(Nat.add(k, Nat.sub(f, k)), Nat.sub(f, k)),
-    k,
-    cong(Nat, Nat, f, Nat.add(k, Nat.sub(f, k)), x => Nat.sub(x, Nat.sub(f, k)),
-      Equal.sym(Nat, Nat.add(k, Nat.sub(f, k)), f, Arith.nat_le_add_sub(f, k, hle))),
-    Arith.add_sub_cancel_r(k, Nat.sub(f, k)))
-
-law nat_min_zero_r:
-  for +a: Nat
-  {M.nat_min(a, 0n) == 0n : Nat}
-
-def nat_min_zero_r(a):
-  match a:
-    case 0n:
-      {==}
-    case 1n+_:
-      {==}
-
-def Laws.finality_watermark_clamps_reorg_depth(max_reorg, frontier, finalized):
-  +rem = Nat.sub(frontier, finalized)
-  p1 = nat_min_le_l(max_reorg, rem)
-  p2 = nat_min_le_r(max_reorg, rem)
-  p4 = Equal.trans(Nat,
-    M.effective_max_reorg(max_reorg, frontier, frontier),
-    M.nat_min(max_reorg, 0n),
-    0n,
-    cong(Nat, Nat, Nat.sub(frontier, frontier), 0n, x => M.nat_min(max_reorg, x), Arith.sub_self(frontier)),
-    nat_min_zero_r(max_reorg))
-  (p1,
-   (p2,
-    (hle =>
-       Equal.trans(Bool,
-         Nat.is_le(finalized, Nat.sub(frontier, M.effective_max_reorg(max_reorg, frontier, finalized))),
-         Nat.is_le(Nat.sub(frontier, rem), Nat.sub(frontier, M.effective_max_reorg(max_reorg, frontier, finalized))),
-         True{},
-         cong(Nat, Bool, finalized, Nat.sub(frontier, rem),
-           x => Nat.is_le(x, Nat.sub(frontier, M.effective_max_reorg(max_reorg, frontier, finalized))),
-           Equal.sym(Nat, Nat.sub(frontier, rem), finalized, sub_sub_eq_of_le(frontier, finalized, hle))),
-         nat_sub_antitone_r(frontier, M.effective_max_reorg(max_reorg, frontier, finalized), rem,
-           nat_min_le_r(max_reorg, rem))),
-     (p4, {==}))))

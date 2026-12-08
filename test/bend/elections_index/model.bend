@@ -1073,3 +1073,33 @@ def story_elections_index() -> Bool:
     Nat.is_eq(effective_max_reorg(30n, 50n, 45n), 5n),
     Nat.is_eq(effective_max_reorg(30n, 50n, 50n), 0n))
   Bool.and(idx_ok, Bool.and(sort_ok, Bool.and(gb_ok, Bool.and(pt_ok, Bool.and(bt_ok, Bool.and(slot_ok, Bool.and(cp_ok, fin_ok)))))))
+
+# =============================================================================
+# 7. Flat Mutation Predicate (for arbitrary-sequence rollback verification)
+# =============================================================================
+
+def is_flat_op(op: ChainOp) -> Bool:
+  match op:
+    case OpRegister{_, _}:
+      True{}
+    case OpRevoke{_}:
+      True{}
+    case OpDelegate{_, _}:
+      True{}
+    case OpUndelegate{_}:
+      True{}
+    case OpCreditZnn{_, _}:
+      True{}
+    case OpTransferZnn{_, _, _}:
+      True{}
+    case OpCommit{}:
+      False{}
+    case OpRollback{}:
+      False{}
+
+def is_flat_muts(ops: List<&2, ChainOp>) -> Bool:
+  match ops:
+    case Nil{}:
+      True{}
+    case op <> rest:
+      Bool.and(is_flat_op(op), is_flat_muts(rest))

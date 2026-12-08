@@ -552,6 +552,107 @@ func TestUint256DifferentialAgainstBigInt(t *testing.T) {
 	}
 }
 
+// TestUint256Full256BitProperties exercises Uint256 algebraic and codec laws
+// across the full 256-bit domain (well beyond Bend's < 2^48 runtime trace bound)
+// differentially against math/big, including carry/borrow chains across all 4 limbs.
+func TestUint256Full256BitProperties(t *testing.T) {
+	t.Parallel()
+
+	two256 := new(big.Int).Lsh(big.NewInt(1), 256)
+	rng := rand.New(rand.NewSource(20261208))
+
+	// Boundary corpus: 0, 1, 2^k - 1, 2^k, 2^k + 1 at every 64-bit limb seam and 2^256-1.
+	boundaries := []Uint256{
+		ZeroUint256(),
+		OneUint256(),
+		MaxUint256(),
+		{math.MaxUint64, 0, 0, 0},
+		{0, 1, 0, 0},
+		{math.MaxUint64, math.MaxUint64, 0, 0},
+		{0, 0, 1, 0},
+		{math.MaxUint64, math.MaxUint64, math.MaxUint64, 0},
+		{0, 0, 0, 1},
+		{math.MaxUint64 - 1, math.MaxUint64, math.MaxUint64, math.MaxUint64},
+		{1, 0, 0, math.MaxUint64},
+		{0, 0, 0, 1 << 63},
+	}
+
+	checkPair := func(a, b Uint256) {
+		ab, bb := a.ToBigInt(), b.ToBigInt()
+
+		// 1. Add overflow iff a+b >= 2^256, and Add/Sub exact cancellation when no carry.
+		sum, carry := a.Add(b)
+		bigSum := new(big.Int).Add(ab, bb)
+		if carry != (bigSum.Cmp(two256) >= 0) {
+			t.Fatalf("Add carry mismatch for a=%s b=%s: got %v", a, b, carry)
+		}
+		if !carry {
+			if sum.ToBigInt().Cmp(bigSum) != 0 {
+				t.Fatalf("Add sum mismatch for a=%s b=%s", a, b)
+			}
+			back, borrow := sum.Sub(b)
+			if borrow || back != a {
+				t.Fatalf("Add/Sub cancel failed for a=%s b=%s: back=%s borrow=%v", a, b, back, borrow)
+			}
+		}
+
+		// 2. Sub underflow iff a < b, and Sub/Add exact inverse when no borrow.
+		diff, borrow := a.Sub(b)
+		if borrow != (ab.Cmp(bb) < 0) {
+			t.Fatalf("Sub borrow mismatch for a=%s b=%s: got %v", a, b, borrow)
+		}
+		if !borrow {
+			back, c2 := diff.Add(b)
+			if c2 || back != a {
+				t.Fatalf("Sub/Add cancel failed for a=%s b=%s: back=%s carry=%v", a, b, back, c2)
+			}
+		}
+
+		// 3. Mul overflow iff a*b >= 2^256, and exact product when no overflow.
+		prod, mulOv := a.Mul(b)
+		bigProd := new(big.Int).Mul(ab, bb)
+		if mulOv != (bigProd.Cmp(two256) >= 0) {
+			t.Fatalf("Mul overflow mismatch for a=%s b=%s: got %v", a, b, mulOv)
+		}
+		if !mulOv && prod.ToBigInt().Cmp(bigProd) != 0 {
+			t.Fatalf("Mul exactness mismatch for a=%s b=%s", a, b)
+		}
+
+		// 4. Bytes32 & MinimalBytes canonical roundtrips.
+		b32 := a.ToBytes32()
+		if FromBytes32(b32) != a {
+			t.Fatalf("ToBytes32/FromBytes32 roundtrip failed for a=%s", a)
+		}
+		minB := a.ToMinimalBytes()
+		if a.IsZero() {
+			if len(minB) != 0 {
+				t.Fatalf("ToMinimalBytes(0) not empty: %x", minB)
+			}
+		} else if len(minB) == 0 || minB[0] == 0 {
+			t.Fatalf("ToMinimalBytes(%s) invalid leading zero: %x", a, minB)
+		}
+		if !bytes.Equal(minB, ab.Bytes()) {
+			t.Fatalf("ToMinimalBytes(%s) != big.Int.Bytes()", a)
+		}
+	}
+
+	for _, a := range boundaries {
+		for _, b := range boundaries {
+			checkPair(a, b)
+		}
+	}
+	for i := 0; i < 20_000; i++ {
+		a := Uint256{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()}
+		b := Uint256{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()}
+		// Bias half of samples into no-overflow/limb-crossing regime so cancel paths get heavy coverage.
+		if i%2 == 0 {
+			a[3] >>= uint(rng.Intn(4) + 1)
+			b[3] >>= uint(rng.Intn(4) + 1)
+		}
+		checkPair(a, b)
+	}
+}
+
 func TestSignedDivisionTruncVsFloor(t *testing.T) {
 	t.Parallel()
 

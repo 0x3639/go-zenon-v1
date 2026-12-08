@@ -857,3 +857,28 @@ def story_bridge_swap() -> Bool:
       Bool.and(Nat.is_eq(lures_paid(lu), 10n), Nat.is_eq(lures_skipped(lu), 1n))))
 
   Bool.and(s_ok, Bool.and(w_ok, Bool.and(br_ok, Bool.and(g_ok, l_ok))))
+
+# =============================================================================
+# 5. PR #359 Guards: Overflow-Safe TimeChallenge & Redeem Pair-Match
+# =============================================================================
+
+# Overflow-safe TimeChallenge not-due predicate matching abi_common/methods.go:178:
+#   frontier.Height <= info.ChallengeStartHeight || frontier.Height-info.ChallengeStartHeight <= delay
+def tc_not_due_safe(+fh: Nat, +start_h: Nat, delay: Nat) -> Bool:
+  Bool.or(Nat.is_le(fh, start_h), Nat.is_le(Nat.sub(fh, start_h), delay))
+
+# Naive uint64-wrapping addition comparison vulnerable when start_h + delay >= mod_w:
+def tc_not_due_u64_wrap(mod_w: Nat, fh: Nat, start_h: Nat, delay: Nat) -> Bool:
+  Nat.is_le(fh, Nat.mod(Nat.add(start_h, delay), mod_w))
+
+# Guarded wrapper accepting mod_w so PR #359 wrap-regression mutants can swap in tc_not_due_u64_wrap.
+def tc_not_due_guarded(mod_w: Nat, fh: Nat, start_h: Nat, delay: Nat) -> Bool:
+  tc_not_due_safe(fh, start_h, delay)
+
+# Bridge.Redeem token-pair matching and Redeemable gate (bridge/methods_bridge.go:543-556):
+# requires exact (TokenStandard, TokenAddress) pair match AND pair.Redeemable == true.
+def bridge_redeem_pair_match(req_zts: Nat, req_addr: Nat, pair_zts: Nat, pair_addr: Nat) -> Bool:
+  Bool.and(Nat.is_eq(req_zts, pair_zts), Nat.is_eq(req_addr, pair_addr))
+
+def bridge_redeem_pair_check(req_zts: Nat, req_addr: Nat, pair_zts: Nat, pair_addr: Nat, redeemable: Bool) -> Bool:
+  Bool.and(bridge_redeem_pair_match(req_zts, req_addr, pair_zts, pair_addr), redeemable)

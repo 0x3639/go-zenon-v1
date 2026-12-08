@@ -66,6 +66,7 @@ type EscrowErr is Data:
   EErrInvalidStakingPeriod{}
   EErrStakeAlreadyRevoked{}
   EErrDescendantFailed{}
+  EErrMaxDescendantDepth{}
 
 def escrow_err_eq(a: EscrowErr, b: EscrowErr) -> Bool:
   match a b:
@@ -112,6 +113,8 @@ def escrow_err_eq(a: EscrowErr, b: EscrowErr) -> Bool:
     case EErrStakeAlreadyRevoked{} EErrStakeAlreadyRevoked{}:
       True{}
     case EErrDescendantFailed{} EErrDescendantFailed{}:
+      True{}
+    case EErrMaxDescendantDepth{} EErrMaxDescendantDepth{}:
       True{}
     case _ _:
       False{}
@@ -1777,6 +1780,29 @@ def vm_exec_steps_go(
 
 def vm_exec_steps(steps: List<&2, EscrowStep>, st: EscrowState) -> VmBatchRes:
   vm_exec_steps_go(steps, st, 0n, 0n, 0n)
+
+# Mutation hook #18 (vm-descendant-depth-skips-limit)
+def vm_desc_depth_ok(desc_depth: Nat, max_depth: Nat) -> Bool:
+  Nat.is_le(desc_depth, max_depth)
+
+def vm_exec_bounded_desc_go(
+  depth_ok: Bool,
+  +st: EscrowState,
+  +step: EscrowStep
+) -> VmExecRes:
+  match depth_ok:
+    case True{}:
+      vm_exec_escrow(st, step)
+    case False{}:
+      VmRes{False{}, EErrMaxDescendantDepth{}, 0n, 0n, vm_rollback_refund_amount(step_sent_amount(step)), st}
+
+def vm_exec_bounded_desc(
+  st: EscrowState,
+  step: EscrowStep,
+  desc_depth: Nat,
+  max_depth: Nat
+) -> VmExecRes:
+  vm_exec_bounded_desc_go(vm_desc_depth_ok(desc_depth, max_depth), st, step)
 
 # =============================================================================
 # 9. End-to-End Phase 5A (`escrow`) Concrete Story

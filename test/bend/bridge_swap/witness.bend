@@ -1,7 +1,7 @@
 import Base
 import ./model.bend as M
 
-# Concrete witnesses for all 15 witnessed mutants of Phase 5B (`bridge_swap`).
+# Concrete witnesses for all 15 registered mutants + 2 PR #359 guards of Phase 5B (`bridge_swap`).
 # Evaluates to True{} on the clean model and flips to False{} on every mutant.
 
 # 1. swap-allows-double-claim
@@ -111,6 +111,26 @@ def w_15() -> Bool:
   Bool.and(Nat.is_eq(M.lures_last_ep(lu), 11n),
     Bool.and(Nat.is_eq(M.lures_paid(lu), 10n), Nat.is_eq(M.lures_skipped(lu), 1n)))
 
+# 16. tc-not-due-uses-wrapped-sum (PR #359 overflow-safe TimeChallenge guard)
+def w_16() -> Bool:
+  Bool.and(
+    M.tc_not_due_guarded(256n, 255n, 250n, 20n),
+    Bool.and(
+      Bool.not(M.tc_not_due_u64_wrap(256n, 255n, 250n, 20n)),
+      Bool.and(
+        M.tc_not_due_safe(15n, 10n, 5n),
+        Bool.not(M.tc_not_due_safe(16n, 10n, 5n)))))
+
+# 17. bridge-redeem-ignores-pair-addr / bridge-redeem-ignores-redeemable (PR #359)
+def w_17() -> Bool:
+  Bool.and(
+    M.bridge_redeem_pair_check(7n, 42n, 7n, 42n, True{}),
+    Bool.and(
+      Bool.not(M.bridge_redeem_pair_check(7n, 42n, 7n, 99n, True{})),
+      Bool.and(
+        Bool.not(M.bridge_redeem_pair_check(7n, 42n, 8n, 42n, True{})),
+        Bool.not(M.bridge_redeem_pair_check(7n, 42n, 7n, 42n, False{})))))
+
 def main() -> Bool:
   Bool.and(w_01(),
   Bool.and(w_02(),
@@ -126,4 +146,6 @@ def main() -> Bool:
   Bool.and(w_12(),
   Bool.and(w_13(),
   Bool.and(w_14(),
-           w_15()))))))))))))))
+  Bool.and(w_15(),
+  Bool.and(w_16(),
+           w_17()))))))))))))))))

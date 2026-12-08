@@ -64,6 +64,24 @@ def w_09() -> Bool:
 def w_10() -> Bool:
   Bool.and(M.ws_sub_ok(M.ws_sub_admit(63n, 63n, 64n, 128n)), Bool.not(M.ws_sub_ok(M.ws_sub_admit(64n, 64n, 64n, 128n))))
 
+# 11. selector-ignores-contract-descendant-work + verifier/work-bound witness
+def w_11() -> Bool:
+  +b = {M.Budg{20n, 20n, 10n, 3n, 4n} : M.Budgets}
+  +bu = {M.Use{2n, 0n, 0n, 0n, 0n} : M.Usage}
+  +cb_ok = {M.CBatch{1n, 10n, 1n, 4n, 4n, [M.DSpec{11n, 1n, 5n, 5n}], True{}} : M.ContractBatch}
+  +cb_over = {M.CBatch{2n, 12n, 1n, 3n, 3n, [M.DSpec{13n, 1n, 15n, 15n}], True{}} : M.ContractBatch}
+  +u1 = {M.UCand{20n, 1n, 10n, 5n, 4n, 4n, 4n, True{}} : M.UserCand}
+  +cbs = {[cb_ok, cb_over] : List<&2, M.ContractBatch>}
+  +r = M.select_momentum(cbs, [u1], bu, b)
+  +es = M.sel_entries(r)
+  Bool.and(
+    M.verify_selected_momentum(es, bu, b),
+    Bool.and(
+      M.contract_batches_whole(cbs, M.take_contract_prefix(es)),
+      Bool.and(
+        M.usage_eq(M.sel_usage(r), M.momentum_work_from_entries(bu, es)),
+        M.usage_eq(M.batch_usage(cb_over), M.batch_work_usage(cb_over)))))
+
 def main() -> Bool:
   Bool.and(w_01(),
   Bool.and(w_02(),
@@ -74,4 +92,5 @@ def main() -> Bool:
   Bool.and(w_07(),
   Bool.and(w_08(),
   Bool.and(w_09(),
-           w_10())))))))))
+  Bool.and(w_10(),
+           w_11()))))))))))
