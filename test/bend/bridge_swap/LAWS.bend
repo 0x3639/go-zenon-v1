@@ -112,9 +112,18 @@ law redeem_guard_and_once_only:
   {M.bstatus_ok(M.bres_status(M.bridge_redeem(True{}, M.bres_state(M.bridge_redeem(True{}, bs_red, tx_h, log_i, h1, d1)), tx_h, log_i, h2, d2))) == False{} : Bool} &
   {M.bres_paid(M.bridge_redeem(True{}, M.bres_state(M.bridge_redeem(True{}, bs_red, tx_h, log_i, h1, d1)), tx_h, log_i, h2, d2)) == 0n : Nat}
 
-# 6. PR #359 guard: Bridge.Redeem pair lookup accepts IFF both TokenStandard and
-#    TokenAddress match AND pair.Redeemable is true (rejecting partial matches and non-redeemable pairs).
+# 6. PR #359 guard: Bridge.Redeem enforces exact (TokenStandard, TokenAddress) pair match
+#    AND pair.Redeemable == true inside the modeled redemption transition: if SetTokenPair
+#    changes the address or disables redemption after unwrap registration, redemption fails
+#    with paid=0 and leaves BOTH the request record and locked vault unchanged, while an
+#    unchanged redeemable pair on a due, funded request succeeds and deducts the vault.
 law bridge_redeem_requires_pair_match_and_redeemable:
+  for +tx_h: Nat
+  for +log_i: Nat
+  for +reg_h: Nat
+  for +ap: Nat
+  for +delay: Nat
+  for +locked: Nat
   for +req_zts: Nat
   for +req_addr: Nat
   for +pair_zts: Nat
@@ -124,12 +133,20 @@ law bridge_redeem_requires_pair_match_and_redeemable:
   for +other_addr: Nat
   for hz_neq: {Nat.is_eq(req_zts, other_zts) == False{} : Bool}
   for ha_neq: {Nat.is_eq(req_addr, other_addr) == False{} : Bool}
+  for hvault: {Nat.is_le(1n+ap, locked) == True{} : Bool}
   {M.bridge_redeem_pair_check(req_zts, req_addr, pair_zts, pair_addr, redeemable)
    == Bool.and(Bool.and(Nat.is_eq(req_zts, pair_zts), Nat.is_eq(req_addr, pair_addr)), redeemable) : Bool} &
-  {M.bridge_redeem_pair_check(req_zts, req_addr, req_zts, req_addr, True{}) == True{} : Bool} &
-  {M.bridge_redeem_pair_check(req_zts, req_addr, req_zts, other_addr, True{}) == False{} : Bool} &
-  {M.bridge_redeem_pair_check(req_zts, req_addr, other_zts, req_addr, True{}) == False{} : Bool} &
-  {M.bridge_redeem_pair_check(req_zts, req_addr, req_zts, req_addr, False{}) == False{} : Bool}
+  {M.bstatus_ok(M.bres_status(M.bridge_redeem_with_pair(True{}, M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)), tx_h, log_i, Nat.add(reg_h, delay), delay, req_zts, req_addr, True{}))) == True{} : Bool} &
+  {M.bres_paid(M.bridge_redeem_with_pair(True{}, M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)), tx_h, log_i, Nat.add(reg_h, delay), delay, req_zts, req_addr, True{})) == 1n+ap : Nat} &
+  {M.bstate_locked(M.bres_state(M.bridge_redeem_with_pair(True{}, M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)), tx_h, log_i, Nat.add(reg_h, delay), delay, req_zts, req_addr, True{}))) == Nat.sub(locked, 1n+ap) : Nat} &
+  {M.bstatus_ok(M.bres_status(M.bridge_redeem_with_pair(True{}, M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)), tx_h, log_i, Nat.add(reg_h, delay), delay, req_zts, other_addr, True{}))) == False{} : Bool} &
+  {M.bres_paid(M.bridge_redeem_with_pair(True{}, M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)), tx_h, log_i, Nat.add(reg_h, delay), delay, req_zts, other_addr, True{})) == 0n : Nat} &
+  {M.bres_state(M.bridge_redeem_with_pair(True{}, M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)), tx_h, log_i, Nat.add(reg_h, delay), delay, req_zts, other_addr, True{})) == M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)) : M.BridgeState} &
+  {M.bstatus_ok(M.bres_status(M.bridge_redeem_with_pair(True{}, M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)), tx_h, log_i, Nat.add(reg_h, delay), delay, other_zts, req_addr, True{}))) == False{} : Bool} &
+  {M.bres_state(M.bridge_redeem_with_pair(True{}, M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)), tx_h, log_i, Nat.add(reg_h, delay), delay, other_zts, req_addr, True{})) == M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)) : M.BridgeState} &
+  {M.bstatus_ok(M.bres_status(M.bridge_redeem_with_pair(True{}, M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)), tx_h, log_i, Nat.add(reg_h, delay), delay, req_zts, req_addr, False{}))) == False{} : Bool} &
+  {M.bres_paid(M.bridge_redeem_with_pair(True{}, M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)), tx_h, log_i, Nat.add(reg_h, delay), delay, req_zts, req_addr, False{})) == 0n : Nat} &
+  {M.bres_state(M.bridge_redeem_with_pair(True{}, M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)), tx_h, log_i, Nat.add(reg_h, delay), delay, req_zts, req_addr, False{})) == M.bres_state(M.bridge_unwrap_pair(True{}, M.BState{Nil{}, locked}, tx_h, log_i, reg_h, 1n+ap, False{}, req_zts, req_addr)) : M.BridgeState}
 
 # 7. Halt and Unhalt cooldown (strict `<` on UnhaltedAt + UnhaltDuration) block actions.
 law halt_blocks_actions_including_unhalt_cooldown:

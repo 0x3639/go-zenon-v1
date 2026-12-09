@@ -660,6 +660,34 @@ def embedded_receive_outcome(
 def emb_refund_amount(+a: Nat) -> Nat:
   a
 
+# Descendant-inclusive account-chain height advance for embedded ContractReceive
+# (internal/vm/supervisor/vm.go:808-837, :858-902):
+#   - EmbDeposited / EmbMethodOk / EmbRollbackNoRefund: 0 descendants -> parent height cur_h + 1
+#   - EmbRefundUser / EmbRefundContract: 1 refund ContractSend (cur_h + 1) + parent ContractReceive (cur_h + 2)
+#   - EmbStalled: fatal error, no block committed -> height unchanged (delta 0)
+def emb_outcome_height_delta(out: EmbOutcome) -> Nat:
+  match out:
+    case EmbDeposited{_}:
+      1n
+    case EmbMethodOk{_}:
+      1n
+    case EmbRefundUser{_}:
+      2n
+    case EmbRefundContract{_}:
+      2n
+    case EmbRollbackNoRefund{}:
+      1n
+    case EmbStalled{}:
+      0n
+
+def emb_parent_height_ok(h: Nat, cur_h: Nat, delta: Nat) -> Bool:
+  Nat.is_eq(h, Nat.add(delta, cur_h))
+
+# Two sequential account-chain blocks for refunding ContractReceive:
+# height cur_h + 1 for the refund ContractSend descendant, height cur_h + 2 for the parent ContractReceive.
+def accts_advance_refund_height(accts: List<&2, Acct>, +recv: Nat) -> List<&2, Acct>:
+  accts_credit_go(accts_credit_go(accts, recv, 0n, True{}), recv, 0n, True{})
+
 def ledger_emb_apply_outcome(
   out: EmbOutcome,
   accts: List<&2, Acct>,
@@ -676,12 +704,12 @@ def ledger_emb_apply_outcome(
       Led{accts_credit_go(accts, recv, a, True{}), sends_mark_received(sends, sid), nid}
     case EmbRefundUser{a}:
       Led{
-        accts_credit_go(accts, recv, 0n, True{}),
+        accts_advance_refund_height(accts, recv),
         SRec{nid, recv, fr, emb_refund_amount(a), False{}, False{}} <> sends_mark_received(sends, sid),
         1n+nid}
     case EmbRefundContract{a}:
       Led{
-        accts_credit_go(accts, recv, 0n, True{}),
+        accts_advance_refund_height(accts, recv),
         SRec{nid, recv, fr, emb_refund_amount(a), False{}, False{}} <> sends_mark_received(sends, sid),
         1n+nid}
     case EmbRollbackNoRefund{}:
@@ -691,14 +719,31 @@ def ledger_emb_apply_outcome(
     case EmbStalled{}:
       Led{accts, sends, nid}
 
-def ledger_emb_recv_already(
-  already: Bool,
+def ledger_emb_apply_ht(
+  ht_ok: Bool,
+  out: EmbOutcome,
   accts: List<&2, Acct>,
   sends: List<&2, SendRec>,
   nid: Nat,
   recv: Nat,
   fr: Nat,
+  sid: Nat
+) -> Ledger:
+  match ht_ok:
+    case False{}:
+      Led{accts, sends, nid}
+    case True{}:
+      ledger_emb_apply_outcome(out, accts, sends, nid, recv, fr, sid)
+
+def ledger_emb_recv_already(
+  already: Bool,
+  +accts: List<&2, Acct>,
+  sends: List<&2, SendRec>,
+  nid: Nat,
+  +recv: Nat,
+  fr: Nat,
   sid: Nat,
+  h: Nat,
   amt: Nat,
   refund_spork: Bool,
   sender_is_emb: Bool,
@@ -709,8 +754,9 @@ def ledger_emb_recv_already(
     case True{}:
       Led{accts, sends, nid}
     case False{}:
-      out = embedded_receive_outcome(refund_spork, sender_is_emb, data_empty, method_ok, amt)
-      ledger_emb_apply_outcome(out, accts, sends, nid, recv, fr, sid)
+      +out = embedded_receive_outcome(refund_spork, sender_is_emb, data_empty, method_ok, amt)
+      ht_ok = emb_parent_height_ok(h, accts_get_height(accts, recv), emb_outcome_height_delta(out))
+      ledger_emb_apply_ht(ht_ok, out, accts, sends, nid, recv, fr, sid)
 
 def ledger_emb_recv_addr(
   addr_ok: Bool,
@@ -720,6 +766,7 @@ def ledger_emb_recv_addr(
   recv: Nat,
   fr: Nat,
   sid: Nat,
+  h: Nat,
   amt: Nat,
   rcvd: Bool,
   refund_spork: Bool,
@@ -731,7 +778,7 @@ def ledger_emb_recv_addr(
     case False{}:
       Led{accts, sends, nid}
     case True{}:
-      ledger_emb_recv_already(rcvd, accts, sends, nid, recv, fr, sid, amt, refund_spork, sender_is_emb, data_empty, method_ok)
+      ledger_emb_recv_already(rcvd, accts, sends, nid, recv, fr, sid, h, amt, refund_spork, sender_is_emb, data_empty, method_ok)
 
 def ledger_emb_recv_conf(
   conf_ok: Bool,
@@ -741,6 +788,7 @@ def ledger_emb_recv_conf(
   +recv: Nat,
   fr: Nat,
   sid: Nat,
+  h: Nat,
   to: Nat,
   amt: Nat,
   rcvd: Bool,
@@ -754,7 +802,7 @@ def ledger_emb_recv_conf(
     case False{}:
       Led{accts, sends, nid}
     case True{}:
-      ledger_emb_recv_addr(recv_addressee_ok(strict, recv, to), accts, sends, nid, recv, fr, sid, amt, rcvd, refund_spork, sender_is_emb, data_empty, method_ok)
+      ledger_emb_recv_addr(recv_addressee_ok(strict, recv, to), accts, sends, nid, recv, fr, sid, h, amt, rcvd, refund_spork, sender_is_emb, data_empty, method_ok)
 
 def ledger_emb_recv_found(
   ms: Maybe<&2, SendRec>,
@@ -763,6 +811,7 @@ def ledger_emb_recv_found(
   nid: Nat,
   recv: Nat,
   sid: Nat,
+  h: Nat,
   strict: Bool,
   refund_spork: Bool,
   sender_is_emb: Bool,
@@ -773,31 +822,12 @@ def ledger_emb_recv_found(
     case None{}:
       Led{accts, sends, nid}
     case Some{SRec{_, fr, to, amt, conf, rcvd}}:
-      ledger_emb_recv_conf(recv_check_confirmed(conf), accts, sends, nid, recv, fr, sid, to, amt, rcvd, strict, refund_spork, sender_is_emb, data_empty, method_ok)
-
-def ledger_emb_recv_ht(
-  ht_ok: Bool,
-  accts: List<&2, Acct>,
-  +sends: List<&2, SendRec>,
-  nid: Nat,
-  recv: Nat,
-  +sid: Nat,
-  strict: Bool,
-  refund_spork: Bool,
-  sender_is_emb: Bool,
-  data_empty: Bool,
-  method_ok: Bool
-) -> Ledger:
-  match ht_ok:
-    case False{}:
-      Led{accts, sends, nid}
-    case True{}:
-      ledger_emb_recv_found(sends_find(sends, sid), accts, sends, nid, recv, sid, strict, refund_spork, sender_is_emb, data_empty, method_ok)
+      ledger_emb_recv_conf(recv_check_confirmed(conf), accts, sends, nid, recv, fr, sid, h, to, amt, rcvd, strict, refund_spork, sender_is_emb, data_empty, method_ok)
 
 def ledger_emb_receive(
   l: Ledger,
-  +recv: Nat,
-  sid: Nat,
+  recv: Nat,
+  +sid: Nat,
   h: Nat,
   strict: Bool,
   refund_spork: Bool,
@@ -806,10 +836,10 @@ def ledger_emb_receive(
   method_ok: Bool
 ) -> Ledger:
   match l:
-    case Led{+accts, sends, nid}:
-      ledger_emb_recv_ht(
-        recv_height_ok(h, accts_get_height(accts, recv)),
-        accts, sends, nid, recv, sid, strict,
+    case Led{accts, +sends, nid}:
+      ledger_emb_recv_found(
+        sends_find(sends, sid),
+        accts, sends, nid, recv, sid, h, strict,
         refund_spork, sender_is_emb, data_empty, method_ok)
 
 def apply_step(step: LedgerStep, l: Ledger) -> Ledger:
@@ -1025,6 +1055,8 @@ type RuleOutcome is Data:
   ROStakeErrAlreadyRevoked{}
   ROBurnOk{new_supply: Nat}
   ROBurnErrUnderflow{}
+  ROBridgeUnavailable{}
+  ROBridgeRedeem{ok: Bool}
 
 def rule_outcome_eq(a: RuleOutcome, b: RuleOutcome) -> Bool:
   match a b:
@@ -1042,6 +1074,10 @@ def rule_outcome_eq(a: RuleOutcome, b: RuleOutcome) -> Bool:
       Nat.is_eq(x, y)
     case ROBurnErrUnderflow{} ROBurnErrUnderflow{}:
       True{}
+    case ROBridgeUnavailable{} ROBridgeUnavailable{}:
+      True{}
+    case ROBridgeRedeem{x} ROBridgeRedeem{y}:
+      bool_eq(x, y)
     case _ _:
       False{}
 
@@ -1089,12 +1125,42 @@ def h_pow_check(spork_on: Bool, half_w: Nat, d: Nat, v: Nat) -> Bool:
     case 1n+dp:
       Nat.is_le(h_pow_select(spork_on, half_w, 1n+dp), v)
 
-def h_pow_check_legacy(half_w: Nat, d: Nat, v: Nat) -> Bool:
+# Independent frozen v0.0.10 PoW target & check (never delegates to gated h_pow_* helpers)
+def legacy_v0010_pow_pos(+mod_w: Nat, d: Nat) -> Nat:
+  match d:
+    case 0n:
+      0n
+    case 1n+0n:
+      0n
+    case 1n+1n+dp:
+      Nat.sub(mod_w, Nat.div(mod_w, 2n+dp))
+
+def legacy_v0010_pow_neg(mod_w: Nat, m: Nat) -> Nat:
+  match m:
+    case 0n:
+      0n
+    case 1n+0n:
+      0n
+    case 1n+1n+mp:
+      Nat.div(mod_w, 2n+mp)
+
+def legacy_v0010_pow_target_branch(is_low: Bool, +mod_w: Nat, +d: Nat) -> Nat:
+  match is_low:
+    case True{}:
+      legacy_v0010_pow_pos(mod_w, d)
+    case False{}:
+      legacy_v0010_pow_neg(mod_w, Nat.sub(mod_w, d))
+
+def legacy_v0010_pow_target(+half_w: Nat, +d: Nat) -> Nat:
+  mod_w = Nat.add(half_w, half_w)
+  legacy_v0010_pow_target_branch(Nat.is_lt(d, half_w), mod_w, d)
+
+def legacy_v0010_pow_check(half_w: Nat, d: Nat, v: Nat) -> Bool:
   match d:
     case 0n:
       True{}
     case 1n+dp:
-      Nat.is_le(h_pow_target_legacy(half_w, 1n+dp), v)
+      Nat.is_le(legacy_v0010_pow_target(half_w, 1n+dp), v)
 
 # Independent frozen v0.0.10 embedded receive model
 def legacy_v0010_rollback(sender_is_emb: Bool, amt: Nat) -> EmbOutcome:
@@ -1115,20 +1181,13 @@ def legacy_v0010_emb_recv(sender_is_emb: Bool, data_empty: Bool, method_ok: Bool
     case False{} False{}:
       legacy_v0010_rollback(sender_is_emb, amt)
 
-# Legacy wrapping subtraction mod W (for RuleTokenBurnUnderflow)
+# Legacy wrapping subtraction mod W (for gated RuleTokenBurnUnderflow)
 def wrap_sub_mod(supply: Nat, amt: Nat, +mod_w: Nat) -> Nat:
   match mod_w:
     case 0n:
       0n
     case 1n+wp:
       Nat.mod(Nat.add(supply, Nat.sub(1n+wp, Nat.mod(amt, 1n+wp))), 1n+wp)
-
-def burn_underflow_legacy_step(no_uf: Bool, supply: Nat, amt: Nat, mod_w: Nat) -> Nat:
-  match no_uf:
-    case True{}:
-      Nat.sub(supply, amt)
-    case False{}:
-      wrap_sub_mod(supply, amt, mod_w)
 
 def burn_underflow_gated_step(spork_on: Bool, no_uf: Bool, supply: Nat, amt: Nat, mod_w: Nat) -> RuleOutcome:
   match spork_on no_uf:
@@ -1139,10 +1198,26 @@ def burn_underflow_gated_step(spork_on: Bool, no_uf: Bool, supply: Nat, amt: Nat
     case True{} False{}:
       ROBurnErrUnderflow{}
 
+# Independent frozen v0.0.10 wrapping subtraction mod W (never delegates to wrap_sub_mod)
+def legacy_v0010_wrap_sub(supply: Nat, amt: Nat, +mod_w: Nat) -> Nat:
+  match mod_w:
+    case 0n:
+      0n
+    case 1n+wp:
+      Nat.mod(Nat.add(supply, Nat.sub(1n+wp, Nat.mod(amt, 1n+wp))), 1n+wp)
+
+def legacy_v0010_burn_underflow(no_uf: Bool, supply: Nat, amt: Nat, mod_w: Nat) -> Nat:
+  match no_uf:
+    case True{}:
+      Nat.sub(supply, amt)
+    case False{}:
+      legacy_v0010_wrap_sub(supply, amt, mod_w)
+
 # Spork-gate hooks (clean mutant targets for hardening-leak checks)
 def hardening_recency_gate(spork_on: Bool) -> Bool:
   spork_on
 
+# BridgeAndLiquiditySpork method availability gate (internal/vm/supervisor/registry_all.go:49-51)
 def hardening_bridge_gate(spork_on: Bool) -> Bool:
   spork_on
 
@@ -1176,12 +1251,19 @@ def h_epoch_terms_eval(spork_on: Bool, settled_terms: Nat, live_terms: Nat) -> N
     case True{}:
       settled_terms
 
-def h_bridge_redeem_eval(enforced: Bool, zts_match: Bool, addr_match: Bool, redeemable: Bool) -> Bool:
-  match enforced:
+# Active Bridge.Redeem strict (TokenStandard, TokenAddress) + Redeemable validation
+# (internal/vm/contracts/bridge/methods_bridge.go:543-556) — independent of method availability.
+def h_bridge_redeem_pair_ok(zts_match: Bool, addr_match: Bool, redeemable: Bool) -> Bool:
+  Bool.and(zts_match, Bool.and(addr_match, redeemable))
+
+# Bridge.Redeem dispatch: unavailable pre-BridgeAndLiquiditySpork (ErrContractDoesntExist);
+# when active, strictly validates pair + redeemable (no permissive partial-match path).
+def h_bridge_redeem_eval(dispatched: Bool, zts_match: Bool, addr_match: Bool, redeemable: Bool) -> RuleOutcome:
+  match dispatched:
     case False{}:
-      Bool.or(zts_match, addr_match)
+      ROBridgeUnavailable{}
     case True{}:
-      Bool.and(zts_match, Bool.and(addr_match, redeemable))
+      ROBridgeRedeem{h_bridge_redeem_pair_ok(zts_match, addr_match, redeemable)}
 
 # Spork-gated step across all 8 hardening rules
 def gated_step(spork_on: Bool, rule: HardeningRule) -> RuleOutcome:
@@ -1201,7 +1283,7 @@ def gated_step(spork_on: Bool, rule: HardeningRule) -> RuleOutcome:
     case RuleTokenBurnUnderflow{+supply, +amt, mod_w}:
       burn_underflow_gated_step(spork_on, Nat.is_le(amt, supply), supply, amt, mod_w)
     case RuleBridgeRedeemPair{zts_match, addr_match, redeemable}:
-      ROBool{h_bridge_redeem_eval(hardening_bridge_gate(spork_on), zts_match, addr_match, redeemable)}
+      h_bridge_redeem_eval(hardening_bridge_gate(spork_on), zts_match, addr_match, redeemable)
 
 # Independent frozen v0.0.10 legacy step across all 8 hardening rules
 def frozen_legacy_v0010_step(rule: HardeningRule) -> RuleOutcome:
@@ -1209,7 +1291,7 @@ def frozen_legacy_v0010_step(rule: HardeningRule) -> RuleOutcome:
     case RuleEmbeddedRefund{is_emb, data_empty, method_ok, amt}:
       ROEmb{legacy_v0010_emb_recv(is_emb, data_empty, method_ok, amt)}
     case RulePowTarget{half_w, d, v}:
-      ROBool{h_pow_check_legacy(half_w, d, v)}
+      ROBool{legacy_v0010_pow_check(half_w, d, v)}
     case RuleRecency{_, _, _}:
       ROBool{True{}}
     case RuleHtlcSendLen{_}:
@@ -1219,9 +1301,9 @@ def frozen_legacy_v0010_step(rule: HardeningRule) -> RuleOutcome:
     case RuleEpochTerms{_, live_terms}:
       RONat{live_terms}
     case RuleTokenBurnUnderflow{+supply, +amt, mod_w}:
-      ROBurnOk{burn_underflow_legacy_step(Nat.is_le(amt, supply), supply, amt, mod_w)}
-    case RuleBridgeRedeemPair{zts_match, addr_match, _}:
-      ROBool{Bool.or(zts_match, addr_match)}
+      ROBurnOk{legacy_v0010_burn_underflow(Nat.is_le(amt, supply), supply, amt, mod_w)}
+    case RuleBridgeRedeemPair{_, _, _}:
+      ROBridgeUnavailable{}
 
 # =============================================================================
 # 8. Composed Block Verifier Soundness (spec/05 §3.1)
@@ -1299,6 +1381,13 @@ def verify_pow_ok(pow_req: Bool, pow_target: Nat, pow_val: Nat) -> Bool:
     case True{}:
       verify_pow_cmp(pow_target, pow_val)
 
+# Step 7 (internal/vm/verifier/account_block.go:935-942): canonical MA is ALWAYS
+# required regardless of DynamicPlasmaSpork or whether the block is embedded.
+def verify_canon_ok(canon_ok: Bool) -> Bool:
+  canon_ok
+
+# Step 9 (internal/vm/verifier/account_block.go:1054-1072, internal/chain/recency.go:132-189):
+# post-DP user acknowledgement recency check (exempts pre-DP and embedded blocks).
 def verify_recency_user_ok(canon_ok: Bool, ma_recent: Bool) -> Bool:
   Bool.and(canon_ok, ma_recent)
 
@@ -1339,13 +1428,14 @@ def verify_block(
   pow_req: Bool,
   pow_target: Nat,
   dp_on: Bool,
-  canon_ok: Bool,
+  +canon_ok: Bool,
   ma_recent: Bool
 ) -> VerifyRes:
   p_ok = verify_plasma_ok(vblk_plasma(blk), plasma_cap)
   w_ok = verify_pow_ok(pow_req, pow_target, vblk_pow_val(blk))
+  c_ok = verify_canon_ok(canon_ok)
   r_ok = verify_recency_ok(dp_on, vblk_is_emb(blk), canon_ok, ma_recent)
-  verify_dispatch_checks(Bool.and(p_ok, Bool.and(w_ok, r_ok)), l, blk)
+  verify_dispatch_checks(Bool.and(p_ok, Bool.and(w_ok, Bool.and(c_ok, r_ok))), l, blk)
 
 # =============================================================================
 # 9. Token.Burn() Supply Underflow Guard (PR #359, internal/vm/contracts/token)

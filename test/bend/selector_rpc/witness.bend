@@ -74,13 +74,16 @@ def w_11() -> Bool:
   +cbs = {[cb_ok, cb_over] : List<&2, M.ContractBatch>}
   +r = M.select_momentum(cbs, [u1], bu, b)
   +es = M.sel_entries(r)
+  +want_es = M.entry_append(M.batch_to_entries(cb_ok), [M.uc_to_entry(u1)])
   Bool.and(
-    M.verify_selected_momentum(es, bu, b),
+    M.entries_eq(es, want_es),
     Bool.and(
-      M.contract_batches_whole(cbs, M.take_contract_prefix(es)),
+      M.verify_selected_momentum(es, bu, b),
       Bool.and(
-        M.usage_eq(M.sel_usage(r), M.momentum_work_from_entries(bu, es)),
-        M.usage_eq(M.batch_usage(cb_over), M.batch_work_usage(cb_over)))))
+        M.contract_batches_whole(cbs, M.take_contract_prefix(es)),
+        Bool.and(
+          M.usage_eq(M.sel_usage(r), M.momentum_work_from_entries(bu, es)),
+          M.usage_eq(M.batch_usage(cb_over), M.batch_work_usage(cb_over))))))
 
 def main() -> Bool:
   Bool.and(w_01(),

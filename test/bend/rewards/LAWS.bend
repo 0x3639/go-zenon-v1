@@ -97,15 +97,34 @@ law delegation_weights_bounded_by_supply:
           M.total_delegated_weight(accts)) == True{} : Bool})
 
 # Law 7: Any arbitrary sequence of live delegation/balance operations
-# (Delegate, Undelegate, Credit, Transfer) NEVER alters any captured epoch 288-tick snapshot.
+# (Delegate, Undelegate, Credit, Transfer) NEVER alters any captured epoch 288-tick snapshot,
+# conserves live ZNN supply (changing by exact total OpLiveCredit amount, including credits
+# and transfers to recipients without an existing live row), credits every recipient by amt
+# (inserting an undelegated row for positive credits to missing accounts), and preserves
+# recipient accounting on distinct-party transfers.
 law epoch_snapshot_isolated_across_live_ops:
   for +ops: List<&2, M.LiveDelegOp>
   for +ds: M.DelegState
   for +bk: Nat
   for +nt: Nat
+  for +to: Nat
+  for +amt: Nat
   {M.ds_snap(M.ds_apply_live_ops(ops, ds)) == M.ds_snap(ds) : List<&2, M.BackerEpochRow>}
   & {M.snap_backer_avg(M.ds_snap(M.ds_apply_live_ops(ops, ds)), bk, nt) ==
      M.snap_backer_avg(M.ds_snap(ds), bk, nt) : Nat}
+  & {M.total_znn_supply(M.ds_live(M.ds_apply_live_ops(ops, ds))) ==
+     Nat.add(M.total_znn_supply(M.ds_live(ds)), M.live_ops_total_credits(ops)) : Nat}
+  & {M.total_znn_supply(M.transfer_acct(M.ds_live(ds), bk, to, amt)) ==
+     M.total_znn_supply(M.ds_live(ds)) : Nat}
+  & {M.acct_bal(M.credit_acct(M.ds_live(ds), to, amt), to) ==
+     Nat.add(M.acct_bal(M.ds_live(ds), to), amt) : Nat}
+  & ({M.acct_has(M.ds_live(ds), to) == False{} : Bool} ->
+       {M.total_delegated_weight(M.credit_acct(M.ds_live(ds), to, amt)) ==
+        M.total_delegated_weight(M.ds_live(ds)) : Nat})
+  & ({Nat.is_eq(bk, to) == False{} : Bool} ->
+     {Nat.is_le(amt, M.acct_bal(M.ds_live(ds), bk)) == True{} : Bool} ->
+       {M.acct_bal(M.transfer_acct(M.ds_live(ds), bk, to, amt), to) ==
+        Nat.add(M.acct_bal(M.ds_live(ds), to), amt) : Nat})
 
 # Law 8: A backer's averaged epoch weight over (1+ntp) ticks never exceeds its per-tick balance cap.
 law epoch_backer_avg_bounded_by_max_tick:
@@ -446,9 +465,14 @@ law reward_ledger_isolation_and_conservation:
             M.dep_total_qsr(M.led_deps(M.get_ledger(M.cres_sys(M.collect_reward(sys, c1, a1)), c1)))) ==
           M.dep_total_qsr(M.led_deps(M.get_ledger(sys, c1))) : Nat})
 
-# Law 29 (PR #359): Uint256 overflow guard in AddReward:
+# Law 29 (PR #359): Uint256 overflow guard in AddReward (pure model / post-VM-rollback state):
 #   - If ANY of the 4 sums (dep.znn + z, dep.qsr + q, hist.znn + z, hist.qsr + q) exceeds max_u256,
-#     add_reward_checked returns error (ok == False) AND leaves the entire RewardsSys unchanged.
+#     add_reward_checked rejects before either write (ok == False) and leaves RewardsSys unchanged.
+#     NOTE: In Go (`internal/vm/abi_common/methods.go`), if the pending deposit sum fits while the
+#     history sum overflows, `AddReward` stages `SaveRewardDeposit` before returning `errUint256Overflow`;
+#     the enclosing VM checkpoint (`internal/vm/supervisor/vm.go`, `ctx.Save()` / `ctx.Reset()` via
+#     `rollbackEmbedded`) discards that staged write, so the unchanged-state guarantee describes this
+#     pure model and the committed reward state after VM rollback (not an unrolled-back `AddReward` call).
 #   - If all 4 sums fit <= max_u256, add_reward_checked succeeds (ok == True) and equals add_reward.
 law uint256_overflow_rejected_in_reward_credit:
   for +max_u256: Nat

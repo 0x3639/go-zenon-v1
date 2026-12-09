@@ -1,13 +1,13 @@
 ---
 id: bend-formal-verification
 title: Bend 2.0.40 Formal Verification
-description: Six-step Bend 2.0.40 and Lean 4.34.0 formal verification pipeline covering 11 protocol suites, 163 universal laws, 1,624 proofs/lemmas, 196 witnessed mutants, and 48 Go overlay fault checks.
+description: Six-step Bend 2.0.40 and Lean 4.34.0 formal verification pipeline covering 11 protocol suites, 163 universal laws, 1,710 proofs/lemmas, 196 witnessed mutants, and 48 Go overlay fault checks.
 sidebar_position: 1
 ---
 
 # Bend 2.0.40 + Lean 4.34.0 Formal Verification
 
-`go-zenon-v1` integrates an end-to-end **6-step formal verification pipeline** in [`test/bend/`](https://github.com/0x3639/go-zenon-v1/tree/main/test/bend) covering **11 protocol rule suites**, **163 universal laws**, **1,624 constructive Bend 2 proofs/lemmas**, **196 witnessed model mutants**, and **48 compile-time Go `-overlay` fault-injection checks**.
+`go-zenon-v1` integrates an end-to-end **6-step formal verification pipeline** in [`test/bend/`](https://github.com/0x3639/go-zenon-v1/tree/main/test/bend) covering **11 protocol rule suites**, **163 universal laws**, **1,710 constructive Bend 2 proofs/lemmas**, **196 witnessed model mutants**, and **48 compile-time Go `-overlay` fault-injection checks**.
 
 ## The 6-Step Verification Pipeline (`test/bend/run.sh`)
 
@@ -36,7 +36,7 @@ sidebar_position: 1
 | `bridge_swap` | 16 | Bridge wrap/unwrap/redeem conservation & pair/redeemable guards, overflow-safe TimeChallenge, Swap decay & Liquidity | `bridge_swap_test.go` |
 | `sync_reorg` | 5 | Parallel pre-verification equivalence, 30-block & finality reorg iff spec, rollback atomicity, peer penalty attribution | `sync_reorg_test.go` |
 | `selector_rpc` | 4 | Pillar `ContentSelector` spec, hash-tiebreak polarity, selector-passes-verifier soundness, descendant-inclusive work bounds | `selector_rpc_test.go` |
-| **Total** | **163** | **1,624 `PROOF.bend` defs · 196 witnessed mutants · 48 Go `-overlay` faults** | **11 Go drivers** |
+| **Total** | **163** | **1,710 `PROOF.bend` defs · 196 witnessed mutants · 48 Go `-overlay` faults** | **11 Go drivers** |
 
 ## Running Locally
 

@@ -10,10 +10,13 @@ import ./model.bend as M
 # Group 1: Stage-2 Parallel Pre-Verification vs Serial Equivalence (1-2)
 # =============================================================================
 
-# Law 1: Stage-2 parallel pre-verification + Stage-4 commit is bit-for-bit identical to serial verification
+# Law 1: Stage-2 parallel pre-verification + Stage-4 commit is bit-for-bit identical to serial verification,
+# and every all-valid batch returns VOk at index len(xs).
 law parallel_preverify_matches_serial:
   for +xs: List<&2, M.MomItem>
   {M.verify_batch_parallel(xs) == M.verify_batch_serial(xs) : M.VerifyRes}
+  & ({M.all_items_valid(xs) == True{} : Bool} ->
+     {M.verify_batch_parallel(xs) == M.VRes{List.length(&2, M.MomItem, xs), M.VOk{}} : M.VerifyRes})
 
 # Law 2: Exact consensus error precedence: Stage-4 context check fires before Stage-2 hash/sig/pow errors
 law parallel_error_precedence_context_before_crypto:
@@ -33,7 +36,7 @@ law parallel_error_precedence_context_before_crypto:
 #   - effective_reorg_cap(frontier, fin) <= 30 && <= frontier - fin
 #   - ReorgOk iff fork_h <= frontier && depth <= 30 && depth <= frontier - fin
 #       && frontier < fork_h + len(side) && side_batch_all_valid(side)
-#   - fork_h > frontier OR depth > 30 OR fork_h < fin <= frontier -> ReorgErrMisplaced (unchanged chain)
+#   - fork_h > frontier OR depth > 30 OR depth > frontier - fin -> ReorgErrMisplaced (unchanged chain)
 #   - valid depth <= effective_reorg_cap and fork_h + len(side) <= frontier -> ReorgErrInconclusive (unchanged chain)
 #   - valid depth <= effective_reorg_cap, strictly longer, and side_batch_all_valid -> ReorgOk,
 #       new tip height == fork_h + len(side), finalized preserved
@@ -60,7 +63,7 @@ law reorg_import_iff_spec:
         Nat.is_lt(List.length(&2, Nat, ch), fork_h),
         Bool.or(
           Nat.is_lt(30n, Nat.sub(List.length(&2, Nat, ch), fork_h)),
-          Bool.and(Nat.is_le(fin, List.length(&2, Nat, ch)), Nat.is_lt(fork_h, fin)))) == True{} : Bool}
+          Nat.is_lt(Nat.sub(List.length(&2, Nat, ch), fin), Nat.sub(List.length(&2, Nat, ch), fork_h)))) == True{} : Bool}
      -> {M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)
          == M.RRes{M.ReorgErrMisplaced{}, M.SChain{ch, mp, fin}} : M.ReorgRes})
   & ({Nat.is_le(fork_h, List.length(&2, Nat, ch)) == True{} : Bool}

@@ -115,13 +115,15 @@ law selector_tiebreak_prefers_larger_hash_vs_pool_smaller_hash:
        M.UCand{a1, h1, price, hash1, w1, p1, pl1, v1}) == False{} : Bool}
 
 # =============================================================================
-# Law 3: Selector-Verifier Alignment ("Whatever the selector picks, the verifier accepts")
+# Law 3: Selector-Verifier Alignment (Modeled Bend Verifier)
 # =============================================================================
 # For every candidate contract batch queue, user candidate queue, base usage
 # within all 5 momentum caps, and budget vector `b`, the entries selected by
-# `select_momentum` pass `verify_selected_momentum` (phase ordering, independent
-# 5-budget verification, kind-field validity) AND every selected contract batch
-# is whole/non-split.
+# `select_momentum` pass the modeled Bend verifier `verify_selected_momentum`
+# (phase ordering, independent 5-budget verification, kind-field validity) AND
+# every selected contract batch is whole/non-split. (Go-level stateful checks
+# outside the selector model, such as stored-frontier predecessor validation in
+# `internal/vm/verifier/momentum.go`, are verified in Go verifier tests.)
 law selector_output_passes_verifier:
   for +contracts: List<&2, M.ContractBatch>
   for +users: List<&2, M.UserCand>
@@ -142,7 +144,8 @@ law selector_output_passes_verifier:
 # proto content bytes (including all `DescSpec` descendants), total user plasma,
 # total contract blocks (roots + descendants), and total account blocks — equals
 # the exact sum of `base_u` + all selected contract roots + descendants + user
-# blocks, and is strictly bounded by the momentum caps `b`.
+# blocks, and does not exceed any of the five momentum caps `b` (`<=`, equality
+# with a cap permitted) whenever `base_u` is already within all five caps.
 law momentum_work_bounded:
   for +cb: M.ContractBatch
   for +contracts: List<&2, M.ContractBatch>

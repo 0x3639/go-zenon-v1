@@ -276,12 +276,38 @@ law token_burn_recovery_ma_accepts_only_earliest_for_pre_spork_embedded_burn:
      {M.contract_receive_ma_valid(sp, True{}, True{}, send_conf_h, frontier_h, M.bsearch_go(Nat.sub(frontier_h, send_conf_h), sp, send_conf_h, frontier_h)) == True{} : Bool})
 
 # Law 14: Account heights are monotonically non-decreasing across arbitrary
-# interleaved step sequences (sends, confirms, receives, and embedded receives).
+# interleaved step sequences (sends, confirms, receives, and embedded receives),
+# and embedded receives enforce exact descendant-inclusive parent height:
+# +1 for deposits (0 descendants) and +2 for refunding rollbacks (1 refund
+# ContractSend descendant at cur_h+1 + parent ContractReceive at cur_h+2),
+# rejecting any mismatched parent height without mutating the ledger.
 law account_heights_monotone:
   for +steps: List<&2, M.LedgerStep>
   for +l: M.Ledger
   for +a: Nat
+  for +sid: Nat
+  for +fr: Nat
+  for +to: Nat
+  for +amt: Nat
+  for +ap: Nat
+  for +h: Nat
+  for +rsp: Bool
+  for +demp: Bool
   {Nat.is_le(M.acct_height(l, a), M.acct_height(M.apply_steps(steps, l), a)) == True{} : Bool}
+  & ({M.find_send(l, sid) == Some{M.SRec{sid, fr, to, amt, True{}, False{}}} : Maybe<&2, M.SendRec>} ->
+     {M.acct_height(M.ledger_emb_receive(l, to, sid, 1n+M.acct_height(l, to), True{}, True{}, True{}, True{}, False{}), to) ==
+      1n+M.acct_height(l, to) : Nat}
+     & ({Nat.is_eq(h, 1n+M.acct_height(l, to)) == False{} : Bool} ->
+        {M.ledger_emb_receive(l, to, sid, h, True{}, True{}, True{}, True{}, False{}) == l : M.Ledger}))
+  & ({M.find_send(l, sid) == Some{M.SRec{sid, fr, to, 1n+ap, True{}, False{}}} : Maybe<&2, M.SendRec>} ->
+     {M.acct_height(M.ledger_emb_receive(l, to, sid, 2n+M.acct_height(l, to), True{}, rsp, False{}, demp, False{}), to) ==
+      2n+M.acct_height(l, to) : Nat}
+     & ({Nat.is_eq(h, 2n+M.acct_height(l, to)) == False{} : Bool} ->
+        {M.ledger_emb_receive(l, to, sid, h, True{}, rsp, False{}, demp, False{}) == l : M.Ledger})
+     & {M.acct_height(M.ledger_emb_receive(l, to, sid, 2n+M.acct_height(l, to), True{}, True{}, True{}, False{}, False{}), to) ==
+        2n+M.acct_height(l, to) : Nat}
+     & ({Nat.is_eq(h, 2n+M.acct_height(l, to)) == False{} : Bool} ->
+        {M.ledger_emb_receive(l, to, sid, h, True{}, True{}, True{}, False{}, False{}) == l : M.Ledger}))
 
 # =============================================================================
 # Group E: Cross-Cutting Consensus Guarantees (Laws 15-17)
@@ -289,7 +315,9 @@ law account_heights_monotone:
 
 # Law 15: Hardening-Off Legacy Equivalence — when spork/hardening gates are off,
 # every protocol rule matches the independent frozen v0.0.10 legacy semantics
-# identically; and turning the spork on genuinely diverges across all 8 rules.
+# identically (including Bridge.Redeem method unavailability pre-BridgeAndLiquiditySpork);
+# turning the spork on genuinely diverges across all 8 rules, and active
+# Bridge.Redeem strictly requires (TokenStandard, TokenAddress) + Redeemable.
 law hardening_off_equals_legacy_step:
   for +r: M.HardeningRule
   for +ap: Nat
@@ -324,13 +352,21 @@ law hardening_off_equals_legacy_step:
        M.gated_step(True{}, M.RuleTokenBurnUnderflow{supply, 1n+Nat.add(supply, k), 1n+wp}),
        M.frozen_legacy_v0010_step(M.RuleTokenBurnUnderflow{supply, 1n+Nat.add(supply, k), 1n+wp})) == False{} : Bool}
   & {M.rule_outcome_eq(
-       M.gated_step(True{}, M.RuleBridgeRedeemPair{True{}, False{}, redeemable}),
-       M.frozen_legacy_v0010_step(M.RuleBridgeRedeemPair{True{}, False{}, redeemable})) == False{} : Bool}
+       M.gated_step(True{}, M.RuleBridgeRedeemPair{True{}, True{}, True{}}),
+       M.frozen_legacy_v0010_step(M.RuleBridgeRedeemPair{True{}, True{}, True{}})) == False{} : Bool}
+  & {M.gated_step(True{}, M.RuleBridgeRedeemPair{True{}, True{}, True{}}) == M.ROBridgeRedeem{True{}} : M.RuleOutcome}
+  & {M.gated_step(True{}, M.RuleBridgeRedeemPair{True{}, False{}, redeemable}) == M.ROBridgeRedeem{False{}} : M.RuleOutcome}
+  & {M.gated_step(True{}, M.RuleBridgeRedeemPair{False{}, True{}, redeemable}) == M.ROBridgeRedeem{False{}} : M.RuleOutcome}
+  & {M.gated_step(True{}, M.RuleBridgeRedeemPair{True{}, True{}, False{}}) == M.ROBridgeRedeem{False{}} : M.RuleOutcome}
 
 # Law 16: Composed Verifier Soundness — whenever `verify_block` accepts a block
 # yielding `l_next`, signer height advances strictly by 1, plasma is within cap,
-# PoW target is met if required, recency passed if enforced (dp_on && !is_emb),
-# and total ledger value is strictly conserved.
+# PoW target is met if required, acknowledgement canonicality ALWAYS holds
+# (Step 7 momentumAcknowledged — even pre-DP and for embedded blocks), recency
+# holds if enforced (Step 9 acknowledgementRecency — post-DP non-embedded), and
+# total ledger value is strictly conserved. Non-canonical acknowledgements are
+# always rejected, while pre-DP and embedded blocks with canonical acknowledgements
+# remain exempt from recency.
 law verify_accept_implies_invariants:
   for +l: M.Ledger
   for +blk: M.VerifierBlock
@@ -341,16 +377,23 @@ law verify_accept_implies_invariants:
   for +canon_ok: Bool
   for +ma_recent: Bool
   for +l_next: M.Ledger
-  for hacc: {M.verify_block(l, blk, plasma_cap, pow_req, pow_target, dp_on, canon_ok, ma_recent) ==
-             M.VAccept{l_next} : M.VerifyRes}
-  {M.acct_height(l_next, M.vblk_signer(blk)) == 1n+M.acct_height(l, M.vblk_signer(blk)) : Nat}
-  & {Nat.is_le(M.vblk_plasma(blk), plasma_cap) == True{} : Bool}
-  & ({pow_req == True{} : Bool} ->
-     {Nat.is_le(pow_target, M.vblk_pow_val(blk)) == True{} : Bool})
-  & ({dp_on == True{} : Bool} ->
-     {M.vblk_is_emb(blk) == False{} : Bool} ->
-     {canon_ok == True{} : Bool} & {ma_recent == True{} : Bool})
-  & {M.ledger_total_value(l_next) == M.ledger_total_value(l) : Nat}
+  ({M.verify_block(l, blk, plasma_cap, pow_req, pow_target, dp_on, canon_ok, ma_recent) ==
+    M.VAccept{l_next} : M.VerifyRes} ->
+   {M.acct_height(l_next, M.vblk_signer(blk)) == 1n+M.acct_height(l, M.vblk_signer(blk)) : Nat}
+   & {Nat.is_le(M.vblk_plasma(blk), plasma_cap) == True{} : Bool}
+   & ({pow_req == True{} : Bool} ->
+      {Nat.is_le(pow_target, M.vblk_pow_val(blk)) == True{} : Bool})
+   & {canon_ok == True{} : Bool}
+   & ({dp_on == True{} : Bool} ->
+      {M.vblk_is_emb(blk) == False{} : Bool} ->
+      {ma_recent == True{} : Bool})
+   & {M.ledger_total_value(l_next) == M.ledger_total_value(l) : Nat})
+  & {M.verify_block(l, blk, plasma_cap, pow_req, pow_target, dp_on, False{}, ma_recent) == M.VReject{} : M.VerifyRes}
+  & {M.verify_block(l, blk, plasma_cap, pow_req, pow_target, False{}, True{}, False{}) ==
+     M.verify_block(l, blk, plasma_cap, pow_req, pow_target, False{}, True{}, True{}) : M.VerifyRes}
+  & ({M.vblk_is_emb(blk) == True{} : Bool} ->
+     {M.verify_block(l, blk, plasma_cap, pow_req, pow_target, dp_on, True{}, False{}) ==
+      M.verify_block(l, blk, plasma_cap, pow_req, pow_target, dp_on, True{}, True{}) : M.VerifyRes})
 
 # Law 17: Token.Burn() Supply Underflow Guard (PR #359) — refuses burns exceeding
 # total_supply (and max_supply for non-mintable tokens) without changing supplies;

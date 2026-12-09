@@ -207,7 +207,8 @@ law pow_plasma_capped_and_monotone:
 # =============================================================================
 
 # Law 14: Complete ComputeBasePlasma specification: embedded -> (0,0), pure fused -> (B,0), pure PoW -> (0,B),
-# exact non-embedded conservation B_F + B_W == B, and mixed Euclidean floor bounds for f = F*P_W, p = W*P_F.
+# exact non-embedded conservation B_F + B_W == B, mixed zero-denominator fallback -> (0,B),
+# and mixed Euclidean floor bounds for f = F*P_W, p = W*P_F whenever f + p > 0.
 law compute_base_plasma_spec:
   for +base: Nat
   for +fused: Nat
@@ -222,6 +223,10 @@ law compute_base_plasma_spec:
   & {Nat.add(
        M.bs_bf(M.compute_base_plasma(False{}, base, fused, diff, pow_p, pf, pw)),
        M.bs_bw(M.compute_base_plasma(False{}, base, fused, diff, pow_p, pf, pw))) == base : Nat}
+  & ({Nat.is_lt(0n, fused) == True{} : Bool} ->
+     {Nat.is_lt(0n, diff) == True{} : Bool} ->
+     {Nat.add(Nat.mul(fused, pw), Nat.mul(pow_p, pf)) == 0n : Nat} ->
+     {M.compute_base_plasma(False{}, base, fused, diff, pow_p, pf, pw) == M.BS{0n, base} : M.BaseSplit})
   & ({Nat.is_lt(0n, fused) == True{} : Bool} ->
      {Nat.is_lt(0n, diff) == True{} : Bool} ->
      {Nat.is_lt(0n, Nat.add(Nat.mul(fused, pw), Nat.mul(pow_p, pf))) == True{} : Bool} ->
@@ -297,8 +302,10 @@ law higher_price_ratio_exact_and_scale_invariant:
 # =============================================================================
 
 # Law 19: NextResourcePrice bounds and directional control law:
-# exact-target no-op, MinResourcePrice floor, step-up [P, max(min, P_max)],
-# step-down [max(min, P_min), P], and strict Euclidean FloorDiv decrease (< P) above floor.
+# exact-target no-op, MinResourcePrice floor (when p >= min_price), step-up upper bound
+# max(min_price, P_max) (and >= p when p <= P_max), step-down bounds (lower max(min_price, P_min)
+# when P_min <= P_max; upper <= p when p >= min_price and P_min <= p), and strict Euclidean
+# FloorDiv decrease (< p) when denom > 0, min_price < p, and P_min < p.
 law next_price_bounds_and_direction:
   for +p: Nat
   for +u: Nat

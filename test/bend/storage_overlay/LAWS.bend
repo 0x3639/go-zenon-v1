@@ -25,26 +25,33 @@ law overlay_refines_reference_map:
 
 # Law 2: Arbitrary FlatOverlay transaction sequences (Put, Delete, Save, Reset,
 # Done — flat, nested, or unmatched Reset/Done) exactly match a snapshot-stack
-# reference model on every key.
+# reference model on every key, and an unmatched Reset (empty checkpoint stack)
+# leaves the entire Overlay state (including pre-Save staged entries) unchanged.
 law overlay_transactions_exact:
   for +base: List<&2, M.KVEntry>
   for +hot: List<&2, M.KVEntry>
   for +txs: List<&2, M.TxOp>
   for +k: Nat
+  for +st: M.Overlay
   {M.overlay_get(M.overlay_tx_run(txs, M.empty_overlay(base, hot)), k) ==
    M.ref_tx_get(M.ref_tx_run(txs, M.ref_tx_init(base, hot)), k) : Maybe<&2, Nat>}
+  & ({M.ov_checkpoints(st) == Nil{} : List<&2, Nat>} ->
+     {M.overlay_reset(st) == st : M.Overlay})
 
-# Law 3: FlatOverlay.Changes() is strictly sorted ascending, order-independent
+# Law 3: FlatOverlay.Changes() is strictly sorted ascending, exactly matches the
+# last staged operation (Put or Delete tombstone) for every key, is order-independent
 # for distinct keys, and deduplicates overwrites (count == 1, last write wins).
 law changes_canonical_sorted_dedup:
   for +st: M.Overlay
   for +base: List<&2, M.KVEntry>
   for +hot: List<&2, M.KVEntry>
+  for +k: Nat
   for +k1: Nat
   for +v1: Nat
   for +k2: Nat
   for +v2: Nat
   {M.patch_is_strictly_sorted(M.overlay_changes(st)) == True{} : Bool}
+  & {M.patch_lookup(M.overlay_changes(st), k) == M.ov_val_to_patch_lookup(M.ov_lookup(M.ov_entries(st), k)) : M.PatchLookup}
   & ({Nat.is_eq(k1, k2) == False{} : Bool} ->
      {M.overlay_changes(M.overlay_put(M.overlay_put(M.empty_overlay(base, hot), k1, v1), k2, v2)) ==
       M.overlay_changes(M.overlay_put(M.overlay_put(M.empty_overlay(base, hot), k2, v2), k1, v1)) : List<&2, M.PatchEntry>})

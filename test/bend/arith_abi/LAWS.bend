@@ -60,8 +60,9 @@ law bytes32_roundtrip_canonical:
   & ({Nat.is_lt(n, Nat.pow(1n+rm, k)) == True{} : Bool} ->
      {M.from_bytes_be(1n+rm, M.to_bytes_be(k, 1n+rm, n)) == n : Nat})
 
-# Law 6: ToMinimalBytes never emits a leading 0x00 byte, preserves the exact numeric value,
-# and encodes 0 as the empty slice Nil{} (never [0x00]).
+# Law 6: ToMinimalBytes never emits a leading 0x00 byte, preserves the value of the
+# fixed-width encoding (and therefore the original n whenever n < radix^k), and
+# encodes 0 as the empty slice Nil{} (never [0x00]).
 law minimal_bytes_canonical:
   for +k: Nat
   for +rm: Nat

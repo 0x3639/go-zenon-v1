@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"math/rand"
 	"testing"
@@ -104,6 +105,82 @@ func runVerifierSoundnessProperty(t *testing.T, postDP bool) {
 	acceptedSends := 0
 	acceptedRecvs := 0
 	rejectedCount := 0
+
+	type kvEntry struct {
+		key, val []byte
+	}
+	type accountMeta struct {
+		frontierHash   types.Hash
+		frontierHeight uint64
+		chainPlasma    common.Uint256
+	}
+	type committedSnap struct {
+		kv       []kvEntry
+		accounts []accountMeta
+	}
+	captureCommittedState := func(step int, height uint64) committedSnap {
+		t.Helper()
+		view := h.nomStore.AcquireView()
+		defer view.Release()
+		it, err := view.NewIter(nil, nil)
+		if err != nil {
+			t.Fatalf("step %d: NewIter: %v", step, err)
+		}
+		var kvs []kvEntry
+		for ok := it.First(); ok; ok = it.Next() {
+			k := append([]byte(nil), it.Key()...)
+			v := append([]byte(nil), it.Value()...)
+			kvs = append(kvs, kvEntry{key: k, val: v})
+		}
+		if err := it.Error(); err != nil {
+			_ = it.Close()
+			t.Fatalf("step %d: iter error: %v", step, err)
+		}
+		if err := it.Close(); err != nil {
+			t.Fatalf("step %d: iter close: %v", step, err)
+		}
+
+		msSnap, relSnap := h.mp.GetFrontierMomentumStore()
+		defer relSnap()
+		accts := make([]accountMeta, len(kps))
+		for i, a := range kps {
+			f, fErr := msSnap.GetAccountStore(a.addr).Frontier()
+			if fErr != nil {
+				t.Fatalf("step %d: Frontier(%s): %v", step, a.addr, fErr)
+			}
+			var meta accountMeta
+			if f != nil {
+				meta.frontierHash = f.Hash
+				meta.frontierHeight = f.Height
+			}
+			cp, cpErr := h.chainCache.GetChainPlasma(a.addr, height)
+			if cpErr != nil {
+				t.Fatalf("step %d: GetChainPlasma(%s, %d): %v", step, a.addr, height, cpErr)
+			}
+			meta.chainPlasma = cp
+			accts[i] = meta
+		}
+		return committedSnap{kv: kvs, accounts: accts}
+	}
+	assertCommittedStateEqual := func(step int, before, after committedSnap) {
+		t.Helper()
+		if len(before.kv) != len(after.kv) {
+			t.Fatalf("step %d: rejected block mutated committed KV count: before=%d after=%d",
+				step, len(before.kv), len(after.kv))
+		}
+		for i := range before.kv {
+			if !bytes.Equal(before.kv[i].key, after.kv[i].key) || !bytes.Equal(before.kv[i].val, after.kv[i].val) {
+				t.Fatalf("step %d: rejected block mutated committed KV entry %d: key %x->%x",
+					step, i, before.kv[i].key, after.kv[i].key)
+			}
+		}
+		for i := range before.accounts {
+			if before.accounts[i] != after.accounts[i] {
+				t.Fatalf("step %d: rejected block mutated account %d metadata: before=%+v after=%+v",
+					step, i, before.accounts[i], after.accounts[i])
+			}
+		}
+	}
 
 	// Snapshot helper computing total ZNN across all accounts + unreceived sends.
 	checkTotalValueConserved := func(step int) {
@@ -297,10 +374,13 @@ func runVerifierSoundnessProperty(t *testing.T, postDP bool) {
 
 		signAB(blk, kp)
 
+		preSnap := captureCommittedState(step, frontier.Height)
 		vctx := verifier.NewPoolContext(h.mp, h.ap, h.params)
 		tx, err := sup.ApplyBlock(vctx, blk, DefaultApplyOptions())
 		if err != nil {
 			rejectedCount++
+			postSnap := captureCommittedState(step, frontier.Height)
+			assertCommittedStateEqual(step, preSnap, postSnap)
 			checkTotalValueConserved(step)
 			continue
 		}

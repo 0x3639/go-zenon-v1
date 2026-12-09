@@ -1753,19 +1753,212 @@ def strip_entries_prefix_append(xs, ys):
           entry_eq_refl(x)),
         strip_entries_prefix_append(rest, ys))
 
-law cb_whole_branch_skip:
-  for m: Maybe<&2, List<&2, M.SelectedEntry>>
-  for skip_ok: Bool
-  for cont: List<&2, M.SelectedEntry> -> Bool
-  for h_skip: {skip_ok == True{} : Bool}
-  {M.cb_whole_branch(m, skip_ok, cont) == True{} : Bool}
+law cb_dp_cons_eq:
+  for cbs: List<&2, M.ContractBatch>
+  for +e: M.SelectedEntry
+  for +srest: List<&2, M.SelectedEntry>
+  {M.cb_dp(cbs, e <> srest) == M.bool_list_head(M.cb_dp(cbs, e <> srest)) <> M.cb_dp(cbs, srest) : List<&2, Bool>}
 
-def cb_whole_branch_skip(m, skip_ok, cont, h_skip):
-  match m:
-    case Some{rem}:
-      bool_or_true_r(cont(rem), skip_ok, h_skip)
-    case None{}:
-      h_skip
+def cb_dp_cons_eq(cbs, e, srest):
+  match cbs:
+    case Nil{}:
+      {==}
+    case +cb <> +rest:
+      ih = cb_dp_cons_eq(rest, e, srest)
+      +h = M.bool_list_head(M.cb_dp(rest, e <> srest))
+      +t = M.cb_dp(rest, srest)
+      +e1 = cong(List<&2, Bool>, List<&2, Bool>,
+        M.cb_dp(rest, e <> srest), h <> t,
+        nr => M.cb_dp_row(M.batch_to_entries(cb), e <> srest, nr),
+        ih)
+      e2 = cong(List<&2, Bool>, Bool,
+        M.cb_dp(cb <> rest, e <> srest),
+        Bool.or(M.cb_match_shift(M.batch_to_entries(cb), e <> srest, h <> t), h) <> M.cb_dp_row(M.batch_to_entries(cb), srest, t),
+        M.bool_list_head,
+        e1)
+      Equal.trans(List<&2, Bool>,
+        M.cb_dp(cb <> rest, e <> srest),
+        Bool.or(M.cb_match_shift(M.batch_to_entries(cb), e <> srest, h <> t), h) <> M.cb_dp_row(M.batch_to_entries(cb), srest, t),
+        M.bool_list_head(M.cb_dp(cb <> rest, e <> srest)) <> M.cb_dp(cb <> rest, srest),
+        e1,
+        cong(Bool, List<&2, Bool>,
+          Bool.or(M.cb_match_shift(M.batch_to_entries(cb), e <> srest, h <> t), h),
+          M.bool_list_head(M.cb_dp(cb <> rest, e <> srest)),
+          b => b <> M.cb_dp(cb <> rest, srest),
+          Equal.sym(Bool, M.bool_list_head(M.cb_dp(cb <> rest, e <> srest)),
+            Bool.or(M.cb_match_shift(M.batch_to_entries(cb), e <> srest, h <> t), h), e2)))
+
+law cb_dp_nonempty_nil:
+  for cbs: List<&2, M.ContractBatch>
+  {M.cb_dp(cbs, Nil{}) == M.bool_list_head(M.cb_dp(cbs, Nil{})) <> M.bool_list_tail(M.cb_dp(cbs, Nil{})) : List<&2, Bool>}
+
+def cb_dp_nonempty_nil(cbs):
+  match cbs:
+    case Nil{}:
+      {==}
+    case +cb <> +rest:
+      ih = cb_dp_nonempty_nil(rest)
+      +h = M.bool_list_head(M.cb_dp(rest, Nil{}))
+      +t = M.bool_list_tail(M.cb_dp(rest, Nil{}))
+      +e1 = cong(List<&2, Bool>, List<&2, Bool>,
+        M.cb_dp(rest, Nil{}), h <> t,
+        nr => M.cb_dp_row(M.batch_to_entries(cb), Nil{}, nr),
+        ih)
+      e_head = cong(List<&2, Bool>, Bool,
+        M.cb_dp(cb <> rest, Nil{}),
+        [Bool.or(M.cb_match_shift(M.batch_to_entries(cb), Nil{}, h <> t), h)],
+        M.bool_list_head, e1)
+      e_tail = cong(List<&2, Bool>, List<&2, Bool>,
+        M.cb_dp(cb <> rest, Nil{}),
+        [Bool.or(M.cb_match_shift(M.batch_to_entries(cb), Nil{}, h <> t), h)],
+        M.bool_list_tail, e1)
+      Equal.trans(List<&2, Bool>,
+        M.cb_dp(cb <> rest, Nil{}),
+        [Bool.or(M.cb_match_shift(M.batch_to_entries(cb), Nil{}, h <> t), h)],
+        M.bool_list_head(M.cb_dp(cb <> rest, Nil{})) <> M.bool_list_tail(M.cb_dp(cb <> rest, Nil{})),
+        e1,
+        Equal.trans(List<&2, Bool>,
+          [Bool.or(M.cb_match_shift(M.batch_to_entries(cb), Nil{}, h <> t), h)],
+          M.bool_list_head(M.cb_dp(cb <> rest, Nil{})) <> Nil{},
+          M.bool_list_head(M.cb_dp(cb <> rest, Nil{})) <> M.bool_list_tail(M.cb_dp(cb <> rest, Nil{})),
+          cong(Bool, List<&2, Bool>,
+            Bool.or(M.cb_match_shift(M.batch_to_entries(cb), Nil{}, h <> t), h),
+            M.bool_list_head(M.cb_dp(cb <> rest, Nil{})),
+            b => [b],
+            Equal.sym(Bool, M.bool_list_head(M.cb_dp(cb <> rest, Nil{})),
+              Bool.or(M.cb_match_shift(M.batch_to_entries(cb), Nil{}, h <> t), h), e_head)),
+          cong(List<&2, Bool>, List<&2, Bool>,
+            Nil{}, M.bool_list_tail(M.cb_dp(cb <> rest, Nil{})),
+            tl => M.bool_list_head(M.cb_dp(cb <> rest, Nil{})) <> tl,
+            Equal.sym(List<&2, Bool>, M.bool_list_tail(M.cb_dp(cb <> rest, Nil{})), Nil{}, e_tail))))
+
+law cb_dp_nonempty:
+  for +cbs: List<&2, M.ContractBatch>
+  for es: List<&2, M.SelectedEntry>
+  {M.cb_dp(cbs, es) == M.bool_list_head(M.cb_dp(cbs, es)) <> M.bool_list_tail(M.cb_dp(cbs, es)) : List<&2, Bool>}
+
+def cb_dp_nonempty(cbs, es):
+  match es:
+    case Nil{}:
+      cb_dp_nonempty_nil(cbs)
+    case +e <> +srest:
+      +ec = cb_dp_cons_eq(cbs, e, srest)
+      e_tail = cong(List<&2, Bool>, List<&2, Bool>,
+        M.cb_dp(cbs, e <> srest),
+        M.bool_list_head(M.cb_dp(cbs, e <> srest)) <> M.cb_dp(cbs, srest),
+        M.bool_list_tail, ec)
+      Equal.trans(List<&2, Bool>,
+        M.cb_dp(cbs, e <> srest),
+        M.bool_list_head(M.cb_dp(cbs, e <> srest)) <> M.cb_dp(cbs, srest),
+        M.bool_list_head(M.cb_dp(cbs, e <> srest)) <> M.bool_list_tail(M.cb_dp(cbs, e <> srest)),
+        ec,
+        cong(List<&2, Bool>, List<&2, Bool>,
+          M.cb_dp(cbs, srest), M.bool_list_tail(M.cb_dp(cbs, e <> srest)),
+          tl => M.bool_list_head(M.cb_dp(cbs, e <> srest)) <> tl,
+          Equal.sym(List<&2, Bool>, M.bool_list_tail(M.cb_dp(cbs, e <> srest)), M.cb_dp(cbs, srest), e_tail)))
+
+law cb_dp_row_head_skip:
+  for +cb_es: List<&2, M.SelectedEntry>
+  for es: List<&2, M.SelectedEntry>
+  for +b: Bool
+  for +brest: List<&2, Bool>
+  for hb: {b == True{} : Bool}
+  {M.bool_list_head(M.cb_dp_row(cb_es, es, b <> brest)) == True{} : Bool}
+
+def cb_dp_row_head_skip(cb_es, es, b, brest, hb):
+  match es:
+    case Nil{}:
+      bool_or_true_r(M.cb_match_shift(cb_es, Nil{}, b <> brest), b, hb)
+    case +e <> +srest:
+      bool_or_true_r(M.cb_match_shift(cb_es, e <> srest, b <> brest), b, hb)
+
+law cb_dp_skip_ok:
+  for +cb: M.ContractBatch
+  for +rest: List<&2, M.ContractBatch>
+  for +es: List<&2, M.SelectedEntry>
+  for h_skip: {M.contract_batches_whole(rest, es) == True{} : Bool}
+  {M.contract_batches_whole(cb <> rest, es) == True{} : Bool}
+
+def cb_dp_skip_ok(cb, rest, es, h_skip):
+  +h = M.bool_list_head(M.cb_dp(rest, es))
+  +t = M.bool_list_tail(M.cb_dp(rest, es))
+  Equal.trans(Bool,
+    M.bool_list_head(M.cb_dp_row(M.batch_to_entries(cb), es, M.cb_dp(rest, es))),
+    M.bool_list_head(M.cb_dp_row(M.batch_to_entries(cb), es, h <> t)),
+    True{},
+    cong(List<&2, Bool>, Bool,
+      M.cb_dp(rest, es), h <> t,
+      nr => M.bool_list_head(M.cb_dp_row(M.batch_to_entries(cb), es, nr)),
+      cb_dp_nonempty(rest, es)),
+    cb_dp_row_head_skip(M.batch_to_entries(cb), es, h, t, h_skip))
+
+law cb_match_shift_append:
+  for p: List<&2, M.SelectedEntry>
+  for +rest: List<&2, M.ContractBatch>
+  for +ys: List<&2, M.SelectedEntry>
+  for ih: {M.contract_batches_whole(rest, ys) == True{} : Bool}
+  {M.cb_match_shift(p, M.entry_append(p, ys), M.cb_dp(rest, M.entry_append(p, ys))) == True{} : Bool}
+
+def cb_match_shift_append(p, rest, ys, ih):
+  match p:
+    case Nil{}:
+      ih
+    case +x <> +pt:
+      +suf = M.entry_append(pt, ys)
+      +h = M.bool_list_head(M.cb_dp(rest, x <> suf))
+      +t = M.cb_dp(rest, suf)
+      Equal.trans(Bool,
+        M.cb_match_shift(x <> pt, x <> suf, M.cb_dp(rest, x <> suf)),
+        Bool.and(M.entry_eq(x, x), M.cb_match_shift(pt, suf, t)),
+        True{},
+        cong(List<&2, Bool>, Bool,
+          M.cb_dp(rest, x <> suf), h <> t,
+          nr => M.cb_match_shift(x <> pt, x <> suf, nr),
+          cb_dp_cons_eq(rest, x, suf)),
+        Arith.bool_and_intro(M.entry_eq(x, x), M.cb_match_shift(pt, suf, t),
+          entry_eq_refl(x), cb_match_shift_append(pt, rest, ys, ih)))
+
+law cb_dp_row_head_consume:
+  for +cb_es: List<&2, M.SelectedEntry>
+  for es: List<&2, M.SelectedEntry>
+  for +b: Bool
+  for +brest: List<&2, Bool>
+  for hm: {M.cb_match_shift(cb_es, es, b <> brest) == True{} : Bool}
+  {M.bool_list_head(M.cb_dp_row(cb_es, es, b <> brest)) == True{} : Bool}
+
+def cb_dp_row_head_consume(cb_es, es, b, brest, hm):
+  match es:
+    case Nil{}:
+      bool_or_true_l(M.cb_match_shift(cb_es, Nil{}, b <> brest), b, hm)
+    case +e <> +srest:
+      bool_or_true_l(M.cb_match_shift(cb_es, e <> srest, b <> brest), b, hm)
+
+law cb_dp_consume_ok:
+  for +cb: M.ContractBatch
+  for +rest: List<&2, M.ContractBatch>
+  for +ys: List<&2, M.SelectedEntry>
+  for ih: {M.contract_batches_whole(rest, ys) == True{} : Bool}
+  {M.contract_batches_whole(cb <> rest, M.entry_append(M.batch_to_entries(cb), ys)) == True{} : Bool}
+
+def cb_dp_consume_ok(cb, rest, ys, ih):
+  +p = M.batch_to_entries(cb)
+  +es = M.entry_append(p, ys)
+  +h = M.bool_list_head(M.cb_dp(rest, es))
+  +t = M.bool_list_tail(M.cb_dp(rest, es))
+  +ene = cb_dp_nonempty(rest, es)
+  hm = Equal.trans(Bool,
+    M.cb_match_shift(p, es, h <> t),
+    M.cb_match_shift(p, es, M.cb_dp(rest, es)),
+    True{},
+    cong(List<&2, Bool>, Bool, h <> t, M.cb_dp(rest, es), nr => M.cb_match_shift(p, es, nr),
+      Equal.sym(List<&2, Bool>, M.cb_dp(rest, es), h <> t, ene)),
+    cb_match_shift_append(p, rest, ys, ih))
+  Equal.trans(Bool,
+    M.bool_list_head(M.cb_dp_row(p, es, M.cb_dp(rest, es))),
+    M.bool_list_head(M.cb_dp_row(p, es, h <> t)),
+    True{},
+    cong(List<&2, Bool>, Bool, M.cb_dp(rest, es), h <> t, nr => M.bool_list_head(M.cb_dp_row(p, es, nr)), ene),
+    cb_dp_row_head_consume(p, es, h, t, hm))
 
 law select_contracts_whole_step:
   for already: Bool
@@ -1802,27 +1995,17 @@ def select_contracts_whole_step(already, fits, cb, rest, u, b, sk, ih):
         M.contract_batches_whole(cb <> rest, M.sel_entries(tail_res)),
         True{},
         cong(List<&2, M.SelectedEntry>, Bool, M.sel_entries(M.join_phases(step, tail_res)), M.sel_entries(tail_res), es => M.contract_batches_whole(cb <> rest, es), join_phases_entries(step, tail_res)),
-        cb_whole_branch_skip(M.strip_entries_prefix(M.batch_to_entries(cb), M.sel_entries(tail_res)), M.contract_batches_whole(rest, M.sel_entries(tail_res)), rem => M.contract_batches_whole(rest, rem), ih))
+        cb_dp_skip_ok(cb, rest, M.sel_entries(tail_res), ih))
     case False{} True{}:
       +step = {M.SRes{M.batch_to_entries(cb), M.usage_add(u, M.batch_usage(cb)), sk} : M.SelectRes}
       +tail_res = M.select_contracts(rest, M.usage_add(u, M.batch_usage(cb)), b, sk)
       +es = M.entry_append(M.batch_to_entries(cb), M.sel_entries(tail_res))
-      e1 = cong(List<&2, M.SelectedEntry>, Bool, M.sel_entries(M.join_phases(step, tail_res)), es, xs => M.contract_batches_whole(cb <> rest, xs), join_phases_entries(step, tail_res))
-      e2 = cong(Maybe<&2, List<&2, M.SelectedEntry>>, Bool,
-        M.strip_entries_prefix(M.batch_to_entries(cb), es),
-        Some{M.sel_entries(tail_res)},
-        m => M.cb_whole_branch(m, M.contract_batches_whole(rest, es), rem => M.contract_batches_whole(rest, rem)),
-        strip_entries_prefix_append(M.batch_to_entries(cb), M.sel_entries(tail_res)))
       Equal.trans(Bool,
         M.contract_batches_whole(cb <> rest, M.sel_entries(M.join_phases(step, tail_res))),
-        Bool.or(M.contract_batches_whole(rest, M.sel_entries(tail_res)), M.contract_batches_whole(rest, es)),
+        M.contract_batches_whole(cb <> rest, es),
         True{},
-        Equal.trans(Bool,
-          M.contract_batches_whole(cb <> rest, M.sel_entries(M.join_phases(step, tail_res))),
-          M.contract_batches_whole(cb <> rest, es),
-          Bool.or(M.contract_batches_whole(rest, M.sel_entries(tail_res)), M.contract_batches_whole(rest, es)),
-          e1, e2),
-        bool_or_true_l(M.contract_batches_whole(rest, M.sel_entries(tail_res)), M.contract_batches_whole(rest, es), ih))
+        cong(List<&2, M.SelectedEntry>, Bool, M.sel_entries(M.join_phases(step, tail_res)), es, xs => M.contract_batches_whole(cb <> rest, xs), join_phases_entries(step, tail_res)),
+        cb_dp_consume_ok(cb, rest, M.sel_entries(tail_res), ih))
     case False{} False{}:
       match cb:
         case M.CBatch{bid, +pa, ph, pw, pp, ds, valid}:
@@ -1834,7 +2017,7 @@ def select_contracts_whole_step(already, fits, cb, rest, u, b, sk, ih):
             M.contract_batches_whole(cb_val <> rest, M.sel_entries(tail_res)),
             True{},
             cong(List<&2, M.SelectedEntry>, Bool, M.sel_entries(M.join_phases(step, tail_res)), M.sel_entries(tail_res), es => M.contract_batches_whole(cb_val <> rest, es), join_phases_entries(step, tail_res)),
-            cb_whole_branch_skip(M.strip_entries_prefix(M.batch_to_entries(cb_val), M.sel_entries(tail_res)), M.contract_batches_whole(rest, M.sel_entries(tail_res)), rem => M.contract_batches_whole(rest, rem), ih))
+            cb_dp_skip_ok(cb_val, rest, M.sel_entries(tail_res), ih))
 
 law select_contracts_whole:
   for +cbs: List<&2, M.ContractBatch>

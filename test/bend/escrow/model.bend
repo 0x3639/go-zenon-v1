@@ -1785,24 +1785,48 @@ def vm_exec_steps(steps: List<&2, EscrowStep>, st: EscrowState) -> VmBatchRes:
 def vm_desc_depth_ok(desc_depth: Nat, max_depth: Nat) -> Bool:
   Nat.is_le(desc_depth, max_depth)
 
-def vm_exec_bounded_desc_go(
+# Models the VM's generic post-ReceiveBlock descendant-count gate
+# (internal/vm/supervisor/vm.go:741-760): ReceiveBlock runs first; on receive
+# failure the original error is preserved with rollback/refund regardless of
+# desc_depth, and only after a succeeding receive is the abstract post-receive
+# descendant count `desc_depth` checked against `max_depth`.
+def vm_wrap_desc_depth(
   depth_ok: Bool,
-  +st: EscrowState,
-  +step: EscrowStep
+  orig_st: EscrowState,
+  sent_amt: Nat,
+  rcp: Nat,
+  pay: Nat,
+  next_st: EscrowState
 ) -> VmExecRes:
   match depth_ok:
     case True{}:
-      vm_exec_escrow(st, step)
+      VmRes{True{}, EErrNone{}, rcp, pay, 0n, next_st}
     case False{}:
-      VmRes{False{}, EErrMaxDescendantDepth{}, 0n, 0n, vm_rollback_refund_amount(step_sent_amount(step)), st}
+      VmRes{False{}, EErrMaxDescendantDepth{}, 0n, 0n, vm_rollback_refund_amount(sent_amt), orig_st}
+
+def vm_wrap_res_bounded(
+  res: EscrowRes,
+  orig_st: EscrowState,
+  sent_amt: Nat,
+  depth_ok: Bool
+) -> VmExecRes:
+  match res:
+    case EscOk{rcp, pay, next_st}:
+      vm_wrap_desc_depth(depth_ok, orig_st, sent_amt, rcp, pay, next_st)
+    case EscErr{err, _}:
+      VmRes{False{}, err, 0n, 0n, vm_rollback_refund_amount(sent_amt), orig_st}
 
 def vm_exec_bounded_desc(
-  st: EscrowState,
-  step: EscrowStep,
+  +st: EscrowState,
+  +step: EscrowStep,
   desc_depth: Nat,
   max_depth: Nat
 ) -> VmExecRes:
-  vm_exec_bounded_desc_go(vm_desc_depth_ok(desc_depth, max_depth), st, step)
+  vm_wrap_res_bounded(
+    eval_escrow_step(st, step),
+    st,
+    step_sent_amount(step),
+    vm_desc_depth_ok(desc_depth, max_depth))
 
 # =============================================================================
 # 9. End-to-End Phase 5A (`escrow`) Concrete Story

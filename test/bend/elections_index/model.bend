@@ -589,6 +589,13 @@ def list_drop_pd(n: Nat, xs: List<&2, PillarDeleg>) -> List<&2, PillarDeleg>:
     case 1n+np _ <> rest:
       list_drop_pd(np, rest)
 
+def nat_mem(xs: List<&2, Nat>, +target: Nat) -> Bool:
+  match xs:
+    case Nil{}:
+      False{}
+    case x <> rest:
+      Bool.or(Nat.is_eq(x, target), nat_mem(rest, target))
+
 def pd_mem(xs: List<&2, PillarDeleg>, +target: PillarDeleg) -> Bool:
   match xs:
     case Nil{}:

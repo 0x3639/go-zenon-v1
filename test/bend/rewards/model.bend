@@ -229,6 +229,13 @@ def undelegate_preserves_snap() -> Bool:
 def backer_avg_div(s: Nat, +n: Nat) -> Nat:
   Nat.div(s, n)
 
+def acct_has(accts: List<&2, DelegAcct>, +a: Nat) -> Bool:
+  match accts:
+    case Nil{}:
+      False{}
+    case DAcct{k, _, _} <> rest:
+      Bool.or(Nat.is_eq(k, a), acct_has(rest, a))
+
 def acct_bal(accts: List<&2, DelegAcct>, +a: Nat) -> Nat:
   match accts:
     case Nil{}:
@@ -365,33 +372,40 @@ type LiveDelegOp is Data:
   OpLiveCredit{addr: Nat, amt: Nat}
   OpLiveTransfer{from: Nat, to: Nat, amt: Nat}
 
-def credit_acct_step(hit: Bool, k: Nat, z: Nat, d: Maybe<&2, Nat>, amt: Nat) -> DelegAcct:
+def credit_acct_nil(a: Nat, amt: Nat) -> List<&2, DelegAcct>:
+  match amt:
+    case 0n:
+      Nil{}
+    case 1n+ap:
+      [DAcct{a, 1n+ap, None{}}]
+
+def credit_acct_step(hit: Bool, k: Nat, z: Nat, d: Maybe<&2, Nat>, rest: List<&2, DelegAcct>, rec_rest: List<&2, DelegAcct>, amt: Nat) -> List<&2, DelegAcct>:
   match hit:
     case True{}:
-      DAcct{k, Nat.add(z, amt), d}
+      DAcct{k, Nat.add(z, amt), d} <> rest
     case False{}:
-      DAcct{k, z, d}
+      DAcct{k, z, d} <> rec_rest
 
 def credit_acct(accts: List<&2, DelegAcct>, +a: Nat, +amt: Nat) -> List<&2, DelegAcct>:
   match accts:
     case Nil{}:
-      Nil{}
-    case DAcct{+k, z, d} <> rest:
-      credit_acct_step(Nat.is_eq(k, a), k, z, d, amt) <> credit_acct(rest, a, amt)
+      credit_acct_nil(a, amt)
+    case DAcct{+k, z, d} <> +rest:
+      credit_acct_step(Nat.is_eq(k, a), k, z, d, rest, credit_acct(rest, a, amt), amt)
 
-def debit_acct_step(hit: Bool, k: Nat, z: Nat, d: Maybe<&2, Nat>, amt: Nat) -> DelegAcct:
+def debit_acct_step(hit: Bool, k: Nat, z: Nat, d: Maybe<&2, Nat>, rest: List<&2, DelegAcct>, rec_rest: List<&2, DelegAcct>, amt: Nat) -> List<&2, DelegAcct>:
   match hit:
     case True{}:
-      DAcct{k, Nat.sub(z, amt), d}
+      DAcct{k, Nat.sub(z, amt), d} <> rest
     case False{}:
-      DAcct{k, z, d}
+      DAcct{k, z, d} <> rec_rest
 
 def debit_acct(accts: List<&2, DelegAcct>, +a: Nat, +amt: Nat) -> List<&2, DelegAcct>:
   match accts:
     case Nil{}:
       Nil{}
-    case DAcct{+k, z, d} <> rest:
-      debit_acct_step(Nat.is_eq(k, a), k, z, d, amt) <> debit_acct(rest, a, amt)
+    case DAcct{+k, z, d} <> +rest:
+      debit_acct_step(Nat.is_eq(k, a), k, z, d, rest, debit_acct(rest, a, amt), amt)
 
 def transfer_acct_go(ok: Bool, accts: List<&2, DelegAcct>, +from: Nat, +to: Nat, +amt: Nat) -> List<&2, DelegAcct>:
   match ok:
@@ -426,6 +440,24 @@ def ds_apply_live_ops(ops: List<&2, LiveDelegOp>, ds: DelegState) -> DelegState:
       ds
     case op <> rest:
       ds_apply_live_ops(rest, ds_apply_live_op(op, ds))
+
+def live_op_credit_amt(op: LiveDelegOp) -> Nat:
+  match op:
+    case OpLiveDelegate{_, _}:
+      0n
+    case OpLiveUndelegate{_}:
+      0n
+    case OpLiveCredit{_, amt}:
+      amt
+    case OpLiveTransfer{_, _, _}:
+      0n
+
+def live_ops_total_credits(ops: List<&2, LiveDelegOp>) -> Nat:
+  match ops:
+    case Nil{}:
+      0n
+    case op <> rest:
+      Nat.add(live_op_credit_amt(op), live_ops_total_credits(rest))
 
 # =============================================================================
 # Section 3: EpochRewardTermsSpork — Unsettled-Epoch Protection & Pruning

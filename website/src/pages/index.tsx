@@ -43,7 +43,7 @@ const CARDS: DocCard[] = [
   {
     index: '05 · PROOFS',
     title: 'Bend 2.0.40 + Lean 4.34.0 Proofs',
-    desc: '11 formal suites: 163 universal laws, 1,624 proofs/lemmas, 196 witnessed mutants, and 48 compile-time Go -overlay fault checks.',
+    desc: '11 formal suites: 163 universal laws, 1,710 proofs/lemmas, 196 witnessed mutants, and 48 compile-time Go -overlay fault checks.',
     to: '/docs/verification/bend-formal-verification',
     cta: 'Explore proofs →',
   },
@@ -161,13 +161,13 @@ export default function Home(): ReactNode {
           <div className={styles.stat}>
             <span className={styles.statLabel}>Bend Laws</span>
             <span className={`${styles.statValue} ${styles.statQsr}`}>
-              300 / 11
+              163 / 11
             </span>
           </div>
           <div className={styles.stat}>
             <span className={styles.statLabel}>Mutants / Faults</span>
             <span className={`${styles.statValue} ${styles.statZnn}`}>
-              195 / 48
+              196 / 48
             </span>
           </div>
           <div className={styles.stat}>
@@ -238,7 +238,7 @@ export default function Home(): ReactNode {
                   <code>-overlay</code> faults
                 </td>
                 <td className={styles.mono}>
-                  163 laws · 1,624 proofs · 196 mutants · 48 faults
+                  163 laws · 1,710 proofs · 196 mutants · 48 faults
                 </td>
                 <td>
                   <span className="znn-chip znn-chip-ok">ALL PROOFS CHECK</span>

@@ -1793,12 +1793,40 @@ def compute_base_plasma_mixed_bounds_aux(base, fused, diff, pow_p, pf, pw, hf, h
       +p = Nat.mul(pow_p, pf)
       mixed_bounds_div(Nat.add(f, p), f, p, base, hpos)
 
+law compute_base_plasma_mixed_zero_denom_aux:
+  for +base: Nat
+  for +fused: Nat
+  for +diff: Nat
+  for +pow_p: Nat
+  for +pf: Nat
+  for +pw: Nat
+  for hf: {Nat.is_lt(0n, fused) == True{} : Bool}
+  for hd: {Nat.is_lt(0n, diff) == True{} : Bool}
+  for hz: {Nat.add(Nat.mul(fused, pw), Nat.mul(pow_p, pf)) == 0n : Nat}
+  {M.compute_base_plasma(False{}, base, fused, diff, pow_p, pf, pw) == M.BS{0n, base} : M.BaseSplit}
+
+def compute_base_plasma_mixed_zero_denom_aux(base, fused, diff, pow_p, pf, pw, hf, hd, hz):
+  match fused diff:
+    case 0n d0:
+      Arith.absurd(
+        {M.compute_base_plasma(False{}, base, 0n, d0, pow_p, pf, pw) == M.BS{0n, base} : M.BaseSplit},
+        Arith.bool_false_ne_true(hf))
+    case 1n+fp 0n:
+      Arith.absurd(
+        {M.compute_base_plasma(False{}, base, 1n+fp, 0n, pow_p, pf, pw) == M.BS{0n, base} : M.BaseSplit},
+        Arith.bool_false_ne_true(hd))
+    case 1n+fp 1n+dp:
+      +f = Nat.mul(1n+fp, pw)
+      +p = Nat.mul(pow_p, pf)
+      cong(Nat, M.BaseSplit, Nat.add(f, p), 0n, d => M.base_plasma_mixed_div(d, f, p, base), hz)
+
 def Laws.compute_base_plasma_spec(base, fused, diff, pow_p, pf, pw):
   ({==},
    (compute_base_plasma_pure_fused_aux(base, fused, pow_p, pf, pw),
     (hdiff => compute_base_plasma_pure_pow_aux(base, diff, pow_p, pf, pw, hdiff),
      (compute_base_plasma_conserves_aux(base, fused, diff, pow_p, pf, pw),
-      hf => hd => hpos => compute_base_plasma_mixed_bounds_aux(base, fused, diff, pow_p, pf, pw, hf, hd, hpos)))))
+      (hf => hd => hz => compute_base_plasma_mixed_zero_denom_aux(base, fused, diff, pow_p, pf, pw, hf, hd, hz),
+       hf => hd => hpos => compute_base_plasma_mixed_bounds_aux(base, fused, diff, pow_p, pf, pw, hf, hd, hpos))))))
 
 # Law 15: valid_price_monotone
 def Laws.valid_price_monotone(base, f1, f2, w1, w2, pf, pw, scale_b, scale_p, hf, hw, hok):

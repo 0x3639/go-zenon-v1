@@ -568,17 +568,36 @@ func TestUint256Full256BitProperties(t *testing.T) {
 		MaxUint256(),
 		{math.MaxUint64, 0, 0, 0},
 		{0, 1, 0, 0},
+		{1, 1, 0, 0},
 		{math.MaxUint64, math.MaxUint64, 0, 0},
 		{0, 0, 1, 0},
+		{1, 0, 1, 0},
 		{math.MaxUint64, math.MaxUint64, math.MaxUint64, 0},
 		{0, 0, 0, 1},
+		{1, 0, 0, 1},
 		{math.MaxUint64 - 1, math.MaxUint64, math.MaxUint64, math.MaxUint64},
 		{1, 0, 0, math.MaxUint64},
 		{0, 0, 0, 1 << 63},
 	}
 
+	// Build an independent *big.Int reference directly from the 4 little-endian limbs
+	// (without calling Uint256.ToBigInt() / ToBytes32()) so byte-encoding bugs cannot hide.
+	limbsToBig := func(u Uint256) *big.Int {
+		out := new(big.Int)
+		var tmp big.Int
+		for i := 3; i >= 0; i-- {
+			out.Lsh(out, 64)
+			tmp.SetUint64(u[i])
+			out.Or(out, &tmp)
+		}
+		return out
+	}
+
 	checkPair := func(a, b Uint256) {
-		ab, bb := a.ToBigInt(), b.ToBigInt()
+		ab, bb := limbsToBig(a), limbsToBig(b)
+		if a.ToBigInt().Cmp(ab) != 0 {
+			t.Fatalf("ToBigInt(%s) mismatch against limb oracle", a)
+		}
 
 		// 1. Add overflow iff a+b >= 2^256, and Add/Sub exact cancellation when no carry.
 		sum, carry := a.Add(b)
@@ -587,7 +606,7 @@ func TestUint256Full256BitProperties(t *testing.T) {
 			t.Fatalf("Add carry mismatch for a=%s b=%s: got %v", a, b, carry)
 		}
 		if !carry {
-			if sum.ToBigInt().Cmp(bigSum) != 0 {
+			if limbsToBig(sum).Cmp(bigSum) != 0 {
 				t.Fatalf("Add sum mismatch for a=%s b=%s", a, b)
 			}
 			back, borrow := sum.Sub(b)
@@ -614,12 +633,17 @@ func TestUint256Full256BitProperties(t *testing.T) {
 		if mulOv != (bigProd.Cmp(two256) >= 0) {
 			t.Fatalf("Mul overflow mismatch for a=%s b=%s: got %v", a, b, mulOv)
 		}
-		if !mulOv && prod.ToBigInt().Cmp(bigProd) != 0 {
+		if !mulOv && limbsToBig(prod).Cmp(bigProd) != 0 {
 			t.Fatalf("Mul exactness mismatch for a=%s b=%s", a, b)
 		}
 
-		// 4. Bytes32 & MinimalBytes canonical roundtrips.
+		// 4. Bytes32 & MinimalBytes canonical roundtrips against independent limb-built oracle.
 		b32 := a.ToBytes32()
+		var want32 [32]byte
+		ab.FillBytes(want32[:])
+		if b32 != want32 {
+			t.Fatalf("ToBytes32(%s) = %x, want %x", a, b32, want32)
+		}
 		if FromBytes32(b32) != a {
 			t.Fatalf("ToBytes32/FromBytes32 roundtrip failed for a=%s", a)
 		}
@@ -632,7 +656,7 @@ func TestUint256Full256BitProperties(t *testing.T) {
 			t.Fatalf("ToMinimalBytes(%s) invalid leading zero: %x", a, minB)
 		}
 		if !bytes.Equal(minB, ab.Bytes()) {
-			t.Fatalf("ToMinimalBytes(%s) != big.Int.Bytes()", a)
+			t.Fatalf("ToMinimalBytes(%s) = %x, want %x", a, minB, ab.Bytes())
 		}
 	}
 

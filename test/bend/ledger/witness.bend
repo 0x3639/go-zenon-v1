@@ -136,22 +136,36 @@ def w_burn_recovery_allows_non_burn() -> Bool:
     M.contract_receive_ma_valid(sp, True{}, True{}, 5n, 20n, 12n),
     Bool.not(M.contract_receive_ma_valid(sp, True{}, False{}, 5n, 20n, 12n)))
 
-# 17. emb-refund-mints-double (deepened no_value_created: embedded rollback refund conservation)
+# 17. emb-refund-mints-double (deepened no_value_created & descendant-inclusive refund height)
 def w_emb_refund_conservation() -> Bool:
   l0 = M.ledger_fund(M.empty_ledger(), 1n, 100n)
   l1 = M.lsr_ledger(M.ledger_send(l0, 1n, 2n, 40n, 1n))
   +l2 = M.confirm_momentum(l1, [0n])
-  l_dep = M.ledger_emb_receive(l2, 2n, 0n, 1n, True{}, True{}, True{}, True{}, False{})
-  l_usr = M.ledger_emb_receive(l2, 2n, 0n, 1n, True{}, False{}, False{}, False{}, False{})
-  l_ctr = M.ledger_emb_receive(l2, 2n, 0n, 1n, True{}, True{}, True{}, False{}, False{})
-  l_stl = M.ledger_emb_receive(l2, 2n, 0n, 1n, True{}, False{}, True{}, True{}, False{})
+  +l_dep = M.ledger_emb_receive(l2, 2n, 0n, 1n, True{}, True{}, True{}, True{}, False{})
+  +l_usr = M.ledger_emb_receive(l2, 2n, 0n, 2n, True{}, False{}, False{}, False{}, False{})
+  +l_ctr = M.ledger_emb_receive(l2, 2n, 0n, 2n, True{}, True{}, True{}, False{}, False{})
+  +l_stl = M.ledger_emb_receive(l2, 2n, 0n, 1n, True{}, False{}, True{}, True{}, False{})
+  l_usr_bad_h = M.ledger_emb_receive(l2, 2n, 0n, 1n, True{}, False{}, False{}, False{}, False{})
+  l_dep_bad_h = M.ledger_emb_receive(l2, 2n, 0n, 2n, True{}, True{}, True{}, True{}, False{})
   Bool.and(
     Nat.is_eq(M.ledger_total_value(l_dep), 100n),
     Bool.and(
-      Nat.is_eq(M.ledger_total_value(l_usr), 100n),
+      Nat.is_eq(M.acct_height(l_dep, 2n), 1n),
       Bool.and(
-        Nat.is_eq(M.ledger_total_value(l_ctr), 100n),
-        Nat.is_eq(M.ledger_total_value(l_stl), 100n))))
+        Nat.is_eq(M.ledger_total_value(l_usr), 100n),
+        Bool.and(
+          Nat.is_eq(M.acct_height(l_usr, 2n), 2n),
+          Bool.and(
+            Nat.is_eq(M.ledger_total_value(l_ctr), 100n),
+            Bool.and(
+              Nat.is_eq(M.acct_height(l_ctr, 2n), 2n),
+              Bool.and(
+                Nat.is_eq(M.ledger_total_value(l_stl), 100n),
+                Bool.and(
+                  Nat.is_eq(M.acct_height(l_stl, 2n), 0n),
+                  Bool.and(
+                    Nat.is_eq(M.acct_height(l_usr_bad_h, 2n), 0n),
+                    Nat.is_eq(M.acct_height(l_dep_bad_h, 2n), 0n))))))))))
 
 # 18. hardening-leaks-recency-when-off
 def w_hardening_recency_gate() -> Bool:
@@ -160,12 +174,23 @@ def w_hardening_recency_gate() -> Bool:
     M.rule_outcome_eq(M.gated_step(False{}, r), M.frozen_legacy_v0010_step(r)),
     Bool.not(M.rule_outcome_eq(M.gated_step(True{}, r), M.frozen_legacy_v0010_step(r))))
 
-# 19. hardening-leaks-bridge-redeem-when-off
+# 19. hardening-leaks-bridge-redeem-when-off (method availability vs active strict pair check)
 def w_hardening_bridge_gate() -> Bool:
-  +r = {M.RuleBridgeRedeemPair{True{}, False{}, True{}} : M.HardeningRule}
+  +r_valid = {M.RuleBridgeRedeemPair{True{}, True{}, True{}} : M.HardeningRule}
+  +r_zts_only = {M.RuleBridgeRedeemPair{True{}, False{}, True{}} : M.HardeningRule}
+  +r_addr_only = {M.RuleBridgeRedeemPair{False{}, True{}, True{}} : M.HardeningRule}
+  +r_unredeem = {M.RuleBridgeRedeemPair{True{}, True{}, False{}} : M.HardeningRule}
   Bool.and(
-    M.rule_outcome_eq(M.gated_step(False{}, r), M.frozen_legacy_v0010_step(r)),
-    Bool.not(M.rule_outcome_eq(M.gated_step(True{}, r), M.frozen_legacy_v0010_step(r))))
+    M.rule_outcome_eq(M.gated_step(False{}, r_valid), M.ROBridgeUnavailable{}),
+    Bool.and(
+      M.rule_outcome_eq(M.gated_step(False{}, r_zts_only), M.ROBridgeUnavailable{}),
+      Bool.and(
+        M.rule_outcome_eq(M.gated_step(True{}, r_valid), M.ROBridgeRedeem{True{}}),
+        Bool.and(
+          M.rule_outcome_eq(M.gated_step(True{}, r_zts_only), M.ROBridgeRedeem{False{}}),
+          Bool.and(
+            M.rule_outcome_eq(M.gated_step(True{}, r_addr_only), M.ROBridgeRedeem{False{}}),
+            M.rule_outcome_eq(M.gated_step(True{}, r_unredeem), M.ROBridgeRedeem{False{}}))))))
 
 # 20. verify-skips-plasma-cap
 def w_verify_plasma_cap() -> Bool:
@@ -185,13 +210,24 @@ def w_verify_pow_target() -> Bool:
     Bool.not(M.verify_res_accepted(M.verify_block(l0, blk_low, 100n, True{}, 10n, False{}, True{}, True{}))),
     M.verify_res_accepted(M.verify_block(l0, blk_ok, 100n, True{}, 10n, False{}, True{}, True{})))
 
-# 22. verify-skips-recency-post-dp
+# 22. verify-skips-recency-post-dp (distinguishing independent canonicality vs DP-gated recency)
 def w_verify_recency_post_dp() -> Bool:
   +l0 = M.ledger_fund(M.empty_ledger(), 1n, 100n)
-  +blk = {M.VSend{1n, 2n, 40n, 1n, False{}, 50n, 10n} : M.VerifierBlock}
+  +blk_user = {M.VSend{1n, 2n, 40n, 1n, False{}, 50n, 10n} : M.VerifierBlock}
+  +blk_emb = {M.VSend{1n, 2n, 40n, 1n, True{}, 50n, 10n} : M.VerifierBlock}
   Bool.and(
-    Bool.not(M.verify_res_accepted(M.verify_block(l0, blk, 100n, False{}, 0n, True{}, True{}, False{}))),
-    M.verify_res_accepted(M.verify_block(l0, blk, 100n, False{}, 0n, True{}, True{}, True{})))
+    Bool.not(M.verify_res_accepted(M.verify_block(l0, blk_user, 100n, False{}, 0n, True{}, True{}, False{}))),
+    Bool.and(
+      M.verify_res_accepted(M.verify_block(l0, blk_user, 100n, False{}, 0n, True{}, True{}, True{})),
+      Bool.and(
+        Bool.not(M.verify_res_accepted(M.verify_block(l0, blk_user, 100n, False{}, 0n, False{}, False{}, True{}))),
+        Bool.and(
+          Bool.not(M.verify_res_accepted(M.verify_block(l0, blk_emb, 100n, False{}, 0n, True{}, False{}, True{}))),
+          Bool.and(
+            Bool.not(M.verify_res_accepted(M.verify_block(l0, blk_emb, 100n, False{}, 0n, False{}, False{}, True{}))),
+            Bool.and(
+              M.verify_res_accepted(M.verify_block(l0, blk_user, 100n, False{}, 0n, False{}, True{}, False{})),
+              M.verify_res_accepted(M.verify_block(l0, blk_emb, 100n, False{}, 0n, True{}, True{}, False{}))))))))
 
 # 23. token-burn-allows-total-underflow
 def w_token_burn_total_underflow() -> Bool:

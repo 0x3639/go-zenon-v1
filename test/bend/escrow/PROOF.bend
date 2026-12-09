@@ -2644,7 +2644,38 @@ def Laws.failed_call_or_descendant_rolls_back_all(st, step):
       rcp => pay => st_ok => hok => vm_desc_fail_err_h(st, step, rcp, pay, st_ok, hok)))
 
 # Law 4: descendant_depth_bounded_rollback
-def bounded_desc_exceeds_h(+st: M.EscrowState, +step: M.EscrowStep, +desc_depth: Nat, +max_depth: Nat,
+def bounded_desc_fail_h(
+  +st: M.EscrowState,
+  +step: M.EscrowStep,
+  +desc_depth: Nat,
+  +max_depth: Nat,
+  +err: M.EscrowErr,
+  +st_err: M.EscrowState,
+  hfail: {M.eval_escrow_step(st, step) == M.EscErr{err, st_err} : M.EscrowRes}
+) -> ({M.vm_exec_bounded_desc(st, step, desc_depth, max_depth) == M.vm_exec_escrow(st, step) : M.VmExecRes}
+      & {M.vm_ok(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == False{} : Bool}
+      & {M.vm_err(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == err : M.EscrowErr}
+      & {M.vm_state(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == st : M.EscrowState}
+      & {M.vm_payout(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == 0n : Nat}
+      & {M.vm_refund(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == M.step_sent_amount(step) : Nat}):
+  %Equal.sym(M.EscrowRes, M.eval_escrow_step(st, step), M.EscErr{err, st_err}, hfail) :
+    {M.vm_wrap_res_bounded(_, st, M.step_sent_amount(step), M.vm_desc_depth_ok(desc_depth, max_depth)) == M.vm_wrap_res(_, st, M.step_sent_amount(step), True{}) : M.VmExecRes}
+    & {M.vm_ok(M.vm_wrap_res_bounded(_, st, M.step_sent_amount(step), M.vm_desc_depth_ok(desc_depth, max_depth))) == False{} : Bool}
+    & {M.vm_err(M.vm_wrap_res_bounded(_, st, M.step_sent_amount(step), M.vm_desc_depth_ok(desc_depth, max_depth))) == err : M.EscrowErr}
+    & {M.vm_state(M.vm_wrap_res_bounded(_, st, M.step_sent_amount(step), M.vm_desc_depth_ok(desc_depth, max_depth))) == st : M.EscrowState}
+    & {M.vm_payout(M.vm_wrap_res_bounded(_, st, M.step_sent_amount(step), M.vm_desc_depth_ok(desc_depth, max_depth))) == 0n : Nat}
+    & {M.vm_refund(M.vm_wrap_res_bounded(_, st, M.step_sent_amount(step), M.vm_desc_depth_ok(desc_depth, max_depth))) == M.step_sent_amount(step) : Nat}
+  ({==}, ({==}, ({==}, ({==}, ({==}, {==})))))
+
+def bounded_desc_exceeds_h(
+  +st: M.EscrowState,
+  +step: M.EscrowStep,
+  +desc_depth: Nat,
+  +max_depth: Nat,
+  +rcp: Nat,
+  +pay: Nat,
+  +st_ok: M.EscrowState,
+  hok: {M.eval_escrow_step(st, step) == M.EscOk{rcp, pay, st_ok} : M.EscrowRes},
   hgt: {Nat.is_lt(max_depth, desc_depth) == True{} : Bool}
 ) -> ({M.vm_ok(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == False{} : Bool}
       & {M.vm_err(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == M.EErrMaxDescendantDepth{} : M.EscrowErr}
@@ -2652,33 +2683,69 @@ def bounded_desc_exceeds_h(+st: M.EscrowState, +step: M.EscrowStep, +desc_depth:
       & {M.vm_payout(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == 0n : Nat}
       & {M.vm_refund(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == M.step_sent_amount(step) : Nat}):
   hf = Arith.nat_le_false_of_lt(max_depth, desc_depth, hgt)
+  %Equal.sym(M.EscrowRes, M.eval_escrow_step(st, step), M.EscOk{rcp, pay, st_ok}, hok) :
+    {M.vm_ok(M.vm_wrap_res_bounded(_, st, M.step_sent_amount(step), M.vm_desc_depth_ok(desc_depth, max_depth))) == False{} : Bool}
+    & {M.vm_err(M.vm_wrap_res_bounded(_, st, M.step_sent_amount(step), M.vm_desc_depth_ok(desc_depth, max_depth))) == M.EErrMaxDescendantDepth{} : M.EscrowErr}
+    & {M.vm_state(M.vm_wrap_res_bounded(_, st, M.step_sent_amount(step), M.vm_desc_depth_ok(desc_depth, max_depth))) == st : M.EscrowState}
+    & {M.vm_payout(M.vm_wrap_res_bounded(_, st, M.step_sent_amount(step), M.vm_desc_depth_ok(desc_depth, max_depth))) == 0n : Nat}
+    & {M.vm_refund(M.vm_wrap_res_bounded(_, st, M.step_sent_amount(step), M.vm_desc_depth_ok(desc_depth, max_depth))) == M.step_sent_amount(step) : Nat}
   %sym_f(Nat.is_le(desc_depth, max_depth), hf) :
-    {M.vm_ok(M.vm_exec_bounded_desc_go(_, st, step)) == False{} : Bool}
-    & {M.vm_err(M.vm_exec_bounded_desc_go(_, st, step)) == M.EErrMaxDescendantDepth{} : M.EscrowErr}
-    & {M.vm_state(M.vm_exec_bounded_desc_go(_, st, step)) == st : M.EscrowState}
-    & {M.vm_payout(M.vm_exec_bounded_desc_go(_, st, step)) == 0n : Nat}
-    & {M.vm_refund(M.vm_exec_bounded_desc_go(_, st, step)) == M.step_sent_amount(step) : Nat}
+    {M.vm_ok(M.vm_wrap_desc_depth(_, st, M.step_sent_amount(step), rcp, pay, st_ok)) == False{} : Bool}
+    & {M.vm_err(M.vm_wrap_desc_depth(_, st, M.step_sent_amount(step), rcp, pay, st_ok)) == M.EErrMaxDescendantDepth{} : M.EscrowErr}
+    & {M.vm_state(M.vm_wrap_desc_depth(_, st, M.step_sent_amount(step), rcp, pay, st_ok)) == st : M.EscrowState}
+    & {M.vm_payout(M.vm_wrap_desc_depth(_, st, M.step_sent_amount(step), rcp, pay, st_ok)) == 0n : Nat}
+    & {M.vm_refund(M.vm_wrap_desc_depth(_, st, M.step_sent_amount(step), rcp, pay, st_ok)) == M.step_sent_amount(step) : Nat}
   ({==}, ({==}, ({==}, ({==}, {==}))))
+
+def vm_wrap_res_bounded_true_eq(res: M.EscrowRes, +st: M.EscrowState, +sent_amt: Nat) ->
+  {M.vm_wrap_res_bounded(res, st, sent_amt, True{}) == M.vm_wrap_res(res, st, sent_amt, True{}) : M.VmExecRes}:
+  match res:
+    case M.EscOk{_, _, _}:
+      {==}
+    case M.EscErr{_, _}:
+      {==}
 
 def bounded_desc_within_h(+st: M.EscrowState, +step: M.EscrowStep, +desc_depth: Nat, +max_depth: Nat,
   hle: {Nat.is_le(desc_depth, max_depth) == True{} : Bool}
 ) -> {M.vm_exec_bounded_desc(st, step, desc_depth, max_depth) == M.vm_exec_escrow(st, step) : M.VmExecRes}:
   %sym_t(Nat.is_le(desc_depth, max_depth), hle) :
-    {M.vm_exec_bounded_desc_go(_, st, step) == M.vm_exec_escrow(st, step) : M.VmExecRes}
-  {==}
+    {M.vm_wrap_res_bounded(M.eval_escrow_step(st, step), st, M.step_sent_amount(step), _) == M.vm_exec_escrow(st, step) : M.VmExecRes}
+  vm_wrap_res_bounded_true_eq(M.eval_escrow_step(st, step), st, M.step_sent_amount(step))
+
+def vm_wrap_res_bounded_false_conserves(res: M.EscrowRes, +st: M.EscrowState, +sent_amt: Nat) ->
+  ({Nat.add(M.total_locked_entries(M.vm_state(M.vm_wrap_res_bounded(res, st, sent_amt, False{}))),
+            Nat.add(M.vm_payout(M.vm_wrap_res_bounded(res, st, sent_amt, False{})),
+                    M.vm_refund(M.vm_wrap_res_bounded(res, st, sent_amt, False{}))))
+    == Nat.add(M.total_locked_entries(st), sent_amt) : Nat}
+   & ({M.vaults_match_entries(st) == True{} : Bool} ->
+      {M.vaults_match_entries(M.vm_state(M.vm_wrap_res_bounded(res, st, sent_amt, False{}))) == True{} : Bool})):
+  match res:
+    case M.EscOk{_, _, _}:
+      ({==}, h => h)
+    case M.EscErr{_, _}:
+      ({==}, h => h)
 
 def bounded_desc_conserves_h(depth_ok: Bool, +st: M.EscrowState, +step: M.EscrowStep) ->
-  ({Nat.add(M.total_locked_entries(M.vm_state(M.vm_exec_bounded_desc_go(depth_ok, st, step))),
-            Nat.add(M.vm_payout(M.vm_exec_bounded_desc_go(depth_ok, st, step)),
-                    M.vm_refund(M.vm_exec_bounded_desc_go(depth_ok, st, step))))
+  ({Nat.add(M.total_locked_entries(M.vm_state(M.vm_wrap_res_bounded(M.eval_escrow_step(st, step), st, M.step_sent_amount(step), depth_ok))),
+            Nat.add(M.vm_payout(M.vm_wrap_res_bounded(M.eval_escrow_step(st, step), st, M.step_sent_amount(step), depth_ok)),
+                    M.vm_refund(M.vm_wrap_res_bounded(M.eval_escrow_step(st, step), st, M.step_sent_amount(step), depth_ok))))
     == Nat.add(M.total_locked_entries(st), M.step_sent_amount(step)) : Nat}
    & ({M.vaults_match_entries(st) == True{} : Bool} ->
-      {M.vaults_match_entries(M.vm_state(M.vm_exec_bounded_desc_go(depth_ok, st, step))) == True{} : Bool})):
+      {M.vaults_match_entries(M.vm_state(M.vm_wrap_res_bounded(M.eval_escrow_step(st, step), st, M.step_sent_amount(step), depth_ok))) == True{} : Bool})):
   match depth_ok:
     case True{}:
+      %Equal.sym(M.VmExecRes,
+        M.vm_wrap_res_bounded(M.eval_escrow_step(st, step), st, M.step_sent_amount(step), True{}),
+        M.vm_exec_escrow(st, step),
+        vm_wrap_res_bounded_true_eq(M.eval_escrow_step(st, step), st, M.step_sent_amount(step))) :
+        ({Nat.add(M.total_locked_entries(M.vm_state(_)),
+                  Nat.add(M.vm_payout(_), M.vm_refund(_)))
+          == Nat.add(M.total_locked_entries(st), M.step_sent_amount(step)) : Nat}
+         & ({M.vaults_match_entries(st) == True{} : Bool} ->
+            {M.vaults_match_entries(M.vm_state(_)) == True{} : Bool}))
       vault_keeps_value_step(st, step, True{})
     case False{}:
-      ({==}, h => h)
+      vm_wrap_res_bounded_false_conserves(M.eval_escrow_step(st, step), st, M.step_sent_amount(step))
 
 def Laws.descendant_depth_bounded_rollback(st, step, desc_depth, max_depth):
   pair_elim(
@@ -2688,12 +2755,22 @@ def Laws.descendant_depth_bounded_rollback(st, step, desc_depth, max_depth):
      == Nat.add(M.total_locked_entries(st), M.step_sent_amount(step)) : Nat},
     ({M.vaults_match_entries(st) == True{} : Bool} ->
      {M.vaults_match_entries(M.vm_state(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth))) == True{} : Bool}),
-    ({Nat.is_lt(max_depth, desc_depth) == True{} : Bool} ->
-     {M.vm_ok(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == False{} : Bool}
-     & {M.vm_err(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == M.EErrMaxDescendantDepth{} : M.EscrowErr}
+    (@+err: M.EscrowErr -> @+st_err: M.EscrowState ->
+     {M.eval_escrow_step(st, step) == M.EscErr{err, st_err} : M.EscrowRes} ->
+     {M.vm_exec_bounded_desc(st, step, desc_depth, max_depth) == M.vm_exec_escrow(st, step) : M.VmExecRes}
+     & {M.vm_ok(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == False{} : Bool}
+     & {M.vm_err(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == err : M.EscrowErr}
      & {M.vm_state(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == st : M.EscrowState}
      & {M.vm_payout(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == 0n : Nat}
      & {M.vm_refund(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == M.step_sent_amount(step) : Nat})
+    & (@+rcp: Nat -> @+pay: Nat -> @+st_ok: M.EscrowState ->
+       {M.eval_escrow_step(st, step) == M.EscOk{rcp, pay, st_ok} : M.EscrowRes} ->
+       {Nat.is_lt(max_depth, desc_depth) == True{} : Bool} ->
+       {M.vm_ok(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == False{} : Bool}
+       & {M.vm_err(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == M.EErrMaxDescendantDepth{} : M.EscrowErr}
+       & {M.vm_state(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == st : M.EscrowState}
+       & {M.vm_payout(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == 0n : Nat}
+       & {M.vm_refund(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth)) == M.step_sent_amount(step) : Nat})
     & ({Nat.is_le(desc_depth, max_depth) == True{} : Bool} ->
        {M.vm_exec_bounded_desc(st, step, desc_depth, max_depth) == M.vm_exec_escrow(st, step) : M.VmExecRes})
     & {Nat.add(M.total_locked_entries(M.vm_state(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth))),
@@ -2704,9 +2781,10 @@ def Laws.descendant_depth_bounded_rollback(st, step, desc_depth, max_depth):
        {M.vaults_match_entries(M.vm_state(M.vm_exec_bounded_desc(st, step, desc_depth, max_depth))) == True{} : Bool}),
     bounded_desc_conserves_h(M.vm_desc_depth_ok(desc_depth, max_depth), st, step),
     h_cons => h_vm =>
-      (hgt => bounded_desc_exceeds_h(st, step, desc_depth, max_depth, hgt),
-        (hle => bounded_desc_within_h(st, step, desc_depth, max_depth, hle),
-          (h_cons, h_vm))))
+      (err => st_err => hfail => bounded_desc_fail_h(st, step, desc_depth, max_depth, err, st_err, hfail),
+        (rcp => pay => st_ok => hok => hgt => bounded_desc_exceeds_h(st, step, desc_depth, max_depth, rcp, pay, st_ok, hok, hgt),
+          (hle => bounded_desc_within_h(st, step, desc_depth, max_depth, hle),
+            (h_cons, h_vm)))))
 
 # Law 5: only_the_maker_reclaims
 def only_maker_htlc(st: M.EscrowState, +id: Nat, +maker: Nat, +sender: Nat, +now: Nat, +tk: Nat, +amt: Nat, +exp: Nat, +ht: Nat, +kms: Nat, +hl: Nat,

@@ -122,14 +122,25 @@ def w_16() -> Bool:
         Bool.not(M.tc_not_due_safe(16n, 10n, 5n)))))
 
 # 17. bridge-redeem-ignores-pair-addr / bridge-redeem-ignores-redeemable (PR #359)
+# Exercises the modeled unwrap -> SetTokenPair -> redeem transition directly.
 def w_17() -> Bool:
+  bs0 = {M.BState{Nil{}, 100n} : M.BridgeState}
+  +u = M.bridge_unwrap_pair(True{}, bs0, 7n, 0n, 10n, 40n, False{}, 7n, 42n)
+  +bs_reg = M.bres_state(u)
+  +r_ok = M.bridge_redeem_with_pair(True{}, bs_reg, 7n, 0n, 15n, 5n, 7n, 42n, True{})
+  +r_bad_addr = M.bridge_redeem_with_pair(True{}, bs_reg, 7n, 0n, 15n, 5n, 7n, 99n, True{})
+  +r_bad_zts = M.bridge_redeem_with_pair(True{}, bs_reg, 7n, 0n, 15n, 5n, 8n, 42n, True{})
+  +r_unred = M.bridge_redeem_with_pair(True{}, bs_reg, 7n, 0n, 15n, 5n, 7n, 42n, False{})
   Bool.and(
-    M.bridge_redeem_pair_check(7n, 42n, 7n, 42n, True{}),
+    Bool.and(M.bstatus_ok(M.bres_status(r_ok)),
+      Bool.and(Nat.is_eq(M.bres_paid(r_ok), 40n), Nat.is_eq(M.bstate_locked(M.bres_state(r_ok)), 60n))),
     Bool.and(
-      Bool.not(M.bridge_redeem_pair_check(7n, 42n, 7n, 99n, True{})),
+      Bool.and(Bool.not(M.bstatus_ok(M.bres_status(r_bad_addr))),
+        Bool.and(Nat.is_eq(M.bres_paid(r_bad_addr), 0n), Nat.is_eq(M.bstate_locked(M.bres_state(r_bad_addr)), 100n))),
       Bool.and(
-        Bool.not(M.bridge_redeem_pair_check(7n, 42n, 8n, 42n, True{})),
-        Bool.not(M.bridge_redeem_pair_check(7n, 42n, 7n, 42n, False{})))))
+        Bool.and(Bool.not(M.bstatus_ok(M.bres_status(r_bad_zts))), Nat.is_eq(M.bstate_locked(M.bres_state(r_bad_zts)), 100n)),
+        Bool.and(Bool.not(M.bstatus_ok(M.bres_status(r_unred))),
+          Bool.and(Nat.is_eq(M.bres_paid(r_unred), 0n), Nat.is_eq(M.bstate_locked(M.bres_state(r_unred)), 100n))))))
 
 def main() -> Bool:
   Bool.and(w_01(),

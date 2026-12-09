@@ -870,30 +870,73 @@ def drop_contract_prefix(xs: List<&2, SelectedEntry>) -> List<&2, SelectedEntry>
     case SEntry{KindUser{}, a, h, bid, w, p, pl} <> rest:
       SEntry{KindUser{}, a, h, bid, w, p, pl} <> rest
 
-def cb_whole_branch(
-  m: Maybe<&2, List<&2, SelectedEntry>>,
-  skip_ok: Bool,
-  cont: List<&2, SelectedEntry> -> Bool
-) -> Bool:
-  match m:
-    case Some{rem}:
-      Bool.or(cont(rem), skip_ok)
-    case None{}:
-      skip_ok
+def entries_eq(xs: List<&2, SelectedEntry>, ys: List<&2, SelectedEntry>) -> Bool:
+  match xs ys:
+    case Nil{} Nil{}:
+      True{}
+    case x <> xrest y <> yrest:
+      Bool.and(entry_eq(x, y), entries_eq(xrest, yrest))
+    case _ _:
+      False{}
 
-def contract_batches_whole(cbs: List<&2, ContractBatch>, +es: List<&2, SelectedEntry>) -> Bool:
+def bool_list_head(xs: List<&2, Bool>) -> Bool:
+  match xs:
+    case Nil{}:
+      False{}
+    case b <> _:
+      b
+
+def bool_list_tail(xs: List<&2, Bool>) -> List<&2, Bool>:
+  match xs:
+    case Nil{}:
+      Nil{}
+    case _ <> rest:
+      rest
+
+def cb_match_shift(
+  pref: List<&2, SelectedEntry>,
+  es: List<&2, SelectedEntry>,
+  row: List<&2, Bool>
+) -> Bool:
+  match pref:
+    case Nil{}:
+      bool_list_head(row)
+    case p <> prest:
+      match es row:
+        case x <> xrest _ <> rrest:
+          Bool.and(entry_eq(p, x), cb_match_shift(prest, xrest, rrest))
+        case _ _:
+          False{}
+
+def cb_dp_base(es: List<&2, SelectedEntry>) -> List<&2, Bool>:
+  match es:
+    case Nil{}:
+      [True{}]
+    case _ <> rest:
+      False{} <> cb_dp_base(rest)
+
+def cb_dp_row(
+  +cb_es: List<&2, SelectedEntry>,
+  suf: List<&2, SelectedEntry>,
+  next_row: List<&2, Bool>
+) -> List<&2, Bool>:
+  match suf next_row:
+    case Nil{} +b <> brest:
+      [Bool.or(cb_match_shift(cb_es, Nil{}, b <> brest), b)]
+    case e <> +srest +b <> +brest:
+      Bool.or(cb_match_shift(cb_es, e <> srest, b <> brest), b) <> cb_dp_row(cb_es, srest, brest)
+    case _ _:
+      Nil{}
+
+def cb_dp(cbs: List<&2, ContractBatch>, +es: List<&2, SelectedEntry>) -> List<&2, Bool>:
   match cbs:
     case Nil{}:
-      match es:
-        case Nil{}:
-          True{}
-        case _ <> _:
-          False{}
-    case cb <> +rest:
-      cb_whole_branch(
-        strip_entries_prefix(batch_to_entries(cb), es),
-        contract_batches_whole(rest, es),
-        rem => contract_batches_whole(rest, rem))
+      cb_dp_base(es)
+    case cb <> rest:
+      cb_dp_row(batch_to_entries(cb), es, cb_dp(rest, es))
+
+def contract_batches_whole(cbs: List<&2, ContractBatch>, es: List<&2, SelectedEntry>) -> Bool:
+  bool_list_head(cb_dp(cbs, es))
 
 def verifier_within_budgets(+u: Usage, +b: Budgets) -> Bool:
   Bool.and(usage_within_wire(u, b),

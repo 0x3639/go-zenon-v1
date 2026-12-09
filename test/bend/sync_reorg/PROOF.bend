@@ -375,9 +375,60 @@ def verify_batch_parallel_go_eq(xs, idx):
         M.verify_batch_serial_step(M.verify_item_serial(m), idx, next_i => M.verify_batch_serial_go(rest, next_i)),
         e1, e2)
 
+law serial_batch_all_valid_go:
+  for +xs: List<&2, M.MomItem>
+  for +idx: Nat
+  for hv: {M.all_items_valid(xs) == True{} : Bool}
+  {M.verify_batch_serial_go(xs, idx) == M.VRes{Nat.add(idx, List.length(&2, M.MomItem, xs)), M.VOk{}} : M.VerifyRes}
+
+def serial_batch_all_valid_go(xs, idx, hv):
+  match xs:
+    case Nil{}:
+      cong(Nat, M.VerifyRes, idx, Nat.add(idx, 0n), i => M.VRes{i, M.VOk{}},
+        Equal.sym(Nat, Nat.add(idx, 0n), idx, Arith.add_zero_r(idx)))
+    case M.MItem{c, h, s, p, st} <> +rest:
+      match c h s p st:
+        case True{} True{} True{} True{} True{}:
+          Equal.trans(M.VerifyRes,
+            M.verify_batch_serial_go(rest, 1n+idx),
+            M.VRes{Nat.add(1n+idx, List.length(&2, M.MomItem, rest)), M.VOk{}},
+            M.VRes{Nat.add(idx, 1n+List.length(&2, M.MomItem, rest)), M.VOk{}},
+            serial_batch_all_valid_go(rest, 1n+idx, hv),
+            cong(Nat, M.VerifyRes,
+              1n+Nat.add(idx, List.length(&2, M.MomItem, rest)),
+              Nat.add(idx, 1n+List.length(&2, M.MomItem, rest)),
+              i => M.VRes{i, M.VOk{}},
+              Equal.sym(Nat, Nat.add(idx, 1n+List.length(&2, M.MomItem, rest)), 1n+Nat.add(idx, List.length(&2, M.MomItem, rest)), Arith.add_succ_r(idx, List.length(&2, M.MomItem, rest)))))
+        case False{} _ _ _ _:
+          Arith.absurd(
+            {M.verify_batch_serial_go(M.MItem{False{}, h, s, p, st} <> rest, idx) == M.VRes{Nat.add(idx, 1n+List.length(&2, M.MomItem, rest)), M.VOk{}} : M.VerifyRes},
+            Arith.bool_false_ne_true(hv))
+        case True{} False{} _ _ _:
+          Arith.absurd(
+            {M.verify_batch_serial_go(M.MItem{True{}, False{}, s, p, st} <> rest, idx) == M.VRes{Nat.add(idx, 1n+List.length(&2, M.MomItem, rest)), M.VOk{}} : M.VerifyRes},
+            Arith.bool_false_ne_true(hv))
+        case True{} True{} False{} _ _:
+          Arith.absurd(
+            {M.verify_batch_serial_go(M.MItem{True{}, True{}, False{}, p, st} <> rest, idx) == M.VRes{Nat.add(idx, 1n+List.length(&2, M.MomItem, rest)), M.VOk{}} : M.VerifyRes},
+            Arith.bool_false_ne_true(hv))
+        case True{} True{} True{} False{} _:
+          Arith.absurd(
+            {M.verify_batch_serial_go(M.MItem{True{}, True{}, True{}, False{}, st} <> rest, idx) == M.VRes{Nat.add(idx, 1n+List.length(&2, M.MomItem, rest)), M.VOk{}} : M.VerifyRes},
+            Arith.bool_false_ne_true(hv))
+        case True{} True{} True{} True{} False{}:
+          Arith.absurd(
+            {M.verify_batch_serial_go(M.MItem{True{}, True{}, True{}, True{}, False{}} <> rest, idx) == M.VRes{Nat.add(idx, 1n+List.length(&2, M.MomItem, rest)), M.VOk{}} : M.VerifyRes},
+            Arith.bool_false_ne_true(hv))
+
 # Law 1
 def Laws.parallel_preverify_matches_serial(xs):
-  verify_batch_parallel_go_eq(xs, 0n)
+  (verify_batch_parallel_go_eq(xs, 0n),
+   hv => Equal.trans(M.VerifyRes,
+     M.verify_batch_parallel(xs),
+     M.verify_batch_serial(xs),
+     M.VRes{List.length(&2, M.MomItem, xs), M.VOk{}},
+     verify_batch_parallel_go_eq(xs, 0n),
+     serial_batch_all_valid_go(xs, 0n, hv)))
 
 # Law 2
 def Laws.parallel_error_precedence_context_before_crypto(h_ok, s_ok, p_ok, st_ok, rest):
@@ -458,7 +509,7 @@ law reorg_misplaced_dispatch:
   for +origin_peer: Nat
   for h_gt_fr: {Nat.is_lt(List.length(&2, Nat, ch), fork_h) == b_gt_fr : Bool}
   for h_deep: {Nat.is_lt(30n, Nat.sub(List.length(&2, Nat, ch), fork_h)) == b_deep : Bool}
-  for h_or: {Bool.or(b_gt_fr, Bool.or(b_deep, Bool.and(Nat.is_le(fin, List.length(&2, Nat, ch)), Nat.is_lt(fork_h, fin)))) == True{} : Bool}
+  for h_or: {Bool.or(b_gt_fr, Bool.or(b_deep, Nat.is_lt(Nat.sub(List.length(&2, Nat, ch), fin), Nat.sub(List.length(&2, Nat, ch), fork_h)))) == True{} : Bool}
   {M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)
    == M.RRes{M.ReorgErrMisplaced{}, M.SChain{ch, mp, fin}} : M.ReorgRes}
 
@@ -491,19 +542,14 @@ def reorg_misplaced_dispatch(b_gt_fr, b_deep, ch, mp, fin, fork_h, side, origin_
       +frontier = List.length(&2, Nat, ch)
       +depth = Nat.sub(frontier, fork_h)
       +cap = M.effective_reorg_cap(frontier, fin)
-      and_k(Nat.is_le(fin, frontier), Nat.is_lt(fork_h, fin),
-        {M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer) == M.RRes{M.ReorgErrMisplaced{}, M.SChain{ch, mp, fin}} : M.ReorgRes},
-        h_or,
-        h_fin => h_below =>
-          h_sub_lt = nat_sub_lt_anti_r(frontier, fork_h, fin, h_below, h_fin)
-          h_cap_lt = nat_le_lt_trans(cap, Nat.sub(frontier, fin), depth, nat_min_le_r(30n, Nat.sub(frontier, fin)), h_sub_lt)
-          h_not_le = nat_lt_not_le_bool(cap, depth, h_cap_lt)
-          h_ok_f = bool_and_false_r(Nat.is_le(fork_h, frontier), Nat.is_le(depth, cap), h_not_le)
-          cong(Bool, M.ReorgRes,
-            Bool.and(Nat.is_le(fork_h, frontier), Nat.is_le(depth, cap)),
-            False{},
-            b => M.reorg_check_depth(b, ch, mp, fin, frontier, fork_h, depth, side, origin_peer),
-            h_ok_f))
+      h_cap_lt = nat_le_lt_trans(cap, Nat.sub(frontier, fin), depth, nat_min_le_r(30n, Nat.sub(frontier, fin)), h_or)
+      h_not_le = nat_lt_not_le_bool(cap, depth, h_cap_lt)
+      h_ok_f = bool_and_false_r(Nat.is_le(fork_h, frontier), Nat.is_le(depth, cap), h_not_le)
+      cong(Bool, M.ReorgRes,
+        Bool.and(Nat.is_le(fork_h, frontier), Nat.is_le(depth, cap)),
+        False{},
+        b => M.reorg_check_depth(b, ch, mp, fin, frontier, fork_h, depth, side, origin_peer),
+        h_ok_f)
 
 law len_drop:
   for n: Nat

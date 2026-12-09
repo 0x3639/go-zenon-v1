@@ -3,7 +3,7 @@ name: Bend laws
 # Checks all 11 formal Bend 2.0.40 protocol suites in test/bend/
 # (arith_abi, storage_overlay, plasma, pool_recency, elections_index, ledger,
 # rewards, escrow, bridge_swap, sync_reorg, selector_rpc — 163 universal laws,
-# 1,624 proofs/lemmas, 196 witnessed mutants, and 48 Go -overlay fault-injection
+# 1,710 proofs/lemmas, 196 witnessed mutants, and 48 Go -overlay fault-injection
 # checks; see spec/09-BEND-FORMAL-VERIFICATION.md).
 #
 # Runs on PRs and pushes to `main`, `dev`, and `release/**` (plus manual

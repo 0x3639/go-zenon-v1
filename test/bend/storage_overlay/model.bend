@@ -309,6 +309,25 @@ def rw_undo(r: RewindRes) -> List<&2, UndoEntry>:
     case RW{_, u}:
       u
 
+def ov_entries(st: Overlay) -> List<&2, OvEntry>:
+  match st:
+    case Ov{_, _, entries, _, _}:
+      entries
+
+def ov_checkpoints(st: Overlay) -> List<&2, Nat>:
+  match st:
+    case Ov{_, _, _, _, cps}:
+      cps
+
+def ov_val_to_patch_lookup(mv: Maybe<&2, OvVal>) -> PatchLookup:
+  match mv:
+    case None{}:
+      PNone{}
+    case Some{OvPut{v}}:
+      FoundPut{v}
+    case Some{OvDel{}}:
+      FoundDel{}
+
 def empty_overlay(base: List<&2, KVEntry>, hot: List<&2, KVEntry>) -> Overlay:
   Ov{base, hot, Nil{}, Nil{}, Nil{}}
 

@@ -1553,15 +1553,407 @@ def ds_apply_live_ops_preserves_snap(ops, ds):
         ds_apply_live_ops_preserves_snap(rest, M.ds_apply_live_op(op, ds)),
         ds_apply_live_op_preserves_snap(op, ds))
 
-def Laws.epoch_snapshot_isolated_across_live_ops(ops, ds, bk, nt):
+law credit_acct_nil_supply:
+  for a: Nat
+  for +amt: Nat
+  {M.total_znn_supply(M.credit_acct_nil(a, amt)) == amt : Nat}
+
+def credit_acct_nil_supply(a, amt):
+  match amt:
+    case 0n:
+      {==}
+    case 1n+ap:
+      Arith.add_zero_r(1n+ap)
+
+law credit_acct_step_supply:
+  for hit: Bool
+  for k: Nat
+  for +z: Nat
+  for d: Maybe<&2, Nat>
+  for +rest: List<&2, M.DelegAcct>
+  for +rec_rest: List<&2, M.DelegAcct>
+  for +amt: Nat
+  for ih: {M.total_znn_supply(rec_rest) == Nat.add(M.total_znn_supply(rest), amt) : Nat}
+  {M.total_znn_supply(M.credit_acct_step(hit, k, z, d, rest, rec_rest, amt)) ==
+   Nat.add(Nat.add(z, M.total_znn_supply(rest)), amt) : Nat}
+
+def credit_acct_step_supply(hit, k, z, d, rest, rec_rest, amt, ih):
+  match hit:
+    case True{}:
+      +s = M.total_znn_supply(rest)
+      Equal.trans(Nat,
+        Nat.add(Nat.add(z, amt), s),
+        Nat.add(z, Nat.add(amt, s)),
+        Nat.add(Nat.add(z, s), amt),
+        Arith.add_assoc(z, amt, s),
+        Equal.trans(Nat,
+          Nat.add(z, Nat.add(amt, s)),
+          Nat.add(z, Nat.add(s, amt)),
+          Nat.add(Nat.add(z, s), amt),
+          cong(Nat, Nat, Nat.add(amt, s), Nat.add(s, amt), x => Nat.add(z, x), Arith.add_comm(amt, s)),
+          Equal.sym(Nat, Nat.add(Nat.add(z, s), amt), Nat.add(z, Nat.add(s, amt)), Arith.add_assoc(z, s, amt))))
+    case False{}:
+      +s = M.total_znn_supply(rest)
+      Equal.trans(Nat,
+        Nat.add(z, M.total_znn_supply(rec_rest)),
+        Nat.add(z, Nat.add(s, amt)),
+        Nat.add(Nat.add(z, s), amt),
+        cong(Nat, Nat, M.total_znn_supply(rec_rest), Nat.add(s, amt), x => Nat.add(z, x), ih),
+        Equal.sym(Nat, Nat.add(Nat.add(z, s), amt), Nat.add(z, Nat.add(s, amt)), Arith.add_assoc(z, s, amt)))
+
+law credit_acct_supply:
+  for accts: List<&2, M.DelegAcct>
+  for +a: Nat
+  for +amt: Nat
+  {M.total_znn_supply(M.credit_acct(accts, a, amt)) == Nat.add(M.total_znn_supply(accts), amt) : Nat}
+
+def credit_acct_supply(accts, a, amt):
+  match accts:
+    case Nil{}:
+      credit_acct_nil_supply(a, amt)
+    case M.DAcct{+k, +z, +d} <> +rest:
+      credit_acct_step_supply(Nat.is_eq(k, a), k, z, d, rest, M.credit_acct(rest, a, amt), amt,
+        credit_acct_supply(rest, a, amt))
+
+law debit_acct_step_supply:
+  for hit: Bool
+  for k: Nat
+  for +z: Nat
+  for d: Maybe<&2, Nat>
+  for +rest: List<&2, M.DelegAcct>
+  for +rec_rest: List<&2, M.DelegAcct>
+  for +a: Nat
+  for +amt: Nat
+  for hle: {Nat.is_le(amt, M.pick_nat(hit, z, M.acct_bal(rest, a))) == True{} : Bool}
+  for ih: ({Nat.is_le(amt, M.acct_bal(rest, a)) == True{} : Bool} ->
+             {Nat.add(M.total_znn_supply(rec_rest), amt) == M.total_znn_supply(rest) : Nat})
+  {Nat.add(M.total_znn_supply(M.debit_acct_step(hit, k, z, d, rest, rec_rest, amt)), amt) ==
+   Nat.add(z, M.total_znn_supply(rest)) : Nat}
+
+def debit_acct_step_supply(hit, k, z, d, rest, rec_rest, a, amt, hle, ih):
+  match hit hle:
+    case True{} ht:
+      +s = M.total_znn_supply(rest)
+      +dz = Nat.sub(z, amt)
+      e1 = Equal.trans(Nat,
+        Nat.add(Nat.add(dz, s), amt),
+        Nat.add(dz, Nat.add(s, amt)),
+        Nat.add(dz, Nat.add(amt, s)),
+        Arith.add_assoc(dz, s, amt),
+        cong(Nat, Nat, Nat.add(s, amt), Nat.add(amt, s), x => Nat.add(dz, x), Arith.add_comm(s, amt)))
+      e2 = Equal.trans(Nat,
+        Nat.add(dz, Nat.add(amt, s)),
+        Nat.add(Nat.add(dz, amt), s),
+        Nat.add(Nat.add(amt, dz), s),
+        Equal.sym(Nat, Nat.add(Nat.add(dz, amt), s), Nat.add(dz, Nat.add(amt, s)), Arith.add_assoc(dz, amt, s)),
+        cong(Nat, Nat, Nat.add(dz, amt), Nat.add(amt, dz), x => Nat.add(x, s), Arith.add_comm(dz, amt)))
+      e3 = cong(Nat, Nat, Nat.add(amt, dz), z, x => Nat.add(x, s), Arith.nat_le_add_sub(z, amt, ht))
+      Equal.trans(Nat,
+        Nat.add(Nat.add(dz, s), amt),
+        Nat.add(Nat.add(amt, dz), s),
+        Nat.add(z, s),
+        Equal.trans(Nat, Nat.add(Nat.add(dz, s), amt), Nat.add(dz, Nat.add(amt, s)), Nat.add(Nat.add(amt, dz), s), e1, e2),
+        e3)
+    case False{} hf:
+      +s = M.total_znn_supply(rest)
+      Equal.trans(Nat,
+        Nat.add(Nat.add(z, M.total_znn_supply(rec_rest)), amt),
+        Nat.add(z, Nat.add(M.total_znn_supply(rec_rest), amt)),
+        Nat.add(z, s),
+        Arith.add_assoc(z, M.total_znn_supply(rec_rest), amt),
+        cong(Nat, Nat, Nat.add(M.total_znn_supply(rec_rest), amt), s, x => Nat.add(z, x), ih(hf)))
+
+law debit_acct_supply:
+  for accts: List<&2, M.DelegAcct>
+  for +a: Nat
+  for +amt: Nat
+  for hle: {Nat.is_le(amt, M.acct_bal(accts, a)) == True{} : Bool}
+  {Nat.add(M.total_znn_supply(M.debit_acct(accts, a, amt)), amt) == M.total_znn_supply(accts) : Nat}
+
+def debit_acct_supply(accts, a, amt, hle):
+  match accts hle:
+    case Nil{} h0:
+      nat_le_antisym(amt, 0n, h0, Arith.nat_le_zero(amt))
+    case M.DAcct{+k, +z, +d} <> +rest h1:
+      debit_acct_step_supply(Nat.is_eq(k, a), k, z, d, rest, M.debit_acct(rest, a, amt), a, amt, h1,
+        hr => debit_acct_supply(rest, a, amt, hr))
+
+law transfer_acct_go_supply:
+  for ok: Bool
+  for +accts: List<&2, M.DelegAcct>
+  for +from: Nat
+  for +to: Nat
+  for +amt: Nat
+  for hok: {Nat.is_le(amt, M.acct_bal(accts, from)) == ok : Bool}
+  {M.total_znn_supply(M.transfer_acct_go(ok, accts, from, to, amt)) == M.total_znn_supply(accts) : Nat}
+
+def transfer_acct_go_supply(ok, accts, from, to, amt, hok):
+  match ok hok:
+    case False{} _:
+      {==}
+    case True{} ht:
+      Equal.trans(Nat,
+        M.total_znn_supply(M.credit_acct(M.debit_acct(accts, from, amt), to, amt)),
+        Nat.add(M.total_znn_supply(M.debit_acct(accts, from, amt)), amt),
+        M.total_znn_supply(accts),
+        credit_acct_supply(M.debit_acct(accts, from, amt), to, amt),
+        debit_acct_supply(accts, from, amt, ht))
+
+law transfer_acct_supply:
+  for +accts: List<&2, M.DelegAcct>
+  for +from: Nat
+  for +to: Nat
+  for +amt: Nat
+  {M.total_znn_supply(M.transfer_acct(accts, from, to, amt)) == M.total_znn_supply(accts) : Nat}
+
+def transfer_acct_supply(accts, from, to, amt):
+  transfer_acct_go_supply(Nat.is_le(amt, M.acct_bal(accts, from)), accts, from, to, amt, {==})
+
+law ds_apply_live_op_supply:
+  for op: M.LiveDelegOp
+  for ds: M.DelegState
+  {M.total_znn_supply(M.ds_live(M.ds_apply_live_op(op, ds))) ==
+   Nat.add(M.total_znn_supply(M.ds_live(ds)), M.live_op_credit_amt(op)) : Nat}
+
+def ds_apply_live_op_supply(op, ds):
+  match op:
+    case M.OpLiveDelegate{a, p}:
+      match ds:
+        case M.DState{+live, _}:
+          Equal.trans(Nat,
+            M.total_znn_supply(M.delegate_acct(live, a, p)),
+            M.total_znn_supply(live),
+            Nat.add(M.total_znn_supply(live), 0n),
+            delegate_acct_supply_eq(live, a, p),
+            Equal.sym(Nat, Nat.add(M.total_znn_supply(live), 0n), M.total_znn_supply(live), Arith.add_zero_r(M.total_znn_supply(live))))
+    case M.OpLiveUndelegate{a}:
+      match ds:
+        case M.DState{+live, _}:
+          Equal.trans(Nat,
+            M.total_znn_supply(M.undelegate_acct(live, a)),
+            M.total_znn_supply(live),
+            Nat.add(M.total_znn_supply(live), 0n),
+            undelegate_acct_supply_eq(live, a),
+            Equal.sym(Nat, Nat.add(M.total_znn_supply(live), 0n), M.total_znn_supply(live), Arith.add_zero_r(M.total_znn_supply(live))))
+    case M.OpLiveCredit{a, amt}:
+      match ds:
+        case M.DState{+live, _}:
+          credit_acct_supply(live, a, amt)
+    case M.OpLiveTransfer{from, to, amt}:
+      match ds:
+        case M.DState{+live, _}:
+          Equal.trans(Nat,
+            M.total_znn_supply(M.transfer_acct(live, from, to, amt)),
+            M.total_znn_supply(live),
+            Nat.add(M.total_znn_supply(live), 0n),
+            transfer_acct_supply(live, from, to, amt),
+            Equal.sym(Nat, Nat.add(M.total_znn_supply(live), 0n), M.total_znn_supply(live), Arith.add_zero_r(M.total_znn_supply(live))))
+
+law ds_apply_live_ops_supply:
+  for ops: List<&2, M.LiveDelegOp>
+  for +ds: M.DelegState
+  {M.total_znn_supply(M.ds_live(M.ds_apply_live_ops(ops, ds))) ==
+   Nat.add(M.total_znn_supply(M.ds_live(ds)), M.live_ops_total_credits(ops)) : Nat}
+
+def ds_apply_live_ops_supply(ops, ds):
+  match ops:
+    case Nil{}:
+      Equal.sym(Nat, Nat.add(M.total_znn_supply(M.ds_live(ds)), 0n), M.total_znn_supply(M.ds_live(ds)),
+        Arith.add_zero_r(M.total_znn_supply(M.ds_live(ds))))
+    case +op <> +rest:
+      +ds1 = M.ds_apply_live_op(op, ds)
+      e1 = ds_apply_live_ops_supply(rest, ds1)
+      e2 = cong(Nat, Nat, M.total_znn_supply(M.ds_live(ds1)),
+             Nat.add(M.total_znn_supply(M.ds_live(ds)), M.live_op_credit_amt(op)),
+             x => Nat.add(x, M.live_ops_total_credits(rest)),
+             ds_apply_live_op_supply(op, ds))
+      e3 = Arith.add_assoc(M.total_znn_supply(M.ds_live(ds)), M.live_op_credit_amt(op), M.live_ops_total_credits(rest))
+      Equal.trans(Nat,
+        M.total_znn_supply(M.ds_live(M.ds_apply_live_ops(rest, ds1))),
+        Nat.add(M.total_znn_supply(M.ds_live(ds1)), M.live_ops_total_credits(rest)),
+        Nat.add(M.total_znn_supply(M.ds_live(ds)), Nat.add(M.live_op_credit_amt(op), M.live_ops_total_credits(rest))),
+        e1,
+        Equal.trans(Nat,
+          Nat.add(M.total_znn_supply(M.ds_live(ds1)), M.live_ops_total_credits(rest)),
+          Nat.add(Nat.add(M.total_znn_supply(M.ds_live(ds)), M.live_op_credit_amt(op)), M.live_ops_total_credits(rest)),
+          Nat.add(M.total_znn_supply(M.ds_live(ds)), Nat.add(M.live_op_credit_amt(op), M.live_ops_total_credits(rest))),
+          e2, e3))
+
+law credit_acct_nil_bal:
+  for +a: Nat
+  for +amt: Nat
+  {M.acct_bal(M.credit_acct_nil(a, amt), a) == amt : Nat}
+
+def credit_acct_nil_bal(a, amt):
+  match amt:
+    case 0n:
+      {==}
+    case 1n+ap:
+      %sym_t(Nat.is_eq(a, a), Arith.nat_eq_refl(a)) : {M.pick_nat(_, 1n+ap, 0n) == 1n+ap : Nat}
+      {==}
+
+law credit_acct_step_bal:
+  for hit: Bool
+  for +k: Nat
+  for +z: Nat
+  for d: Maybe<&2, Nat>
+  for +rest: List<&2, M.DelegAcct>
+  for +rec_rest: List<&2, M.DelegAcct>
+  for +a: Nat
+  for +amt: Nat
+  for hhit: {Nat.is_eq(k, a) == hit : Bool}
+  for ih: {M.acct_bal(rec_rest, a) == Nat.add(M.acct_bal(rest, a), amt) : Nat}
+  {M.acct_bal(M.credit_acct_step(hit, k, z, d, rest, rec_rest, amt), a) ==
+   Nat.add(M.pick_nat(hit, z, M.acct_bal(rest, a)), amt) : Nat}
+
+def credit_acct_step_bal(hit, k, z, d, rest, rec_rest, a, amt, hhit, ih):
+  match hit hhit:
+    case True{} ht:
+      %sym_t(Nat.is_eq(k, a), ht) : {M.pick_nat(_, Nat.add(z, amt), M.acct_bal(rest, a)) == Nat.add(z, amt) : Nat}
+      {==}
+    case False{} hf:
+      %sym_f(Nat.is_eq(k, a), hf) : {M.pick_nat(_, z, M.acct_bal(rec_rest, a)) == Nat.add(M.acct_bal(rest, a), amt) : Nat}
+      ih
+
+law credit_acct_bal_eq:
+  for accts: List<&2, M.DelegAcct>
+  for +a: Nat
+  for +amt: Nat
+  {M.acct_bal(M.credit_acct(accts, a, amt), a) == Nat.add(M.acct_bal(accts, a), amt) : Nat}
+
+def credit_acct_bal_eq(accts, a, amt):
+  match accts:
+    case Nil{}:
+      credit_acct_nil_bal(a, amt)
+    case M.DAcct{+k, +z, +d} <> +rest:
+      credit_acct_step_bal(Nat.is_eq(k, a), k, z, d, rest, M.credit_acct(rest, a, amt), a, amt, {==},
+        credit_acct_bal_eq(rest, a, amt))
+
+law credit_acct_nil_deleg:
+  for a: Nat
+  for amt: Nat
+  {M.total_delegated_weight(M.credit_acct_nil(a, amt)) == 0n : Nat}
+
+def credit_acct_nil_deleg(a, amt):
+  match amt:
+    case 0n:
+      {==}
+    case 1n+_:
+      {==}
+
+law credit_acct_missing_preserves_deleg:
+  for accts: List<&2, M.DelegAcct>
+  for +a: Nat
+  for +amt: Nat
+  for hno: {M.acct_has(accts, a) == False{} : Bool}
+  {M.total_delegated_weight(M.credit_acct(accts, a, amt)) == M.total_delegated_weight(accts) : Nat}
+
+def credit_acct_missing_preserves_deleg(accts, a, amt, hno):
+  match accts hno:
+    case Nil{} _:
+      credit_acct_nil_deleg(a, amt)
+    case M.DAcct{+k, +z, +d} <> +rest h1:
+      or_false_k(Nat.is_eq(k, a), M.acct_has(rest, a),
+        {M.total_delegated_weight(M.credit_acct_step(Nat.is_eq(k, a), k, z, d, rest, M.credit_acct(rest, a, amt), amt)) ==
+         Nat.add(M.deleg_amt_if_some(d, z), M.total_delegated_weight(rest)) : Nat}, h1)(hka => hrest =>
+          %sym_f(Nat.is_eq(k, a), hka) :
+            {M.total_delegated_weight(M.credit_acct_step(_, k, z, d, rest, M.credit_acct(rest, a, amt), amt)) ==
+             Nat.add(M.deleg_amt_if_some(d, z), M.total_delegated_weight(rest)) : Nat}
+          cong(Nat, Nat, M.total_delegated_weight(M.credit_acct(rest, a, amt)), M.total_delegated_weight(rest),
+            x => Nat.add(M.deleg_amt_if_some(d, z), x),
+            credit_acct_missing_preserves_deleg(rest, a, amt, hrest)))
+
+law debit_acct_step_bal_other:
+  for hit: Bool
+  for +k: Nat
+  for +z: Nat
+  for d: Maybe<&2, Nat>
+  for +rest: List<&2, M.DelegAcct>
+  for +rec_rest: List<&2, M.DelegAcct>
+  for +a: Nat
+  for +q: Nat
+  for +amt: Nat
+  for hhit: {Nat.is_eq(k, a) == hit : Bool}
+  for hne: {Nat.is_eq(a, q) == False{} : Bool}
+  for ih: {M.acct_bal(rec_rest, q) == M.acct_bal(rest, q) : Nat}
+  {M.acct_bal(M.debit_acct_step(hit, k, z, d, rest, rec_rest, amt), q) ==
+   M.acct_bal(M.DAcct{k, z, d} <> rest, q) : Nat}
+
+def debit_acct_step_bal_other(hit, k, z, d, rest, rec_rest, a, q, amt, hhit, hne, ih):
+  match hit hhit:
+    case True{} ht:
+      eq_ka = Arith.nat_eq_to_equal(k, a, ht)
+      hkq = Equal.trans(Bool, Nat.is_eq(k, q), Nat.is_eq(a, q), False{},
+        cong(Nat, Bool, k, a, x => Nat.is_eq(x, q), eq_ka), hne)
+      %sym_f(Nat.is_eq(k, q), hkq) :
+        {M.pick_nat(_, Nat.sub(z, amt), M.acct_bal(rest, q)) == M.pick_nat(_, z, M.acct_bal(rest, q)) : Nat}
+      {==}
+    case False{} _:
+      cong(Nat, Nat, M.acct_bal(rec_rest, q), M.acct_bal(rest, q), x => M.pick_nat(Nat.is_eq(k, q), z, x), ih)
+
+law debit_acct_bal_other:
+  for accts: List<&2, M.DelegAcct>
+  for +a: Nat
+  for +q: Nat
+  for +amt: Nat
+  for hne: {Nat.is_eq(a, q) == False{} : Bool}
+  {M.acct_bal(M.debit_acct(accts, a, amt), q) == M.acct_bal(accts, q) : Nat}
+
+def debit_acct_bal_other(accts, a, q, amt, hne):
+  match accts:
+    case Nil{}:
+      {==}
+    case M.DAcct{+k, +z, +d} <> +rest:
+      dup_k(Bool, Nat.is_eq(a, q), False{},
+        {M.acct_bal(M.debit_acct_step(Nat.is_eq(k, a), k, z, d, rest, M.debit_acct(rest, a, amt), amt), q) ==
+         M.acct_bal(M.DAcct{k, z, d} <> rest, q) : Nat}, hne)(h1 => h2 =>
+          debit_acct_step_bal_other(Nat.is_eq(k, a), k, z, d, rest, M.debit_acct(rest, a, amt), a, q, amt, {==}, h1,
+            debit_acct_bal_other(rest, a, q, amt, h2)))
+
+law transfer_acct_to_bal:
+  for +accts: List<&2, M.DelegAcct>
+  for +from: Nat
+  for +to: Nat
+  for +amt: Nat
+  for hne: {Nat.is_eq(from, to) == False{} : Bool}
+  for hle: {Nat.is_le(amt, M.acct_bal(accts, from)) == True{} : Bool}
+  {M.acct_bal(M.transfer_acct(accts, from, to, amt), to) == Nat.add(M.acct_bal(accts, to), amt) : Nat}
+
+def transfer_acct_to_bal(accts, from, to, amt, hne, hle):
+  %sym_t(Nat.is_le(amt, M.acct_bal(accts, from)), hle) :
+    {M.acct_bal(M.transfer_acct_go(_, accts, from, to, amt), to) == Nat.add(M.acct_bal(accts, to), amt) : Nat}
+  Equal.trans(Nat,
+    M.acct_bal(M.credit_acct(M.debit_acct(accts, from, amt), to, amt), to),
+    Nat.add(M.acct_bal(M.debit_acct(accts, from, amt), to), amt),
+    Nat.add(M.acct_bal(accts, to), amt),
+    credit_acct_bal_eq(M.debit_acct(accts, from, amt), to, amt),
+    cong(Nat, Nat, M.acct_bal(M.debit_acct(accts, from, amt), to), M.acct_bal(accts, to),
+      x => Nat.add(x, amt), debit_acct_bal_other(accts, from, to, amt, hne)))
+
+def Laws.epoch_snapshot_isolated_across_live_ops(ops, ds, bk, nt, to, amt):
+  +live = M.ds_live(ds)
   dup_k(List<&2, M.BackerEpochRow>,
     M.ds_snap(M.ds_apply_live_ops(ops, ds)), M.ds_snap(ds),
     {M.ds_snap(M.ds_apply_live_ops(ops, ds)) == M.ds_snap(ds) : List<&2, M.BackerEpochRow>}
-    & {M.snap_backer_avg(M.ds_snap(M.ds_apply_live_ops(ops, ds)), bk, nt) == M.snap_backer_avg(M.ds_snap(ds), bk, nt) : Nat},
+    & {M.snap_backer_avg(M.ds_snap(M.ds_apply_live_ops(ops, ds)), bk, nt) == M.snap_backer_avg(M.ds_snap(ds), bk, nt) : Nat}
+    & {M.total_znn_supply(M.ds_live(M.ds_apply_live_ops(ops, ds))) ==
+       Nat.add(M.total_znn_supply(live), M.live_ops_total_credits(ops)) : Nat}
+    & {M.total_znn_supply(M.transfer_acct(live, bk, to, amt)) == M.total_znn_supply(live) : Nat}
+    & {M.acct_bal(M.credit_acct(live, to, amt), to) == Nat.add(M.acct_bal(live, to), amt) : Nat}
+    & ({M.acct_has(live, to) == False{} : Bool} ->
+         {M.total_delegated_weight(M.credit_acct(live, to, amt)) == M.total_delegated_weight(live) : Nat})
+    & ({Nat.is_eq(bk, to) == False{} : Bool} ->
+       {Nat.is_le(amt, M.acct_bal(live, bk)) == True{} : Bool} ->
+         {M.acct_bal(M.transfer_acct(live, bk, to, amt), to) == Nat.add(M.acct_bal(live, to), amt) : Nat}),
     ds_apply_live_ops_preserves_snap(ops, ds))(e1 => e2 =>
       (e1,
-       cong(List<&2, M.BackerEpochRow>, Nat, M.ds_snap(M.ds_apply_live_ops(ops, ds)), M.ds_snap(ds),
-         s => M.snap_backer_avg(s, bk, nt), e2)))
+       (cong(List<&2, M.BackerEpochRow>, Nat, M.ds_snap(M.ds_apply_live_ops(ops, ds)), M.ds_snap(ds),
+          s => M.snap_backer_avg(s, bk, nt), e2),
+        (ds_apply_live_ops_supply(ops, ds),
+         (transfer_acct_supply(live, bk, to, amt),
+          (credit_acct_bal_eq(live, to, amt),
+           (hno => credit_acct_missing_preserves_deleg(live, to, amt, hno),
+            hne => hle => transfer_acct_to_bal(live, bk, to, amt, hne, hle))))))))
 
 # Law 8: epoch_backer_avg_bounded_by_max_tick
 law sum_nats_le_cap_mul_len:

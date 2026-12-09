@@ -800,7 +800,7 @@ MUTANTS: Dict[str, List[Mutant]] = {
             rel_path="model.bend",
             old="def hardening_bridge_gate(spork_on: Bool) -> Bool:\n  spork_on",
             new="def hardening_bridge_gate(spork_on: Bool) -> Bool:\n  True{}",
-            description="Spork-gated Bridge.Redeem strict pair guard leaks when spork is off breaking v0.0.10 parity",
+            description="Bridge.Redeem dispatches when BridgeAndLiquiditySpork is off breaking pre-spork ErrContractDoesntExist parity",
         ),
         Mutant(
             name="verify-skips-plasma-cap",

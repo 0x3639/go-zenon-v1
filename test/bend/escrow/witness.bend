@@ -118,16 +118,39 @@ def w_vm_failed_call_skips_refund() -> Bool:
 
 # 18. vm-descendant-depth-skips-limit
 def w_vm_descendant_depth_skips_limit() -> Bool:
-  +step = {M.StepHtlcCreate{1n, 10n, 20n, 50n, 10n, 100n, 0n, 32n, 64n, 777n} : M.EscrowStep}
-  +r_over = M.vm_exec_bounded_desc(M.empty_escrow(), step, 11n, 10n)
-  +r_at = M.vm_exec_bounded_desc(M.empty_escrow(), step, 10n, 10n)
-  Bool.and(
+  +s1 = M.esc_state(M.htlc_create(M.empty_escrow(), 1n, 10n, 20n, 50n, 10n, 100n, 0n, 32n, 64n, 777n))
+  +step_unlock = {M.StepHtlcUnlock{True{}, 20n, 1n, 50n, 32n, 777n} : M.EscrowStep}
+  +r_over = M.vm_exec_bounded_desc(s1, step_unlock, 2n, 1n)
+  +r_at = M.vm_exec_bounded_desc(s1, step_unlock, 1n, 1n)
+  step_fail_unlock = {M.StepHtlcUnlock{True{}, 20n, 1n, 100n, 32n, 777n} : M.EscrowStep}
+  +r_fail_unlock = M.vm_exec_bounded_desc(s1, step_fail_unlock, 2n, 1n)
+  step_fail_create = {M.StepHtlcCreate{2n, 10n, 20n, 50n, 100n, 50n, 0n, 32n, 64n, 777n} : M.EscrowStep}
+  +r_fail_create = M.vm_exec_bounded_desc(s1, step_fail_create, 2n, 1n)
+  over_ok = Bool.and(
+    Bool.not(M.vm_ok(r_over)),
     Bool.and(
-      Bool.not(M.vm_ok(r_over)),
+      M.escrow_err_eq(M.vm_err(r_over), M.EErrMaxDescendantDepth{}),
       Bool.and(
-        M.escrow_err_eq(M.vm_err(r_over), M.EErrMaxDescendantDepth{}),
-        Nat.is_eq(M.vm_refund(r_over), 50n))),
-    M.vm_ok(r_at))
+        Nat.is_eq(M.vm_payout(r_over), 0n),
+        Bool.and(
+          Nat.is_eq(M.st_htlc_vault(M.vm_state(r_over)), 50n),
+          M.htlcs_has(M.st_htlcs(M.vm_state(r_over)), 1n)))))
+  at_ok = Bool.and(
+    M.vm_ok(r_at),
+    Bool.and(
+      Nat.is_eq(M.vm_payout(r_at), 50n),
+      Nat.is_eq(M.st_htlc_vault(M.vm_state(r_at)), 0n)))
+  fail_unlock_ok = Bool.and(
+    Bool.not(M.vm_ok(r_fail_unlock)),
+    Bool.and(
+      M.escrow_err_eq(M.vm_err(r_fail_unlock), M.EErrExpired{}),
+      Nat.is_eq(M.st_htlc_vault(M.vm_state(r_fail_unlock)), 50n)))
+  fail_create_ok = Bool.and(
+    Bool.not(M.vm_ok(r_fail_create)),
+    Bool.and(
+      M.escrow_err_eq(M.vm_err(r_fail_create), M.EErrInvalidExpirationTime{}),
+      Nat.is_eq(M.vm_refund(r_fail_create), 50n)))
+  Bool.and(over_ok, Bool.and(at_ok, Bool.and(fail_unlock_ok, fail_create_ok)))
 
 def all_witnesses() -> Bool:
   Bool.and(w_htlc_unlock_allows_at_expiry(),

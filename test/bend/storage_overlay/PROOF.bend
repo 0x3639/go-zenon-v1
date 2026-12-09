@@ -1173,13 +1173,25 @@ def tx_rel_get(st, r, q, hrel):
       (hcur, _) = hrel
       hcur
 
-def Laws.overlay_transactions_exact(base, hot, txs, k):
-  tx_rel_get(
-    M.overlay_tx_run(txs, M.empty_overlay(base, hot)),
-    M.ref_tx_run(txs, M.ref_tx_init(base, hot)),
-    k,
-    tx_run_inv(txs, M.empty_overlay(base, hot), M.ref_tx_init(base, hot), k,
-      (overlay_fallback_eq_ref_init(hot, base, k), Unit{})))
+law overlay_reset_no_checkpoint:
+  for st: M.Overlay
+  for hcps: {M.ov_checkpoints(st) == Nil{} : List<&2, Nat>}
+  {M.overlay_reset(st) == st : M.Overlay}
+
+def overlay_reset_no_checkpoint(st, hcps):
+  match st:
+    case M.Ov{b, h, e, u, cps}:
+      %Equal.sym(List<&2, Nat>, cps, Nil{}, hcps) : {M.overlay_reset(M.Ov{b, h, e, u, _}) == M.Ov{b, h, e, u, _} : M.Overlay}
+      {==}
+
+def Laws.overlay_transactions_exact(base, hot, txs, k, st):
+  (tx_rel_get(
+     M.overlay_tx_run(txs, M.empty_overlay(base, hot)),
+     M.ref_tx_run(txs, M.ref_tx_init(base, hot)),
+     k,
+     tx_run_inv(txs, M.empty_overlay(base, hot), M.ref_tx_init(base, hot), k,
+       (overlay_fallback_eq_ref_init(hot, base, k), Unit{}))),
+   hcps => overlay_reset_no_checkpoint(st, hcps))
 
 # =============================================================================
 # Section 3: Canonical Sorted Patch, Deduplication & SetFrontier (Laws 3-5)
@@ -1750,60 +1762,257 @@ def overwrite_dedup_eq(k, v1, v2, es):
          M.PPut{k, v2} <> M.ov_entries_dedup_go(es, [k]) : List<&2, M.PatchEntry>}
   {==}
 
-def Laws.changes_canonical_sorted_dedup(st, base, hot, k1, v1, k2, v2):
+law insert_lookup_other_step:
+  for lt: Bool
+  for +e: M.PatchEntry
+  for +h: M.PatchEntry
+  for +t: List<&2, M.PatchEntry>
+  for +k: Nat
+  for hne: {Nat.is_eq(M.pe_key(e), k) == False{} : Bool}
+  for ih: {M.patch_lookup(M.insert_patch_entry(t, e), k) == M.patch_lookup(t, k) : M.PatchLookup}
+  {M.patch_lookup(M.insert_patch_step(lt, e, h, t, M.insert_patch_entry(t, e)), k) ==
+   M.pick_patch_lookup(Nat.is_eq(M.pe_key(h), k), h, M.patch_lookup(t, k)) : M.PatchLookup}
+
+def insert_lookup_other_step(lt, e, h, t, k, hne, ih):
+  match lt:
+    case True{}:
+      %sym_f(Nat.is_eq(M.pe_key(e), k), hne) : {M.pick_patch_lookup(_, e, M.pick_patch_lookup(Nat.is_eq(M.pe_key(h), k), h, M.patch_lookup(t, k))) == M.pick_patch_lookup(Nat.is_eq(M.pe_key(h), k), h, M.patch_lookup(t, k)) : M.PatchLookup}
+      {==}
+    case False{}:
+      cong(M.PatchLookup, M.PatchLookup,
+        M.patch_lookup(M.insert_patch_entry(t, e), k), M.patch_lookup(t, k),
+        fb => M.pick_patch_lookup(Nat.is_eq(M.pe_key(h), k), h, fb), ih)
+
+law insert_lookup_other:
+  for ps: List<&2, M.PatchEntry>
+  for +e: M.PatchEntry
+  for +k: Nat
+  for hne: {Nat.is_eq(M.pe_key(e), k) == False{} : Bool}
+  {M.patch_lookup(M.insert_patch_entry(ps, e), k) == M.patch_lookup(ps, k) : M.PatchLookup}
+
+def insert_lookup_other(ps, e, k, hne):
+  match ps:
+    case Nil{}:
+      %sym_f(Nat.is_eq(M.pe_key(e), k), hne) : {M.pick_patch_lookup(_, e, M.PNone{}) == M.PNone{} : M.PatchLookup}
+      {==}
+    case +h <> +t:
+      dup_k(Bool, Nat.is_eq(M.pe_key(e), k), False{},
+        {M.patch_lookup(M.insert_patch_entry(h <> t, e), k) == M.patch_lookup(h <> t, k) : M.PatchLookup},
+        hne)(h1 => h2 =>
+          insert_lookup_other_step(Nat.is_lt(M.pe_key(e), M.pe_key(h)), e, h, t, k, h1, insert_lookup_other(t, e, k, h2)))
+
+law sort_lookup_no_dups_step:
+  for eqb: Bool
+  for +e: M.PatchEntry
+  for +rest: List<&2, M.PatchEntry>
+  for +k: Nat
+  for heq: {Nat.is_eq(M.pe_key(e), k) == eqb : Bool}
+  for habs: {M.patch_has_key(rest, M.pe_key(e)) == False{} : Bool}
+  for ih: {M.patch_lookup(M.sort_patch(rest), k) == M.patch_lookup(rest, k) : M.PatchLookup}
+  {M.patch_lookup(M.insert_patch_entry(M.sort_patch(rest), e), k) ==
+   M.pick_patch_lookup(eqb, e, M.patch_lookup(rest, k)) : M.PatchLookup}
+
+def sort_lookup_no_dups_step(eqb, e, rest, k, heq, habs, ih):
+  match eqb:
+    case True{}:
+      dup_k(Bool, Nat.is_eq(M.pe_key(e), k), True{},
+        {M.patch_lookup(M.insert_patch_entry(M.sort_patch(rest), e), k) == M.pe_to_lookup(e) : M.PatchLookup},
+        heq)(h1 => h2 =>
+          eq_ek = Arith.nat_eq_to_equal(M.pe_key(e), k, h1)
+          habs_k = Equal.trans(Bool, M.patch_has_key(M.sort_patch(rest), k), M.patch_has_key(rest, k), False{},
+            sort_has_key(rest, k),
+            Equal.trans(Bool, M.patch_has_key(rest, k), M.patch_has_key(rest, M.pe_key(e)), False{},
+              cong(Nat, Bool, k, M.pe_key(e), x => M.patch_has_key(rest, x), Equal.sym(Nat, M.pe_key(e), k, eq_ek)),
+              habs))
+          insert_lookup_same(M.sort_patch(rest), e, k, h2, habs_k))
+    case False{}:
+      Equal.trans(M.PatchLookup,
+        M.patch_lookup(M.insert_patch_entry(M.sort_patch(rest), e), k),
+        M.patch_lookup(M.sort_patch(rest), k),
+        M.patch_lookup(rest, k),
+        insert_lookup_other(M.sort_patch(rest), e, k, heq),
+        ih)
+
+law sort_lookup_no_dups:
+  for ps: List<&2, M.PatchEntry>
+  for +k: Nat
+  for hnd: {patch_no_dups(ps) == True{} : Bool}
+  {M.patch_lookup(M.sort_patch(ps), k) == M.patch_lookup(ps, k) : M.PatchLookup}
+
+def sort_lookup_no_dups(ps, k, hnd):
+  match ps:
+    case Nil{}:
+      {==}
+    case +e <> +rest:
+      and_k(Bool.not(M.patch_has_key(rest, M.pe_key(e))), patch_no_dups(rest),
+        {M.patch_lookup(M.sort_patch(e <> rest), k) == M.patch_lookup(e <> rest, k) : M.PatchLookup},
+        hnd)(hnot => hnd_r =>
+          habs = bool_not_true_eq_false(M.patch_has_key(rest, M.pe_key(e)), hnot)
+          sort_lookup_no_dups_step(Nat.is_eq(M.pe_key(e), k), e, rest, k, {==}, habs, sort_lookup_no_dups(rest, k, hnd_r)))
+
+law ov_to_patch_lookup_eq:
+  for k: Nat
+  for ov: M.OvVal
+  {M.pe_to_lookup(M.ov_entry_to_patch(M.OE{k, ov})) == M.ov_val_to_patch_lookup(Some{ov}) : M.PatchLookup}
+
+def ov_to_patch_lookup_eq(k, ov):
+  match ov:
+    case M.OvPut{v}:
+      {==}
+    case M.OvDel{}:
+      {==}
+
+law pe_key_of_ov_entry:
+  for k: Nat
+  for ov: M.OvVal
+  {M.pe_key(M.ov_entry_to_patch(M.OE{k, ov})) == k : Nat}
+
+def pe_key_of_ov_entry(k, ov):
+  match ov:
+    case M.OvPut{_}:
+      {==}
+    case M.OvDel{}:
+      {==}
+
+law dedup_lookup_step:
+  for eqb: Bool
+  for hit: Bool
+  for +ek: Nat
+  for +ov: M.OvVal
+  for +rest: List<&2, M.OvEntry>
+  for +seen: List<&2, Nat>
+  for +k: Nat
+  for heq: {Nat.is_eq(ek, k) == eqb : Bool}
+  for hhit: {M.nat_mem(seen, ek) == hit : Bool}
+  for hnm: {M.nat_mem(seen, k) == False{} : Bool}
+  for ih_same: ({M.nat_mem(seen, k) == False{} : Bool}) ->
+               {M.patch_lookup(M.ov_entries_dedup_go(rest, seen), k) == M.ov_val_to_patch_lookup(M.ov_lookup(rest, k)) : M.PatchLookup}
+  for ih_cons: ({M.nat_mem(ek <> seen, k) == False{} : Bool}) ->
+               {M.patch_lookup(M.ov_entries_dedup_go(rest, ek <> seen), k) == M.ov_val_to_patch_lookup(M.ov_lookup(rest, k)) : M.PatchLookup}
+  {M.patch_lookup(M.ov_entries_dedup_step(hit, M.ov_entry_to_patch(M.OE{ek, ov}), ek, seen, s => M.ov_entries_dedup_go(rest, s)), k)
+   == M.ov_val_to_patch_lookup(M.pick_maybe_ov(eqb, ov, M.ov_lookup(rest, k))) : M.PatchLookup}
+
+def dedup_lookup_step(eqb, hit, ek, ov, rest, seen, k, heq, hhit, hnm, ih_same, ih_cons):
+  match eqb hit:
+    case True{} True{}:
+      eq_ek = Arith.nat_eq_to_equal(ek, k, heq)
+      h_contra = Equal.trans(Bool, True{}, M.nat_mem(seen, ek), False{},
+        Equal.sym(Bool, M.nat_mem(seen, ek), True{}, hhit),
+        Equal.trans(Bool, M.nat_mem(seen, ek), M.nat_mem(seen, k), False{},
+          cong(Nat, Bool, ek, k, x => M.nat_mem(seen, x), eq_ek), hnm))
+      Arith.absurd(
+        {M.patch_lookup(M.ov_entries_dedup_go(rest, seen), k) == M.ov_val_to_patch_lookup(Some{ov}) : M.PatchLookup},
+        Arith.bool_true_ne_false(h_contra))
+    case True{} False{}:
+      e_pe_eq = Equal.trans(Bool, Nat.is_eq(M.pe_key(M.ov_entry_to_patch(M.OE{ek, ov})), k), Nat.is_eq(ek, k), True{},
+        cong(Nat, Bool, M.pe_key(M.ov_entry_to_patch(M.OE{ek, ov})), ek, x => Nat.is_eq(x, k), pe_key_of_ov_entry(ek, ov)),
+        heq)
+      Equal.trans(M.PatchLookup,
+        M.pick_patch_lookup(Nat.is_eq(M.pe_key(M.ov_entry_to_patch(M.OE{ek, ov})), k), M.ov_entry_to_patch(M.OE{ek, ov}), M.patch_lookup(M.ov_entries_dedup_go(rest, ek <> seen), k)),
+        M.pe_to_lookup(M.ov_entry_to_patch(M.OE{ek, ov})),
+        M.ov_val_to_patch_lookup(Some{ov}),
+        cong(Bool, M.PatchLookup, Nat.is_eq(M.pe_key(M.ov_entry_to_patch(M.OE{ek, ov})), k), True{},
+          b => M.pick_patch_lookup(b, M.ov_entry_to_patch(M.OE{ek, ov}), M.patch_lookup(M.ov_entries_dedup_go(rest, ek <> seen), k)),
+          e_pe_eq),
+        ov_to_patch_lookup_eq(ek, ov))
+    case False{} True{}:
+      ih_same(hnm)
+    case False{} False{}:
+      dup_k(Bool, Nat.is_eq(ek, k), False{},
+        {M.patch_lookup(M.ov_entry_to_patch(M.OE{ek, ov}) <> M.ov_entries_dedup_go(rest, ek <> seen), k) == M.ov_val_to_patch_lookup(M.ov_lookup(rest, k)) : M.PatchLookup},
+        heq)(h1 => h2 =>
+          e_pe_ne = Equal.trans(Bool, Nat.is_eq(M.pe_key(M.ov_entry_to_patch(M.OE{ek, ov})), k), Nat.is_eq(ek, k), False{},
+            cong(Nat, Bool, M.pe_key(M.ov_entry_to_patch(M.OE{ek, ov})), ek, x => Nat.is_eq(x, k), pe_key_of_ov_entry(ek, ov)),
+            h1)
+          hnm2 = Equal.trans(Bool, Bool.or(Nat.is_eq(ek, k), M.nat_mem(seen, k)), Bool.or(False{}, M.nat_mem(seen, k)), False{},
+            cong(Bool, Bool, Nat.is_eq(ek, k), False{}, b => Bool.or(b, M.nat_mem(seen, k)), h2),
+            hnm)
+          Equal.trans(M.PatchLookup,
+            M.pick_patch_lookup(Nat.is_eq(M.pe_key(M.ov_entry_to_patch(M.OE{ek, ov})), k), M.ov_entry_to_patch(M.OE{ek, ov}), M.patch_lookup(M.ov_entries_dedup_go(rest, ek <> seen), k)),
+            M.patch_lookup(M.ov_entries_dedup_go(rest, ek <> seen), k),
+            M.ov_val_to_patch_lookup(M.ov_lookup(rest, k)),
+            cong(Bool, M.PatchLookup, Nat.is_eq(M.pe_key(M.ov_entry_to_patch(M.OE{ek, ov})), k), False{},
+              b => M.pick_patch_lookup(b, M.ov_entry_to_patch(M.OE{ek, ov}), M.patch_lookup(M.ov_entries_dedup_go(rest, ek <> seen), k)),
+              e_pe_ne),
+            ih_cons(hnm2)))
+
+law dedup_lookup_eq_ov:
+  for es: List<&2, M.OvEntry>
+  for +seen: List<&2, Nat>
+  for +k: Nat
+  for hnm: {M.nat_mem(seen, k) == False{} : Bool}
+  {M.patch_lookup(M.ov_entries_dedup_go(es, seen), k) == M.ov_val_to_patch_lookup(M.ov_lookup(es, k)) : M.PatchLookup}
+
+def dedup_lookup_eq_ov(es, seen, k, hnm):
+  match es:
+    case Nil{}:
+      {==}
+    case M.OE{+ek, +ov} <> +rest:
+      dedup_lookup_step(Nat.is_eq(ek, k), M.nat_mem(seen, ek), ek, ov, rest, seen, k, {==}, {==}, hnm,
+        h => dedup_lookup_eq_ov(rest, seen, k, h),
+        h => dedup_lookup_eq_ov(rest, ek <> seen, k, h))
+
+def Laws.changes_canonical_sorted_dedup(st, base, hot, k, k1, v1, k2, v2):
   match st:
     case M.Ov{_, _, +entries, _, _}:
       p_sorted = sort_strictly_sorted(M.ov_entries_dedup_go(entries, Nil{}), dedup_no_dups(entries, Nil{}))
+      p_ref = Equal.trans(M.PatchLookup,
+        M.patch_lookup(M.sort_patch(M.ov_entries_dedup_go(entries, Nil{})), k),
+        M.patch_lookup(M.ov_entries_dedup_go(entries, Nil{}), k),
+        M.ov_val_to_patch_lookup(M.ov_lookup(entries, k)),
+        sort_lookup_no_dups(M.ov_entries_dedup_go(entries, Nil{}), k, dedup_no_dups(entries, Nil{})),
+        dedup_lookup_eq_ov(entries, Nil{}, k, {==}))
       +tail = M.ov_entries_dedup_go(entries, [k1])
       hmem = bool_or_intro_l(Nat.is_eq(k1, k1), False{}, Arith.nat_eq_refl(k1))
       habs_tail = dedup_seen_absent(entries, [k1], k1, hmem)
       ed = overwrite_dedup_eq(k1, v1, v2, entries)
       (p_sorted,
-       (hne => changes_comm_2(base, hot, k1, v1, k2, v2, hne),
-        dup_k(Bool, M.patch_has_key(tail, k1), False{},
-          {M.patch_count_key(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1) == 1n : Nat}
-          & {M.patch_lookup(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1) == M.FoundPut{v2} : M.PatchLookup},
-          habs_tail)(ht1 => ht2 =>
-            dup_k(List<&2, M.PatchEntry>,
-              M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{}),
-              M.PPut{k1, v2} <> tail,
-              {M.patch_count_key(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1) == 1n : Nat}
-              & {M.patch_lookup(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1) == M.FoundPut{v2} : M.PatchLookup},
-              ed)(ed1 => ed2 =>
-                p_cnt = Equal.trans(Nat,
-                  M.patch_count_key(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1),
-                  M.patch_count_key(M.sort_patch(M.PPut{k1, v2} <> tail), k1),
-                  1n,
-                  cong(List<&2, M.PatchEntry>, Nat,
-                    M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{}),
-                    M.PPut{k1, v2} <> tail,
-                    xs => M.patch_count_key(M.sort_patch(xs), k1), ed1),
-                  Equal.trans(Nat,
-                    M.patch_count_key(M.sort_patch(M.PPut{k1, v2} <> tail), k1),
-                    M.patch_count_key(M.PPut{k1, v2} <> tail, k1),
-                    1n,
-                    sort_count_key(M.PPut{k1, v2} <> tail, k1),
-                    Equal.trans(Nat,
-                      M.patch_count_step(Nat.is_eq(k1, k1), M.patch_count_key(tail, k1)),
-                      1n+M.patch_count_key(tail, k1),
-                      1n,
-                      cong(Bool, Nat, Nat.is_eq(k1, k1), True{},
-                        b => M.patch_count_step(b, M.patch_count_key(tail, k1)), Arith.nat_eq_refl(k1)),
-                      cong(Nat, Nat, M.patch_count_key(tail, k1), 0n, x => 1n+x,
-                        patch_count_zero_of_absent(tail, k1, ht1)))))
-                habs_sorted = Equal.trans(Bool,
-                  M.patch_has_key(M.sort_patch(tail), k1), M.patch_has_key(tail, k1), False{},
-                  sort_has_key(tail, k1), ht2)
-                p_look = Equal.trans(M.PatchLookup,
-                  M.patch_lookup(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1),
-                  M.patch_lookup(M.sort_patch(M.PPut{k1, v2} <> tail), k1),
-                  M.FoundPut{v2},
-                  cong(List<&2, M.PatchEntry>, M.PatchLookup,
-                    M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{}),
-                    M.PPut{k1, v2} <> tail,
-                    xs => M.patch_lookup(M.sort_patch(xs), k1), ed2),
-                  insert_lookup_same(M.sort_patch(tail), M.PPut{k1, v2}, k1, Arith.nat_eq_refl(k1), habs_sorted))
-                (p_cnt, p_look)))))
+       (p_ref,
+        (hne => changes_comm_2(base, hot, k1, v1, k2, v2, hne),
+         dup_k(Bool, M.patch_has_key(tail, k1), False{},
+           {M.patch_count_key(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1) == 1n : Nat}
+           & {M.patch_lookup(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1) == M.FoundPut{v2} : M.PatchLookup},
+           habs_tail)(ht1 => ht2 =>
+             dup_k(List<&2, M.PatchEntry>,
+               M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{}),
+               M.PPut{k1, v2} <> tail,
+               {M.patch_count_key(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1) == 1n : Nat}
+               & {M.patch_lookup(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1) == M.FoundPut{v2} : M.PatchLookup},
+               ed)(ed1 => ed2 =>
+                 p_cnt = Equal.trans(Nat,
+                   M.patch_count_key(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1),
+                   M.patch_count_key(M.sort_patch(M.PPut{k1, v2} <> tail), k1),
+                   1n,
+                   cong(List<&2, M.PatchEntry>, Nat,
+                     M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{}),
+                     M.PPut{k1, v2} <> tail,
+                     xs => M.patch_count_key(M.sort_patch(xs), k1), ed1),
+                   Equal.trans(Nat,
+                     M.patch_count_key(M.sort_patch(M.PPut{k1, v2} <> tail), k1),
+                     M.patch_count_key(M.PPut{k1, v2} <> tail, k1),
+                     1n,
+                     sort_count_key(M.PPut{k1, v2} <> tail, k1),
+                     Equal.trans(Nat,
+                       M.patch_count_step(Nat.is_eq(k1, k1), M.patch_count_key(tail, k1)),
+                       1n+M.patch_count_key(tail, k1),
+                       1n,
+                       cong(Bool, Nat, Nat.is_eq(k1, k1), True{},
+                         b => M.patch_count_step(b, M.patch_count_key(tail, k1)), Arith.nat_eq_refl(k1)),
+                       cong(Nat, Nat, M.patch_count_key(tail, k1), 0n, x => 1n+x,
+                         patch_count_zero_of_absent(tail, k1, ht1)))))
+                 habs_sorted = Equal.trans(Bool,
+                   M.patch_has_key(M.sort_patch(tail), k1), M.patch_has_key(tail, k1), False{},
+                   sort_has_key(tail, k1), ht2)
+                 p_look = Equal.trans(M.PatchLookup,
+                   M.patch_lookup(M.sort_patch(M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{})), k1),
+                   M.patch_lookup(M.sort_patch(M.PPut{k1, v2} <> tail), k1),
+                   M.FoundPut{v2},
+                   cong(List<&2, M.PatchEntry>, M.PatchLookup,
+                     M.ov_entries_dedup_go(M.OE{k1, M.OvPut{v2}} <> M.OE{k1, M.OvPut{v1}} <> entries, Nil{}),
+                     M.PPut{k1, v2} <> tail,
+                     xs => M.patch_lookup(M.sort_patch(xs), k1), ed2),
+                   insert_lookup_same(M.sort_patch(tail), M.PPut{k1, v2}, k1, Arith.nat_eq_refl(k1), habs_sorted))
+                 (p_cnt, p_look))))))
 
 # Laws 4 & 5: SetFrontier filter properties
 law nat_eq_false_of_pred_diff:
