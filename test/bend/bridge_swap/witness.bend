@@ -1,7 +1,7 @@
 import Base
 import ./model.bend as M
 
-# Concrete witnesses for all 15 registered mutants + 2 PR #359 guards of Phase 5B (`bridge_swap`).
+# Concrete witnesses for all 18 registered mutants of Phase 5B (`bridge_swap`).
 # Evaluates to True{} on the clean model and flips to False{} on every mutant.
 
 # 1. swap-allows-double-claim
@@ -111,15 +111,18 @@ def w_15() -> Bool:
   Bool.and(Nat.is_eq(M.lures_last_ep(lu), 11n),
     Bool.and(Nat.is_eq(M.lures_paid(lu), 10n), Nat.is_eq(M.lures_skipped(lu), 1n)))
 
-# 16. tc-not-due-uses-wrapped-sum (PR #359 overflow-safe TimeChallenge guard)
+# 16. tc-not-due-uses-wrapped-sum (PR #359 overflow-safe TimeChallenge transition)
 def w_16() -> Bool:
+  +rw = M.time_challenge_step_bounded(256n, M.CState{9n, 250n}, 9n, 20n, 255n)
+  +rnd = M.time_challenge_step_bounded(256n, M.CState{9n, 10n}, 9n, 5n, 15n)
+  +rex = M.time_challenge_step_bounded(256n, M.CState{9n, 10n}, 9n, 5n, 16n)
   Bool.and(
-    M.tc_not_due_guarded(256n, 255n, 250n, 20n),
+    Bool.and(is_tc_not_due(M.tcres_status(rw)), Nat.is_eq(M.cstate_hash(M.tcres_state(rw)), 9n)),
     Bool.and(
       Bool.not(M.tc_not_due_u64_wrap(256n, 255n, 250n, 20n)),
       Bool.and(
-        M.tc_not_due_safe(15n, 10n, 5n),
-        Bool.not(M.tc_not_due_safe(16n, 10n, 5n)))))
+        is_tc_not_due(M.tcres_status(rnd)),
+        Bool.and(is_tc_executed(M.tcres_status(rex)), Nat.is_eq(M.cstate_hash(M.tcres_state(rex)), 0n)))))
 
 # 17. bridge-redeem-ignores-pair-addr / bridge-redeem-ignores-redeemable (PR #359)
 # Exercises the modeled unwrap -> SetTokenPair -> redeem transition directly.

@@ -26,9 +26,9 @@ import (
 //  1. Strict account-chain height and previous-hash contiguity.
 //  2. Plasma sufficiency (TotalPlasma >= BasePlasma) and fused plasma <= available cap.
 //  3. Valid PoW nonce whenever Difficulty > 0.
-//  4. Canonical and spork-recent MomentumAcknowledged when post-DP.
+//  4. Canonical MomentumAcknowledged in every era, and spork-recent when post-DP.
 //  5. Strict ZNN value conservation (sum of account balances + unreceived in-flight sends).
-//  6. Rejected blocks never mutate committed state.
+//  6. Rejected blocks return an error and never mutate committed state.
 func TestVerifierAcceptedBlocksPreserveInvariants(t *testing.T) {
 	t.Parallel()
 
@@ -302,7 +302,7 @@ func runVerifierSoundnessProperty(t *testing.T, postDP bool) {
 		maxFusedCap := pow.FusionPlasmaForQsr(common.FromUint64(fusedQsr), postDP)
 		rel()
 
-		// Build a candidate block, randomly injecting mutations (~35% adversarial).
+		// Build a candidate block, randomly injecting mutations (~50% adversarial).
 		blk := &nom.AccountBlock{
 			Version:              1,
 			ChainIdentifier:      h.params.ChainIdentifier(),
@@ -339,8 +339,8 @@ func runVerifierSoundnessProperty(t *testing.T, postDP bool) {
 			blk.Nonce = nonce
 		}
 
-		// Inject adversarial faults on ~35% of steps to stress verifier soundness.
-		fault := rng.Intn(14)
+		// Inject adversarial faults on up to 50% of steps (8 of 16 outcomes) to stress verifier soundness.
+		fault := rng.Intn(16)
 		switch fault {
 		case 0: // Height gap
 			blk.Height = prevH + 2
@@ -370,6 +370,10 @@ func runVerifierSoundnessProperty(t *testing.T, postDP bool) {
 			if isReceive {
 				blk.FromBlockHash = types.Hash{0xba, 0xad, byte(step)}
 			}
+		case 7: // Under-plasma (TotalPlasma < BasePlasma)
+			blk.FusedPlasma = 1_000
+			blk.Difficulty = 0
+			blk.Nonce = nom.Nonce{}
 		}
 
 		signAB(blk, kp)
@@ -404,18 +408,16 @@ func runVerifierSoundnessProperty(t *testing.T, postDP bool) {
 		if tx.Block.Difficulty > 0 && !pow.CheckPoWNonce(tx.Block) {
 			t.Fatalf("step %d: accepted block with invalid PoW nonce (diff=%d)", step, tx.Block.Difficulty)
 		}
-		// 4. Post-DP recency passed (canonical and MA.Height >= sporkEnfHeight).
-		if postDP {
-			if tx.Block.MomentumAcknowledged.Height < sporkEnfHeight {
-				t.Fatalf("step %d: accepted stale MA height %d < spork enforcement %d",
-					step, tx.Block.MomentumAcknowledged.Height, sporkEnfHeight)
-			}
-			msChk, relChk := h.mp.GetFrontierMomentumStore()
-			canon, mErr := msChk.IsCanonical(tx.Block.MomentumAcknowledged)
-			relChk()
-			if mErr != nil || !canon {
-				t.Fatalf("step %d: accepted non-canonical MA %v (err=%v)", step, tx.Block.MomentumAcknowledged, mErr)
-			}
+		// 4. Canonical MA holds in every era; post-DP additionally requires MA.Height >= sporkEnfHeight.
+		msChk, relChk := h.mp.GetFrontierMomentumStore()
+		canon, mErr := msChk.IsCanonical(tx.Block.MomentumAcknowledged)
+		relChk()
+		if mErr != nil || !canon {
+			t.Fatalf("step %d: accepted non-canonical MA %v (err=%v)", step, tx.Block.MomentumAcknowledged, mErr)
+		}
+		if postDP && tx.Block.MomentumAcknowledged.Height < sporkEnfHeight {
+			t.Fatalf("step %d: accepted stale MA height %d < spork enforcement %d",
+				step, tx.Block.MomentumAcknowledged.Height, sporkEnfHeight)
 		}
 		// 5. Send/Receive soundness invariants.
 		if isReceive {

@@ -962,3 +962,32 @@ def tc_not_due_u64_wrap(mod_w: Nat, fh: Nat, start_h: Nat, delay: Nat) -> Bool:
 # Guarded wrapper accepting mod_w so PR #359 wrap-regression mutants can swap in tc_not_due_u64_wrap.
 def tc_not_due_guarded(mod_w: Nat, fh: Nat, start_h: Nat, delay: Nat) -> Bool:
   tc_not_due_safe(fh, start_h, delay)
+
+# Bounded-width TimeChallenge state-machine transition wired directly to tc_not_due_guarded.
+def time_challenge_match_bounded(
+  same_hash: Bool,
+  mod_w: Nat,
+  active_h: Nat,
+  +start_h: Nat,
+  params_hash: Nat,
+  delay: Nat,
+  +frontier_h: Nat
+) -> TCRes:
+  match same_hash:
+    case False{}:
+      TCOk{TCStarted{}, CState{params_hash, frontier_h}}
+    case True{}:
+      time_challenge_check_due(Bool.not(tc_not_due_guarded(mod_w, frontier_h, start_h, delay)), active_h, start_h)
+
+def time_challenge_step_bounded(
+  mod_w: Nat,
+  cs: ChallengeState,
+  +params_hash: Nat,
+  delay: Nat,
+  frontier_h: Nat
+) -> TCRes:
+  match cs:
+    case CState{+ah, sh}:
+      time_challenge_match_bounded(
+        Bool.and(Nat.is_gt(ah, 0n), Nat.is_eq(ah, params_hash)),
+        mod_w, ah, sh, params_hash, delay, frontier_h)

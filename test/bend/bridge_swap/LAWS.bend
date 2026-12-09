@@ -204,13 +204,17 @@ law time_challenge_spec:
   {M.cstate_start(M.tcres_state(M.time_challenge_step(M.CState{1n+hp, start_h}, 1n+h2p, delay, fh))) == fh : Nat}
 
 # 10. PR #359 guard: overflow-safe TimeChallenge check (fh <= start || fh - start <= delay)
-#     equals unbounded fh <= start + delay, and refuses wrapped uint64 additions where naive
-#     fh <= (start + delay) mod mod_w falsely permits early execution.
+#     equals unbounded fh <= start + delay; wired into `time_challenge_step_bounded`, it
+#     refuses early execution (returning TCNotDue with CState unchanged) whenever start + delay
+#     wraps mod (1+mw) where naive u64 wrap falsely permits execution, while still executing and
+#     clearing active_hash once frontier_h > start_h + delay.
 law time_challenge_comparison_overflow_safe:
   for +mw: Nat
+  for +hp: Nat
   for +fh: Nat
   for +start_h: Nat
   for +delay: Nat
+  for +h_due: Nat
   for +fh_w: Nat
   for +sh_w: Nat
   for +dl_w: Nat
@@ -219,10 +223,14 @@ law time_challenge_comparison_overflow_safe:
   for hwrap: {Nat.is_le(1n+mw, Nat.add(sh_w, dl_w)) == True{} : Bool}
   for hge: {Nat.is_le(sh_w, fh_w) == True{} : Bool}
   for hdiff: {Nat.is_le(Nat.sub(fh_w, sh_w), dl_w) == True{} : Bool}
+  for hdue: {Nat.is_lt(Nat.add(start_h, delay), h_due) == True{} : Bool}
   {M.tc_not_due_safe(fh, start_h, delay) == Nat.is_le(fh, Nat.add(start_h, delay)) : Bool} &
   {Nat.is_lt(Nat.mod(Nat.add(sh_w, dl_w), 1n+mw), fh_w) == True{} : Bool} &
-  {M.tc_not_due_guarded(1n+mw, fh_w, sh_w, dl_w) == True{} : Bool} &
-  {M.tc_not_due_u64_wrap(1n+mw, fh_w, sh_w, dl_w) == False{} : Bool}
+  {M.tc_not_due_u64_wrap(1n+mw, fh_w, sh_w, dl_w) == False{} : Bool} &
+  {M.time_challenge_step_bounded(1n+mw, M.CState{1n+hp, sh_w}, 1n+hp, dl_w, fh_w)
+   == M.TCOk{M.TCNotDue{}, M.CState{1n+hp, sh_w}} : M.TCRes} &
+  {M.time_challenge_step_bounded(1n+mw, M.CState{1n+hp, start_h}, 1n+hp, delay, h_due)
+   == M.TCOk{M.TCExecuted{}, M.CState{0n, start_h}} : M.TCRes}
 
 # 11. Guardian emergency proposal requires strict majority (votes > N/2 <=> 2*votes > N), rejecting ties and dual winners.
 law guardian_emergency_strict_majority:

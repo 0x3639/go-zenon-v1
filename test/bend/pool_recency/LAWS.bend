@@ -75,7 +75,8 @@ law mailbox_send_receive_bookkeeping:
 # Subsystem 2: Acknowledgement Recency — Issue #227 (Laws 3-4)
 # =============================================================================
 
-# Law 3: Exact iff characterization of Issue #227 acknowledgement recency:
+# Law 3: Model-level exact iff characterization of Issue #227 acknowledgement recency
+# (production Rule 5b is documented in test/bend/pool_recency_test.go):
 #   - recency_check rejects iff dp && !is_emb && ma != frontier && (!hh_mem(canon, ma) || ma.h < min_ack_height);
 #   - distinguishes RecencyErrMissing (non-canonical) vs RecencyErrStale (canonical & ma.h < min_ack_height);
 #   - every activated spork enforced at or before frontier.h bounds min_ack_height from below,

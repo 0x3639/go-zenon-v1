@@ -1118,7 +1118,7 @@ def tc_not_due_safe_go(
       h_st_le_fh = Arith.nat_lt_implies_le(start_h, fh, Arith.nat_le_false_implies_lt(fh, start_h, eb))
       tc_not_due_safe_gt_go(Nat.is_le(Nat.sub(fh, start_h), delay), fh, start_h, delay, h_st_le_fh, {==})
 
-def Laws.time_challenge_comparison_overflow_safe(mw, fh, start_h, delay, fh_w, sh_w, dl_w, hsh_lt, hdl_lt, hwrap, hge, hdiff):
+def Laws.time_challenge_comparison_overflow_safe(mw, hp, fh, start_h, delay, h_due, fh_w, sh_w, dl_w, hsh_lt, hdl_lt, hwrap, hge, hdiff, hdue):
   p1 = tc_not_due_safe_go(Nat.is_le(fh, start_h), fh, start_h, delay, {==})
   +mod_w = {1n+mw : Nat}
   +sum_w = Nat.add(sh_w, dl_w)
@@ -1158,14 +1158,41 @@ def Laws.time_challenge_comparison_overflow_safe(mw, fh, start_h, delay, fh_w, s
     True{},
     Equal.cong(Nat, Bool, x => Nat.is_lt(x, fh_w), Nat.mod(sum_w, mod_w), r, e_mod_eq),
     h_r_lt_fh)
-  p3 = Equal.trans(Bool,
+  p3 = Arith.nat_le_false_of_lt(Nat.mod(sum_w, mod_w), fh_w, p2)
+  e_not_due_w = Equal.trans(Bool,
     Bool.or(Nat.is_le(fh_w, sh_w), Nat.is_le(Nat.sub(fh_w, sh_w), dl_w)),
     Bool.or(Nat.is_le(fh_w, sh_w), True{}),
     True{},
     Equal.cong(Bool, Bool, x => Bool.or(Nat.is_le(fh_w, sh_w), x), Nat.is_le(Nat.sub(fh_w, sh_w), dl_w), True{}, hdiff),
     bool_or_true_r(Nat.is_le(fh_w, sh_w)))
-  p4 = Arith.nat_le_false_of_lt(Nat.mod(sum_w, mod_w), fh_w, p2)
-  (p1, (p2, (p3, p4)))
+  +e_hp_eq = Arith.nat_eq_refl(1n+hp)
+  p4 = Equal.trans(M.TCRes,
+    M.time_challenge_match_bounded(Nat.is_eq(1n+hp, 1n+hp), mod_w, 1n+hp, sh_w, 1n+hp, dl_w, fh_w),
+    M.time_challenge_check_due(Bool.not(M.tc_not_due_guarded(mod_w, fh_w, sh_w, dl_w)), 1n+hp, sh_w),
+    M.TCOk{M.TCNotDue{}, M.CState{1n+hp, sh_w}},
+    Equal.cong(Bool, M.TCRes,
+      c => M.time_challenge_match_bounded(c, mod_w, 1n+hp, sh_w, 1n+hp, dl_w, fh_w),
+      Nat.is_eq(1n+hp, 1n+hp), True{}, e_hp_eq),
+    Equal.cong(Bool, M.TCRes,
+      b => M.time_challenge_check_due(Bool.not(b), 1n+hp, sh_w),
+      M.tc_not_due_guarded(mod_w, fh_w, sh_w, dl_w), True{}, e_not_due_w))
+  e_not_due_false = Equal.trans(Bool,
+    M.tc_not_due_safe(h_due, start_h, delay),
+    Nat.is_le(h_due, Nat.add(start_h, delay)),
+    False{},
+    tc_not_due_safe_go(Nat.is_le(h_due, start_h), h_due, start_h, delay, {==}),
+    Arith.nat_le_false_of_lt(Nat.add(start_h, delay), h_due, hdue))
+  p5 = Equal.trans(M.TCRes,
+    M.time_challenge_match_bounded(Nat.is_eq(1n+hp, 1n+hp), mod_w, 1n+hp, start_h, 1n+hp, delay, h_due),
+    M.time_challenge_check_due(Bool.not(M.tc_not_due_guarded(mod_w, h_due, start_h, delay)), 1n+hp, start_h),
+    M.TCOk{M.TCExecuted{}, M.CState{0n, start_h}},
+    Equal.cong(Bool, M.TCRes,
+      c => M.time_challenge_match_bounded(c, mod_w, 1n+hp, start_h, 1n+hp, delay, h_due),
+      Nat.is_eq(1n+hp, 1n+hp), True{}, e_hp_eq),
+    Equal.cong(Bool, M.TCRes,
+      b => M.time_challenge_check_due(Bool.not(b), 1n+hp, start_h),
+      M.tc_not_due_guarded(mod_w, h_due, start_h, delay), False{}, e_not_due_false))
+  (p1, (p2, (p3, (p4, p5))))
 
 # Law 11: guardian_emergency_strict_majority
 

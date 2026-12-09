@@ -313,18 +313,18 @@ law account_heights_monotone:
 # Group E: Cross-Cutting Consensus Guarantees (Laws 15-17)
 # =============================================================================
 
-# Law 15: Hardening-Off Legacy Equivalence — when spork/hardening gates are off,
-# every protocol rule matches the independent frozen v0.0.10 legacy semantics
-# identically (including Bridge.Redeem method unavailability pre-BridgeAndLiquiditySpork);
-# turning the spork on genuinely diverges across all 8 rules, and active
-# Bridge.Redeem strictly requires (TokenStandard, TokenAddress) + Redeemable.
+# Law 15: Hardening-Off Legacy Equivalence — when spork gates are off,
+# every spork-gated protocol rule matches the independent frozen v0.0.10 legacy
+# semantics identically (including Bridge.Redeem method unavailability
+# pre-BridgeAndLiquiditySpork); turning each spork on genuinely diverges across
+# all 7 spork-gated rules, and active Bridge.Redeem strictly requires
+# (TokenStandard, TokenAddress) + Redeemable. (Token.Burn underflow is enforced
+# unconditionally on dev without a spork gate and is proved in Law 17.)
 law hardening_off_equals_legacy_step:
   for +r: M.HardeningRule
   for +ap: Nat
   for +k: Nat
   for +now: Nat
-  for +supply: Nat
-  for +wp: Nat
   for +settled: Nat
   for +live: Nat
   for +redeemable: Bool
@@ -348,9 +348,6 @@ law hardening_off_equals_legacy_step:
      {M.rule_outcome_eq(
         M.gated_step(True{}, M.RuleEpochTerms{settled, live}),
         M.frozen_legacy_v0010_step(M.RuleEpochTerms{settled, live})) == False{} : Bool})
-  & {M.rule_outcome_eq(
-       M.gated_step(True{}, M.RuleTokenBurnUnderflow{supply, 1n+Nat.add(supply, k), 1n+wp}),
-       M.frozen_legacy_v0010_step(M.RuleTokenBurnUnderflow{supply, 1n+Nat.add(supply, k), 1n+wp})) == False{} : Bool}
   & {M.rule_outcome_eq(
        M.gated_step(True{}, M.RuleBridgeRedeemPair{True{}, True{}, True{}}),
        M.frozen_legacy_v0010_step(M.RuleBridgeRedeemPair{True{}, True{}, True{}})) == False{} : Bool}

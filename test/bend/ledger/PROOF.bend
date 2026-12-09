@@ -3850,38 +3850,6 @@ def pow_off_eq_legacy(half_w, d, v):
         t => Nat.is_le(t, v),
         pow_target_branch_eq_legacy(Nat.is_lt(1n+dp, half_w), Nat.add(half_w, half_w), 1n+dp))
 
-law wrap_sub_eq_legacy:
-  for +supply: Nat
-  for +amt: Nat
-  for mod_w: Nat
-  {M.wrap_sub_mod(supply, amt, mod_w) == M.legacy_v0010_wrap_sub(supply, amt, mod_w) : Nat}
-
-def wrap_sub_eq_legacy(supply, amt, mod_w):
-  match mod_w:
-    case 0n:
-      {==}
-    case 1n+_:
-      {==}
-
-law burn_uf_off_eq_legacy:
-  for no_uf: Bool
-  for +supply: Nat
-  for +amt: Nat
-  for +mod_w: Nat
-  {M.burn_underflow_gated_step(False{}, no_uf, supply, amt, mod_w) ==
-   M.ROBurnOk{M.legacy_v0010_burn_underflow(no_uf, supply, amt, mod_w)} : M.RuleOutcome}
-
-def burn_uf_off_eq_legacy(no_uf, supply, amt, mod_w):
-  match no_uf:
-    case True{}:
-      {==}
-    case False{}:
-      cong(Nat, M.RuleOutcome,
-        M.wrap_sub_mod(supply, amt, mod_w),
-        M.legacy_v0010_wrap_sub(supply, amt, mod_w),
-        x => M.ROBurnOk{x},
-        wrap_sub_eq_legacy(supply, amt, mod_w))
-
 law gated_off_eq_legacy:
   for r: M.HardeningRule
   {M.gated_step(False{}, r) == M.frozen_legacy_v0010_step(r) : M.RuleOutcome}
@@ -3908,28 +3876,10 @@ def gated_off_eq_legacy(r):
       {==}
     case M.RuleEpochTerms{_, _}:
       {==}
-    case M.RuleTokenBurnUnderflow{+supply, +amt, mod_w}:
-      burn_uf_off_eq_legacy(Nat.is_le(amt, supply), supply, amt, mod_w)
     case M.RuleBridgeRedeemPair{_, _, _}:
       {==}
 
-law burn_uf_on_diverges:
-  for +supply: Nat
-  for +k: Nat
-  for +wp: Nat
-  {M.rule_outcome_eq(
-     M.gated_step(True{}, M.RuleTokenBurnUnderflow{supply, 1n+Nat.add(supply, k), 1n+wp}),
-     M.frozen_legacy_v0010_step(M.RuleTokenBurnUnderflow{supply, 1n+Nat.add(supply, k), 1n+wp})) == False{} : Bool}
-
-def burn_uf_on_diverges(supply, k, wp):
-  hf = nat_le_add_succ_false(supply, k)
-  %sym_f(Nat.is_le(1n+Nat.add(supply, k), supply), hf) :
-    {M.rule_outcome_eq(
-       M.burn_underflow_gated_step(True{}, _, supply, 1n+Nat.add(supply, k), 1n+wp),
-       M.ROBurnOk{M.legacy_v0010_burn_underflow(_, supply, 1n+Nat.add(supply, k), 1n+wp)}) == False{} : Bool}
-  {==}
-
-def Laws.hardening_off_equals_legacy_step(r, ap, k, now, supply, wp, settled, live, redeemable):
+def Laws.hardening_off_equals_legacy_step(r, ap, k, now, settled, live, redeemable):
   (gated_off_eq_legacy(r),
     ({==},
      ({==},
@@ -3937,12 +3887,11 @@ def Laws.hardening_off_equals_legacy_step(r, ap, k, now, supply, wp, settled, li
        ({==},
         ({==},
          ((hne => hne),
-          (burn_uf_on_diverges(supply, k, wp),
+          ({==},
            ({==},
             ({==},
              ({==},
-              ({==},
-               {==}))))))))))))
+              {==})))))))))))
 
 # =============================================================================
 # Section 6: Composed Verifier Soundness (Law 16)

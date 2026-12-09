@@ -26,7 +26,7 @@ A clean-room, ground-up modern Go (`Go 1.26+`) full-node and Pillar validator im
   - `LegacyDposV1` is isolated behind `ConsensusSwitcher` and explicit engine interfaces in `internal/consensus`, ready for a future spork-gated DAG/BFT upgrade without rewriting the VM, embedded contracts, storage layer, or RPC API.
 - **Four Layers of Independent Verification**
   - **Live Alphanet Sync:** Synced live Alphanet genesis-to-tip (`14,769,798` momentums), with `2,096,937` consecutive momentums (`872,264` tx headers) independently hash-verified 3-way locally against `go-zenon` and `zenon-rs` (`0` diffs), plus `1,752/1,752` sampled momentums across `1 → 14,769,776` verified against live peers (`0` diffs).
-  - **Bend 2.0.40 + Lean 4.34.0 Formal Verification:** **11 suites**, **163 universal laws**, **1,710 proofs/lemmas**, **196 witnessed mutants** (`196/196` caught), and **48 Go `-overlay` fault-injection checks** (`48/48` caught; zero fault code shipped in production binaries).
+  - **Bend 2.0.40 + Lean 4.34.0 Formal Verification:** **11 suites**, **163 universal laws**, **1,707 proofs/lemmas**, **196 witnessed mutants** (`196/196` caught), and **48 Go `-overlay` fault-injection checks** (`48/48` caught; zero fault code shipped in production binaries).
   - **Native Go Coverage-Guided Fuzzing:** **12 `testing.F` fuzz targets** across wire codecs, crypto, verifier, all 12 embedded contracts × 32 spork masks, `"eth"/61` + libp2p frames, and live HTTP JSON-RPC dispatch (`52.67M+` executions, `0` crashes).
   - **6-Node Mixed-Validator Adversarial Fuzzing:** Passed **10/10 phases** with `0` findings and `0` chain splits in both **2-way (`3 go-zenon + 3 go-zenon-v1`)** and unbroken **3-way (`2 go-zenon + 2 go-zenon-v1 + 2 zenon-rs`)** clusters.
 
@@ -215,10 +215,10 @@ go test -race -count=1 \
 
 ### Bend 2.0.40 + Lean 4.34.0 Formal Verification (`test/bend/`)
 
-`test/bend/` implements **11 phase-gated formal verification suites** (`arith_abi`, `storage_overlay`, `plasma`, `pool_recency`, `elections_index`, `ledger`, `rewards`, `escrow`, `bridge_swap`, `sync_reorg`, `selector_rpc`) covering **163 universal laws**, **1,710 proofs/lemmas**, **196 witnessed model mutants**, and **48 compile-time Go `-overlay` fault-injection checks** (zero fault-injection code ever compiles into production binaries):
+`test/bend/` implements **11 phase-gated formal verification suites** (`arith_abi`, `storage_overlay`, `plasma`, `pool_recency`, `elections_index`, `ledger`, `rewards`, `escrow`, `bridge_swap`, `sync_reorg`, `selector_rpc`) covering **163 universal laws**, **1,707 proofs/lemmas**, **196 witnessed model mutants**, and **48 compile-time Go `-overlay` fault-injection checks** (zero fault-injection code ever compiles into production binaries):
 
 ```sh
-# Fast Go differential trace execution (all 11 suites, 580 scenarios, 10,793 steps)
+# Fast Go differential trace execution (all 11 suites, 582 scenarios, 10,834 steps)
 go test -tags bendrules -count=1 ./test/bend/...
 
 # Full 6-step pipeline (version pin, Bend proofs, Lean 4.34.0 --verdict,
@@ -247,7 +247,7 @@ Actively attacks `go-zenon-v1` alongside reference `go-zenon` (and optionally `z
 | Layer | Scope | Verified Result |
 |---|---|---|
 | **Live Alphanet Sync** | Genesis-to-tip sync (`14,769,798` momentums) + 3-way local hash check against `go-zenon` & `zenon-rs` + sampled live tip check | `2,096,937` consecutive 3-way momentums (`872,264` tx headers) + `1,752/1,752` sampled across `1 → 14.77M` · **`0` diffs** |
-| **Bend 2.0.40 + Lean 4.34.0** | 11 formal protocol suites, witnessed mutants, Go `-tags bendrules` traces, and compile-time `-overlay` fault injection | **`163` laws · `1,710` proofs · `196/196` mutants · `48/48` Go faults** |
+| **Bend 2.0.40 + Lean 4.34.0** | 11 formal protocol suites, witnessed mutants, Go `-tags bendrules` traces, and compile-time `-overlay` fault injection | **`163` laws · `1,707` proofs · `196/196` mutants · `48/48` Go faults** |
 | **Go Native Fuzzing** | 12 coverage-guided `testing.F` targets (`test/fuzz`) | **`52.67M+` execs · `0` crashes** |
 | **Mixed-Validator Adversarial Fuzzing** | 10-phase 6-node clusters: 2-way (`3 go-zenon + 3 go-zenon-v1`, `335` momentums) & unbroken 3-way (`2 go-zenon + 2 go-zenon-v1 + 2 zenon-rs`, `252` momentums) | **`10/10` phases PASS · `0` findings · `0` chain splits** |
 

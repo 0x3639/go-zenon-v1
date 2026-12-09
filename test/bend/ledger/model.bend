@@ -1034,7 +1034,7 @@ def story_ledger_pipeline() -> Bool:
   Bool.and(dl_ok, Bool.and(gate_ok, Bool.and(emb_ok, rec_ok)))
 
 # =============================================================================
-# 7. Hardening-Off Legacy Equivalence (v0.0.10 Compatibility Across 8 Spork Rules)
+# 7. Hardening-Off Legacy Equivalence (v0.0.10 Compatibility Across 7 Spork Rules)
 # =============================================================================
 
 type HardeningRule is Data:
@@ -1044,7 +1044,6 @@ type HardeningRule is Data:
   RuleHtlcSendLen{plen: Nat}
   RuleStakeCancelRepeat{now: Nat}
   RuleEpochTerms{settled_terms: Nat, live_terms: Nat}
-  RuleTokenBurnUnderflow{supply: Nat, amt: Nat, mod_w: Nat}
   RuleBridgeRedeemPair{zts_match: Bool, addr_match: Bool, redeemable: Bool}
 
 type RuleOutcome is Data:
@@ -1053,8 +1052,6 @@ type RuleOutcome is Data:
   RONat{val: Nat}
   ROStakeOverwrite{revoke_time: Nat}
   ROStakeErrAlreadyRevoked{}
-  ROBurnOk{new_supply: Nat}
-  ROBurnErrUnderflow{}
   ROBridgeUnavailable{}
   ROBridgeRedeem{ok: Bool}
 
@@ -1069,10 +1066,6 @@ def rule_outcome_eq(a: RuleOutcome, b: RuleOutcome) -> Bool:
     case ROStakeOverwrite{x} ROStakeOverwrite{y}:
       Nat.is_eq(x, y)
     case ROStakeErrAlreadyRevoked{} ROStakeErrAlreadyRevoked{}:
-      True{}
-    case ROBurnOk{x} ROBurnOk{y}:
-      Nat.is_eq(x, y)
-    case ROBurnErrUnderflow{} ROBurnErrUnderflow{}:
       True{}
     case ROBridgeUnavailable{} ROBridgeUnavailable{}:
       True{}
@@ -1181,38 +1174,6 @@ def legacy_v0010_emb_recv(sender_is_emb: Bool, data_empty: Bool, method_ok: Bool
     case False{} False{}:
       legacy_v0010_rollback(sender_is_emb, amt)
 
-# Legacy wrapping subtraction mod W (for gated RuleTokenBurnUnderflow)
-def wrap_sub_mod(supply: Nat, amt: Nat, +mod_w: Nat) -> Nat:
-  match mod_w:
-    case 0n:
-      0n
-    case 1n+wp:
-      Nat.mod(Nat.add(supply, Nat.sub(1n+wp, Nat.mod(amt, 1n+wp))), 1n+wp)
-
-def burn_underflow_gated_step(spork_on: Bool, no_uf: Bool, supply: Nat, amt: Nat, mod_w: Nat) -> RuleOutcome:
-  match spork_on no_uf:
-    case _ True{}:
-      ROBurnOk{Nat.sub(supply, amt)}
-    case False{} False{}:
-      ROBurnOk{wrap_sub_mod(supply, amt, mod_w)}
-    case True{} False{}:
-      ROBurnErrUnderflow{}
-
-# Independent frozen v0.0.10 wrapping subtraction mod W (never delegates to wrap_sub_mod)
-def legacy_v0010_wrap_sub(supply: Nat, amt: Nat, +mod_w: Nat) -> Nat:
-  match mod_w:
-    case 0n:
-      0n
-    case 1n+wp:
-      Nat.mod(Nat.add(supply, Nat.sub(1n+wp, Nat.mod(amt, 1n+wp))), 1n+wp)
-
-def legacy_v0010_burn_underflow(no_uf: Bool, supply: Nat, amt: Nat, mod_w: Nat) -> Nat:
-  match no_uf:
-    case True{}:
-      Nat.sub(supply, amt)
-    case False{}:
-      legacy_v0010_wrap_sub(supply, amt, mod_w)
-
 # Spork-gate hooks (clean mutant targets for hardening-leak checks)
 def hardening_recency_gate(spork_on: Bool) -> Bool:
   spork_on
@@ -1265,7 +1226,7 @@ def h_bridge_redeem_eval(dispatched: Bool, zts_match: Bool, addr_match: Bool, re
     case True{}:
       ROBridgeRedeem{h_bridge_redeem_pair_ok(zts_match, addr_match, redeemable)}
 
-# Spork-gated step across all 8 hardening rules
+# Spork-gated step across all 7 spork-gated rules on dev
 def gated_step(spork_on: Bool, rule: HardeningRule) -> RuleOutcome:
   match rule:
     case RuleEmbeddedRefund{is_emb, data_empty, method_ok, amt}:
@@ -1280,12 +1241,10 @@ def gated_step(spork_on: Bool, rule: HardeningRule) -> RuleOutcome:
       h_stake_repeat_eval(spork_on, now)
     case RuleEpochTerms{settled_terms, live_terms}:
       RONat{h_epoch_terms_eval(spork_on, settled_terms, live_terms)}
-    case RuleTokenBurnUnderflow{+supply, +amt, mod_w}:
-      burn_underflow_gated_step(spork_on, Nat.is_le(amt, supply), supply, amt, mod_w)
     case RuleBridgeRedeemPair{zts_match, addr_match, redeemable}:
       h_bridge_redeem_eval(hardening_bridge_gate(spork_on), zts_match, addr_match, redeemable)
 
-# Independent frozen v0.0.10 legacy step across all 8 hardening rules
+# Independent frozen v0.0.10 legacy step across all 7 spork-gated rules
 def frozen_legacy_v0010_step(rule: HardeningRule) -> RuleOutcome:
   match rule:
     case RuleEmbeddedRefund{is_emb, data_empty, method_ok, amt}:
@@ -1300,8 +1259,6 @@ def frozen_legacy_v0010_step(rule: HardeningRule) -> RuleOutcome:
       ROStakeOverwrite{now}
     case RuleEpochTerms{_, live_terms}:
       RONat{live_terms}
-    case RuleTokenBurnUnderflow{+supply, +amt, mod_w}:
-      ROBurnOk{legacy_v0010_burn_underflow(Nat.is_le(amt, supply), supply, amt, mod_w)}
     case RuleBridgeRedeemPair{_, _, _}:
       ROBridgeUnavailable{}
 

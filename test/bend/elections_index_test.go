@@ -1985,7 +1985,7 @@ func writtenElectionsIndexScenarios() []electionsIndexScenario {
 			},
 		},
 
-		// 8. FinalityWatermark clamping (differential coverage; catches Go fault #4 `finality-watermark-ignored`)
+		// 8. FinalityWatermark clamping (Law 13; catches Go fault #4 `finality-watermark-ignored`)
 		{
 			name: "finality-watermark-reorg-clamping",
 			lines: []string{

@@ -72,12 +72,23 @@ func TestEmissionPoolSharesExactOnMultiplesOf100(t *testing.T) {
 			t.Fatalf("epoch %d abi_common wrappers diverged from ProtocolParams", epoch)
 		}
 
-		// Separate epoch-pool conservation check (50% + 24% + 13% + 13% == 100%).
-		s1, _ := wantProdPool.Add(wantDelegPool)
-		s2, _ := s1.Add(gotSentZ)
-		totalZ, ov := s2.Add(gotLiqZ)
-		if ov || totalZ != znn {
-			t.Fatalf("epoch %d ZNN pools sum %s != budget %s", epoch, totalZ, znn)
+		// Production-only epoch-pool conservation check: reconstructing full-epoch
+		// Pillar emissions from PillarRewardPerMomentum plus Sentinel and Liquidity
+		// ZNN must never exceed the epoch budget, and rounding loss is bounded by
+		// 2*(MomentumsPerEpoch-1) from the two per-momentum floor divisions.
+		uMoms := common.FromUint64(cfg.MomentumsPerEpoch)
+		gotProdEpoch, ovP := gotProdMom.Mul(uMoms)
+		gotDelegEpoch, ovD := gotDelegMom.Mul(uMoms)
+		s1, ov1 := gotProdEpoch.Add(gotDelegEpoch)
+		s2, ov2 := s1.Add(gotSentZ)
+		totalZ, ov3 := s2.Add(gotLiqZ)
+		if ovP || ovD || ov1 || ov2 || ov3 || totalZ.Cmp(znn) > 0 {
+			t.Fatalf("epoch %d ZNN production emissions %s exceed budget %s", epoch, totalZ, znn)
+		}
+		dustZ, ufZ := znn.Sub(totalZ)
+		maxDust := common.FromUint64(2 * (cfg.MomentumsPerEpoch - 1))
+		if ufZ || dustZ.Cmp(maxDust) > 0 {
+			t.Fatalf("epoch %d ZNN production rounding dust %s > max %s", epoch, dustZ, maxDust)
 		}
 
 		qsr := params.QsrRewardForEpoch(epoch)
@@ -105,5 +116,21 @@ func TestEmissionPoolSharesExactOnMultiplesOf100(t *testing.T) {
 		if qov || totalQ != qsr {
 			t.Fatalf("epoch %d QSR pools sum %s != budget %s", epoch, totalQ, qsr)
 		}
+	}
+
+	// Verify PillarRewardPerMomentum applies share percentage BEFORE dividing by
+	// MomentumsPerEpoch (catches order-of-operations mutations that survive on Alphanet):
+	//   Znn = 43_100 (multiple of 100), MomentumsPerEpoch = 8640, PillarDelegationZnnSharePct = 24
+	//   correct: floor(floor(43_100 * 24 / 100) / 8640) = floor(10_344 / 8640) = 1
+	//   wrong  : floor(floor(43_100 / 8640) * 24 / 100) = floor(4 * 24 / 100)  = 0
+	orderParams, err := params.With(func(c *common.ProtocolParamsConfig) {
+		c.NetworkZnnRewardConfig[0] = common.FromUint64(43_100)
+	})
+	if err != nil {
+		t.Fatalf("custom orderParams: %v", err)
+	}
+	gotDelOrd, gotProdOrd := orderParams.PillarRewardPerMomentum(0)
+	if gotDelOrd != common.FromUint64(1) || gotProdOrd != common.FromUint64(2) {
+		t.Fatalf("order-of-ops PillarRewardPerMomentum(0) = (%s, %s), want (1, 2)", gotDelOrd, gotProdOrd)
 	}
 }
