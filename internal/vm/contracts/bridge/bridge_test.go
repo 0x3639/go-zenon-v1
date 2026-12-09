@@ -1469,3 +1469,117 @@ func TestP5_14_P5_17_SetAllowKeyGenAndSetOrchestratorInfoOrder(t *testing.T) {
 		t.Fatalf("SetOrchestratorInfo(valid params, Amount>0): got %v, want ErrInvalidTokenOrAmount", err)
 	}
 }
+
+// TestBridgeRedeemRequiresExactPairAndRedeemable pins the production Bridge.Redeem
+// guard (matching bridge_swap Law 6):
+//   - matching TokenStandard with changed TokenAddress returns ErrTokenNotFound
+//     and leaves the unwrap request unredeemed;
+//   - matching (TokenStandard, TokenAddress) with Redeemable=false returns
+//     ErrTokenNotRedeemable and leaves the request unredeemed;
+//   - restoring the exact matching redeemable pair succeeds and marks Redeemed=1.
+func TestBridgeRedeemRequiresExactPairAndRedeemable(t *testing.T) {
+	t.Parallel()
+
+	c := NewContract(nil)
+	ctx := newTestVmCtx(200, 1_700_000_000, nil)
+	bootstrapBridge(t, c, ctx, 0x57)
+
+	user := makeAddr(0x61)
+	zts := makeZTS(0x71)
+	origAddr := "0x00000000000000000000000000000000000000aa"
+	changedAddr := "0x00000000000000000000000000000000000000bb"
+	txHash := makeHash(977)
+
+	if err := SaveUnwrapTokenRequest(ctx, &UnwrapTokenRequest{
+		RegistrationMomentumHeight: 100,
+		NetworkClass:               1,
+		ChainId:                    1,
+		TransactionHash:            txHash,
+		LogIndex:                   0,
+		ToAddress:                  user,
+		TokenAddress:               origAddr,
+		TokenStandard:              zts,
+		Amount:                     common.FromUint64(50),
+	}); err != nil {
+		t.Fatalf("SaveUnwrapTokenRequest: %v", err)
+	}
+	if err := ctx.AddBalance(zts, common.FromUint64(100)); err != nil {
+		t.Fatalf("AddBalance: %v", err)
+	}
+
+	redeemData, _ := ABI().PackMethod("Redeem", txHash, uint32(0))
+	redeemBlk := &nom.AccountBlock{Address: user, Data: redeemData}
+
+	// 1. Address changed for same TokenStandard -> ErrTokenNotFound, request unchanged.
+	if err := SaveNetworkInfo(ctx, &NetworkInfo{
+		NetworkClass: 1,
+		Id:           1,
+		Name:         "eth",
+		TokenPairs: []TokenPair{{
+			TokenStandard: zts,
+			TokenAddress:  changedAddr,
+			Bridgeable:    true,
+			Redeemable:    true,
+			Owned:         false,
+			RedeemDelay:   5,
+		}},
+	}); err != nil {
+		t.Fatalf("SaveNetworkInfo(changedAddr): %v", err)
+	}
+	if _, err := execMethod(t, c, ctx, SelectorRedeem, redeemBlk); !errors.Is(err, vmerr.ErrTokenNotFound) {
+		t.Fatalf("Redeem(changed TokenAddress) = %v, want ErrTokenNotFound", err)
+	}
+	req, err := GetUnwrapTokenRequest(ctx, txHash, 0)
+	if err != nil || req.Redeemed != 0 {
+		t.Fatalf("request after ErrTokenNotFound = (%+v, %v), want Redeemed=0", req, err)
+	}
+
+	// 2. Exact pair match with Redeemable=false -> ErrTokenNotRedeemable, request unchanged.
+	if err := SaveNetworkInfo(ctx, &NetworkInfo{
+		NetworkClass: 1,
+		Id:           1,
+		Name:         "eth",
+		TokenPairs: []TokenPair{{
+			TokenStandard: zts,
+			TokenAddress:  origAddr,
+			Bridgeable:    true,
+			Redeemable:    false,
+			Owned:         false,
+			RedeemDelay:   5,
+		}},
+	}); err != nil {
+		t.Fatalf("SaveNetworkInfo(unredeemable): %v", err)
+	}
+	if _, err := execMethod(t, c, ctx, SelectorRedeem, redeemBlk); !errors.Is(err, vmerr.ErrTokenNotRedeemable) {
+		t.Fatalf("Redeem(Redeemable=false) = %v, want ErrTokenNotRedeemable", err)
+	}
+	req, err = GetUnwrapTokenRequest(ctx, txHash, 0)
+	if err != nil || req.Redeemed != 0 {
+		t.Fatalf("request after ErrTokenNotRedeemable = (%+v, %v), want Redeemed=0", req, err)
+	}
+
+	// 3. Exact pair match with Redeemable=true -> succeeds and marks Redeemed=1.
+	if err := SaveNetworkInfo(ctx, &NetworkInfo{
+		NetworkClass: 1,
+		Id:           1,
+		Name:         "eth",
+		TokenPairs: []TokenPair{{
+			TokenStandard: zts,
+			TokenAddress:  origAddr,
+			Bridgeable:    true,
+			Redeemable:    true,
+			Owned:         false,
+			RedeemDelay:   5,
+		}},
+	}); err != nil {
+		t.Fatalf("SaveNetworkInfo(redeemable): %v", err)
+	}
+	descs, err := execMethod(t, c, ctx, SelectorRedeem, redeemBlk)
+	if err != nil || len(descs) != 1 || descs[0].Amount != common.FromUint64(50) {
+		t.Fatalf("Redeem(exact redeemable pair) = (%+v, %v), want 1 payout descendant of 50", descs, err)
+	}
+	req, err = GetUnwrapTokenRequest(ctx, txHash, 0)
+	if err != nil || req.Redeemed != 1 {
+		t.Fatalf("request after valid Redeem = (%+v, %v), want Redeemed=1", req, err)
+	}
+}

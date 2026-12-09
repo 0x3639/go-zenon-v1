@@ -750,3 +750,142 @@ func TestP4_02_PillarUpdateZeroWeightAndZeroToGiveBackersWriteRewardRecords(t *t
 		t.Fatalf("custom DP LastEpoch = %d, want 49 (50-epoch cap via custom ProtocolParams.DynamicPlasmaSporkID)", le.LastEpoch)
 	}
 }
+
+// TestPillarGiveSplitVectorsThroughProductionUpdate verifies Pillar reward split
+// boundary vectors ((0,0), (100,0), (0,100), (100,100)) AND fractional combined-numerator
+// flooring ((gb*blockReward + gd*delReward)/100, NOT floor(gb*blockReward/100)+floor(gd*delReward/100))
+// directly through production Pillar.Update().
+func TestPillarGiveSplitVectorsThroughProductionUpdate(t *testing.T) {
+	t.Parallel()
+
+	const t0 uint64 = 1_700_000_000
+
+	runSplitCase := func(
+		t *testing.T,
+		params *common.ProtocolParams,
+		gb, gd uint8,
+		produced, expected uint32,
+		pillarWeight, totalWeight uint64,
+		wantGive, wantOwner uint64,
+	) {
+		t.Helper()
+		contract := pillar.NewContract(params)
+		updM, ok := contract.GetMethod(pillar.SelectorUpdate)
+		if !ok {
+			t.Fatalf("missing Pillar.Update method")
+		}
+		ctx := newPillarTestCtx(300, t0+1*86_400+3_600, params)
+		stakeAddr := types.Address{0x00, 0xa1}
+		prodAddr := types.Address{0x00, 0xa2}
+		rewAddr := types.Address{0x00, 0xa3}
+		backerAddr := types.Address{0x00, 0xa4}
+
+		if err := pillar.SavePillarInfo(ctx, &pillar.PillarInfo{
+			Name:                         "SplitP",
+			BlockProducingAddress:        prodAddr,
+			RewardWithdrawAddress:        rewAddr,
+			StakeAddress:                 stakeAddr,
+			Amount:                       common.FromUint64(1_500_000_000_000),
+			RegistrationTime:             int64(t0),
+			GiveBlockRewardPercentage:    gb,
+			GiveDelegateRewardPercentage: gd,
+			PillarType:                   pillar.PillarTypeNormal,
+		}); err != nil {
+			t.Fatalf("SavePillarInfo: %v", err)
+		}
+		ctx.provider = &mockEpochStats{
+			ticker: election.NewTicker(t0),
+			stats: map[uint64]*engine.EpochStats{
+				0: {
+					TotalWeight: common.FromUint64(totalWeight),
+					Pillars: map[string]*engine.PillarEpochStat{
+						"SplitP": {
+							Name:             "SplitP",
+							ProducedBlockNum: produced,
+							ExpectedBlockNum: expected,
+							Weight:           common.FromUint64(pillarWeight),
+						},
+					},
+				},
+			},
+			delegations: map[uint64]map[string]*engine.PillarDelegationDetail{
+				0: {
+					"SplitP": {
+						Name:   "SplitP",
+						Weight: common.FromUint64(pillarWeight),
+						Backers: map[types.Address]common.Uint256{
+							backerAddr: common.FromUint64(pillarWeight),
+						},
+					},
+				},
+			},
+		}
+
+		if _, err := updM.ReceiveBlock(ctx, &nom.AccountBlock{Address: stakeAddr, Data: abi_common.PackUpdate()}); err != nil {
+			t.Fatalf("Pillar.Update(gb=%d, gd=%d): %v", gb, gd, err)
+		}
+		ownerRec, err := abi_common.GetRewardDepositHistory(ctx, rewAddr, 0)
+		if err != nil {
+			t.Fatalf("GetRewardDepositHistory(owner): %v", err)
+		}
+		backerRec, err := abi_common.GetRewardDepositHistory(ctx, backerAddr, 0)
+		if err != nil {
+			t.Fatalf("GetRewardDepositHistory(backer): %v", err)
+		}
+		gotOwner, _ := ownerRec.Znn.Uint64()
+		gotGive, _ := backerRec.Znn.Uint64()
+		if gotGive != wantGive || gotOwner != wantOwner {
+			t.Fatalf("give(%d,%d) through Pillar.Update = (give=%d, owner=%d), want (give=%d, owner=%d)",
+				gb, gd, gotGive, gotOwner, wantGive, wantOwner)
+		}
+	}
+
+	// 1. Alphanet epoch 0: prodPerMom = 83_333_333 (odd), delPerMom = 40_000_000.
+	//    With produced=1, expected=1, weight=1, totalWeight=1 => blockReward=83_333_333, delReward=40_000_000.
+	alphanet := common.AlphanetParams().WithGenesis(int64(t0), types.DefaultSporkAddress)
+	const alphaBR, alphaDR uint64 = 83_333_333, 40_000_000
+	boundaryCases := []struct {
+		name      string
+		gb, gd    uint8
+		wantGive  uint64
+		wantOwner uint64
+	}{
+		{"0_0", 0, 0, 0, alphaBR + alphaDR},
+		{"100_0", 100, 0, alphaBR, alphaDR},
+		{"0_100", 0, 100, alphaDR, alphaBR},
+		{"100_100", 100, 100, alphaBR + alphaDR, 0},
+	}
+	for _, tc := range boundaryCases {
+		t.Run("alphanet_"+tc.name, func(t *testing.T) {
+			runSplitCase(t, alphanet, tc.gb, tc.gd, 1, 1, 1, 1, tc.wantGive, tc.wantOwner)
+		})
+	}
+
+	// 2. Alphanet odd-reward fractional case:
+	//    weight=1, totalWeight=40_000_000 => blockReward=83_333_333, delReward=1.
+	//    At (50, 50): combined floor((50*83_333_333 + 50*1)/100) = 41_666_667 (owner = 41_666_667),
+	//    whereas separate flooring would erroneously yield 41_666_666!
+	t.Run("alphanet_fractional_50_50", func(t *testing.T) {
+		runSplitCase(t, alphanet, 50, 50, 1, 1, 1, 40_000_000, 41_666_667, 41_666_667)
+	})
+
+	// 3. Minimal unit fractional case: blockReward=1, delReward=1 at (50%, 50%) => toGive=1, owner=1
+	//    (separate flooring would give 0 toGive and 2 to owner).
+	unitParams, err := alphanet.With(func(c *common.ProtocolParamsConfig) {
+		c.PillarProducingZnnSharePct = 37
+		c.PillarDelegationZnnSharePct = 37
+		c.SentinelZnnSharePct = 13
+		c.LiquidityZnnSharePct = 13
+		c.NetworkZnnRewardConfig[0] = common.FromUint64(3 * c.MomentumsPerEpoch)
+	})
+	if err != nil {
+		t.Fatalf("custom unitParams: %v", err)
+	}
+	delU, prodU := unitParams.PillarRewardPerMomentum(0)
+	if delU != common.OneUint256() || prodU != common.OneUint256() {
+		t.Fatalf("unitParams PillarRewardPerMomentum(0) = (%s, %s), want (1, 1)", delU, prodU)
+	}
+	t.Run("unit_1_1_fractional_50_50", func(t *testing.T) {
+		runSplitCase(t, unitParams, 50, 50, 1, 1, 1, 1, 1, 1)
+	})
+}

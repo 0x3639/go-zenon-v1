@@ -57,14 +57,14 @@ Each phase strictly follows the topological package DAG (`L0` $\to$ `L9`). Every
 
 ```mermaid
 flowchart TD
-    P0["Phase 0 (WP 0.1–0.3): Foundation, Uint256 & Hand-Rolled Crypto/Codecs\nBend Gate: arith_abi (18 laws, 12 mutants)"]
-    P1["Phase 1 (WP 1.1–1.3): Pebble v2 Engine, FlatOverlay & ChainCache\nBend Gate: storage_overlay (24 laws, 16 mutants)"]
-    P2["Phase 2 (WP 2.1–2.3): PoW, Dynamic Plasma, Chain, Mailbox, Pools & Genesis\nBend Gate: plasma (54) + pool_recency (20) = 74 laws"]
-    P3["Phase 3 (WP 3.1–3.3): Consensus Seam, GoRandV1, Points & DelegationIndex\nBend Gate: elections_index (22 laws, 15 mutants)"]
-    P4["Phase 4 (WP 4.1–4.3): Verifier, VM Supervisor & 6 Core Embedded Contracts\nBend Gate: ledger (20) + rewards (53) = 73 laws"]
-    P5["Phase 5 (WP 5.1–5.3): 6 Extended Contracts (Accelerator, Swap, HTLC, PTLC, Bridge, Liquidity)\nBend Gate: escrow (33) + bridge_swap (22) = 55 laws"]
-    P6["Phase 6 (WP 6.1–6.3): DevP2P, libp2p, Switcher & 4-Stage Parallel Sync Pipeline\nBend Gate: sync_reorg (18 laws, 12 mutants)"]
-    P7["Phase 7 (WP 7.1–7.3): Pillar Producer, 78 JSON-RPCs, CLI/libznn & Mainnet Replay\nBend Gate: selector_rpc (16 laws) + All 300 Laws / 195 Mutants"]
+    P0["Phase 0 (WP 0.1–0.3): Foundation, Uint256 & Hand-Rolled Crypto/Codecs\nBend Gate: arith_abi (15 laws, 12 mutants)"]
+    P1["Phase 1 (WP 1.1–1.3): Pebble v2 Engine, FlatOverlay & ChainCache\nBend Gate: storage_overlay (14 laws, 16 mutants)"]
+    P2["Phase 2 (WP 2.1–2.3): PoW, Dynamic Plasma, Chain, Mailbox, Pools & Genesis\nBend Gate: plasma (24) + pool_recency (8) = 32 laws"]
+    P3["Phase 3 (WP 3.1–3.3): Consensus Seam, GoRandV1, Points & DelegationIndex\nBend Gate: elections_index (13 laws, 14 mutants)"]
+    P4["Phase 4 (WP 4.1–4.3): Verifier, VM Supervisor & 6 Core Embedded Contracts\nBend Gate: ledger (17) + rewards (29) = 46 laws"]
+    P5["Phase 5 (WP 5.1–5.3): 6 Extended Contracts (Accelerator, Swap, HTLC, PTLC, Bridge, Liquidity)\nBend Gate: escrow (18) + bridge_swap (16) = 34 laws"]
+    P6["Phase 6 (WP 6.1–6.3): DevP2P, libp2p, Switcher & 4-Stage Parallel Sync Pipeline\nBend Gate: sync_reorg (5 laws, 9 mutants)"]
+    P7["Phase 7 (WP 7.1–7.3): Pillar Producer, 78 JSON-RPCs, CLI/libznn & Mainnet Replay\nBend Gate: selector_rpc (4 laws) + All 163 Laws / 196 Mutants"]
 
     P0 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7
 ```
@@ -80,7 +80,7 @@ flowchart TD
   - Hand-roll value-type Keccak-$f[1600]$ (`SHA3-256` `0x06` & `Keccak-256` `0x01`), `RIPEMD-160`, safe `VerifyEd25519` + `edwards25519` `Point.SetBytes` & `[8]P != O` torsion check, `secp256k1` (`Compress`, `Decompress`, high-$S$-accepting `RecoverPubkey`, `ScalarBaseMult`), `BIP-340 Schnorr` (`lift_x`, raw-32B challenge), `Bech32`/`Bech32m` (`pad=true`), plus `BIP-39`, `SLIP-0010` (`m/44'/73404'/i'`), `Argon2id` (`Blake2b-512` $H'$ + $G$), and `AES-256-GCM` (`aad="zenon"`) wallet keyfiles.
 - **`WP-0.3` (`internal/codec`, `internal/nom`)**:
   - Hand-roll iterative stack-safe Protobuf v3 (`AccountBlockProto` skipping tag `16`, `MomentumProto`, `ConsensusPointProto` with `fixed32` tags `2,3`, `ElectionDataProto`), iterative RLP (`AccountHeader` nested `[Addr, [Hash, Height]]`, `Nonce` `[[8B]]`, `Momentum` optional 11..13 trim, depth `10,000`), case-folding JSON (`MaxAmountDigits = 77`), and Zenon ABI (all 6 quirks + Issue #269 aliasing guard), plus `AccountBlock.ComputeHash` (`306B` fixed preimage streamed directly into stack `SHA3-256` with `0` heap allocs!) and `Momentum.ComputeHash` (`160B` v1 / `176B` v2).
-- **Phase 0 Exit Gate & Bend Suite (`test/bend/arith_abi/` — 18 Laws, 12 Mutants, 4 Go Faults)**:
+- **Phase 0 Exit Gate & Bend Suite (`test/bend/arith_abi/` — 15 Laws, 12 Mutants, 4 Go Faults)**:
   - `RULES=arith_abi test/bend/run.sh` passes Steps 1–6 (`ALL PROOFS CHECK` + Lean `--verdict` + 12/12 mutants `caught` + 4/4 `-overlay` faults `caught`).
   - Benchmark gate: `SHA3-256` + `AccountBlock.ComputeHash` = **`0 allocs/op`**.
 
@@ -95,7 +95,7 @@ flowchart TD
   - Implement `Patch` (`0x01` Put / `0x00` Delete LEB128 `Dump()` & `PatchHash`), `FlatOverlay` (`[128]byte` stack key assembly, per-tx byte arena, `Save()`/`Reset()`/`Done()` append-only `[]UndoEntry` log), write-through `HotStateCache` (zero-disk-read `RollbackPatch` generation!), and `VersionedStore` (`0x55` frontier with **native `Batch.Delete`**, `0x66` forward patch, `0x77` inverse rollback patch, `0x6d` metadata, and coalesced multi-momentum `BatchCommitter`).
 - **`WP-1.3` (`internal/chain/cache`)**:
   - Implement `ChainCache` (`rollbackCacheSize = 100`, `[0x03,0x00]` beneficiary QSR, `[0x03,0x01]` `chainPlasma`, `[0x04,0x00]` sporks, empty-slice zero-balance marker on `Delete`, `pruneAccountCache` preserving `<= ackHeight` baseline, and startup `Init()` backfill + single post-backfill `Compact()`).
-- **Phase 1 Exit Gate & Bend Suite (`test/bend/storage_overlay/` — 24 Laws, 16 Mutants, 5 Go Faults)**:
+- **Phase 1 Exit Gate & Bend Suite (`test/bend/storage_overlay/` — 14 Laws, 16 Mutants, 5 Go Faults)**:
   - `RULES=storage_overlay test/bend/run.sh` passes Steps 1–6 (proving `FlatOverlay` undo-log equivalence, canonical sorted `Patch.Dump()`, `RollbackPatch` left-invertibility across native `Delete`, and `ChainCache` pruning preservation).
   - Benchmark gate: Concurrent 16-goroutine `Snapshot.Get` scales linearly (`0` writer-mutex stalls); negative Bloom lookup `< 200 ns`.
 
@@ -110,8 +110,8 @@ flowchart TD
   - Implement `MomentumStore` (including in-memory `[]uint64` timestamp index for 0-IO `GetMomentumBeforeTime` and atomic `SporkBitmask` for $O(1)$ `IsSporkActive`), `AccountStore`, `AccountMailbox` & embedded FIFO sequencer, `AcknowledgementRequirement` (Issue #227), `AccountPool` (depth `500`, smaller-hash fork tie-break, zero-alloc `StableAccountView` read misses, `ForceAdd` unequal-byte replay, `SnapshotUncommitted`/`RestoreUncommitted`), and `MomentumPool` (`GotAllActiveSporksImplemented` fail-closed `Pop`).
 - **`WP-2.3` (`internal/genesis`, `cmd/genesishash`)**:
   - Implement `GenesisConfig` parser, `CheckGenesis` conservation checks, deterministic height-1 `Momentum` builder, `"genesis-spork-address"` metadata binding, and `cmd/genesishash` CLI; verify embedded Alphanet genesis produces exact hash **`9e204601d1b7b1427fe12bc82622e610d8a6ad43c40abf020eb66e538bb8eeb0`**.
-- **Phase 2 Exit Gate & Bend Suites (`plasma` [54 Laws, 37 Mutants] + `pool_recency` [20 Laws, 14 Mutants])**:
-  - `RULES="plasma pool_recency" test/bend/run.sh` passes Steps 1–6 (74 laws, 51 witnessed mutants, 7 Go `-overlay` faults).
+- **Phase 2 Exit Gate & Bend Suites (`plasma` [24 Laws, 35 Mutants] + `pool_recency` [8 Laws, 12 Mutants])**:
+  - `RULES="plasma pool_recency" test/bend/run.sh` passes Steps 1–6 (32 laws, 47 witnessed mutants, 7 Go `-overlay` faults).
 
 ---
 
@@ -124,7 +124,7 @@ flowchart TD
   - Implement incremental write-through `DelegationIndex` ($O(1)$ updates on ZNN balance / `Delegate` / `Undelegate` / `Register` / `Revoke` + reorg undo), `PeriodPoints` (`[0x00] || be_u64(tick)`), and `CompoundPoints` (`[0x01] || be_u64(epoch)`, backwards `LeftAppend`, `TruncDiv` weight average, unfinished cache guard).
 - **`WP-3.3` (`internal/consensus/engine` — Narwhal & Tusk Seam)**:
   - Define `ConsensusEngine`, `MempoolDisseminator`, `OrderingFinalizer`, `FinalityWatermark`, and `ConsensusSwitcher` (activating `LegacyDposV1` today and wiring the spork-gated `NarwhalTuskEngine` cutover + `SubDag -> DetailedMomentum` synthesizer contract from `spec/02` §5 & `spec/04` §2.5).
-- **Phase 3 Exit Gate & Bend Suite (`test/bend/elections_index/` — 22 Laws, 15 Mutants, 4 Go Faults)**:
+- **Phase 3 Exit Gate & Bend Suite (`test/bend/elections_index/` — 13 Laws, 14 Mutants, 4 Go Faults)**:
   - `RULES=elections_index test/bend/run.sh` passes Steps 1–6, proving `delegation_index_matches_full_scan` across arbitrary transfers, re-delegations, revocations, and reorgs!
 
 ---
@@ -138,8 +138,8 @@ flowchart TD
   - Implement `AccountVmContext` over `FlatOverlay`, `sporkVariantKey` 5-bit implication ladder, `enoughPlasma`, `applySend` (`CheckNoTrailingBytes`, canonical `block.Data` repack + post-exec hash check, `checkSporkGatedSendRules`), `generateEmbeddedReceive`, `rollbackEmbedded` (`EmbeddedRefundSpork`), `finalizeEmbedded`, `AutoReceiveMismatchError`, and shared `ABICommon` (`0x80..0x88`).
 - **`WP-4.3` (`internal/vm/contracts/{plasma,pillar,token,sentinel,stake,spork}`)**:
   - Implement all 6 core embedded contracts (`spec/06`), paying strict attention to `le_u64` (`0x84`, `Pillar` `0x05`) vs `be_u64` (`Pillar` `0x06`), Sentinel strict `> 90%` (`77,761s`), `EpochRewardTermsSpork`, and `CreateSpork` (`ErrForbiddenParam`) vs `ActivateSpork` (`ErrUnpackError`).
-- **Phase 4 Exit Gate & Bend Suites (`ledger` [20 Laws, 16 Mutants] + `rewards` [53 Laws, 31 Mutants])**:
-  - `RULES="ledger rewards" test/bend/run.sh` passes Steps 1–6 (73 laws, 47 witnessed mutants, 10 Go `-overlay` faults).
+- **Phase 4 Exit Gate & Bend Suites (`ledger` [17 Laws, 24 Mutants] + `rewards` [29 Laws, 32 Mutants])**:
+  - `RULES="ledger rewards" test/bend/run.sh` passes Steps 1–6 (46 laws, 56 witnessed mutants, 10 Go `-overlay` faults).
 
 ---
 
@@ -152,8 +152,8 @@ flowchart TD
   - Implement all 6 `PTLC` methods (`Create`, `CreateWithReclaimLock`, `Unlock`, `ProxyUnlock`, `Reclaim`, `ReclaimWithSignature`) over `Ed25519`, `BIP-340` (raw 32B digest), and `secp256k1` scalar (`0 < k < n`), 101B/141B+ `SHA3-256` domain preimages, and payable user destination checks.
 - **`WP-5.3` (`Bridge`, `Liquidity`)**:
   - Implement all 20 active `Bridge` methods (`0x01` complemented ASCII height key, Solidity ABI + `EvmClass` `Keccak-256` personal-sign preimages, PR #347 curve & 65B vs minimal coordinate encoding, `TimeChallenge`, guardian Bech32 sort & majority tally) and all 15 `Liquidity` methods / 16 implementations (legacy 11th-epoch skip vs post-spork 1-epoch reward distributor, linear `1x..12x` stake weights, post-DP `10,000`-bps `uint64` tuple check).
-- **Phase 5 Exit Gate & Bend Suites (`escrow` [33 Laws, 17 Mutants] + `bridge_swap` [22 Laws, 15 Mutants])**:
-  - `RULES="escrow bridge_swap" test/bend/run.sh` passes Steps 1–6 (55 laws, 32 witnessed mutants, 11 Go `-overlay` faults).
+- **Phase 5 Exit Gate & Bend Suites (`escrow` [18 Laws, 17 Mutants] + `bridge_swap` [16 Laws, 18 Mutants])**:
+  - `RULES="escrow bridge_swap" test/bend/run.sh` passes Steps 1–6 (34 laws, 35 witnessed mutants, 11 Go `-overlay` faults).
 
 ---
 
@@ -166,8 +166,8 @@ flowchart TD
   - Implement `"eth"/61` (`0x10..0x18`, Genesis height-1 empty-content wire rule on `BlocksMsg`), `requestBudget`, `broadcastQueue`, multi-peer windowed header/block `Downloader`, `Fetcher`, `peerQuarantine` (`1h`), `rejectedCandidates`, `embeddedReceiveCache` (`360`-gap `30s` cooldown), and 30-block strict `>` longest-chain reorg manager.
 - **`WP-6.3` (`internal/protocol/pipeline` — 4-Stage Multi-Threaded Sync Engine)**:
   - Wire Stage 1 (pipelined 4×512 header window + concurrent block fetchers) $\to$ Stage 2 (`NumCPU()` worker pool pre-verifying RLP/Protobuf, `ComputeHash`, Ed25519 sigs, PoW nonces) $\to$ Stage 3 (4–8 concurrent `*pebble.Snapshot` state prefetchers warming `HotStateCache`) $\to$ Stage 4 (deterministic batch execution over `FlatOverlay` + coalesced 256-momentum Pebble group commit).
-- **Phase 6 Exit Gate & Bend Suite (`test/bend/sync_reorg/` — 18 Laws, 12 Mutants, 4 Go Faults)**:
-  - `RULES=sync_reorg test/bend/run.sh` passes Steps 1–6 (proving parallel pre-verification equivalence, 30-block reorg & rollback restoration, and budget/eviction invariants).
+- **Phase 6 Exit Gate & Bend Suite (`test/bend/sync_reorg/` — 5 Laws, 9 Mutants, 4 Go Faults)**:
+  - `RULES=sync_reorg test/bend/run.sh` passes Steps 1–6 (proving parallel pre-verification equivalence, 30-block reorg & rollback restoration, and peer penalty attribution).
 
 ---
 
@@ -181,7 +181,7 @@ flowchart TD
 - **`WP-7.3` (`internal/node`, `cmd/{znnd,devnet-keygen,libznn}` & Final Verification)**:
   - Wire `Node` lifecycle (`.lock` `flock`, `MockNode` deterministic test harness), `znnd` CLI flags, `devnet-keygen`, and `libznn` C-ABI (`RunNode`, `RunNodeWithConfig`, `StopNode`).
 - **Phase 7 Final Release Gates**:
-  1. **All 11 Bend 2.0.40 Suites (`300` Laws, `195` Witnessed Mutants, `48` Go `-overlay` Faults, `DEPTH=4` Exhaustive)**: `test/bend/run.sh` passes 100% including Lean 4.34.0 `--verdict`.
+  1. **All 11 Bend 2.0.40 Suites (`163` Laws, `196` Witnessed Mutants, `48` Go `-overlay` Faults, `DEPTH=4` Exhaustive)**: `test/bend/run.sh` passes 100% including Lean 4.34.0 `--verdict`.
   2. **24/7 Fuzzing Campaign (`go test -fuzz`)**: Zero panics/mismatches across RLP, Protobuf, JSON, Zenon ABI, `enode://`/multiaddr, Discovery v4, RLPx, `secp256k1`/BIP-340/Ed25519, and Verifier.
   3. **3-Implementation Mixed-Validator Chaos Testnet**: 3-Pillar + observer network mixing `go-zenon/dev`, `zenon-rs`, and `go-zenon-v1` across live `DynamicPlasmaSpork`, `EmbeddedRefundSpork`, `EpochRewardTermsSpork`, and `Libp2pSpork` activations with **0 consensus divergences**.
   4. **Full Alphanet Mainnet Sync Benchmark (`h = 1` $\to$ tip)**: **0 hash/`ChangesHash` mismatches** at **`3,000–6,000+` momentums/sec** (`5×–10×` faster than `go-zenon/dev`, `2.5×–5×` faster than `zenon-rs`), flat RSS, and zero L0 compaction stalls.

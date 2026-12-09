@@ -144,7 +144,7 @@ export const SPEC_CHAPTERS: SpecChapterMeta[] = [
     id: '09-BEND-FORMAL-VERIFICATION',
     title: '09 — Bend 2.0.40 + Lean 4.34.0 Formal Verification Architecture',
     description:
-      'Six-step formal verification pipeline across 11 protocol suites: 300 universal laws, 1,662 proofs/lemmas, 195 witnessed mutants, Go differential traces, and 48 overlay faults.',
+      'Six-step formal verification pipeline across 11 protocol suites: 163 universal laws, 1,707 proofs/lemmas, 196 witnessed mutants, Go differential traces, and 48 overlay faults.',
   },
   {
     id: '10-CLEAN-ROOM-REWRITE-PLAYBOOK',

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -556,5 +557,66 @@ func TestCheckSporkAuthorityWindows(t *testing.T) {
 		if !tc.wantOK && !errors.Is(err, vmerr.ErrPermissionDenied) {
 			t.Fatalf("chain=%d h=%d got %v, want ErrPermissionDenied", tc.chainID, tc.height, err)
 		}
+	}
+}
+
+// TestAddRewardUint256OverflowAndTimeChallengeOverflowSafe pins the production
+// PR #359 guards in abi_common (matching rewards Law 29 and bridge_swap Law 10):
+//   - AddReward rejects Uint256 overflow in either pending deposit or epoch history;
+//   - TimeChallenge uses overflow-safe subtraction (frontier - start <= delay)
+//     so ChallengeStartHeight + delay wrapping uint64 never executes early.
+func TestAddRewardUint256OverflowAndTimeChallengeOverflowSafe(t *testing.T) {
+	t.Parallel()
+
+	ctx := newMockVmContext(types.PillarContract, &nom.Momentum{Height: 100, TimestampUnix: 1_700_000_000}, nil)
+	addr := types.Address{0x00, 0x91}
+
+	// 1. AddReward pending ZNN overflow leaves pending deposit untouched.
+	maxU256 := common.MaxUint256()
+	if err := abi_common.SaveRewardDeposit(ctx, &abi_common.RewardDeposit{
+		Address: addr, Znn: maxU256, Qsr: common.ZeroUint256(),
+	}); err != nil {
+		t.Fatalf("SaveRewardDeposit: %v", err)
+	}
+	if err := abi_common.AddReward(ctx, 1, addr, common.OneUint256(), common.ZeroUint256()); err == nil {
+		t.Fatalf("AddReward pending ZNN overflow unexpectedly succeeded")
+	}
+	dep, err := abi_common.GetRewardDeposit(ctx, addr)
+	if err != nil || dep.Znn != maxU256 {
+		t.Fatalf("pending deposit mutated on overflow: (%+v, %v)", dep, err)
+	}
+
+	// 2. AddReward history QSR overflow rejects (even when pending fits).
+	addr2 := types.Address{0x00, 0x92}
+	if err := abi_common.SaveRewardDepositHistory(ctx, &abi_common.RewardDepositHistory{
+		Address: addr2, Epoch: 2, Znn: common.ZeroUint256(), Qsr: maxU256,
+	}); err != nil {
+		t.Fatalf("SaveRewardDepositHistory: %v", err)
+	}
+	if err := abi_common.AddReward(ctx, 2, addr2, common.ZeroUint256(), common.OneUint256()); err == nil {
+		t.Fatalf("AddReward history QSR overflow unexpectedly succeeded")
+	}
+	hist, err := abi_common.GetRewardDepositHistory(ctx, addr2, 2)
+	if err != nil || hist.Qsr != maxU256 {
+		t.Fatalf("history deposit mutated on overflow: (%+v, %v)", hist, err)
+	}
+
+	// 3. TimeChallenge uint64 wrap: start = MaxUint64-5, delay = 20 wraps start+delay to 14,
+	//    but frontier = MaxUint64-1 has frontier - start = 4 <= 20 -> ErrTimeChallengeNotDue!
+	pHash := types.Hash{0xcc, 0xdd}
+	const startH uint64 = math.MaxUint64 - 5
+	const delay uint64 = 20
+	ctx.frontier.Height = startH
+	started, err := abi_common.TimeChallenge(ctx, "SetTokenPair", pHash, delay)
+	if err != nil || !started {
+		t.Fatalf("TimeChallenge start near MaxUint64 = (%v, %v), want (true, nil)", started, err)
+	}
+	ctx.frontier.Height = math.MaxUint64 - 1
+	if _, err := abi_common.TimeChallenge(ctx, "SetTokenPair", pHash, delay); !errors.Is(err, vmerr.ErrTimeChallengeNotDue) {
+		t.Fatalf("TimeChallenge under uint64 wrap = %v, want ErrTimeChallengeNotDue", err)
+	}
+	tcInfo, err := abi_common.GetTimeChallengeInfo(ctx, "SetTokenPair")
+	if err != nil || tcInfo == nil || tcInfo.ParamsHash != pHash || tcInfo.ChallengeStartHeight != startH {
+		t.Fatalf("TimeChallenge state mutated on wrapped not-due call: (%+v, %v)", tcInfo, err)
 	}
 }

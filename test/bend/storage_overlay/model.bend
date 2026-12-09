@@ -309,6 +309,25 @@ def rw_undo(r: RewindRes) -> List<&2, UndoEntry>:
     case RW{_, u}:
       u
 
+def ov_entries(st: Overlay) -> List<&2, OvEntry>:
+  match st:
+    case Ov{_, _, entries, _, _}:
+      entries
+
+def ov_checkpoints(st: Overlay) -> List<&2, Nat>:
+  match st:
+    case Ov{_, _, _, _, cps}:
+      cps
+
+def ov_val_to_patch_lookup(mv: Maybe<&2, OvVal>) -> PatchLookup:
+  match mv:
+    case None{}:
+      PNone{}
+    case Some{OvPut{v}}:
+      FoundPut{v}
+    case Some{OvDel{}}:
+      FoundDel{}
+
 def empty_overlay(base: List<&2, KVEntry>, hot: List<&2, KVEntry>) -> Overlay:
   Ov{base, hot, Nil{}, Nil{}, Nil{}}
 
@@ -1085,3 +1104,101 @@ def story_storage_overlay_pipeline() -> Bool:
       maybe_cache_val_eq(cache_find_value(c2, 1n, 8n), Some{CZero{}}),
       maybe_cache_val_eq(cache_find_value(c2, 2n, 3n), Some{CVal{99n}})))
   Bool.and(ov_reset_ok, Bool.and(ov_patch_ok, Bool.and(vs_ok, cache_ok)))
+
+# =============================================================================
+# 7. Pure Reference Models for FlatOverlay Refinement & Transaction Semantics
+# =============================================================================
+
+# Pure flat KV reference map (no tombstones: Put updates, Delete physically removes).
+def ref_init(base: List<&2, KVEntry>, hot: List<&2, KVEntry>) -> List<&2, KVEntry>:
+  List.append(&2, KVEntry, hot, base)
+
+def ref_get(m: List<&2, KVEntry>, k: Nat) -> Maybe<&2, Nat>:
+  store_get(m, k)
+
+def apply_ref_op(m: List<&2, KVEntry>, op: OvOp) -> List<&2, KVEntry>:
+  match op:
+    case OpPut{k, v}:
+      store_put(m, k, v)
+    case OpDel{k}:
+      store_delete(m, k)
+
+def apply_ref_ops(ops: List<&2, OvOp>, m: List<&2, KVEntry>) -> List<&2, KVEntry>:
+  match ops:
+    case Nil{}:
+      m
+    case op <> rest:
+      apply_ref_ops(rest, apply_ref_op(m, op))
+
+# Arbitrary FlatOverlay transaction operation language & snapshot-stack reference model.
+type TxOp is Data:
+  TxPut{key: Nat, val: Nat}
+  TxDel{key: Nat}
+  TxSave{}
+  TxReset{}
+  TxDone{}
+
+def overlay_tx_step(st: Overlay, op: TxOp) -> Overlay:
+  match op:
+    case TxPut{k, v}:
+      overlay_put(st, k, v)
+    case TxDel{k}:
+      overlay_delete(st, k)
+    case TxSave{}:
+      overlay_save(st)
+    case TxReset{}:
+      overlay_reset(st)
+    case TxDone{}:
+      overlay_done(st)
+
+def overlay_tx_run(txs: List<&2, TxOp>, st: Overlay) -> Overlay:
+  match txs:
+    case Nil{}:
+      st
+    case op <> rest:
+      overlay_tx_run(rest, overlay_tx_step(st, op))
+
+type RefTx is Data:
+  RTx{cur: List<&2, KVEntry>, stack: List<&2, List<&2, KVEntry>>}
+
+def ref_tx_init(base: List<&2, KVEntry>, hot: List<&2, KVEntry>) -> RefTx:
+  RTx{ref_init(base, hot), Nil{}}
+
+def ref_tx_get(r: RefTx, k: Nat) -> Maybe<&2, Nat>:
+  match r:
+    case RTx{cur, _}:
+      ref_get(cur, k)
+
+def ref_tx_reset(cur: List<&2, KVEntry>, stk: List<&2, List<&2, KVEntry>>) -> RefTx:
+  match stk:
+    case Nil{}:
+      RTx{cur, Nil{}}
+    case snap <> rest:
+      RTx{snap, rest}
+
+def ref_tx_done(cur: List<&2, KVEntry>, stk: List<&2, List<&2, KVEntry>>) -> RefTx:
+  match stk:
+    case Nil{}:
+      RTx{cur, Nil{}}
+    case _ <> rest:
+      RTx{cur, rest}
+
+def ref_tx_step(r: RefTx, op: TxOp) -> RefTx:
+  match r op:
+    case RTx{cur, stk} TxPut{k, v}:
+      RTx{store_put(cur, k, v), stk}
+    case RTx{cur, stk} TxDel{k}:
+      RTx{store_delete(cur, k), stk}
+    case RTx{+cur, stk} TxSave{}:
+      RTx{cur, cur <> stk}
+    case RTx{cur, stk} TxReset{}:
+      ref_tx_reset(cur, stk)
+    case RTx{cur, stk} TxDone{}:
+      ref_tx_done(cur, stk)
+
+def ref_tx_run(txs: List<&2, TxOp>, r: RefTx) -> RefTx:
+  match txs:
+    case Nil{}:
+      r
+    case op <> rest:
+      ref_tx_run(rest, ref_tx_step(r, op))
