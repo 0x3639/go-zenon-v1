@@ -86,16 +86,16 @@ const (
 )
 
 var (
-	ErrInvalidVKDescriptor    = errors.New("zkverify: invalid VKDescriptor parameters")
-	ErrGrindingBelowMinimum   = errors.New("zkverify: consensus VKDescriptor requires GrindingBits >= 32")
-	ErrSoundnessBelowMinimum  = errors.New("zkverify: consensus VKDescriptor query soundness below floor")
-	ErrMissingConstraintHash  = errors.New("zkverify: consensus VKDescriptor requires non-zero ConstraintSystemHash")
+	ErrInvalidVKDescriptor     = errors.New("zkverify: invalid VKDescriptor parameters")
+	ErrGrindingBelowMinimum    = errors.New("zkverify: consensus VKDescriptor requires GrindingBits >= 32")
+	ErrSoundnessBelowMinimum   = errors.New("zkverify: consensus VKDescriptor query soundness below floor")
+	ErrMissingConstraintHash   = errors.New("zkverify: consensus VKDescriptor requires non-zero ConstraintSystemHash")
 	ErrQuotientOverlapTooSmall = errors.New("zkverify: consensus multi-chunk VKDescriptor requires QuotientChunkOverlap >= opened points")
-	ErrDuplicateVKCommitment  = errors.New("zkverify: duplicate VKDescriptor commitment")
-	ErrInvalidPublicInputs    = errors.New("zkverify: public inputs failed structural validation")
-	ErrInvalidTraceShape      = errors.New("zkverify: trace dimensions do not match VKDescriptor")
-	ErrAIRQuotientNotExact    = errors.New("zkverify: trace violates AIR constraints (non-zero quotient remainder)")
-	ErrProofExceedsSizeCap    = errors.New("zkverify: proof wire exceeds MaxSingleProofWitnessBytes")
+	ErrDuplicateVKCommitment   = errors.New("zkverify: duplicate VKDescriptor commitment")
+	ErrInvalidPublicInputs     = errors.New("zkverify: public inputs failed structural validation")
+	ErrInvalidTraceShape       = errors.New("zkverify: trace dimensions do not match VKDescriptor")
+	ErrAIRQuotientNotExact     = errors.New("zkverify: trace violates AIR constraints (non-zero quotient remainder)")
+	ErrProofExceedsSizeCap     = errors.New("zkverify: proof wire exceeds MaxSingleProofWitnessBytes")
 )
 
 // ArenaAlloc is a 0-heap-allocation bump allocator backed by a caller-supplied scratch byte slice.
@@ -1355,7 +1355,7 @@ func minePoWNonceParallel(powChallenge [32]byte, grindingBits uint8, acceptNonce
 			copy(buf[prefixLen:prefixLen+32], powChallenge[:])
 			localIter := 0
 			for {
-				if (localIter & 0x3ff) == 0 && found.Load() {
+				if (localIter&0x3ff) == 0 && found.Load() {
 					return
 				}
 				localIter++

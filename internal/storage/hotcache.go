@@ -35,19 +35,22 @@ const (
 //   - [0x05] || blkHash[32]                        (33B: blockConfirmationHeightPrefix)
 //   - [0x09] || blkHash[32]                        (33B: accountHeaderByHashPrefix)
 //
-// Mutable hot state ([0x00], [0x03]||addr||[0x00]/[0x03]/[0x04]/[0x05]/[0x07],
+// Mutable hot state ([0x00], [0x03]||addr||[0x00]/[0x03]/[0x04]/[0x05]/[0x07]/[0x0a],
 // [0x04]||addr||[0x05]/[0x07]/[0x08], [0x08]||addr) and non-nom keys return false.
+// Per-account cached raw PQ public-key blobs ([0x03]||addr||[0x09], ~1.3 KiB) are mutable
+// (never write-once/KnownNewKey!) and are excluded from HotStateCache residency exclusively
+// in IsNomHotKey in favor of ActiveKeyCache (F-10.1).
 func IsNomWriteOnceKey(logicalKey []byte) bool {
 	switch len(logicalKey) {
 	case 9:
 		return logicalKey[0] == 0x02
 	case 30:
-		return logicalKey[0] == 0x03 && logicalKey[1] <= 0x01 && logicalKey[21] == 0x02
+		return logicalKey[0] == 0x03 && logicalKey[1] <= 0x02 && logicalKey[21] == 0x02
 	case 33:
 		b := logicalKey[0]
 		return b == 0x01 || b == 0x05 || b == 0x09
 	case 54:
-		if logicalKey[1] > 0x01 {
+		if logicalKey[1] > 0x02 {
 			return false
 		}
 		if logicalKey[0] == 0x03 {
@@ -81,8 +84,13 @@ func IsNomKnownNewKey(logicalKey []byte) bool {
 
 // IsNomHotKey reports whether logicalKey belongs to a frequently re-read
 // mutable state class suitable for HotStateCache residency (skipping write-once
-// historical blobs/indexes so HotStateCache stays hot and compact).
+// historical blobs/indexes and raw ~1.3 KiB AccountStore[0x09] PQ public-key
+// blobs cached in parsed form by ActiveKeyCache, while preserving exact prior-value
+// rollback reads in IsNomKnownNewKey; F-10.1).
 func IsNomHotKey(logicalKey []byte) bool {
+	if len(logicalKey) == 22 && logicalKey[0] == 0x03 && logicalKey[1] <= 0x02 && logicalKey[21] == 0x09 {
+		return false
+	}
 	return !IsNomWriteOnceKey(logicalKey)
 }
 

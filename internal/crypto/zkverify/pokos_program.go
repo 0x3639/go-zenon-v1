@@ -117,9 +117,10 @@ var ed25519PrimeBytes = [32]uint32{
 }
 
 // pokosEdTableEntry stores the precomputed Karatsuba point constants for [m * 32^w]B:
-//   Pdxy = (d * Px * Py) mod p
-//   SP   = (Px + Py) mod p
-//   DP   = (Py - Px) mod p
+//
+//	Pdxy = (d * Px * Py) mod p
+//	SP   = (Px + Py) mod p
+//	DP   = (Py - Px) mod p
 type pokosEdTableEntry struct {
 	Pdxy [32]Elem
 	SP   [32]Elem

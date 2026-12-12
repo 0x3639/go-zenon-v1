@@ -26,6 +26,76 @@ type SporkDef struct {
 	ID   [32]byte
 }
 
+// Canonical uint64 SporkMask bit positions (ZNN-SPEC-PHASE1-v4 / ZNN-IMP-PQ-V1 §4.2.1, M07).
+// Bits 0..4 match the 5-bit Phase 0 pow.SporkMask (0x1f) byte-for-byte.
+const (
+	// Phase 0 / 1.0 pow.SporkMask bits (0x1f — unchanged).
+	SporkBitAccelerator        uint64 = 1 << 0
+	SporkBitBridgeAndLiquidity uint64 = 1 << 1 // implies Bit 0
+	SporkBitHtlc               uint64 = 1 << 2 // implies Bits 1, 0
+	SporkBitDynamicPlasma      uint64 = 1 << 3
+	SporkBitPtlc               uint64 = 1 << 4
+
+	// Non-pow Phase 0 / 1.0 runtime spork flags.
+	SporkBitLibp2p           uint64 = 1 << 5
+	SporkBitEmbeddedRefund   uint64 = 1 << 6
+	SporkBitEpochRewardTerms uint64 = 1 << 7
+
+	// Phase 1A–1E spork bits (bits 8..13).
+	SporkBitStateRoot          uint64 = 1 << 8  // Spork #9  (Momentum v3 smt-v1 StateRoot)
+	SporkBitPQAccounts         uint64 = 1 << 9  // Spork #10 (AccountBlock v2, 0x02 Addr, AuthRegistry #14; implies Bit 8)
+	SporkBitMomentumMahiPQ     uint64 = 1 << 10 // Spork #11 (1.0s Momentum v4, Mahi-Mahi; implies Bits 9, 8)
+	SporkBitProofFirstZeno     uint64 = 1 << 11 // Spork #12 (SettlementContract #13; implies Bits 9, 8)
+	SporkBitBitcoinAndEdge     uint64 = 1 << 12 // Spork #13 (d_btc SPV & ChannelContract #15; implies Bit 11 -> 9, 8)
+	SporkBitLegacyCryptoSunset uint64 = 1 << 13 // Spork #14 (H_inc classical sunset; implies Bits 9, 8)
+
+	// SporkMaskPhase0All is the classic 5-bit pow/VM spork mask (0x1f).
+	SporkMaskPhase0All uint64 = 0x1f
+	// SporkMaskKnownAll is the union of all defined spork bits 0..13 (0x3fff).
+	SporkMaskKnownAll uint64 = (1 << 14) - 1
+)
+
+// Canonical monotonic Pillar protocol-version signaling milestones for Pillar.SetMaxProtocolVersion
+// and Spork.ActivateSpork >= 85% active-stake readiness enforcement (D-2, ZNN-IMP-PQ-V1 §4.6).
+// Ordering reflects binary rollout order so a Phase 1A/1E binary advertising ProtocolVersionPhase1ESunset (3)
+// satisfies Sporks #10 and #14 while refusing premature activation of deferred Phase 1B–1D Sporks #11..#13.
+const (
+	ProtocolVersionPhase10       uint16 = 1 // Phase 0 / 1.0 baseline (go-zenon-v1 v1.0)
+	ProtocolVersionPhase1A       uint16 = 2 // Phase 1A (#9 StateRootSpork, #10 PQAccountsSpork)
+	ProtocolVersionPhase1ESunset uint16 = 3 // Phase 1E (#14 LegacyCryptoSunsetSpork)
+	ProtocolVersionPhase1BMahi   uint16 = 4 // Phase 1B (#11 MomentumMahiPQSpork — deferred)
+	ProtocolVersionPhase1CZeno   uint16 = 5 // Phase 1C (#12 ProofFirstZenoSpork — deferred)
+	ProtocolVersionPhase1DBtc    uint16 = 6 // Phase 1D (#13 BitcoinAndEdgeSpork — deferred)
+
+	// CurrentProtocolVersion is the maximum consensus protocol version supported by this build
+	// once Phase1ASporksEnabled is active. Callers advertising readiness on-chain MUST query
+	// params.EffectiveMaxProtocolVersion() so builds with Phase1ASporksEnabled=false stay fail-closed at 1.
+	CurrentProtocolVersion uint16 = ProtocolVersionPhase1ESunset
+
+	// ReadinessStakeBpsDenominator is the fixed 10,000-bps denominator for HardForkReadinessStakeBps,
+	// decoupled from the bridge/liquidity BasisPointsDenominator knob (H-1).
+	ReadinessStakeBpsDenominator uint64 = 10_000
+
+	// HardForkMaxSingleProofWitnessCeiling is the L0 zkverify hard cap per AccountBlock (128 KiB).
+	HardForkMaxSingleProofWitnessCeiling int = 131_072
+
+	// HardForkMaxMomentumProofWitnessCeiling bounds per-Momentum ProofWitness bytes (16 MiB).
+	HardForkMaxMomentumProofWitnessCeiling int = 16 << 20
+)
+
+// SunsetAnchorCheckpoint pins an optional post-Spork-#14 classical-sunset finality
+// checkpoint and maximum pre-CRQC Bitcoin anchor height as pure value types (Proof-First §2, R4-09).
+type SunsetAnchorCheckpoint struct {
+	Enabled                 bool
+	Height                  uint64
+	MomentumHash            [32]byte
+	StateRoot               [32]byte
+	CommitteeHash           [32]byte
+	BitcoinAnchorHeight     uint64
+	MaxPreCRQCBitcoinHeight uint64
+	BitcoinBlockHash        [32]byte
+}
+
 // ProtocolParamsConfig holds all configurable consensus, governance, PoW,
 // plasma, spork, height-gate, and economic parameters as pure value types
 // (zero slices, maps, or pointers) so copying it produces a fully isolated
@@ -34,8 +104,10 @@ type ProtocolParamsConfig struct {
 	// Chain & Genesis Identity
 	ChainIdentifier            uint64
 	AccountBlockVersion        uint64
+	AccountBlockVersionV2      uint64
 	MomentumVersionV1          uint64
 	MomentumVersionV2          uint64
+	MomentumVersionV3          uint64
 	AlphanetGenesisHash        [32]byte
 	GenesisTimestampSec        int64
 	SporkAddress               [20]byte
@@ -47,8 +119,10 @@ type ProtocolParamsConfig struct {
 	ContractReceiveRulesEnforcementHeight uint64
 	CommunitySporkWindows                 [2]HeightWindow
 
-	// Spork Registry & Rules (spec/05 §1.1, spec/06 §7)
+	// Spork Registry & Rules (spec/05 §1.1, spec/06 §7, ZNN-IMP-PQ-V1 §4.2.1)
 	ImplementedSporks         [8]SporkDef
+	Phase1ASporks             [3]SporkDef
+	Phase1ASporksEnabled      bool
 	AcceleratorSporkID        [32]byte
 	HtlcSporkID               [32]byte
 	PtlcSporkID               [32]byte
@@ -57,7 +131,16 @@ type ProtocolParamsConfig struct {
 	DynamicPlasmaSporkID      [32]byte
 	EmbeddedRefundSporkID     [32]byte
 	EpochRewardTermsSporkID   [32]byte
+	StateRootSporkID          [32]byte
+	PQAccountsSporkID         [32]byte
+	MomentumMahiPQSporkID     [32]byte
+	ProofFirstZenoSporkID     [32]byte
+	BitcoinAndEdgeSporkID     [32]byte
+	LegacyCryptoSunsetSporkID [32]byte
 	SporkEnforcementDelay     uint64
+	HardForkEnforcementDelay  uint64
+	HardForkReadinessStakeBps uint64
+	HardForkReadinessEpochs   uint64
 	SporkNameMinLength        int
 	SporkNameMaxLength        int
 	SporkDescriptionMaxLength int
@@ -83,11 +166,12 @@ type ProtocolParamsConfig struct {
 	MaxMomentumContentBytes        int
 	MaxDetailedMomentumWireSize    int
 
-	// PoW & Plasma Constants (spec/04 §1.1, §1.2, spec/06 §2)
+	// PoW & Plasma Constants (spec/04 §1.1, §1.2, spec/06 §2, ZNN-IMP-PQ-V1 §4.2.1)
 	NonceSize                         int
 	PoWDifficultyPerPlasma            uint64
 	AccountBlockBasePlasma            uint64
 	ABByteDataPlasma                  uint64
+	ABWitnessBytePlasma               uint64
 	EmbeddedSimplePlasma              uint64
 	EmbeddedWResponsePlasma           uint64
 	EmbeddedWDoubleResponsePlasma     uint64
@@ -114,16 +198,19 @@ type ProtocolParamsConfig struct {
 	PostDPMaxPlasmaForAccountBlock     uint64
 	PostDPMaxDifficultyForAccountBlock uint64
 
-	// Dynamic Plasma Variables & Bounds (spec/04 §1.2.2, spec/06 §2.2)
+	// Dynamic Plasma Variables & Bounds (spec/04 §1.2.2, spec/06 §2.2, ZNN-IMP-PQ-V1 §4.2.1)
 	MinResourcePrice               uint64
 	PriceScaleFactor               uint64
 	DefaultMaxBasePlasmaInMomentum uint64
+	Phase1AMaxBasePlasmaInMomentum uint64
 	MinMaxBasePlasmaInMomentum     uint64
 	MaxMaxBasePlasmaInMomentum     uint64
 	DefaultFusedPlasmaTarget       uint64
 	DefaultPowPlasmaTarget         uint64
 	DefaultMaxPriceChangePercent   uint8
 	DefaultPriceChangeDenominator  uint8
+	Phase1AMaxProofWitnessBytes    int
+	MaxSingleProofWitnessBytes     int
 
 	// Economic & Emission Schedule Constants (spec/06 §1.1, §1.3)
 	CoinDecimals                uint8
@@ -189,6 +276,7 @@ type ProtocolParamsConfig struct {
 	MinGuardians                      int
 	MaxGuardiansPostDP                int
 	BasisPointsDenominator            uint64
+	SunsetAnchor                      SunsetAnchorCheckpoint
 }
 
 // ProtocolParams is a strictly immutable container for all protocol constants.
@@ -229,12 +317,20 @@ func AlphanetParams() *ProtocolParams {
 	dpID := [32]byte{31: 0x02}
 	refundID := [32]byte{31: 0x04}
 	epochTermsID := [32]byte{31: 0x07}
+	stateRootID := [32]byte{31: 0x09}
+	pqAccountsID := [32]byte{31: 0x0a}
+	mahiPQID := [32]byte{31: 0x0b}
+	proofFirstZenoID := [32]byte{31: 0x0c}
+	bitcoinAndEdgeID := [32]byte{31: 0x0d}
+	legacySunsetID := [32]byte{31: 0x0e}
 
 	cfg := ProtocolParamsConfig{
-		ChainIdentifier:     1,
-		AccountBlockVersion: 1,
-		MomentumVersionV1:   1,
-		MomentumVersionV2:   2,
+		ChainIdentifier:       1,
+		AccountBlockVersion:   1,
+		AccountBlockVersionV2: 2,
+		MomentumVersionV1:     1,
+		MomentumVersionV2:     2,
+		MomentumVersionV3:     3,
 		AlphanetGenesisHash: [32]byte{
 			0x9e, 0x20, 0x46, 0x01, 0xd1, 0xb7, 0xb1, 0x42,
 			0x7f, 0xe1, 0x2b, 0xc8, 0x26, 0x22, 0xe6, 0x10,
@@ -267,6 +363,12 @@ func AlphanetParams() *ProtocolParams {
 			{Name: "EmbeddedRefundSpork", ID: refundID},
 			{Name: "EpochRewardTermsSpork", ID: epochTermsID},
 		},
+		Phase1ASporks: [3]SporkDef{
+			{Name: "StateRootSpork", ID: stateRootID},
+			{Name: "PQAccountsSpork", ID: pqAccountsID},
+			{Name: "LegacyCryptoSunsetSpork", ID: legacySunsetID},
+		},
+		Phase1ASporksEnabled:      false,
 		AcceleratorSporkID:        accelID,
 		HtlcSporkID:               htlcID,
 		PtlcSporkID:               ptlcID,
@@ -275,7 +377,16 @@ func AlphanetParams() *ProtocolParams {
 		DynamicPlasmaSporkID:      dpID,
 		EmbeddedRefundSporkID:     refundID,
 		EpochRewardTermsSporkID:   epochTermsID,
+		StateRootSporkID:          stateRootID,
+		PQAccountsSporkID:         pqAccountsID,
+		MomentumMahiPQSporkID:     mahiPQID,
+		ProofFirstZenoSporkID:     proofFirstZenoID,
+		BitcoinAndEdgeSporkID:     bitcoinAndEdgeID,
+		LegacyCryptoSunsetSporkID: legacySunsetID,
 		SporkEnforcementDelay:     6,
+		HardForkEnforcementDelay:  8_640,
+		HardForkReadinessStakeBps: 8_500,
+		HardForkReadinessEpochs:   2,
 		SporkNameMinLength:        5,
 		SporkNameMaxLength:        40,
 		SporkDescriptionMaxLength: 400,
@@ -304,6 +415,7 @@ func AlphanetParams() *ProtocolParams {
 		PoWDifficultyPerPlasma:            1_500,
 		AccountBlockBasePlasma:            21_000,
 		ABByteDataPlasma:                  68,
+		ABWitnessBytePlasma:               17,
 		EmbeddedSimplePlasma:              52_500,
 		EmbeddedWResponsePlasma:           73_500,
 		EmbeddedWDoubleResponsePlasma:     94_500,
@@ -331,12 +443,15 @@ func AlphanetParams() *ProtocolParams {
 		MinResourcePrice:               1_000,
 		PriceScaleFactor:               1_000,
 		DefaultMaxBasePlasmaInMomentum: 4_200_000,
+		Phase1AMaxBasePlasmaInMomentum: 16_800_000,
 		MinMaxBasePlasmaInMomentum:     210_000,
 		MaxMaxBasePlasmaInMomentum:     2_100_000_000,
 		DefaultFusedPlasmaTarget:       1_050_000,
 		DefaultPowPlasmaTarget:         1_050_000,
 		DefaultMaxPriceChangePercent:   10,
 		DefaultPriceChangeDenominator:  20,
+		Phase1AMaxProofWitnessBytes:    524_288,
+		MaxSingleProofWitnessBytes:     131_072,
 
 		CoinDecimals:                8,
 		OneCoin:                     FromUint64(100_000_000),
@@ -434,6 +549,14 @@ func (c ProtocolParamsConfig) Validate() error {
 	if c.ChainIdentifier == 0 {
 		return ErrInvalidProtocolParams
 	}
+	if c.AccountBlockVersion == 0 || c.AccountBlockVersionV2 <= c.AccountBlockVersion {
+		return fmt.Errorf("%w: invalid AccountBlock version progression (%d -> %d)",
+			ErrInvalidProtocolParams, c.AccountBlockVersion, c.AccountBlockVersionV2)
+	}
+	if c.MomentumVersionV1 == 0 || c.MomentumVersionV2 <= c.MomentumVersionV1 || c.MomentumVersionV3 <= c.MomentumVersionV2 {
+		return fmt.Errorf("%w: invalid Momentum version progression (%d -> %d -> %d)",
+			ErrInvalidProtocolParams, c.MomentumVersionV1, c.MomentumVersionV2, c.MomentumVersionV3)
+	}
 	if c.BlockTimeSec == 0 || c.NodeCount == 0 || c.RandCount > c.NodeCount {
 		return ErrInvalidProtocolParams
 	}
@@ -525,6 +648,10 @@ func (c ProtocolParamsConfig) Validate() error {
 	if c.PoWDifficultyPerPlasma == 0 || c.AccountBlockBasePlasma == 0 || c.PlasmaPerFusionUnit == 0 {
 		return ErrInvalidProtocolParams
 	}
+	if c.ABWitnessBytePlasma == 0 || c.ABWitnessBytePlasma > 1_000_000 {
+		return fmt.Errorf("%w: ABWitnessBytePlasma %d must be in [1, 1000000]",
+			ErrInvalidProtocolParams, c.ABWitnessBytePlasma)
+	}
 	if c.CostPerFusionUnit.IsZero() || c.FuseMinAmount.IsZero() {
 		return ErrInvalidProtocolParams
 	}
@@ -536,6 +663,16 @@ func (c ProtocolParamsConfig) Validate() error {
 	}
 	if c.DefaultMaxBasePlasmaInMomentum < c.MinMaxBasePlasmaInMomentum || c.DefaultMaxBasePlasmaInMomentum > c.MaxMaxBasePlasmaInMomentum {
 		return ErrInvalidProtocolParams
+	}
+	if c.Phase1AMaxBasePlasmaInMomentum < c.DefaultMaxBasePlasmaInMomentum || c.Phase1AMaxBasePlasmaInMomentum > c.MaxMaxBasePlasmaInMomentum {
+		return fmt.Errorf("%w: Phase1AMaxBasePlasmaInMomentum %d out of [%d, %d]",
+			ErrInvalidProtocolParams, c.Phase1AMaxBasePlasmaInMomentum, c.DefaultMaxBasePlasmaInMomentum, c.MaxMaxBasePlasmaInMomentum)
+	}
+	if c.MaxSingleProofWitnessBytes <= 0 || c.MaxSingleProofWitnessBytes > HardForkMaxSingleProofWitnessCeiling ||
+		c.Phase1AMaxProofWitnessBytes <= 0 || c.Phase1AMaxProofWitnessBytes > HardForkMaxMomentumProofWitnessCeiling ||
+		c.MaxSingleProofWitnessBytes > c.Phase1AMaxProofWitnessBytes {
+		return fmt.Errorf("%w: invalid proof witness byte caps (single=%d, momentum=%d)",
+			ErrInvalidProtocolParams, c.MaxSingleProofWitnessBytes, c.Phase1AMaxProofWitnessBytes)
 	}
 	if c.DefaultFusedPlasmaTarget < 1 || c.DefaultPowPlasmaTarget < 1 {
 		return ErrInvalidProtocolParams
@@ -605,6 +742,18 @@ func (c ProtocolParamsConfig) Validate() error {
 	if c.BasisPointsDenominator == 0 {
 		return ErrInvalidProtocolParams
 	}
+	if c.HardForkEnforcementDelay == 0 || c.HardForkEnforcementDelay < c.SporkEnforcementDelay || c.HardForkEnforcementDelay > 10_000_000 {
+		return fmt.Errorf("%w: HardForkEnforcementDelay %d must be in [max(1, %d), 10000000]",
+			ErrInvalidProtocolParams, c.HardForkEnforcementDelay, c.SporkEnforcementDelay)
+	}
+	if c.HardForkReadinessStakeBps < 6_667 || c.HardForkReadinessStakeBps > ReadinessStakeBpsDenominator {
+		return fmt.Errorf("%w: HardForkReadinessStakeBps %d must be in [6667, %d]",
+			ErrInvalidProtocolParams, c.HardForkReadinessStakeBps, ReadinessStakeBpsDenominator)
+	}
+	if c.HardForkReadinessEpochs == 0 || c.HardForkReadinessEpochs > 365 {
+		return fmt.Errorf("%w: HardForkReadinessEpochs %d must be in [1, 365]",
+			ErrInvalidProtocolParams, c.HardForkReadinessEpochs)
+	}
 	if c.MinGuardians <= 0 || c.MaxGuardiansPostDP < c.MinGuardians {
 		return ErrInvalidProtocolParams
 	}
@@ -632,6 +781,76 @@ func (c ProtocolParamsConfig) Validate() error {
 				return ErrInvalidProtocolParams
 			}
 		}
+	}
+
+	expectedPhase1ASporks := [3]SporkDef{
+		{Name: "StateRootSpork", ID: c.StateRootSporkID},
+		{Name: "PQAccountsSpork", ID: c.PQAccountsSporkID},
+		{Name: "LegacyCryptoSunsetSpork", ID: c.LegacyCryptoSunsetSporkID},
+	}
+	for i, exp := range expectedPhase1ASporks {
+		if exp.ID == zeroSporkID {
+			return ErrInvalidProtocolParams
+		}
+		if c.Phase1ASporks[i].Name != exp.Name || c.Phase1ASporks[i].ID != exp.ID {
+			return ErrInvalidProtocolParams
+		}
+		for j := range expectedSporks {
+			if expectedSporks[j].ID == exp.ID {
+				return ErrInvalidProtocolParams
+			}
+		}
+		for j := 0; j < i; j++ {
+			if expectedPhase1ASporks[j].ID == exp.ID {
+				return ErrInvalidProtocolParams
+			}
+		}
+	}
+
+	deferredPhase1IDs := [3][32]byte{
+		c.MomentumMahiPQSporkID,
+		c.ProofFirstZenoSporkID,
+		c.BitcoinAndEdgeSporkID,
+	}
+	for i, id := range deferredPhase1IDs {
+		if id == zeroSporkID {
+			return ErrInvalidProtocolParams
+		}
+		for j := range expectedSporks {
+			if expectedSporks[j].ID == id {
+				return ErrInvalidProtocolParams
+			}
+		}
+		for j := range expectedPhase1ASporks {
+			if expectedPhase1ASporks[j].ID == id {
+				return ErrInvalidProtocolParams
+			}
+		}
+		for j := 0; j < i; j++ {
+			if deferredPhase1IDs[j] == id {
+				return ErrInvalidProtocolParams
+			}
+		}
+	}
+
+	if c.SunsetAnchor.Enabled {
+		if c.SunsetAnchor.Height <= 1 ||
+			c.SunsetAnchor.MomentumHash == zeroSporkID ||
+			c.SunsetAnchor.StateRoot == zeroSporkID ||
+			c.SunsetAnchor.CommitteeHash == zeroSporkID {
+			return fmt.Errorf("%w: enabled SunsetAnchor requires Height > 1 and non-zero MomentumHash/StateRoot/CommitteeHash",
+				ErrInvalidProtocolParams)
+		}
+		if c.SunsetAnchor.BitcoinAnchorHeight > c.SunsetAnchor.MaxPreCRQCBitcoinHeight {
+			return fmt.Errorf("%w: SunsetAnchor BitcoinAnchorHeight (%d) exceeds MaxPreCRQCBitcoinHeight (%d)",
+				ErrInvalidProtocolParams, c.SunsetAnchor.BitcoinAnchorHeight, c.SunsetAnchor.MaxPreCRQCBitcoinHeight)
+		}
+		if (c.SunsetAnchor.BitcoinAnchorHeight > 0) != (c.SunsetAnchor.BitcoinBlockHash != zeroSporkID) {
+			return fmt.Errorf("%w: SunsetAnchor BitcoinAnchorHeight and BitcoinBlockHash must both be set or both be zero",
+				ErrInvalidProtocolParams)
+		}
+	} else if c.SunsetAnchor != (SunsetAnchorCheckpoint{}) {
+		return fmt.Errorf("%w: disabled SunsetAnchor must not have populated fields", ErrInvalidProtocolParams)
 	}
 	return nil
 }
@@ -676,15 +895,120 @@ func (p *ProtocolParams) CommunitySporkAddress() [20]byte { return p.cfg.Communi
 // StakeTimeUnitSec returns the stake duration unit in seconds (2,592,000 on Alphanet).
 func (p *ProtocolParams) StakeTimeUnitSec() int64 { return p.cfg.StakeTimeUnitSec }
 
-// ImplementedSporks returns a copy of all 8 implemented spork definitions.
+// ImplementedSporks returns a copy of all 8 Phase 0 / 1.0 implemented spork definitions.
 func (p *ProtocolParams) ImplementedSporks() [8]SporkDef { return p.cfg.ImplementedSporks }
 
-// IsSporkImplemented reports whether id is present in the implemented sporks registry.
+// Phase1ASporks returns a copy of the 3 Phase 1A/1E PQ spork definitions (#9, #10, #14).
+func (p *ProtocolParams) Phase1ASporks() [3]SporkDef { return p.cfg.Phase1ASporks }
+
+// Phase1ASporksEnabled reports whether Phase 1A/1E sporks (#9, #10, #14) are marked
+// implemented by this node's runtime configuration (keeping ErrUnknownActiveSpork
+// fail-closed while false).
+func (p *ProtocolParams) Phase1ASporksEnabled() bool { return p.cfg.Phase1ASporksEnabled }
+
+// AccountBlockVersionV2 returns the Post-Quantum AccountBlock wire version (2).
+func (p *ProtocolParams) AccountBlockVersionV2() uint64 { return p.cfg.AccountBlockVersionV2 }
+
+// MomentumVersionV3 returns the Post-Quantum StateRoot Momentum wire version (3).
+func (p *ProtocolParams) MomentumVersionV3() uint64 { return p.cfg.MomentumVersionV3 }
+
+// HardForkEnforcementDelay returns the mandatory enforcement delay in momentums for
+// hard-fork sporks #10..#14 (8,640 = 24h on Alphanet).
+func (p *ProtocolParams) HardForkEnforcementDelay() uint64 { return p.cfg.HardForkEnforcementDelay }
+
+// HardForkReadinessStakeBps returns the required active-stake basis-point threshold
+// (8,500 = 85% on Alphanet) for activating hard-fork sporks #10..#14.
+func (p *ProtocolParams) HardForkReadinessStakeBps() uint64 { return p.cfg.HardForkReadinessStakeBps }
+
+// HardForkReadinessEpochs returns the number of consecutive preceding epochs (2 on Alphanet)
+// over which HardForkReadinessStakeBps must hold before activating sporks #10..#14.
+func (p *ProtocolParams) HardForkReadinessEpochs() uint64 { return p.cfg.HardForkReadinessEpochs }
+
+// Phase1AMaxBasePlasmaInMomentum returns the Phase 1A per-momentum base plasma ceiling (16,800,000).
+func (p *ProtocolParams) Phase1AMaxBasePlasmaInMomentum() uint64 {
+	return p.cfg.Phase1AMaxBasePlasmaInMomentum
+}
+
+// Phase1AMaxProofWitnessBytes returns the Phase 1A per-momentum ProofWitness byte budget (524,288).
+func (p *ProtocolParams) Phase1AMaxProofWitnessBytes() int { return p.cfg.Phase1AMaxProofWitnessBytes }
+
+// MaxSingleProofWitnessBytes returns the hard per-AccountBlock ProofWitness cap (131,072).
+func (p *ProtocolParams) MaxSingleProofWitnessBytes() int { return p.cfg.MaxSingleProofWitnessBytes }
+
+// ABWitnessBytePlasma returns the per-byte witness plasma weight above 96 bytes (17).
+func (p *ProtocolParams) ABWitnessBytePlasma() uint64 { return p.cfg.ABWitnessBytePlasma }
+
+// SunsetAnchor returns a value copy of the configured SunsetAnchorCheckpoint.
+func (p *ProtocolParams) SunsetAnchor() SunsetAnchorCheckpoint { return p.cfg.SunsetAnchor }
+
+// IsPhase1ASpork reports whether id matches one of the configured Phase 1A/1E sporks (#9, #10, #14).
+func (p *ProtocolParams) IsPhase1ASpork(id [32]byte) bool {
+	for i := range p.cfg.Phase1ASporks {
+		if p.cfg.Phase1ASporks[i].ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// EffectiveMaxProtocolVersion returns the maximum protocol version this node may
+// advertise via Pillar.SetMaxProtocolVersion, remaining fail-closed at
+// ProtocolVersionPhase10 (1) while Phase1ASporksEnabled is false (L-5).
+func (p *ProtocolParams) EffectiveMaxProtocolVersion() uint16 {
+	if p != nil && p.cfg.Phase1ASporksEnabled {
+		return CurrentProtocolVersion
+	}
+	return ProtocolVersionPhase10
+}
+
+// RequiresHardForkDelay reports whether spork id must enforce HardForkEnforcementDelay
+// (8,640 momentums = 24h on Alphanet) rather than SporkEnforcementDelay (6 momentums),
+// covering ALL Phase 1A–1E consensus hard-fork sporks #9..#14 (ZNN-IMP-PQ-V1 §1.1(4), L-5).
+func (p *ProtocolParams) RequiresHardForkDelay(id [32]byte) bool {
+	switch id {
+	case p.cfg.StateRootSporkID,
+		p.cfg.PQAccountsSporkID,
+		p.cfg.MomentumMahiPQSporkID,
+		p.cfg.ProofFirstZenoSporkID,
+		p.cfg.BitcoinAndEdgeSporkID,
+		p.cfg.LegacyCryptoSunsetSporkID:
+		return true
+	default:
+		return false
+	}
+}
+
+// RequiredProtocolVersionForSpork returns (minProtocolVersion, true) for hard-fork
+// sporks #10..#14 gated by >= 85% active-stake readiness signaling (D-2).
+// Phase 0 sporks and bootstrap Spork #9 (StateRootSpork, which itself unlocks
+// Pillar.SetMaxProtocolVersion while still enforcing HardForkEnforcementDelay) return (0, false).
+func (p *ProtocolParams) RequiredProtocolVersionForSpork(id [32]byte) (uint16, bool) {
+	switch id {
+	case p.cfg.PQAccountsSporkID:
+		return ProtocolVersionPhase1A, true
+	case p.cfg.LegacyCryptoSunsetSporkID:
+		return ProtocolVersionPhase1ESunset, true
+	case p.cfg.MomentumMahiPQSporkID:
+		return ProtocolVersionPhase1BMahi, true
+	case p.cfg.ProofFirstZenoSporkID:
+		return ProtocolVersionPhase1CZeno, true
+	case p.cfg.BitcoinAndEdgeSporkID:
+		return ProtocolVersionPhase1DBtc, true
+	default:
+		return 0, false
+	}
+}
+
+// IsSporkImplemented reports whether id is present in the implemented sporks registry
+// (including Phase1ASporks strictly when Phase1ASporksEnabled is true).
 func (p *ProtocolParams) IsSporkImplemented(id [32]byte) bool {
 	for i := range p.cfg.ImplementedSporks {
 		if p.cfg.ImplementedSporks[i].ID == id {
 			return true
 		}
+	}
+	if p.cfg.Phase1ASporksEnabled {
+		return p.IsPhase1ASpork(id)
 	}
 	return false
 }
@@ -713,6 +1037,32 @@ func (p *ProtocolParams) IsReceiverMismatchEnforced(frontierHeight uint64) bool 
 // and descendant verification rules apply at momentumHeight (spec/05 §1.3, §3.2).
 func (p *ProtocolParams) AreContractReceiveRulesEnforced(momentumHeight uint64) bool {
 	return momentumHeight >= p.cfg.ContractReceiveRulesEnforcementHeight
+}
+
+// NormalizeSporkMask64 enforces unknown-bit masking (0..13) and full downward closure
+// across both Phase 0 (0x1f) and Phase 1A–1E spork bits (ZNN-IMP-PQ-V1 §4.2.1, §4.4):
+//   - Bit 12 (BitcoinAndEdge)     => Bit 11 (ProofFirstZeno)
+//   - Bits {10, 11, 13}           => Bit 9  (PQAccounts)
+//   - Bit 9  (PQAccounts)         => Bit 8  (StateRoot)
+//   - Bit 2  (Htlc)               => Bit 1  (BridgeAndLiquidity) => Bit 0 (Accelerator)
+func NormalizeSporkMask64(mask uint64) uint64 {
+	mask &= SporkMaskKnownAll
+	if mask&SporkBitBitcoinAndEdge != 0 {
+		mask |= SporkBitProofFirstZeno
+	}
+	if mask&(SporkBitMomentumMahiPQ|SporkBitProofFirstZeno|SporkBitLegacyCryptoSunset) != 0 {
+		mask |= SporkBitPQAccounts
+	}
+	if mask&SporkBitPQAccounts != 0 {
+		mask |= SporkBitStateRoot
+	}
+	if mask&SporkBitHtlc != 0 {
+		mask |= SporkBitBridgeAndLiquidity
+	}
+	if mask&SporkBitBridgeAndLiquidity != 0 {
+		mask |= SporkBitAccelerator
+	}
+	return mask
 }
 
 // SporkVariantKey computes the canonical 5-bit embedded contract variant index

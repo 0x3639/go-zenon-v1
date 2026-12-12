@@ -82,15 +82,26 @@ func ImplementedSporksMap() map[types.Hash]bool {
 }
 
 // ImplementedSporksMapFromParams builds a fresh map of implemented spork IDs
-// from an immutable *common.ProtocolParams (defaulting to AlphanetParams when nil).
+// from an immutable *common.ProtocolParams (defaulting to AlphanetParams when nil),
+// including Phase1ASporks strictly when params.Phase1ASporksEnabled() is true.
 func ImplementedSporksMapFromParams(params *common.ProtocolParams) map[types.Hash]bool {
 	if params == nil {
 		return ImplementedSporksMap()
 	}
 	defs := params.ImplementedSporks()
-	m := make(map[types.Hash]bool, len(defs))
+	extra := 0
+	if params.Phase1ASporksEnabled() {
+		extra = len(params.Phase1ASporks())
+	}
+	m := make(map[types.Hash]bool, len(defs)+extra)
 	for i := range defs {
 		m[types.Hash(defs[i].ID)] = true
+	}
+	if params.Phase1ASporksEnabled() {
+		p1a := params.Phase1ASporks()
+		for i := range p1a {
+			m[types.Hash(p1a[i].ID)] = true
+		}
 	}
 	return m
 }

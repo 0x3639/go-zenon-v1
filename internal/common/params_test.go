@@ -1058,3 +1058,299 @@ func TestValidateRejectsNonPositiveSizingCaps(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase1AParamsDefaultsValidationAndSporkMask64(t *testing.T) {
+	t.Parallel()
+
+	p := AlphanetParams()
+	cfg := p.Config()
+
+	if p.AccountBlockVersionV2() != 2 || cfg.AccountBlockVersionV2 != 2 {
+		t.Fatalf("AccountBlockVersionV2 = %d, want 2", p.AccountBlockVersionV2())
+	}
+	if p.MomentumVersionV3() != 3 || cfg.MomentumVersionV3 != 3 {
+		t.Fatalf("MomentumVersionV3 = %d, want 3", p.MomentumVersionV3())
+	}
+	if p.Phase1ASporksEnabled() {
+		t.Fatal("Phase1ASporksEnabled must default to false until PR-PQ-06 lands all enforcement hooks")
+	}
+	if p.EffectiveMaxProtocolVersion() != ProtocolVersionPhase10 {
+		t.Fatalf("EffectiveMaxProtocolVersion(disabled) = %d, want %d", p.EffectiveMaxProtocolVersion(), ProtocolVersionPhase10)
+	}
+	if p.HardForkEnforcementDelay() != 8_640 {
+		t.Fatalf("HardForkEnforcementDelay = %d, want 8640", p.HardForkEnforcementDelay())
+	}
+	if p.HardForkReadinessStakeBps() != 8_500 {
+		t.Fatalf("HardForkReadinessStakeBps = %d, want 8500", p.HardForkReadinessStakeBps())
+	}
+	if p.HardForkReadinessEpochs() != 2 {
+		t.Fatalf("HardForkReadinessEpochs = %d, want 2", p.HardForkReadinessEpochs())
+	}
+	if p.Phase1AMaxBasePlasmaInMomentum() != 16_800_000 {
+		t.Fatalf("Phase1AMaxBasePlasmaInMomentum = %d, want 16800000", p.Phase1AMaxBasePlasmaInMomentum())
+	}
+	if p.Phase1AMaxProofWitnessBytes() != 524_288 {
+		t.Fatalf("Phase1AMaxProofWitnessBytes = %d, want 524288", p.Phase1AMaxProofWitnessBytes())
+	}
+	if p.MaxSingleProofWitnessBytes() != 131_072 {
+		t.Fatalf("MaxSingleProofWitnessBytes = %d, want 131072", p.MaxSingleProofWitnessBytes())
+	}
+	if p.ABWitnessBytePlasma() != 17 {
+		t.Fatalf("ABWitnessBytePlasma = %d, want 17", p.ABWitnessBytePlasma())
+	}
+	if p.SunsetAnchor().Enabled {
+		t.Fatal("SunsetAnchor.Enabled must default to false")
+	}
+
+	p1a := p.Phase1ASporks()
+	wantP1A := [3]SporkDef{
+		{Name: "StateRootSpork", ID: [32]byte{31: 0x09}},
+		{Name: "PQAccountsSpork", ID: [32]byte{31: 0x0a}},
+		{Name: "LegacyCryptoSunsetSpork", ID: [32]byte{31: 0x0e}},
+	}
+	if p1a != wantP1A {
+		t.Fatalf("Phase1ASporks = %+v, want %+v", p1a, wantP1A)
+	}
+	for _, s := range p1a {
+		if !p.IsPhase1ASpork(s.ID) {
+			t.Fatalf("IsPhase1ASpork(%s) = false", s.Name)
+		}
+		if p.IsSporkImplemented(s.ID) {
+			t.Fatalf("IsSporkImplemented(%s) must be false when Phase1ASporksEnabled=false", s.Name)
+		}
+	}
+
+	enabled, err := p.With(func(c *ProtocolParamsConfig) {
+		c.Phase1ASporksEnabled = true
+	})
+	if err != nil {
+		t.Fatalf("enabling Phase1ASporksEnabled failed: %v", err)
+	}
+	if enabled.EffectiveMaxProtocolVersion() != CurrentProtocolVersion {
+		t.Fatalf("EffectiveMaxProtocolVersion(enabled) = %d, want %d", enabled.EffectiveMaxProtocolVersion(), CurrentProtocolVersion)
+	}
+	for _, s := range p1a {
+		if !enabled.IsSporkImplemented(s.ID) {
+			t.Fatalf("enabled.IsSporkImplemented(%s) = false", s.Name)
+		}
+		if !enabled.RequiresHardForkDelay(s.ID) {
+			t.Fatalf("enabled.RequiresHardForkDelay(%s) = false", s.Name)
+		}
+	}
+	if p.RequiresHardForkDelay(cfg.DynamicPlasmaSporkID) {
+		t.Fatal("Phase 0 DynamicPlasmaSpork must not require 24h HardForkEnforcementDelay")
+	}
+	// H-1 regression: custom BasisPointsDenominator (e.g. 1_000 in bridge/liquidity tests)
+	// MUST NOT invalidate HardForkReadinessStakeBps (8_500 / ReadinessStakeBpsDenominator=10_000).
+	if _, err := p.With(func(c *ProtocolParamsConfig) {
+		c.BasisPointsDenominator = 1_000
+	}); err != nil {
+		t.Fatalf("BasisPointsDenominator=1000 override failed (H-1 regression): %v", err)
+	}
+	// Deferred Phase 1B-1D sporks (#11..#13) remain unimplemented so ErrUnknownActiveSpork halts fail-closed.
+	for _, deferredID := range [][32]byte{cfg.MomentumMahiPQSporkID, cfg.ProofFirstZenoSporkID, cfg.BitcoinAndEdgeSporkID} {
+		if enabled.IsSporkImplemented(deferredID) || enabled.IsPhase1ASpork(deferredID) {
+			t.Fatalf("deferred Phase 1B-1D spork %x unexpectedly reported as implemented", deferredID)
+		}
+	}
+
+	// RequiredProtocolVersionForSpork monotonic mapping (D-2).
+	if v, ok := p.RequiredProtocolVersionForSpork(cfg.DynamicPlasmaSporkID); ok || v != 0 {
+		t.Fatalf("Phase 0 spork required version = (%d, %v), want (0, false)", v, ok)
+	}
+	if v, ok := p.RequiredProtocolVersionForSpork(cfg.StateRootSporkID); ok || v != 0 {
+		t.Fatalf("bootstrap Spork #9 required version = (%d, %v), want (0, false)", v, ok)
+	}
+	wantVer := []struct {
+		id  [32]byte
+		ver uint16
+	}{
+		{cfg.PQAccountsSporkID, ProtocolVersionPhase1A},
+		{cfg.LegacyCryptoSunsetSporkID, ProtocolVersionPhase1ESunset},
+		{cfg.MomentumMahiPQSporkID, ProtocolVersionPhase1BMahi},
+		{cfg.ProofFirstZenoSporkID, ProtocolVersionPhase1CZeno},
+		{cfg.BitcoinAndEdgeSporkID, ProtocolVersionPhase1DBtc},
+	}
+	for _, tc := range wantVer {
+		got, ok := p.RequiredProtocolVersionForSpork(tc.id)
+		if !ok || got != tc.ver {
+			t.Fatalf("RequiredProtocolVersionForSpork(%x) = (%d, %v), want (%d, true)", tc.id, got, ok, tc.ver)
+		}
+	}
+	if CurrentProtocolVersion < ProtocolVersionPhase1ESunset || CurrentProtocolVersion >= ProtocolVersionPhase1BMahi {
+		t.Fatalf("CurrentProtocolVersion = %d must satisfy #10 & #14 while blocking deferred #11..#13", CurrentProtocolVersion)
+	}
+
+	// NormalizeSporkMask64: 100% parity on 0x1f + unknown high-bit masking + Phase 1 transitive closure.
+	for raw := uint64(0); raw < 32; raw++ {
+		want5 := uint64(SporkVariantKey(
+			raw&SporkBitAccelerator != 0,
+			raw&SporkBitBridgeAndLiquidity != 0,
+			raw&SporkBitHtlc != 0,
+			raw&SporkBitDynamicPlasma != 0,
+			raw&SporkBitPtlc != 0,
+		))
+		if got := NormalizeSporkMask64(raw); got != want5 {
+			t.Fatalf("NormalizeSporkMask64(%#x) = %#x, want %#x", raw, got, want5)
+		}
+	}
+	if got := NormalizeSporkMask64(^uint64(0)); got != SporkMaskKnownAll {
+		t.Fatalf("NormalizeSporkMask64(all-ones) = %#x, want %#x", got, SporkMaskKnownAll)
+	}
+	if got := NormalizeSporkMask64(SporkBitPQAccounts); got != (SporkBitPQAccounts | SporkBitStateRoot) {
+		t.Fatalf("NormalizeSporkMask64(PQAccounts) = %#x", got)
+	}
+	if got := NormalizeSporkMask64(SporkBitLegacyCryptoSunset); got != (SporkBitLegacyCryptoSunset | SporkBitPQAccounts | SporkBitStateRoot) {
+		t.Fatalf("NormalizeSporkMask64(LegacyCryptoSunset) = %#x", got)
+	}
+	if got := NormalizeSporkMask64(SporkBitBitcoinAndEdge); got != (SporkBitBitcoinAndEdge | SporkBitProofFirstZeno | SporkBitPQAccounts | SporkBitStateRoot) {
+		t.Fatalf("NormalizeSporkMask64(BitcoinAndEdge) = %#x", got)
+	}
+	if got := NormalizeSporkMask64(SporkBitMomentumMahiPQ); got != (SporkBitMomentumMahiPQ | SporkBitPQAccounts | SporkBitStateRoot) {
+		t.Fatalf("NormalizeSporkMask64(MomentumMahiPQ) = %#x", got)
+	}
+
+	// Valid enabled SunsetAnchorCheckpoint passes Validate().
+	validAnchor, err := p.With(func(c *ProtocolParamsConfig) {
+		c.SunsetAnchor = SunsetAnchorCheckpoint{
+			Enabled:                 true,
+			Height:                  2_000_000,
+			MomentumHash:            [32]byte{0xaa},
+			StateRoot:               [32]byte{0xbb},
+			CommitteeHash:           [32]byte{0xcc},
+			BitcoinAnchorHeight:     910_000,
+			MaxPreCRQCBitcoinHeight: 920_000,
+			BitcoinBlockHash:        [32]byte{0xdd},
+		}
+	})
+	if err != nil || !validAnchor.SunsetAnchor().Enabled {
+		t.Fatalf("valid SunsetAnchor rejected: %v", err)
+	}
+
+	// Exhaustive invalid Phase 1A config rejection checks.
+	badConfigs := []func(*ProtocolParamsConfig){
+		func(c *ProtocolParamsConfig) { c.AccountBlockVersion = 0 },
+		func(c *ProtocolParamsConfig) { c.AccountBlockVersionV2 = c.AccountBlockVersion },
+		func(c *ProtocolParamsConfig) { c.MomentumVersionV1 = 0 },
+		func(c *ProtocolParamsConfig) { c.MomentumVersionV2 = c.MomentumVersionV1 },
+		func(c *ProtocolParamsConfig) { c.MomentumVersionV3 = c.MomentumVersionV2 },
+		func(c *ProtocolParamsConfig) { c.ABWitnessBytePlasma = 0 },
+		func(c *ProtocolParamsConfig) { c.ABWitnessBytePlasma = 1_000_001 },
+		func(c *ProtocolParamsConfig) { c.Phase1AMaxBasePlasmaInMomentum = c.DefaultMaxBasePlasmaInMomentum - 1 },
+		func(c *ProtocolParamsConfig) { c.Phase1AMaxBasePlasmaInMomentum = c.MaxMaxBasePlasmaInMomentum + 1 },
+		func(c *ProtocolParamsConfig) { c.MaxSingleProofWitnessBytes = 0 },
+		func(c *ProtocolParamsConfig) { c.MaxSingleProofWitnessBytes = -1 },
+		func(c *ProtocolParamsConfig) { c.MaxSingleProofWitnessBytes = HardForkMaxSingleProofWitnessCeiling + 1 },
+		func(c *ProtocolParamsConfig) { c.Phase1AMaxProofWitnessBytes = 0 },
+		func(c *ProtocolParamsConfig) { c.Phase1AMaxProofWitnessBytes = -1 },
+		func(c *ProtocolParamsConfig) {
+			c.Phase1AMaxProofWitnessBytes = HardForkMaxMomentumProofWitnessCeiling + 1
+		},
+		func(c *ProtocolParamsConfig) {
+			c.MaxSingleProofWitnessBytes = HardForkMaxSingleProofWitnessCeiling
+			c.Phase1AMaxProofWitnessBytes = 65_536
+		},
+		func(c *ProtocolParamsConfig) { c.HardForkEnforcementDelay = 0 },
+		func(c *ProtocolParamsConfig) { c.HardForkEnforcementDelay = c.SporkEnforcementDelay - 1 },
+		func(c *ProtocolParamsConfig) { c.HardForkEnforcementDelay = 10_000_001 },
+		func(c *ProtocolParamsConfig) { c.HardForkReadinessStakeBps = 0 },
+		func(c *ProtocolParamsConfig) { c.HardForkReadinessStakeBps = 6_666 },
+		func(c *ProtocolParamsConfig) { c.HardForkReadinessStakeBps = ReadinessStakeBpsDenominator + 1 },
+		func(c *ProtocolParamsConfig) { c.HardForkReadinessEpochs = 0 },
+		func(c *ProtocolParamsConfig) { c.HardForkReadinessEpochs = 366 },
+		func(c *ProtocolParamsConfig) { c.Phase1ASporks[0].Name = "BadName" },
+		func(c *ProtocolParamsConfig) { c.Phase1ASporks[0].ID = [32]byte{31: 0x77} },
+		func(c *ProtocolParamsConfig) {
+			c.StateRootSporkID = [32]byte{}
+			c.Phase1ASporks[0].ID = [32]byte{}
+		},
+		func(c *ProtocolParamsConfig) {
+			c.PQAccountsSporkID = c.DynamicPlasmaSporkID
+			c.Phase1ASporks[1].ID = c.DynamicPlasmaSporkID
+		},
+		func(c *ProtocolParamsConfig) {
+			c.LegacyCryptoSunsetSporkID = c.StateRootSporkID
+			c.Phase1ASporks[2].ID = c.StateRootSporkID
+		},
+		func(c *ProtocolParamsConfig) { c.MomentumMahiPQSporkID = [32]byte{} },
+		func(c *ProtocolParamsConfig) { c.ProofFirstZenoSporkID = c.StateRootSporkID },
+		func(c *ProtocolParamsConfig) { c.BitcoinAndEdgeSporkID = c.MomentumMahiPQSporkID },
+		func(c *ProtocolParamsConfig) {
+			c.SunsetAnchor = SunsetAnchorCheckpoint{
+				Enabled:                 true,
+				Height:                  100,
+				MomentumHash:            [32]byte{1},
+				StateRoot:               [32]byte{2},
+				CommitteeHash:           [32]byte{3},
+				BitcoinAnchorHeight:     100,
+				MaxPreCRQCBitcoinHeight: 99,
+				BitcoinBlockHash:        [32]byte{0xdd},
+			}
+		},
+		func(c *ProtocolParamsConfig) {
+			c.SunsetAnchor = SunsetAnchorCheckpoint{
+				Enabled:                 true,
+				Height:                  100,
+				MomentumHash:            [32]byte{1},
+				StateRoot:               [32]byte{2},
+				CommitteeHash:           [32]byte{3},
+				BitcoinAnchorHeight:     100,
+				MaxPreCRQCBitcoinHeight: 100,
+				// Missing BitcoinBlockHash!
+			}
+		},
+		func(c *ProtocolParamsConfig) {
+			c.SunsetAnchor = SunsetAnchorCheckpoint{
+				Enabled:          true,
+				Height:           100,
+				MomentumHash:     [32]byte{1},
+				StateRoot:        [32]byte{2},
+				CommitteeHash:    [32]byte{3},
+				BitcoinBlockHash: [32]byte{0xdd},
+				// Zero BitcoinAnchorHeight!
+			}
+		},
+		func(c *ProtocolParamsConfig) {
+			// Populated but Enabled=false must fail Validate!
+			c.SunsetAnchor.Height = 100
+		},
+		func(c *ProtocolParamsConfig) {
+			c.SunsetAnchor = SunsetAnchorCheckpoint{
+				Enabled:       true,
+				Height:        1,
+				MomentumHash:  [32]byte{1},
+				StateRoot:     [32]byte{2},
+				CommitteeHash: [32]byte{3},
+			}
+		},
+		func(c *ProtocolParamsConfig) {
+			c.SunsetAnchor = SunsetAnchorCheckpoint{
+				Enabled:       true,
+				Height:        100,
+				StateRoot:     [32]byte{2},
+				CommitteeHash: [32]byte{3},
+			}
+		},
+		func(c *ProtocolParamsConfig) {
+			c.SunsetAnchor = SunsetAnchorCheckpoint{
+				Enabled:       true,
+				Height:        100,
+				MomentumHash:  [32]byte{1},
+				CommitteeHash: [32]byte{3},
+			}
+		},
+		func(c *ProtocolParamsConfig) {
+			c.SunsetAnchor = SunsetAnchorCheckpoint{
+				Enabled:      true,
+				Height:       100,
+				MomentumHash: [32]byte{1},
+				StateRoot:    [32]byte{2},
+			}
+		},
+	}
+	for i, mutate := range badConfigs {
+		if _, err := p.With(mutate); !errors.Is(err, ErrInvalidProtocolParams) {
+			t.Fatalf("badConfigs[%d] err = %v, want ErrInvalidProtocolParams", i, err)
+		}
+	}
+}

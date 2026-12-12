@@ -621,6 +621,12 @@ func TestTypesZeroAllocs(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("AccountHeader.Cmp allocated %.1f allocs/op, want 0", allocs)
 	}
+	rawMLDSA := make([]byte, crypto.MLDSA44PubKeySize)
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _ = DerivePQAddress(crypto.AlgMLDSA44, rawMLDSA)
+	}); allocs != 0 {
+		t.Fatalf("DerivePQAddress allocated %.1f allocs/op, want 0", allocs)
+	}
 }
 
 var (
@@ -656,5 +662,177 @@ func BenchmarkPubKeyToAddress(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		benchAddr = PubKeyToAddress(pub)
+	}
+}
+
+func TestPQAddressesContractsAndPhase1Sporks(t *testing.T) {
+	t.Parallel()
+
+	// 1. Canonical Golden Go 1.27+ ML-DSA-44 (0x01) 0x02 PQ Address Vector (ZNN-IMP-PQ-V1 §4.2.2, N02).
+	var seed [32]byte
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	mldsaKP, err := crypto.NewMLDSA44PQKeyPair(seed[:])
+	if err != nil {
+		t.Fatalf("NewMLDSA44PQKeyPair: %v", err)
+	}
+	pubWire := mldsaKP.PublicKeyWire()
+	addr, err := DerivePQAddress(crypto.AlgMLDSA44, pubWire[1:])
+	if err != nil {
+		t.Fatalf("DerivePQAddress(ML-DSA-44): %v", err)
+	}
+	addrFromWire, err := DerivePQAddressFromWire(pubWire)
+	if err != nil || addrFromWire != addr {
+		t.Fatalf("DerivePQAddressFromWire = (%s, %v), want %s", addrFromWire, err, addr)
+	}
+
+	const (
+		wantHex    = "0208953cfda6d999d2a6c636a4a0b1cfb1c7fdea"
+		wantBech32 = "z1qgyf208a5mven54xccm2fg93e7cu0l022alugr"
+	)
+	if gotHex := hex.EncodeToString(addr[:]); gotHex != wantHex {
+		t.Fatalf("golden ML-DSA-44 raw hex = %s, want %s", gotHex, wantHex)
+	}
+	if addr.String() != wantBech32 {
+		t.Fatalf("golden ML-DSA-44 Bech32 = %s, want %s", addr.String(), wantBech32)
+	}
+	parsedGolden, err := ParseAddress(wantBech32)
+	if err != nil || parsedGolden != addr {
+		t.Fatalf("ParseAddress(golden) = (%s, %v)", parsedGolden, err)
+	}
+	if !addr.IsPQUserAddress() || !IsPQUserAddress(addr) || addr.IsUserAddress() || addr.IsEmbeddedAddress() {
+		t.Fatalf("unexpected class predicates on 0x02 address %s", addr)
+	}
+
+	// 2. Supported PQ / transitional suites {0x01, 0x02, 0x03, 0x81} succeed; 0x00 and invalid lengths fail closed.
+	for _, alg := range []uint8{crypto.AlgMLDSA44, crypto.AlgFNDSA512, crypto.AlgSLHDSA128s, crypto.AlgHybridEdMLDSA44} {
+		wireLen, ok := crypto.ExpectedWirePubKeySize(alg)
+		if !ok {
+			t.Fatalf("ExpectedWirePubKeySize(%#x) = false", alg)
+		}
+		raw := bytes.Repeat([]byte{alg ^ 0x5a}, wireLen-1)
+		derived, err := DerivePQAddress(alg, raw)
+		if err != nil || derived[0] != PQUserAddrByte {
+			t.Fatalf("DerivePQAddress(%#x) = (%v, %v)", alg, derived, err)
+		}
+		if _, err := DerivePQAddress(alg, raw[:len(raw)-1]); err != ErrInvalidPQPublicKeyLength {
+			t.Fatalf("short key for %#x err = %v, want ErrInvalidPQPublicKeyLength", alg, err)
+		}
+		if _, err := DerivePQAddress(alg, append(raw, 0x00)); err != ErrInvalidPQPublicKeyLength {
+			t.Fatalf("long key for %#x err = %v, want ErrInvalidPQPublicKeyLength", alg, err)
+		}
+	}
+	for _, badAlg := range []uint8{crypto.AlgEd25519, crypto.AlgXMSSShake22, crypto.AlgFNDSA512Final, crypto.AlgProofWHIRSha3V1, 0xff} {
+		if _, err := DerivePQAddress(badAlg, make([]byte, 32)); err != ErrUnsupportedPQAddressAlg {
+			t.Fatalf("DerivePQAddress(%#x) err = %v, want ErrUnsupportedPQAddressAlg", badAlg, err)
+		}
+	}
+	if _, err := DerivePQAddressFromWire(nil); err != ErrInvalidPQPublicKeyLength {
+		t.Fatalf("DerivePQAddressFromWire(nil) err = %v", err)
+	}
+
+	// 3. Exact 4-character Bech32 prefixes for 0x02 across top 2 bits of addr[1]: z1qg, z1qf, z1q2, z1qt.
+	wantPrefixes := []struct {
+		b1Top byte
+		pref  string
+	}{
+		{0x00, "z1qg"},
+		{0x40, "z1qf"},
+		{0x80, "z1q2"},
+		{0xc0, "z1qt"},
+	}
+	for _, tc := range wantPrefixes {
+		var a Address
+		a[0] = PQUserAddrByte
+		a[1] = tc.b1Top | 0x15
+		s := a.String()
+		if len(s) != 40 || !strings.HasPrefix(s, tc.pref) {
+			t.Fatalf("0x02 Bech32 for addr[1]=%#02x = %q, want prefix %q (len 40)", a[1], s, tc.pref)
+		}
+	}
+
+	// 4. Sender class allowlist {0x00, 0x02} and SporkBitPQAccounts gating (M12).
+	for cls := 0; cls < 256; cls++ {
+		var a Address
+		a[0] = byte(cls)
+		wantAllowed := cls == int(UserAddrByte) || cls == int(PQUserAddrByte)
+		if a.IsAllowedUserSenderClass() != wantAllowed || IsAllowedUserSenderClass(a) != wantAllowed {
+			t.Fatalf("IsAllowedUserSenderClass(class=%#02x) = %v, want %v", cls, a.IsAllowedUserSenderClass(), wantAllowed)
+		}
+		wantPrePQ := cls == int(UserAddrByte)
+		if got := IsAllowedUserSenderForSporkMask(a, common.SporkMaskPhase0All); got != wantPrePQ {
+			t.Fatalf("IsAllowedUserSenderForSporkMask(class=%#02x, Phase0) = %v, want %v", cls, got, wantPrePQ)
+		}
+		if got := IsAllowedUserSenderForSporkMask(a, common.SporkBitPQAccounts); got != wantAllowed {
+			t.Fatalf("IsAllowedUserSenderForSporkMask(class=%#02x, PQAccounts) = %v, want %v", cls, got, wantAllowed)
+		}
+	}
+
+	// 5. Phase 1 Embedded Contracts (#13..#15) exact Bech32 and spork-gated list expansion (Landmine #6, F-02).
+	p1Contracts := []struct {
+		name   string
+		addr   Address
+		bech32 string
+		rawHex string
+	}{
+		{"SettlementContract", SettlementContract, "z1qxemdeddedxsettlementxxxxxxxxxxxh5rx6j", "01b3b6e5adcb4d0cad7fcef33598c6318c6318c6"},
+		{"AuthRegistryContract", AuthRegistryContract, "z1qxemdeddedxauthxxxxxxxxxxxxxxxxx2a36sk", "01b3b6e5adcb4dde2ee6318c6318c6318c6318c6"},
+		{"ChannelContract", ChannelContract, "z1qxemdeddedxchannelxxxxxxxxxxxxxxr7xsx2", "01b3b6e5adcb4d8bf673cfcc6318c6318c6318c6"},
+	}
+	for _, tc := range p1Contracts {
+		if tc.addr.String() != tc.bech32 {
+			t.Fatalf("%s.String() = %s, want %s", tc.name, tc.addr.String(), tc.bech32)
+		}
+		if hex.EncodeToString(tc.addr[:]) != tc.rawHex {
+			t.Fatalf("%s raw hex = %x, want %s", tc.name, tc.addr[:], tc.rawHex)
+		}
+		parsed, err := ParseAddress(tc.bech32)
+		if err != nil || parsed != tc.addr || !parsed.IsEmbeddedAddress() {
+			t.Fatalf("ParseAddress(%s) = (%s, %v)", tc.name, parsed, err)
+		}
+	}
+
+	if len(EmbeddedContractsList()) != 12 {
+		t.Fatalf("EmbeddedContractsList() len = %d, want 12 (Landmine #6)", len(EmbeddedContractsList()))
+	}
+	if list0 := EmbeddedContractsForSporkMask(common.SporkMaskPhase0All | common.SporkBitStateRoot); len(list0) != 12 {
+		t.Fatalf("EmbeddedContractsForSporkMask(pre-PQAccounts) len = %d, want 12", len(list0))
+	}
+	listPQ := EmbeddedContractsForSporkMask(common.SporkBitPQAccounts)
+	if len(listPQ) != 13 || listPQ[12] != AuthRegistryContract {
+		t.Fatalf("EmbeddedContractsForSporkMask(PQAccounts) = %v, want 12 + AuthRegistryContract", listPQ)
+	}
+	// Downward closure: BitcoinAndEdge implies ProofFirstZeno and PQAccounts -> all 15 contracts.
+	listAll := EmbeddedContractsForSporkMask(common.SporkBitBitcoinAndEdge)
+	if len(listAll) != 15 ||
+		listAll[12] != AuthRegistryContract ||
+		listAll[13] != SettlementContract ||
+		listAll[14] != ChannelContract {
+		t.Fatalf("EmbeddedContractsForSporkMask(BitcoinAndEdge) = %v", listAll)
+	}
+
+	// 6. Phase 1 Spork ID constants & readiness-gate predicates (D-2).
+	p1aList := Phase1ASporksList()
+	if len(p1aList) != 3 || p1aList[0] != StateRootSpork || p1aList[1] != PQAccountsSpork || p1aList[2] != LegacyCryptoSunsetSpork {
+		t.Fatalf("Phase1ASporksList() = %v", p1aList)
+	}
+	p1aList[0] = ZeroHash
+	if Phase1ASporksList()[0] != StateRootSpork {
+		t.Fatal("mutating Phase1ASporksList() corrupted canonical array")
+	}
+	if RequiresHardForkReadinessGate(DynamicPlasmaSpork) || RequiresHardForkReadinessGate(StateRootSpork) {
+		t.Fatal("Phase 0 sporks and bootstrap Spork #9 must not require pre-existing readiness gate")
+	}
+	if RequiresHardForkDelay(DynamicPlasmaSpork) || !RequiresHardForkDelay(StateRootSpork) {
+		t.Fatal("Spork #9 must enforce RequiresHardForkDelay (24h) while Phase 0 sporks use 6 momentums")
+	}
+	for _, gated := range []SporkId{PQAccountsSpork, MomentumMahiPQSpork, ProofFirstZenoSpork, BitcoinAndEdgeSpork, LegacyCryptoSunsetSpork} {
+		if !IsPhase1Spork(gated) || !RequiresHardForkDelay(gated) || !RequiresHardForkReadinessGate(gated) {
+			t.Fatalf("spork %s missing IsPhase1Spork / RequiresHardForkDelay / RequiresHardForkReadinessGate", gated)
+		}
+	}
+	if IsImplementedSpork(StateRootSpork) || IsPhase1ASpork(MomentumMahiPQSpork) {
+		t.Fatal("unexpected spork classification")
 	}
 }

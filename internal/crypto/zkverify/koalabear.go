@@ -717,11 +717,11 @@ func CosetLDEExt(coeffs []ExtElem, shift Elem, logBlowup int, out []ExtElem) boo
 // at z in KoalaBear^8 \ H, exploiting Gal(F_{p^8}/F_p) = <u -> zeta_8 * u> so that
 // (z - T)^-1 = M_z(T)^-1 * Adj_z(T) with M_z(T) in F_p[T] (reducing inversions from E to F_p!).
 type KummerBarycentric struct {
-	N         int
-	Omega     Elem
-	ScaleZHN  ExtElem    // (z^N - 1) / N
-	Mz        [9]Elem    // degree-8 norm polynomial M_z(T) in F_p[T]
-	Adj       [8]ExtElem // degree-7 adjoint polynomial Adj_z(T) = sum_{d=0}^7 Adj[d] * T^d in E[T]
+	N        int
+	Omega    Elem
+	ScaleZHN ExtElem    // (z^N - 1) / N
+	Mz       [9]Elem    // degree-8 norm polynomial M_z(T) in F_p[T]
+	Adj      [8]ExtElem // degree-7 adjoint polynomial Adj_z(T) = sum_{d=0}^7 Adj[d] * T^d in E[T]
 }
 
 // InitKummerBarycentric initializes a stack-only KummerBarycentric evaluator at z for domain size 2^logN.

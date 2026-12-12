@@ -29,9 +29,9 @@ const (
 		SLHDSA128sK*(1+SLHDSA128sA)*SLHDSA128sN +
 		SLHDSA128sD*(SLHDSA128sLen+SLHDSA128sHPrime)*SLHDSA128sN // 16 + 2912 + 4928 = 7,856 bytes
 
-	slhForsBytes = SLHDSA128sK * (1 + SLHDSA128sA) * SLHDSA128sN       // 2,912
-	slhXMSSBytes = (SLHDSA128sLen + SLHDSA128sHPrime) * SLHDSA128sN    // 704
-	slhHTBytes   = SLHDSA128sD * slhXMSSBytes                          // 4,928
+	slhForsBytes = SLHDSA128sK * (1 + SLHDSA128sA) * SLHDSA128sN    // 2,912
+	slhXMSSBytes = (SLHDSA128sLen + SLHDSA128sHPrime) * SLHDSA128sN // 704
+	slhHTBytes   = SLHDSA128sD * slhXMSSBytes                       // 4,928
 )
 
 // FIPS 205 Table 1 ADRS types (uncompressed 32-byte SHAKE ADRS, §4.2).

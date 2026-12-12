@@ -211,7 +211,7 @@ func lup204SameShardKey(t *testing.T, key []byte) []byte {
 func TestLUP204_KnownNewKeyExcludesOverwritableReceivingBlock(t *testing.T) {
 	t.Parallel()
 
-	for _, addrType := range []byte{0x00, 0x01} {
+	for _, addrType := range []byte{0x00, 0x01, 0x02} {
 		k := lup204ReceivingBlockKey(addrType, 0x5a)
 		if !IsNomWriteOnceKey(k) || IsNomHotKey(k) {
 			t.Fatalf("addrType %#x: receiving-block key must stay out of HotStateCache (write-once-shaped)", addrType)
@@ -234,7 +234,7 @@ func TestLUP204_KnownNewKeyExcludesOverwritableReceivingBlock(t *testing.T) {
 		append(append([]byte{0x03, 0x00}, make([]byte, 19)...), 0x00),                                         // account frontier
 		append(append([]byte{0x04, 0x00}, make([]byte, 19)...), append([]byte{0x05}, make([]byte, 32)...)...), // pending mailbox
 		append([]byte{0x08}, make([]byte, 20)...),                                                             // ZNN balance
-		append(append([]byte{0x04, 0x02}, make([]byte, 19)...), append([]byte{0x04}, make([]byte, 32)...)...), // bad addr type
+		append(append([]byte{0x04, 0x03}, make([]byte, 19)...), append([]byte{0x04}, make([]byte, 32)...)...), // unassigned addr type (> 0x02 PQUserAddrByte)
 	}
 	for i, k := range notNew {
 		if IsNomKnownNewKey(k) {

@@ -2282,3 +2282,116 @@ func BenchmarkVersionedStoreAcquireView16(b *testing.B) {
 		}
 	})
 }
+
+func TestHotCachePQAddressAndCachedPubKeyRollbackSafety(t *testing.T) {
+	t.Parallel()
+
+	for _, addrClass := range []byte{0x00, 0x01, 0x02} {
+		var addr [20]byte
+		addr[0] = addrClass
+		addr[1] = 0xab
+
+		// 30B write-once account entryByHeight: [0x03] || addr[20] || [0x02] || be_u64(h)
+		entryKey := make([]byte, 30)
+		entryKey[0] = 0x03
+		copy(entryKey[1:21], addr[:])
+		entryKey[21] = 0x02
+		if !IsNomWriteOnceKey(entryKey) || !IsNomKnownNewKey(entryKey) || IsNomHotKey(entryKey) {
+			t.Fatalf("class %#02x 30B entryByHeight misclassified", addrClass)
+		}
+
+		// 54B write-once account heightByHash & receivedBlock: [0x03] || addr[20] || [0x01/0x06] || hash[32]
+		for _, sub := range []byte{0x01, 0x06} {
+			k54 := make([]byte, 54)
+			k54[0] = 0x03
+			copy(k54[1:21], addr[:])
+			k54[21] = sub
+			if !IsNomWriteOnceKey(k54) || !IsNomKnownNewKey(k54) || IsNomHotKey(k54) {
+				t.Fatalf("class %#02x 54B 0x03/%#02x misclassified", addrClass, sub)
+			}
+		}
+
+		// 54B mailbox blockWhichReceives ([0x04]||addr||[0x06]||hash) is write-once for HotCache
+		// residency (excluded from HotCache) but NOT KnownNewKey.
+		mboxRecv := make([]byte, 54)
+		mboxRecv[0] = 0x04
+		copy(mboxRecv[1:21], addr[:])
+		mboxRecv[21] = 0x06
+		if !IsNomWriteOnceKey(mboxRecv) || IsNomKnownNewKey(mboxRecv) || IsNomHotKey(mboxRecv) {
+			t.Fatalf("class %#02x 54B 0x04/0x06 misclassified", addrClass)
+		}
+
+		// 22B mutable AccountFrontier ([0x03]||addr||[0x00]) and LegacyEd25519PK ([0x0a]) stay hot.
+		for _, hotSub := range []byte{0x00, 0x0a} {
+			hk := make([]byte, 22)
+			hk[0] = 0x03
+			copy(hk[1:21], addr[:])
+			hk[21] = hotSub
+			if IsNomWriteOnceKey(hk) || IsNomKnownNewKey(hk) || !IsNomHotKey(hk) {
+				t.Fatalf("class %#02x 22B mutable %#02x misclassified", addrClass, hotSub)
+			}
+		}
+
+		// 22B cached PQ public key ([0x03]||addr||[0x09]) MUST stay out of HotStateCache
+		// (IsNomHotKey == false) while NEVER being treated as KnownNewKey (IsNomKnownNewKey == false)
+		// so key-rotation overwrites roll back to their exact prior public key on Pop()!
+		pkKey := make([]byte, 22)
+		pkKey[0] = 0x03
+		copy(pkKey[1:21], addr[:])
+		pkKey[21] = 0x09
+		if IsNomHotKey(pkKey) {
+			t.Fatalf("class %#02x AccountStore[0x09] raw PQ public key should be excluded from HotStateCache", addrClass)
+		}
+		if IsNomWriteOnceKey(pkKey) || IsNomKnownNewKey(pkKey) {
+			t.Fatalf("class %#02x AccountStore[0x09] MUST NOT be classified as write-once / KnownNewKey", addrClass)
+		}
+	}
+
+	// Verify VersionedStore with KnownNewKey=IsNomKnownNewKey and HotStateCache preserves
+	// exact prior 1313B ML-DSA-44 pubWire across overwrite + Pop() without caching it in HotStateCache.
+	eng := NewMemEngine()
+	defer eng.Close()
+	hot := NewHotStateCache(256 << 10)
+	opts := DefaultVersionedOptions()
+	opts.HotCache = hot
+	opts.KnownNewKey = IsNomKnownNewKey
+	vs, err := NewVersionedStore(eng, opts)
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	pqPkKey := make([]byte, 22)
+	pqPkKey[0] = 0x03
+	pqPkKey[1] = 0x02 // PQUserAddrByte
+	pqPkKey[2] = 0x77
+	pqPkKey[21] = 0x09
+
+	pkGen1 := bytes.Repeat([]byte{0x01}, 1313)
+	pkGen2 := bytes.Repeat([]byte{0x02}, 898)
+
+	p1 := NewPatch()
+	p1.Put(pqPkKey, pkGen1)
+	if err := vs.Add(1, testHash(1), p1); err != nil {
+		t.Fatalf("Add(1): %v", err)
+	}
+	if _, cached := hot.Get(pqPkKey); cached {
+		t.Fatal("HotStateCache cached 1313B AccountStore[0x09] blob")
+	}
+
+	p2 := NewPatch()
+	p2.Put(pqPkKey, pkGen2)
+	if err := vs.Add(2, testHash(2), p2); err != nil {
+		t.Fatalf("Add(2): %v", err)
+	}
+
+	if err := vs.Pop(); err != nil {
+		t.Fatalf("Pop(): %v", err)
+	}
+	view := vs.AcquireView()
+	restored, ok, err := view.GetBytes(pqPkKey)
+	view.Release()
+	if err != nil || !ok || !bytes.Equal(restored, pkGen1) {
+		t.Fatalf("restored AccountStore[0x09] after Pop = (len=%d, ok=%v, err=%v), want 1313B pkGen1", len(restored), ok, err)
+	}
+}

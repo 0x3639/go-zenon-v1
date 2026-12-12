@@ -24,8 +24,8 @@ const (
 	AlgProofWHIRSha3V1 uint8 = zkverify.AlgProofWHIRSha3V1 // Pure-SHA3-256 coset-bundled DEEP-FRI STARK (wire tag WHIR-SHA3-v1; 144-bit proven Johnson / 256-bit capacity)
 	AlgHybridEdMLDSA44 uint8 = 0x81                        // Transitional Ed25519 AND ML-DSA-44 (0x02 or AuthRegistry only; disabled at H_sunset)
 
-	Ed25519PubKeySize = ed25519.PublicKeySize // 32
-	Ed25519SigSize    = ed25519.SignatureSize // 64
+	Ed25519PubKeySize = ed25519.PublicKeySize                 // 32
+	Ed25519SigSize    = ed25519.SignatureSize                 // 64
 	HybridPubKeySize  = Ed25519PubKeySize + MLDSA44PubKeySize // 1344
 	HybridSigSize     = Ed25519SigSize + MLDSA44SigSize       // 2484
 
@@ -41,7 +41,7 @@ const (
 	WireHybridSigSize     = 1 + HybridSigSize        // 2485
 
 	MaxSingleProofWitnessBytes = zkverify.MaxSingleProofWitnessBytes // 128 KiB hard cap per AccountBlock
-	EquiXSolutionSize          = 16      // 8 x uint16 little-endian indices
+	EquiXSolutionSize          = 16                                  // 8 x uint16 little-endian indices
 
 	DomainAccountBlockV2 = "zenon-ab:v2"
 	DomainMomentumV3     = "zenon-mom:v3"

@@ -42,7 +42,21 @@ var (
 	// EpochRewardTermsSpork = 0000000000000000000000000000000000000000000000000000000000000007
 	EpochRewardTermsSpork = SporkId{31: 0x07}
 
-	// implementedSporks lists all 8 implemented spork IDs in canonical spec/05 §1.1 order.
+	// Phase 1A–1E Post-Quantum & Proof-First Spork IDs (ZNN-SPEC-PHASE1-v4 / ZNN-IMP-PQ-V1 §4.2.1).
+	// StateRootSpork (#9) = 0000000000000000000000000000000000000000000000000000000000000009
+	StateRootSpork = SporkId{31: 0x09}
+	// PQAccountsSpork (#10) = 000000000000000000000000000000000000000000000000000000000000000a
+	PQAccountsSpork = SporkId{31: 0x0a}
+	// MomentumMahiPQSpork (#11, reserved Phase 1B) = 000000000000000000000000000000000000000000000000000000000000000b
+	MomentumMahiPQSpork = SporkId{31: 0x0b}
+	// ProofFirstZenoSpork (#12, reserved Phase 1C) = 000000000000000000000000000000000000000000000000000000000000000c
+	ProofFirstZenoSpork = SporkId{31: 0x0c}
+	// BitcoinAndEdgeSpork (#13, reserved Phase 1D) = 000000000000000000000000000000000000000000000000000000000000000d
+	BitcoinAndEdgeSpork = SporkId{31: 0x0d}
+	// LegacyCryptoSunsetSpork (#14, Phase 1E) = 000000000000000000000000000000000000000000000000000000000000000e
+	LegacyCryptoSunsetSpork = SporkId{31: 0x0e}
+
+	// implementedSporks lists all 8 Phase 0 / 1.0 implemented spork IDs in canonical spec/05 §1.1 order.
 	implementedSporks = [...]SporkId{
 		AcceleratorSpork,
 		HtlcSpork,
@@ -52,6 +66,13 @@ var (
 		DynamicPlasmaSpork,
 		EmbeddedRefundSpork,
 		EpochRewardTermsSpork,
+	}
+
+	// phase1ASporks lists the 3 Phase 1A/1E PQ spork IDs implemented in ZNN-IMP-PQ-V1.
+	phase1ASporks = [...]SporkId{
+		StateRootSpork,
+		PQAccountsSpork,
+		LegacyCryptoSunsetSpork,
 	}
 )
 
@@ -72,7 +93,7 @@ func IsImplementedSporkIn(id SporkId, list []SporkId) bool {
 	return false
 }
 
-// IsImplementedSpork reports whether id matches one of the 8 implemented spork IDs.
+// IsImplementedSpork reports whether id matches one of the 8 Phase 0 / 1.0 implemented spork IDs.
 func IsImplementedSpork(id Hash) bool {
 	switch id {
 	case AcceleratorSpork,
@@ -83,6 +104,62 @@ func IsImplementedSpork(id Hash) bool {
 		DynamicPlasmaSpork,
 		EmbeddedRefundSpork,
 		EpochRewardTermsSpork:
+		return true
+	default:
+		return false
+	}
+}
+
+// Phase1ASporksList returns a fresh defensive copy of the 3 Phase 1A/1E PQ spork IDs (#9, #10, #14).
+func Phase1ASporksList() []SporkId {
+	out := make([]SporkId, len(phase1ASporks))
+	copy(out, phase1ASporks[:])
+	return out
+}
+
+// IsPhase1ASpork reports whether id matches one of the 3 Phase 1A/1E PQ spork IDs (#9, #10, #14).
+func IsPhase1ASpork(id Hash) bool {
+	switch id {
+	case StateRootSpork, PQAccountsSpork, LegacyCryptoSunsetSpork:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsPhase1Spork reports whether id matches any canonical Phase 1A–1E spork ID (#9..#14).
+func IsPhase1Spork(id Hash) bool {
+	switch id {
+	case StateRootSpork,
+		PQAccountsSpork,
+		MomentumMahiPQSpork,
+		ProofFirstZenoSpork,
+		BitcoinAndEdgeSpork,
+		LegacyCryptoSunsetSpork:
+		return true
+	default:
+		return false
+	}
+}
+
+// RequiresHardForkDelay reports whether activating canonical spork id enforces
+// HardForkEnforcementDelay (24h = 8,640 momentums) instead of SporkEnforcementDelay (6 momentums),
+// covering all Phase 1A–1E consensus hard-fork sporks #9..#14 (ZNN-IMP-PQ-V1 §1.1(4), L-5).
+func RequiresHardForkDelay(id Hash) bool {
+	return IsPhase1Spork(id)
+}
+
+// RequiresHardForkReadinessGate reports whether activating canonical spork id requires
+// >= 85% active-stake MaxProtocolVersion readiness signaling across 2 epochs
+// (Sporks #10..#14 per D-2; bootstrap Spork #9 unlocks Pillar.SetMaxProtocolVersion
+// via standard governance while still enforcing RequiresHardForkDelay).
+func RequiresHardForkReadinessGate(id Hash) bool {
+	switch id {
+	case PQAccountsSpork,
+		MomentumMahiPQSpork,
+		ProofFirstZenoSpork,
+		BitcoinAndEdgeSpork,
+		LegacyCryptoSunsetSpork:
 		return true
 	default:
 		return false
