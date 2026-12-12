@@ -248,9 +248,12 @@ func buildSignAndPublishUserSendPinned(
 		return types.ZeroHash, err
 	}
 	var frontMom struct {
+		Version         uint64 `json:"version"`
 		Height          uint64 `json:"height"`
 		Hash            string `json:"hash"`
 		ChainIdentifier uint64 `json:"chainIdentifier"`
+		NextFusionPrice uint64 `json:"nextFusionPrice"`
+		NextWorkPrice   uint64 `json:"nextWorkPrice"`
 	}
 	if err := client.call(ctx, "ledger.getFrontierMomentum", []any{}, &frontMom); err != nil {
 		return types.ZeroHash, err
@@ -305,9 +308,10 @@ func buildSignAndPublishUserSendPinned(
 
 	// Query required PoW / available fused plasma from the node.
 	var powResp struct {
-		AvailablePlasma    uint64 `json:"availablePlasma"`
-		BasePlasma         uint64 `json:"basePlasma"`
-		RequiredDifficulty uint64 `json:"requiredDifficulty"`
+		AvailablePlasma     uint64 `json:"availablePlasma"`
+		BasePlasma          uint64 `json:"basePlasma"`
+		RequiredDifficulty  uint64 `json:"requiredDifficulty"`
+		RequiredFusedPlasma uint64 `json:"requiredFusedPlasma"`
 	}
 	var dummySig []byte
 	if ver >= 2 {
@@ -345,15 +349,39 @@ func buildSignAndPublishUserSendPinned(
 	if err != nil {
 		basePlasma = powResp.BasePlasma
 	}
-	blk.BasePlasma = basePlasma
+	pF, pW := pow.ActivePrices(frontMom.Version, frontMom.NextFusionPrice, frontMom.NextWorkPrice)
+	if pF < pow.MinResourcePrice {
+		pF = pow.MinResourcePrice
+	}
+	if pW < pow.MinResourcePrice {
+		pW = pow.MinResourcePrice
+	}
+	reqFused := (basePlasma*pF + pow.MinResourcePrice - 1) / pow.MinResourcePrice
+	if powResp.RequiredFusedPlasma > reqFused {
+		reqFused = powResp.RequiredFusedPlasma
+	}
 
-	if powResp.AvailablePlasma >= basePlasma {
-		blk.FusedPlasma = basePlasma
-		blk.TotalPlasma = basePlasma
+	if powResp.AvailablePlasma >= reqFused {
+		blk.BasePlasma = basePlasma
+		blk.FusedPlasma = reqFused
+		blk.TotalPlasma = reqFused
 	} else {
+		if ver >= 2 {
+			blk.Difficulty = 1
+			blk.EquiXSolution = make([]byte, pow.EquiXSolutionSize)
+			if bp2, err2 := pow.GetBasePlasmaForAccountBlock(blk, sporkMask); err2 == nil && bp2 > basePlasma {
+				basePlasma = bp2
+			}
+		}
+		blk.BasePlasma = basePlasma
 		blk.FusedPlasma = powResp.AvailablePlasma
-		needPlasma := basePlasma - blk.FusedPlasma
-		diff := needPlasma * pow.PoWDifficultyPerPlasma
+		baseCovered := (blk.FusedPlasma * pow.MinResourcePrice) / pF
+		var remBase uint64
+		if basePlasma > baseCovered {
+			remBase = basePlasma - baseCovered
+		}
+		scaledNeed := (remBase*pW + pow.MinResourcePrice - 1) / pow.MinResourcePrice
+		diff := scaledNeed * pow.PoWDifficultyPerPlasma
 		if powResp.RequiredDifficulty > diff {
 			diff = powResp.RequiredDifficulty
 		}
