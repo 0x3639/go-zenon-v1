@@ -28,6 +28,7 @@ var (
 const (
 	momentumHashPreimageV1Size = 160
 	momentumHashPreimageV2Size = 176
+	momentumHashPreimageV3Size = 208
 )
 
 // MomentumContent is the deterministically sorted list of confirmed AccountHeaders
@@ -84,6 +85,7 @@ type Momentum struct {
 	Signature       []byte
 	NextFusionPrice uint64
 	NextWorkPrice   uint64
+	StateRoot       types.Hash
 }
 
 // Identifier returns the (Hash, Height) identifier of m.
@@ -127,8 +129,8 @@ func (m *Momentum) Copy() *Momentum {
 }
 
 // ComputeHash computes the canonical FIPS-202 SHA3-256 hash over the exact
-// 160-byte (Version < 2) or 176-byte (Version >= 2) preimage directly on the
-// stack with 0 allocs/op (spec/03 §2.3).
+// 160-byte (Version < 2), 176-byte (Version == 2), or 208-byte (Version >= 3)
+// preimage directly on the stack with 0 allocs/op (spec/03 §2.3, ZNN-IMP-PQ-V1 §4.3.2).
 func (m *Momentum) ComputeHash() types.Hash {
 	if m == nil {
 		return types.ZeroHash
@@ -144,7 +146,7 @@ func (m *Momentum) ComputeHash() types.Hash {
 	}
 	contentHash := contentSponge.CloneSum()
 
-	var preimage [momentumHashPreimageV2Size]byte
+	var preimage [momentumHashPreimageV3Size]byte
 	binary.BigEndian.PutUint64(preimage[0:8], m.Version)
 	binary.BigEndian.PutUint64(preimage[8:16], m.ChainIdentifier)
 	copy(preimage[16:48], m.PreviousHash[:])
@@ -159,6 +161,10 @@ func (m *Momentum) ComputeHash() types.Hash {
 		binary.BigEndian.PutUint64(preimage[160:168], m.NextFusionPrice)
 		binary.BigEndian.PutUint64(preimage[168:176], m.NextWorkPrice)
 		n = momentumHashPreimageV2Size
+	}
+	if m.Version >= 3 {
+		copy(preimage[176:208], m.StateRoot[:])
+		n = momentumHashPreimageV3Size
 	}
 
 	var s crypto.KeccakSponge
@@ -209,6 +215,12 @@ func (m *Momentum) SerializeProto() ([]byte, error) {
 	if m.NextWorkPrice != 0 {
 		out = proto.AppendTagVarint(out, 13, m.NextWorkPrice)
 	}
+	if m.Version < 3 && m.StateRoot != types.ZeroHash {
+		return nil, ErrInvalidMomentumProto
+	}
+	if m.Version >= 3 {
+		out = proto.AppendTagBytes(out, 14, AppendHashProto(hashBuf[:0], m.StateRoot))
+	}
 	return out, nil
 }
 
@@ -235,7 +247,7 @@ func DeserializeMomentumHeaderProto(b []byte) (*Momentum, error) {
 
 func deserializeMomentumProto(b []byte, includeContent bool) (*Momentum, error) {
 	m := &Momentum{}
-	var hasHash, hasPrev, hasChanges bool
+	var hasHash, hasPrev, hasChanges, hasStateRoot bool
 	pos := 0
 	for pos < len(b) {
 		num, typ, tn, err := proto.ConsumeTag(b[pos:])
@@ -396,6 +408,24 @@ func deserializeMomentumProto(b []byte, includeContent bool) (*Momentum, error) 
 			}
 			pos += vn
 			m.NextWorkPrice = v
+		case 14:
+			if typ != proto.WireBytes {
+				return nil, ErrInvalidWireType
+			}
+			if hasStateRoot {
+				return nil, ErrInvalidMomentumProto
+			}
+			raw, vn, err := proto.ConsumeBytes(b[pos:])
+			if err != nil {
+				return nil, err
+			}
+			pos += vn
+			h, err := DecodeHashProto(raw)
+			if err != nil {
+				return nil, err
+			}
+			m.StateRoot = h
+			hasStateRoot = true
 		default:
 			sn, err := proto.SkipField(b[pos:], num, typ)
 			if err != nil {
@@ -408,22 +438,33 @@ func deserializeMomentumProto(b []byte, includeContent bool) (*Momentum, error) 
 	if !hasHash || !hasPrev || !hasChanges {
 		return nil, ErrInvalidMomentumProto
 	}
+	if m.Version < 3 && hasStateRoot {
+		return nil, ErrInvalidMomentumProto
+	}
+	if m.Version >= 3 && !hasStateRoot {
+		return nil, ErrInvalidMomentumProto
+	}
 	return m, nil
 }
 
-// EncodeRLP encodes m as an 11-, 12-, or 13-element RLP list with trailing-zero
-// optional trim (spec/03 §3.2):
+// EncodeRLP encodes m with strict versioned RLP arity (spec/03 §3.2, F-07):
+//   - Version < 3: 11-, 12-, or 13-element RLP list with trailing-zero optional trim:
 //   - 11 elements if NextFusionPrice == 0 && NextWorkPrice == 0
 //   - 12 elements if NextFusionPrice != 0 && NextWorkPrice == 0
 //   - 13 elements if NextWorkPrice != 0
+//   - Version >= 3: exact 14-element RLP list (always emitting NextFusionPrice,
+//     NextWorkPrice, and 32-byte StateRoot so elem 14 never shifts into elem 12/13).
 func (m *Momentum) EncodeRLP() ([]byte, error) {
 	if m == nil {
 		return nil, ErrNilMomentum
 	}
-	return m.appendRLP(nil), nil
+	return m.appendRLP(nil)
 }
 
-func (m *Momentum) appendRLP(dst []byte) []byte {
+func (m *Momentum) appendRLP(dst []byte) ([]byte, error) {
+	if m.Version < 3 && m.StateRoot != types.ZeroHash {
+		return nil, ErrInvalidMomentumRLP
+	}
 	var payload []byte
 	payload = rlp.AppendUint64(payload, m.Version)
 	payload = rlp.AppendUint64(payload, m.ChainIdentifier)
@@ -443,14 +484,18 @@ func (m *Momentum) appendRLP(dst []byte) []byte {
 	payload = rlp.AppendBytes(payload, m.PublicKey)
 	payload = rlp.AppendBytes(payload, m.Signature)
 
-	if m.NextWorkPrice != 0 {
+	if m.Version >= 3 {
+		payload = rlp.AppendUint64(payload, m.NextFusionPrice)
+		payload = rlp.AppendUint64(payload, m.NextWorkPrice)
+		payload = rlp.AppendBytes(payload, m.StateRoot[:])
+	} else if m.NextWorkPrice != 0 {
 		payload = rlp.AppendUint64(payload, m.NextFusionPrice)
 		payload = rlp.AppendUint64(payload, m.NextWorkPrice)
 	} else if m.NextFusionPrice != 0 {
 		payload = rlp.AppendUint64(payload, m.NextFusionPrice)
 	}
 
-	return rlp.AppendList(dst, payload)
+	return rlp.AppendList(dst, payload), nil
 }
 
 // DecodeMomentumRLP decodes a standalone canonical RLP Momentum (11, 12, or 13 elements),
@@ -533,15 +578,40 @@ func decodeMomentumRLPStream(b []byte) (*Momentum, []byte, error) {
 	}
 	m.Signature = cloneRLPBytes(raw)
 
-	// Optional elements 12 (NextFusionPrice) and 13 (NextWorkPrice).
-	if len(rem) > 0 {
+	if m.Version >= 3 {
+		// Strict 14-element RLP arity for Version >= 3 (F-07).
+		if len(rem) == 0 {
+			return nil, nil, ErrInvalidMomentumRLP
+		}
 		if m.NextFusionPrice, rem, err = rlp.DecodeUint64(rem); err != nil {
 			return nil, nil, err
 		}
-	}
-	if len(rem) > 0 {
+		if len(rem) == 0 {
+			return nil, nil, ErrInvalidMomentumRLP
+		}
 		if m.NextWorkPrice, rem, err = rlp.DecodeUint64(rem); err != nil {
 			return nil, nil, err
+		}
+		if len(rem) == 0 {
+			return nil, nil, ErrInvalidMomentumRLP
+		}
+		if raw, rem, err = rlp.SplitString(rem); err != nil {
+			return nil, nil, err
+		}
+		if m.StateRoot, err = types.BytesToHash(raw); err != nil {
+			return nil, nil, ErrInvalidMomentumRLP
+		}
+	} else {
+		// Optional elements 12 (NextFusionPrice) and 13 (NextWorkPrice) for Version < 3.
+		if len(rem) > 0 {
+			if m.NextFusionPrice, rem, err = rlp.DecodeUint64(rem); err != nil {
+				return nil, nil, err
+			}
+		}
+		if len(rem) > 0 {
+			if m.NextWorkPrice, rem, err = rlp.DecodeUint64(rem); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	if len(rem) != 0 {
@@ -565,6 +635,7 @@ var momentumJSONFields = []string{
 	"signature",       // 10
 	"nextFusionPrice", // 11
 	"nextWorkPrice",   // 12
+	"stateRoot",       // 13
 }
 
 // MarshalJSON implements json.Marshaler matching canonical Go JSON encoding
@@ -612,6 +683,11 @@ func (m *Momentum) MarshalJSON() ([]byte, error) {
 	out = strconv.AppendUint(out, m.NextFusionPrice, 10)
 	out = append(out, `,"nextWorkPrice":`...)
 	out = strconv.AppendUint(out, m.NextWorkPrice, 10)
+	if m.Version >= 3 || m.StateRoot != types.ZeroHash {
+		out = append(out, `,"stateRoot":"`...)
+		out = append(out, m.StateRoot.String()...)
+		out = append(out, '"')
+	}
 	out = append(out, '}')
 	return out, nil
 }
@@ -626,7 +702,8 @@ func (m *Momentum) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	*m = Momentum{}
-	return jsonx.IterObject(trimmed, jsonx.MaxDescendantDepth, func(key string, raw []byte) error {
+	var rawStateRoot []byte
+	err := jsonx.IterObject(trimmed, jsonx.MaxDescendantDepth, func(key string, raw []byte) error {
 		isNull := bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 		switch jsonx.MatchField(key, momentumJSONFields) {
 		case 0:
@@ -687,9 +764,20 @@ func (m *Momentum) UnmarshalJSON(data []byte) error {
 			if !isNull {
 				return json.Unmarshal(raw, &m.NextWorkPrice)
 			}
+		case 13:
+			rawStateRoot = append([]byte(nil), raw...)
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if m.Version >= 3 && rawStateRoot != nil {
+		if err := m.StateRoot.UnmarshalJSON(rawStateRoot); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DetailedMomentum pairs a Momentum with its full confirmed AccountBlocks.

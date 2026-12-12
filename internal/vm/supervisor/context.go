@@ -100,11 +100,16 @@ func NewAccountVmContext(cfg AccountVmContextConfig) *AccountVmContext {
 		}
 	}
 
+	acctStore := chain.NewAccountStoreOverlay(cfg.Address, ov)
+	if cfg.MomentumStore != nil {
+		acctStore.SetWitnessReader(cfg.MomentumStore.WitnessReader())
+	}
+
 	return &AccountVmContext{
 		address:          cfg.Address,
 		overlay:          ov,
 		ownedOverlay:     ownedOverlay,
-		accountStore:     chain.NewAccountStoreOverlay(cfg.Address, ov),
+		accountStore:     acctStore,
 		momentumStore:    cfg.MomentumStore,
 		frontierMomentum: frontier,
 		frontierResolved: frontier != nil,
@@ -484,7 +489,7 @@ func (r *accountStoreKVReader) Get(key []byte) ([]byte, io.Closer, error) {
 		if blk == nil {
 			return nil, nopCloser{}, storage.ErrNotFound
 		}
-		raw, err := blk.SerializeProto()
+		raw, err := blk.SerializeStrippedBodyProto()
 		if err != nil {
 			return nil, nopCloser{}, err
 		}

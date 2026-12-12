@@ -6,9 +6,37 @@ import (
 	"math"
 	"sync"
 
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
+
+// txGossipDedupDomainV2 domain-separates v2 (Hash, WitnessCommitment) gossip
+// deduplication keys from raw v1 block hashes (ZNN-SPEC-PHASE1-v4 §3.2, C03).
+var txGossipDedupDomainV2 = []byte("zenon-tx-gossip:v2")
+
+// TxGossipDedupKey computes the per-peer KnownTxs deduplication key for blk:
+//   - Version < 2: blk.Hash (100% Phase-0 compatible)
+//   - Version >= 2: SHA3-256("zenon-tx-gossip:v2" || blk.Hash[32] || blk.WitnessCommitment()[32])
+//
+// Keying v2 transactions on (Hash, WitnessCommitment) ensures a peer relaying a
+// corrupted witness is penalized without suppressing propagation or admission
+// of the authentic transaction carrying the same header Hash (C03).
+func TxGossipDedupKey(blk *nom.AccountBlock) types.Hash {
+	if blk == nil {
+		return types.ZeroHash
+	}
+	if blk.Version < 2 || blk.Hash == types.ZeroHash {
+		return blk.Hash
+	}
+	wc := blk.WitnessCommitment()
+	var s crypto.KeccakSponge
+	_, _ = s.Write(txGossipDedupDomainV2)
+	_, _ = s.Write(blk.Hash[:])
+	_, _ = s.Write(wc[:])
+	return types.Hash(s.CloneSum())
+}
 
 // Gossip and broadcast queue bounds (spec/08 §2.2, OWNERSHIP.tsv).
 const (

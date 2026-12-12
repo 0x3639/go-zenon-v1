@@ -35,6 +35,9 @@ func preverifyFixtureMomentum(version uint64) *nom.Momentum {
 		m.NextFusionPrice = 1_234
 		m.NextWorkPrice = 5_678
 	}
+	if version >= 3 {
+		m.StateRoot = types.Hash{0x51, 0x52, 0x53}
+	}
 	signMomentum(m, makeKeypair(0x84))
 	return m
 }
@@ -78,9 +81,13 @@ type preverifyMutationCase struct {
 	mutate func(m *nom.Momentum)
 	wantV1 error
 	wantV2 error
+	wantV3 error
 }
 
 func (tc preverifyMutationCase) want(version uint64) error {
+	if version >= 3 {
+		return tc.wantV3
+	}
 	if version >= 2 {
 		return tc.wantV2
 	}
@@ -95,27 +102,27 @@ func preverifyMutationCases() []preverifyMutationCase {
 		HashHeight: types.HashHeight{Hash: types.Hash{0x33}, Height: 1},
 	}
 	return []preverifyMutationCase{
-		{"Version", func(m *nom.Momentum) { m.Version++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"ChainIdentifier", func(m *nom.Momentum) { m.ChainIdentifier++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"PreviousHash", func(m *nom.Momentum) { m.PreviousHash[0] ^= 1 }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"Height", func(m *nom.Momentum) { m.Height++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"TimestampUnix", func(m *nom.Momentum) { m.TimestampUnix++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"Data[0] byte flip", func(m *nom.Momentum) { m.Data[0] ^= 1 }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"Data append", func(m *nom.Momentum) { m.Data = append(m.Data, 0) }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"Data cleared", func(m *nom.Momentum) { m.Data = nil }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"Content[0].Hash", func(m *nom.Momentum) { m.Content[0].Hash[0] ^= 1 }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"Content[0].Height", func(m *nom.Momentum) { m.Content[0].Height++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"Content[0].Address", func(m *nom.Momentum) { m.Content[0].Address[0] ^= 1 }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"Content truncated", func(m *nom.Momentum) { m.Content = m.Content[:1] }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"Content appended", func(m *nom.Momentum) { m.Content = append(m.Content, extraHeader) }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"Content reordered", func(m *nom.Momentum) { m.Content[0], m.Content[1] = m.Content[1], m.Content[0] }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		{"ChangesHash", func(m *nom.Momentum) { m.ChangesHash[0] ^= 1 }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
-		// Next prices enter the preimage only for Version >= 2; a V1 momentum's
-		// hash is unaffected, so uncached and cached verification both pass.
-		{"NextFusionPrice", func(m *nom.Momentum) { m.NextFusionPrice++ }, nil, vmerr.ErrMHashInvalid},
-		{"NextWorkPrice", func(m *nom.Momentum) { m.NextWorkPrice++ }, nil, vmerr.ErrMHashInvalid},
-		{"PublicKey[0] byte flip", func(m *nom.Momentum) { m.PublicKey[0] ^= 1 }, vmerr.ErrMSignatureInvalid, vmerr.ErrMSignatureInvalid},
-		{"Signature[0] byte flip", func(m *nom.Momentum) { m.Signature[0] ^= 1 }, vmerr.ErrMSignatureInvalid, vmerr.ErrMSignatureInvalid},
+		{"Version", func(m *nom.Momentum) { m.Version++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"ChainIdentifier", func(m *nom.Momentum) { m.ChainIdentifier++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"PreviousHash", func(m *nom.Momentum) { m.PreviousHash[0] ^= 1 }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"Height", func(m *nom.Momentum) { m.Height++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"TimestampUnix", func(m *nom.Momentum) { m.TimestampUnix++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"Data[0] byte flip", func(m *nom.Momentum) { m.Data[0] ^= 1 }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"Data append", func(m *nom.Momentum) { m.Data = append(m.Data, 0) }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"Data cleared", func(m *nom.Momentum) { m.Data = nil }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"Content[0].Hash", func(m *nom.Momentum) { m.Content[0].Hash[0] ^= 1 }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"Content[0].Height", func(m *nom.Momentum) { m.Content[0].Height++ }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"Content[0].Address", func(m *nom.Momentum) { m.Content[0].Address[0] ^= 1 }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"Content truncated", func(m *nom.Momentum) { m.Content = m.Content[:1] }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"Content appended", func(m *nom.Momentum) { m.Content = append(m.Content, extraHeader) }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"Content reordered", func(m *nom.Momentum) { m.Content[0], m.Content[1] = m.Content[1], m.Content[0] }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"ChangesHash", func(m *nom.Momentum) { m.ChangesHash[0] ^= 1 }, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		// Next prices enter the preimage only for Version >= 2; StateRoot enters only for Version >= 3.
+		{"NextFusionPrice", func(m *nom.Momentum) { m.NextFusionPrice++ }, nil, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"NextWorkPrice", func(m *nom.Momentum) { m.NextWorkPrice++ }, nil, vmerr.ErrMHashInvalid, vmerr.ErrMHashInvalid},
+		{"StateRoot", func(m *nom.Momentum) { m.StateRoot[0] ^= 1 }, nil, nil, vmerr.ErrMHashInvalid},
+		{"PublicKey[0] byte flip", func(m *nom.Momentum) { m.PublicKey[0] ^= 1 }, vmerr.ErrMSignatureInvalid, vmerr.ErrMSignatureInvalid, vmerr.ErrMSignatureInvalid},
+		{"Signature[0] byte flip", func(m *nom.Momentum) { m.Signature[0] ^= 1 }, vmerr.ErrMSignatureInvalid, vmerr.ErrMSignatureInvalid, vmerr.ErrMSignatureInvalid},
 	}
 }
 
@@ -126,7 +133,7 @@ func preverifyMutationCases() []preverifyMutationCase {
 func TestPreverifiedMomentumInPlaceMutationInvalidatesCache(t *testing.T) {
 	t.Parallel()
 
-	for _, version := range []uint64{1, 2} {
+	for _, version := range []uint64{1, 2, 3} {
 		for _, tc := range preverifyMutationCases() {
 			want := tc.want(version)
 			t.Run(fmt.Sprintf("v%d/%s", version, tc.name), func(t *testing.T) {
@@ -152,7 +159,7 @@ func TestPreverifiedMomentumInPlaceMutationInvalidatesCache(t *testing.T) {
 func TestPreverifiedMomentumRestoredFieldDropsStaleRejection(t *testing.T) {
 	t.Parallel()
 
-	for _, version := range []uint64{1, 2} {
+	for _, version := range []uint64{1, 2, 3} {
 		for _, tc := range preverifyMutationCases() {
 			want := tc.want(version)
 			if want == nil {
@@ -199,7 +206,7 @@ func TestPreverifiedMomentumRestoredFieldDropsStaleRejection(t *testing.T) {
 func TestPreverifiedMomentumFastPathStillConsulted(t *testing.T) {
 	t.Parallel()
 
-	for _, version := range []uint64{1, 2} {
+	for _, version := range []uint64{1, 2, 3} {
 		m := preverifyFixtureMomentum(version)
 		pm := mustPreverifyValid(t, m)
 
@@ -278,13 +285,15 @@ func TestPreverifiedMomentumSnapshotCoversComputeHashPreimage(t *testing.T) {
 	t.Parallel()
 
 	v1Preimage := []string{"Version", "ChainIdentifier", "PreviousHash", "Height", "TimestampUnix", "Data", "Content", "ChangesHash"}
+	v2Preimage := append(slices.Clone(v1Preimage), "NextFusionPrice", "NextWorkPrice")
 	wantPreimage := map[uint64][]string{
 		1: v1Preimage,
-		2: append(slices.Clone(v1Preimage), "NextFusionPrice", "NextWorkPrice"),
+		2: v2Preimage,
+		3: append(slices.Clone(v2Preimage), "StateRoot"),
 	}
 
 	typ := reflect.TypeFor[nom.Momentum]()
-	for _, version := range []uint64{1, 2} {
+	for _, version := range []uint64{1, 2, 3} {
 		var gotPreimage []string
 		for i := range typ.NumField() {
 			name := typ.Field(i).Name

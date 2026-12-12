@@ -664,9 +664,10 @@ const (
 	// headers) plus the blockCache map entry holding its cachedBlock.
 	detailedMomentumOverheadBytes int64 = 512
 	// accountBlockOverheadBytes covers one AccountBlock struct (its fixed
-	// hashes, addresses, Amount, Nonce, ChangesHash, scalars and the
-	// DescendantBlocks/Data/PublicKey/Signature slice headers).
-	accountBlockOverheadBytes int64 = 512
+	// hashes, addresses, Amount, Nonce, ChangesHash, StoredWitnessCommitment,
+	// scalars and the DescendantBlocks/Data/PublicKey/Signature/ProofWitness/
+	// EquiXSolution slice headers).
+	accountBlockOverheadBytes int64 = 576
 	// blockPointerSlotBytes covers one *AccountBlock slot in an AccountBlocks
 	// or DescendantBlocks backing array. Every slot up to cap is charged,
 	// including nil slots and spare capacity past len.
@@ -760,6 +761,8 @@ func estimateDetailedMomentumBytes(dm *nom.DetailedMomentum) int64 {
 		size = addCacheBytes(size, int64(len(blk.Data)))
 		size = addCacheBytes(size, int64(len(blk.PublicKey)))
 		size = addCacheBytes(size, int64(len(blk.Signature)))
+		size = addCacheBytes(size, int64(len(blk.ProofWitness)))
+		size = addCacheBytes(size, int64(len(blk.EquiXSolution)))
 		size = addCacheBytes(size, mulCacheBytes(cap(blk.DescendantBlocks), blockPointerSlotBytes))
 		if len(blk.DescendantBlocks) > 0 {
 			// top is not used past this append, which may move the stack.

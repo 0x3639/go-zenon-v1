@@ -119,6 +119,8 @@ func (mvm *MomentumVM) ApplyMomentum(
 	momOverlay := storage.AcquireOverlay(parentReader, nil, nil)
 	defer storage.ReleaseOverlay(momOverlay)
 	momStore := chain.NewMomentumStoreOverlay(momOverlay, nil, nil)
+	momStore.SetWitnessReader(parentStore.WitnessReader())
+	var intraMomWitnesses *nom.WitnessMemStore
 
 	// Per-account staging overlays allow multiple contiguous blocks for the same
 	// address within the same momentum while keeping global momentum state
@@ -151,6 +153,8 @@ func (mvm *MomentumVM) ApplyMomentum(
 	}
 
 	executedBlocks := make([]*nom.AccountBlock, len(detailed.AccountBlocks))
+	var contractSendIdxs []int
+	var executedDescendants map[types.AccountHeader]*nom.AccountBlock
 
 	for i, blk := range detailed.AccountBlocks {
 		if blk == nil {
@@ -158,6 +162,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 		}
 		if blk.BlockType == nom.BlockTypeContractSend {
 			executedBlocks[i] = blk.Copy()
+			contractSendIdxs = append(contractSendIdxs, i)
 			continue
 		}
 
@@ -167,6 +172,9 @@ func (mvm *MomentumVM) ApplyMomentum(
 		evalStore := parentStore
 		if acctOv, exists := perAccountOverlays[blk.Address]; exists {
 			evalStore = parentStore.WithAccountOverlay(blk.Address, acctOv)
+			if intraMomWitnesses != nil {
+				evalStore.SetWitnessReader(intraMomWitnesses)
+			}
 		}
 
 		blockVctx := parentVctx
@@ -208,6 +216,14 @@ func (mvm *MomentumVM) ApplyMomentum(
 					perAccountOverlays[blk.Address] = acctOv
 				}
 				applyPatchToOverlay(acctOv, storedAccountPatch)
+				if nom.HasAnyV2Witnesses([]*nom.AccountBlock{tx.Block}) {
+					if intraMomWitnesses == nil {
+						intraMomWitnesses = nom.NewWitnessMemStore(parentStore.WitnessReader())
+					}
+					if err := intraMomWitnesses.StageBlock(tx.Block); err != nil {
+						return nil, vmerr.InternalError(err)
+					}
+				}
 			}
 		}
 
@@ -223,6 +239,26 @@ func (mvm *MomentumVM) ApplyMomentum(
 		}
 
 		executedBlocks[i] = tx.Block
+		if tx.Block.BlockType == nom.BlockTypeContractReceive && len(tx.Block.DescendantBlocks) > 0 {
+			for _, d := range tx.Block.DescendantBlocks {
+				if d != nil && d.BlockType == nom.BlockTypeContractSend && d.Address == tx.Block.Address {
+					if executedDescendants == nil {
+						executedDescendants = make(map[types.AccountHeader]*nom.AccountBlock, len(tx.Block.DescendantBlocks))
+					}
+					executedDescendants[d.Header()] = d
+				}
+			}
+		}
+	}
+
+	// Replace top-level standalone ContractSend wire copies with the VM's own
+	// deterministically executed descendant blocks so forged wire witness/version
+	// fields on pre-14,567,887 standalone ContractSend entries never propagate
+	// into outTx.Detailed.AccountBlocks (H-1).
+	for _, idx := range contractSendIdxs {
+		if desc, ok := executedDescendants[detailed.AccountBlocks[idx].Header()]; ok && desc != nil {
+			executedBlocks[idx] = desc.Copy()
+		}
 	}
 
 	// Canonical Momentum.ChangesHash EXCLUDES momentum's own [0x00/0x01/0x02]
@@ -321,8 +357,11 @@ func verifyDetailedAccountBlockCommitments(blocks []*nom.AccountBlock, contractR
 			return vmerr.ErrABTypeInvalidExternal
 		}
 		delete(parentDescendants, blk.Header())
-		if contractReceiveRules && blk.ComputeHash() != blk.Hash {
+		if (contractReceiveRules || blk.Version >= 2) && blk.ComputeHash() != blk.Hash {
 			return vmerr.ErrABHashInvalid
+		}
+		if blk.Version >= 2 && nom.ValidateAccountBlockWitnessCaps(blk) != nil {
+			return vmerr.ErrABSignatureInvalid
 		}
 	}
 	return nil
@@ -338,7 +377,7 @@ func buildStoredAccountPatch(block *nom.AccountBlock, changes *storage.Patch) (*
 	}
 
 	appendSetFrontier := func(b *nom.AccountBlock) error {
-		blkBytes, err := b.SerializeProto()
+		blkBytes, err := b.SerializeStrippedBodyProto()
 		if err != nil {
 			return err
 		}

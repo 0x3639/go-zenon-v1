@@ -874,6 +874,13 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		return nil, ErrMomentumPoolClosed
 	}
 
+	sidecars, scErr := nom.CollectPatchVerifiedWitnessSidecarWrites(tx.Detailed.AccountBlocks, []*storage.Patch{fullPatch}, preView)
+	if scErr != nil {
+		preView.Release()
+		mp.opMu.Unlock()
+		return nil, localStateErr(scErr)
+	}
+
 	// P2-01/P2-16 Case A: advance SporkIndex BEFORE publishing to NomStore so
 	// concurrent lock-free readers NEVER observe a published frontier ahead of
 	// SporkIndex (readers still on curH hit recentHashes; readers on m.Height
@@ -884,7 +891,7 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		return nil, err
 	}
 
-	if err := mp.nomStore.Add(m.Height, m.Hash, fullPatch); err != nil {
+	if err := mp.nomStore.AddWithSidecars(m.Height, m.Hash, fullPatch, sidecars); err != nil {
 		rbSporkErr := mp.sporkIdx.RollbackToView(preView)
 		if rbSporkErr == nil && mp.chainCache != nil && !mp.sporkIdx.HasFullHistory() && curH > 0 {
 			rbSporkErr = mp.sporkIdx.PopulateActivatedHeightsFromCache(mp.chainCache)
@@ -1157,6 +1164,8 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	}
 
 	var allBlocks []committedAccountBlock
+	var allRawBlocks []*nom.AccountBlock
+	var v2Patches []*storage.Patch
 	lastH := items[len(items)-1].Detailed.Momentum.Height
 	for i, item := range items {
 		m := item.Detailed.Momentum
@@ -1181,17 +1190,34 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 				PruneTargets: extractAccountAcks(item.Detailed.AccountBlocks),
 			})
 		}
+		hasV2 := false
 		for _, blk := range item.Detailed.AccountBlocks {
 			allBlocks = append(allBlocks, committedAccountBlock{
 				block:          blk,
 				momentumHeight: m.Height,
 			})
+			if blk != nil && blk.BlockType != nom.BlockTypeContractSend && nom.HasAnyV2Witnesses([]*nom.AccountBlock{blk}) {
+				allRawBlocks = append(allRawBlocks, blk)
+				hasV2 = true
+			}
+		}
+		if hasV2 && item.FullPatch != nil {
+			v2Patches = append(v2Patches, item.FullPatch)
 		}
 		if wantBasic {
 			inserted = append(inserted, m.Copy())
 		}
 		if wantDetailed {
 			insertedDetailed = append(insertedDetailed, cloneDetailedMomentum(item.Detailed))
+		}
+	}
+	if len(allRawBlocks) > 0 {
+		sidecars, scErr := nom.CollectPatchVerifiedWitnessSidecarWrites(allRawBlocks, v2Patches, preView)
+		if scErr != nil {
+			return reject(scErr, false)
+		}
+		if err := bc.StageSidecars(sidecars); err != nil {
+			return reject(err, false)
 		}
 	}
 	mp.coalescedHookAt(coalescedHookStaged)

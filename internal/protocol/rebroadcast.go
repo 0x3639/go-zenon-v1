@@ -266,20 +266,23 @@ func (pm *ProtocolManager) rebroadcastTxsWithDelivery(blocks []*nom.AccountBlock
 		return 0, nil
 	}
 	valid := make([]*nom.AccountBlock, 0, len(blocks))
-	hashes := make([]types.Hash, 0, len(blocks))
+	blockHashes := make([]types.Hash, 0, len(blocks))
+	knownKeys := make([]types.Hash, 0, len(blocks))
 	for _, blk := range blocks {
 		if blk == nil {
 			continue
 		}
 		valid = append(valid, blk)
-		hashes = append(hashes, blk.Hash)
+		blockHashes = append(blockHashes, blk.Hash)
+		knownKeys = append(knownKeys, TxGossipDedupKey(blk))
 	}
 	if len(valid) == 0 {
 		return 0, nil
 	}
 	type rebroadcastChunk struct {
-		hashes  []types.Hash
-		payload []byte
+		blockHashes []types.Hash
+		knownKeys   []types.Hash
+		payload     []byte
 	}
 	var chunks []rebroadcastChunk
 	if !allowBatch {
@@ -293,8 +296,9 @@ func (pm *ProtocolManager) rebroadcastTxsWithDelivery(blocks []*nom.AccountBlock
 				continue
 			}
 			chunks = append(chunks, rebroadcastChunk{
-				hashes:  hashes[i : i+1],
-				payload: payload,
+				blockHashes: blockHashes[i : i+1],
+				knownKeys:   knownKeys[i : i+1],
+				payload:     payload,
 			})
 		}
 		if len(chunks) == 0 {
@@ -305,7 +309,7 @@ func (pm *ProtocolManager) rebroadcastTxsWithDelivery(blocks []*nom.AccountBlock
 		if err != nil || len(payload) > MaxMessageSize {
 			return 0, nil
 		}
-		chunks = []rebroadcastChunk{{hashes: hashes, payload: payload}}
+		chunks = []rebroadcastChunk{{blockHashes: blockHashes, knownKeys: knownKeys, payload: payload}}
 	} else {
 		// Split large high-TPS rebroadcast passes into bounded <= 64-block /
 		// <= 512 KiB TxMsg frames so every frame stays small on the wire.
@@ -327,8 +331,9 @@ func (pm *ProtocolManager) rebroadcastTxsWithDelivery(blocks []*nom.AccountBlock
 				continue
 			}
 			chunks = append(chunks, rebroadcastChunk{
-				hashes:  hashes[start:end],
-				payload: payload,
+				blockHashes: blockHashes[start:end],
+				knownKeys:   knownKeys[start:end],
+				payload:     payload,
 			})
 			start = end
 		}
@@ -365,7 +370,7 @@ func (pm *ProtocolManager) rebroadcastTxsWithDelivery(blocks []*nom.AccountBlock
 		p := peers[(startOffset+i)%len(peers)]
 		peerSent := false
 		for ci, ch := range chunks {
-			if p.queue.EnqueueTxBestEffort(ch.hashes, ch.payload, softMsgs, softBytes) {
+			if p.queue.EnqueueTxBestEffort(ch.knownKeys, ch.payload, softMsgs, softBytes) {
 				peerSent = true
 				chunkDelivered[ci] = true
 			} else {
@@ -379,12 +384,12 @@ func (pm *ProtocolManager) rebroadcastTxsWithDelivery(blocks []*nom.AccountBlock
 	if sentPeers == 0 {
 		return 0, nil
 	}
-	delivered := make(map[types.Hash]struct{}, len(hashes))
+	delivered := make(map[types.Hash]struct{}, len(blockHashes))
 	for ci, ok := range chunkDelivered {
 		if !ok {
 			continue
 		}
-		for _, h := range chunks[ci].hashes {
+		for _, h := range chunks[ci].blockHashes {
 			delivered[h] = struct{}{}
 		}
 	}

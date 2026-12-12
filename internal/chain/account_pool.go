@@ -1008,10 +1008,16 @@ func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStor
 	}
 
 	ov := storage.NewFlatOverlay(view, nil, pref[:])
+	var v2Ptrs []*nom.AccountBlock
 	for i := startIdx; i < len(entries); i++ {
 		applyPatchToOverlay(ov, entries[i].storedPatch)
+		if b := entries[i].block; b != nil && (b.Version >= 2 || len(b.DescendantBlocks) > 0) {
+			v2Ptrs = append(v2Ptrs, b)
+		}
 	}
-	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), ap.releaseFuncFor(view)
+	as := NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil)
+	as.SetWitnessReader(nom.NewBlockPointerWitnessReader(v2Ptrs, nom.NewSidecarGetterWitnessReader(view)))
+	return as, ap.releaseFuncFor(view)
 }
 
 // GetAccountStore returns a read-only AccountStore positioned at exact state
@@ -1084,10 +1090,16 @@ func (ap *AccountPool) GetAccountStore(addr types.Address, hh types.HashHeight) 
 
 	pref := AccountStorePrefix(addr)
 	ov := storage.NewFlatOverlay(view, nil, pref[:])
+	var v2Ptrs []*nom.AccountBlock
 	for i := startIdx; i <= matchIdx; i++ {
 		applyPatchToOverlay(ov, entries[i].storedPatch)
+		if b := entries[i].block; b != nil && (b.Version >= 2 || len(b.DescendantBlocks) > 0) {
+			v2Ptrs = append(v2Ptrs, b)
+		}
 	}
-	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), ap.releaseFuncFor(view), nil
+	as := NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil)
+	as.SetWitnessReader(nom.NewBlockPointerWitnessReader(v2Ptrs, nom.NewSidecarGetterWitnessReader(view)))
+	return as, ap.releaseFuncFor(view), nil
 }
 
 // blockLinkInfo extracts the parent (prevHash, prevHeight) that block (or its
@@ -1140,7 +1152,7 @@ func buildStoredAccountPatch(block *nom.AccountBlock, changes *storage.Patch) (*
 	}
 
 	appendSetFrontier := func(b *nom.AccountBlock) error {
-		blkBytes, err := b.SerializeProto()
+		blkBytes, err := b.SerializeStrippedBodyProto()
 		if err != nil {
 			return err
 		}

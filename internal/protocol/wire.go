@@ -502,6 +502,9 @@ func LoadMomentumAccountBlocks(ms *chain.MomentumStore, m *nom.Momentum) ([]*nom
 		if blk == nil || blk.Hash != hdr.Hash {
 			return nil, fmt.Errorf("protocol: missing confirmed account block %s@%d (%s)", hdr.Address, hdr.Height, hdr.Hash)
 		}
+		if err := nom.EnsureBlockWitnessRehydrated(blk); err != nil {
+			return nil, fmt.Errorf("protocol: confirmed account block %s@%d (%s): %w", hdr.Address, hdr.Height, hdr.Hash, err)
+		}
 		blocks = append(blocks, blk)
 	}
 	return blocks, nil

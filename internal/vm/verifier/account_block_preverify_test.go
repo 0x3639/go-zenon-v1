@@ -61,7 +61,11 @@ func newHashInputsTestBlock() *nom.AccountBlock {
 		BasePlasma:           21_000,
 		TotalPlasma:          42_000,
 		ChangesHash:          types.Hash{0xcc},
+		ProofWitness:         []byte{0x10, 0x01, 0x02},
+		EquiXSolution:        make([]byte, 16),
 	}
+	blk.EquiXSolution[0] = 0x55
+	blk.EquiXSolution[15] = 0xaa
 	signAccountBlock(blk, alice)
 	return blk
 }
@@ -492,6 +496,8 @@ func appendLeafMutations(
 		out = append(out, fieldMutation{field: field, path: path + suffix, mutate: func(b *nom.AccountBlock) { fn(get(b)) }})
 	}
 	switch typ.Kind() {
+	case reflect.Bool:
+		add(" toggled", func(v reflect.Value) { v.SetBool(!v.Bool()) })
 	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		add(" += 1", func(v reflect.Value) { v.SetUint(v.Uint() + 1) })
 	case reflect.Array:

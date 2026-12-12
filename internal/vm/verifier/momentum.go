@@ -65,12 +65,13 @@ func snapshotHashPreimage(m *nom.Momentum) *nom.Momentum {
 		ChangesHash:     m.ChangesHash,
 		NextFusionPrice: m.NextFusionPrice,
 		NextWorkPrice:   m.NextWorkPrice,
+		StateRoot:       m.StateRoot,
 	}
 }
 
 // hashPreimageEqual reports whether m's ComputeHash preimage fields equal the
-// snapshot. NextFusionPrice and NextWorkPrice are compared for every Version:
-// a mismatch only forces a recomputation, never a different verdict.
+// snapshot. NextFusionPrice, NextWorkPrice, and StateRoot are compared for every
+// Version: a mismatch only forces a recomputation, never a different verdict.
 func hashPreimageEqual(snap, m *nom.Momentum) bool {
 	return snap.Version == m.Version &&
 		snap.ChainIdentifier == m.ChainIdentifier &&
@@ -80,6 +81,7 @@ func hashPreimageEqual(snap, m *nom.Momentum) bool {
 		snap.ChangesHash == m.ChangesHash &&
 		snap.NextFusionPrice == m.NextFusionPrice &&
 		snap.NextWorkPrice == m.NextWorkPrice &&
+		snap.StateRoot == m.StateRoot &&
 		bytes.Equal(snap.Data, m.Data) &&
 		slices.Equal(snap.Content, m.Content)
 }
@@ -370,27 +372,45 @@ func VerifyDetailedContentMatch(detailed *nom.DetailedMomentum) error {
 
 // wrapIfBodyTampered marks a content/recency error with UncommittedBodyError
 // whenever any wire-delivered AccountBlock (or descendant) in blocks fails to
-// match its Content-committed Hash or carries oversized uncommitted signature /
-// public-key bytes, preventing peers from blacklisting a canonical momentum hash
-// by tampering with uncommitted body bytes (P4-04).
+// match its Content-committed Hash or violates its version's uncommitted witness
+// bounds, preventing peers from blacklisting a canonical momentum hash by
+// tampering with uncommitted body bytes (P4-04, Landmine #1).
 func wrapIfBodyTampered(blocks []*nom.AccountBlock, err error) error {
 	if err == nil || vmerr.IsInternalError(err) || vmerr.IsBodyDeliveryError(err) {
 		return err
 	}
 	for _, blk := range blocks {
-		if blk == nil {
+		if blk == nil || accountBlockTreeHashTampered(blk) || nom.ExceedsMaxWitnessBounds(blk) {
 			return vmerr.UncommittedBodyError(err)
-		}
-		if blk.ComputeHash() != blk.Hash || len(blk.PublicKey) > 32 || len(blk.Signature) > 64 {
-			return vmerr.UncommittedBodyError(err)
-		}
-		for _, d := range blk.DescendantBlocks {
-			if d == nil || d.ComputeHash() != d.Hash || len(d.PublicKey) > 32 || len(d.Signature) > 64 {
-				return vmerr.UncommittedBodyError(err)
-			}
 		}
 	}
 	return err
+}
+
+func accountBlockTreeHashTampered(root *nom.AccountBlock) bool {
+	if root == nil {
+		return true
+	}
+	type frame struct {
+		blk   *nom.AccountBlock
+		depth int
+	}
+	stack := []frame{{blk: root, depth: 0}}
+	for len(stack) > 0 {
+		f := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		cur := f.blk
+		if cur == nil || cur.ComputeHash() != cur.Hash {
+			return true
+		}
+		if len(cur.DescendantBlocks) > 0 && f.depth >= nom.MaxDescendantDepth {
+			return true
+		}
+		for _, d := range cur.DescendantBlocks {
+			stack = append(stack, frame{blk: d, depth: f.depth + 1})
+		}
+	}
+	return false
 }
 
 func verifyMomentumContent(

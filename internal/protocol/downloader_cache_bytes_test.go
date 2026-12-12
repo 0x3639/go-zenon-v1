@@ -61,7 +61,7 @@ func lup189PayloadBytes(dm *nom.DetailedMomentum) int64 {
 		if blk == nil {
 			continue
 		}
-		add(blk.Data, blk.PublicKey, blk.Signature)
+		add(blk.Data, blk.PublicKey, blk.Signature, blk.ProofWitness, blk.EquiXSolution)
 		queue = append(queue, blk.DescendantBlocks...)
 	}
 	return total
@@ -300,6 +300,14 @@ func TestLUP189_EstimateCountsPayloadsAtEveryDescendantDepth(t *testing.T) {
 			nodes[level].Data = make([]byte, data)
 			if got := estimateDetailedMomentumBytes(dm); got-before != sigLen+pkLen+data {
 				t.Fatalf("payload at depth %d raised estimate by %d, want %d", level, got-before, sigLen+pkLen+data)
+			}
+			const proofLen = 128 << 10
+			const equixLen = 16
+			nodes[level].ProofWitness = make([]byte, proofLen)
+			nodes[level].EquiXSolution = make([]byte, equixLen)
+			if got := estimateDetailedMomentumBytes(dm); got-before != sigLen+pkLen+data+proofLen+equixLen {
+				t.Fatalf("v2 witness payload at depth %d raised estimate by %d, want %d",
+					level, got-before, sigLen+pkLen+data+proofLen+equixLen)
 			}
 		})
 	}

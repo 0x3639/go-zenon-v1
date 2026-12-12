@@ -100,7 +100,12 @@ func estimateBlockWireBytes(blk *nom.AccountBlock) int {
 	if blk == nil {
 		return 0
 	}
-	return estimatedEmptyBlockRLPBytes + len(blk.Data)
+	if blk.Version < 2 {
+		return estimatedEmptyBlockRLPBytes + len(blk.Data)
+	}
+	return estimatedEmptyBlockRLPBytes + len(blk.Data) +
+		len(blk.PublicKey) + len(blk.Signature) +
+		len(blk.ProofWitness) + len(blk.EquiXSolution)
 }
 
 func (tb *txBroadcaster) appendUpToLimitLocked(blocks []*nom.AccountBlock, start int, limit int) int {
@@ -111,8 +116,9 @@ func (tb *txBroadcaster) appendUpToLimitLocked(blocks []*nom.AccountBlock, start
 			idx++
 			continue
 		}
-		if blk.Hash != types.ZeroHash {
-			if _, dup := tb.pendingSeen[blk.Hash]; dup {
+		dedupKey := TxGossipDedupKey(blk)
+		if dedupKey != types.ZeroHash {
+			if _, dup := tb.pendingSeen[dedupKey]; dup {
 				idx++
 				continue
 			}
@@ -120,8 +126,8 @@ func (tb *txBroadcaster) appendUpToLimitLocked(blocks []*nom.AccountBlock, start
 		if len(tb.pending) >= limit {
 			break
 		}
-		if blk.Hash != types.ZeroHash {
-			tb.pendingSeen[blk.Hash] = struct{}{}
+		if dedupKey != types.ZeroHash {
+			tb.pendingSeen[dedupKey] = struct{}{}
 		}
 		tb.pending = append(tb.pending, blk)
 		tb.pendingBytes += estimateBlockWireBytes(blk)
@@ -242,8 +248,10 @@ func (tb *txBroadcaster) popChunkLocked() []*nom.AccountBlock {
 	chunk := make([]*nom.AccountBlock, take)
 	copy(chunk, tb.pending[:take])
 	for i := 0; i < take; i++ {
-		if blk := tb.pending[i]; blk != nil && blk.Hash != types.ZeroHash {
-			delete(tb.pendingSeen, blk.Hash)
+		if blk := tb.pending[i]; blk != nil {
+			if dedupKey := TxGossipDedupKey(blk); dedupKey != types.ZeroHash {
+				delete(tb.pendingSeen, dedupKey)
+			}
 		}
 		tb.pending[i] = nil
 	}
@@ -356,11 +364,12 @@ func (pm *ProtocolManager) broadcastTxsSingleFrames(blocks []*nom.AccountBlock) 
 		if blk == nil {
 			continue
 		}
-		if seen != nil && blk.Hash != types.ZeroHash {
-			if _, dup := seen[blk.Hash]; dup {
+		dedupKey := TxGossipDedupKey(blk)
+		if seen != nil && dedupKey != types.ZeroHash {
+			if _, dup := seen[dedupKey]; dup {
 				continue
 			}
-			seen[blk.Hash] = struct{}{}
+			seen[dedupKey] = struct{}{}
 		}
 		raw, err := blk.EncodeRLP()
 		if err != nil || len(raw)+9 > MaxMessageSize {
@@ -370,7 +379,7 @@ func (pm *ProtocolManager) broadcastTxsSingleFrames(blocks []*nom.AccountBlock) 
 		if len(payload) > MaxMessageSize {
 			continue
 		}
-		encoded = append(encoded, encodedTxItem{hash: blk.Hash, raw: payload})
+		encoded = append(encoded, encodedTxItem{hash: dedupKey, raw: payload})
 	}
 	if len(encoded) == 0 {
 		return
@@ -416,17 +425,18 @@ func (pm *ProtocolManager) broadcastTxsNow(blocks []*nom.AccountBlock) {
 		if blk == nil {
 			continue
 		}
-		if seen != nil && blk.Hash != types.ZeroHash {
-			if _, dup := seen[blk.Hash]; dup {
+		dedupKey := TxGossipDedupKey(blk)
+		if seen != nil && dedupKey != types.ZeroHash {
+			if _, dup := seen[dedupKey]; dup {
 				continue
 			}
-			seen[blk.Hash] = struct{}{}
+			seen[dedupKey] = struct{}{}
 		}
 		raw, err := blk.EncodeRLP()
 		if err != nil || len(raw)+9 > MaxMessageSize {
 			continue
 		}
-		encoded = append(encoded, encodedTxItem{hash: blk.Hash, raw: raw})
+		encoded = append(encoded, encodedTxItem{hash: dedupKey, raw: raw})
 	}
 	if len(encoded) == 0 {
 		return

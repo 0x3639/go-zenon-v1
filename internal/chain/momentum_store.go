@@ -66,6 +66,8 @@ type MomentumStore struct {
 	anchorTip        types.HashHeight
 	canonStore       *storage.VersionedStore
 	pinnedView       *storage.FrontierView
+	witnesses        nom.WitnessReader
+	witnessMem       *nom.WitnessMemStore
 	rollbackSeq      *atomic.Uint64
 	frontierHdrCache *atomic.Pointer[cachedMomentumHeader]
 	localFrontierHdr atomic.Pointer[cachedMomentumHeader]
@@ -94,12 +96,17 @@ func NewMomentumStoreReaderWithIndexes(
 	timeIdx *TimestampIndex,
 	delegIdx *DelegationIndex,
 ) *MomentumStore {
+	var wr nom.WitnessReader
+	if sg, ok := reader.(nom.SidecarGetter); ok && sg != nil {
+		wr = nom.NewSidecarGetterWitnessReader(sg)
+	}
 	return &MomentumStore{
-		reader:   reader,
-		hot:      hot,
-		sporkIdx: sporkIdx,
-		timeIdx:  timeIdx,
-		delegIdx: delegIdx,
+		reader:    reader,
+		hot:       hot,
+		sporkIdx:  sporkIdx,
+		timeIdx:   timeIdx,
+		delegIdx:  delegIdx,
+		witnesses: wr,
 	}
 }
 
@@ -200,6 +207,37 @@ func (ms *MomentumStore) SetPinnedView(v *storage.FrontierView) {
 		return
 	}
 	ms.pinnedView = v
+	if v != nil && ms.witnesses == nil {
+		ms.witnesses = nom.NewSidecarGetterWitnessReader(v)
+	}
+}
+
+// SetWitnessReader attaches a [0x11] WitnessReader to ms for transparent
+// rehydration of stripped Version >= 2 AccountBlocks across GetAccountStore,
+// WithReader, and WithAccountOverlay.
+func (ms *MomentumStore) SetWitnessReader(r nom.WitnessReader) {
+	if ms == nil {
+		return
+	}
+	ms.witnesses = r
+}
+
+// WitnessReader returns ms's active WitnessReader (including any staged
+// overlay witnesses on writable MomentumStores), or nil.
+func (ms *MomentumStore) WitnessReader() nom.WitnessReader {
+	if ms == nil {
+		return nil
+	}
+	if ms.witnessMem != nil {
+		return ms.witnessMem
+	}
+	if ms.witnesses != nil {
+		return ms.witnesses
+	}
+	if pv := ms.resolvePinnedView(); pv != nil {
+		return nom.NewSidecarGetterWitnessReader(pv)
+	}
+	return nil
 }
 
 // SetRollbackSeq attaches the owning MomentumPool's monotonic rollback seqlock
@@ -247,6 +285,10 @@ func (ms *MomentumStore) WithReader(reader storage.KVReader) *MomentumStore {
 	if ms == nil {
 		return NewMomentumStoreReader(reader, nil, nil, nil)
 	}
+	wr := ms.WitnessReader()
+	if sg, ok := reader.(nom.SidecarGetter); ok && sg != nil {
+		wr = nom.NewSidecarGetterWitnessReader(sg)
+	}
 	return &MomentumStore{
 		reader:           reader,
 		sporkIdx:         ms.sporkIdx,
@@ -257,6 +299,7 @@ func (ms *MomentumStore) WithReader(reader storage.KVReader) *MomentumStore {
 		anchorTip:        ms.anchorTip,
 		canonStore:       ms.canonStore,
 		pinnedView:       ms.resolvePinnedView(),
+		witnesses:        wr,
 		rollbackSeq:      ms.rollbackSeq,
 		hdrCacheDisabled: true,
 	}
@@ -1219,9 +1262,18 @@ func (ms *MomentumStore) getMomentumBeforeTimeByStore(tUnix uint64, maxHeight ui
 func (ms *MomentumStore) GetAccountStore(addr types.Address) *AccountStore {
 	pref := AccountStorePrefix(addr)
 	if ms.overlay != nil {
-		return NewAccountStorePrefixedOverlay(addr, ms.overlay, pref[:])
+		as := NewAccountStorePrefixedOverlay(addr, ms.overlay, pref[:])
+		if ms.witnessMem == nil {
+			ms.witnessMem = nom.NewWitnessMemStore(ms.WitnessReader())
+		}
+		as.setSharedWitnessMem(ms.witnessMem)
+		return as
 	}
-	return NewAccountStoreReader(addr, ms.reader, ms.hot, pref[:])
+	as := NewAccountStoreReader(addr, ms.reader, ms.hot, pref[:])
+	if as.witnesses == nil {
+		as.SetWitnessReader(ms.WitnessReader())
+	}
+	return as
 }
 
 // GetAccountMailbox returns an AccountMailbox scoped to [0x04] || addr[20].
@@ -2153,6 +2205,14 @@ func (ms *MomentumStore) ApplyAccountBlockCommit(block *nom.AccountBlock, accoun
 	}
 	if momHeight == 0 {
 		return ErrInvalidHeight
+	}
+	if nom.HasAnyV2Witnesses([]*nom.AccountBlock{block}) {
+		if ms.witnessMem == nil {
+			ms.witnessMem = nom.NewWitnessMemStore(ms.WitnessReader())
+		}
+		if err := ms.witnessMem.StageBlock(block); err != nil {
+			return err
+		}
 	}
 
 	acctPref := AccountStorePrefix(block.Address)

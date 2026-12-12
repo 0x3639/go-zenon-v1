@@ -497,7 +497,7 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 func (pm *ProtocolManager) broadcastLocalTxs(blocks []*nom.AccountBlock) {
 	for _, blk := range blocks {
 		if blk != nil {
-			pm.ForgetKnownTx(blk.Hash)
+			pm.ForgetKnownTx(TxGossipDedupKey(blk))
 		}
 	}
 	pm.BroadcastTxs(blocks)
@@ -940,8 +940,7 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if err != nil {
 			return p2p.DiscProtocolError
 		}
-		pm.handleTxMsg(ctx, pp, blocks, len(msg.Payload))
-		return nil
+		return pm.handleTxMsg(ctx, pp, blocks, len(msg.Payload))
 
 	case GetBlockHashesMsg:
 		q, err := DecodeGetBlockHashesMsg(msg.Payload)
@@ -1027,6 +1026,25 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		if err != nil {
 			return p2p.DiscProtocolError
 		}
+		filtered := items[:0]
+		for _, dm := range items {
+			if dm == nil {
+				continue
+			}
+			badWitness := false
+			for _, blk := range dm.AccountBlocks {
+				if blk != nil && nom.ValidateAccountBlockWitnessCaps(blk) != nil {
+					badWitness = true
+					if discErr := pm.chargePeerInvalidWitness(pp); discErr != nil {
+						return discErr
+					}
+				}
+			}
+			if !badWitness {
+				filtered = append(filtered, dm)
+			}
+		}
+		items = filtered
 		// The Downloader is offered every reply first. It caches the momentums
 		// it asked pp for and claims every momentum of the reply its sync
 		// session holds, cached from this reply or not. Of the others, those
@@ -1060,6 +1078,20 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 		}
 		if nb.Momentum == nil {
 			return p2p.DiscProtocolError
+		}
+		badWitness := false
+		for _, blk := range nb.AccountBlocks {
+			if blk != nil && nom.ValidateAccountBlockWitnessCaps(blk) != nil {
+				badWitness = true
+				if discErr := pm.chargePeerInvalidWitness(pp); discErr != nil {
+					return discErr
+				}
+			}
+		}
+		if badWitness {
+			// Drop NewBlockMsg with malformed uncommitted v2 witness bytes without
+			// poisoning KnownBlocks for the canonical Momentum.Hash.
+			return nil
 		}
 		pp.queue.MarkKnownBlock(nb.Momentum.Hash)
 		pp.SetHead(nb.Momentum.Hash, nb.Momentum.Height)
@@ -1215,7 +1247,7 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 	}
 
 	var targets []*nom.AccountBlock
-	seenHashes := make(map[types.Hash]struct{}, min(len(blocks), maxParallelGossipPreverifyBlocks))
+	seenKeys := make(map[types.Hash]struct{}, min(len(blocks), maxParallelGossipPreverifyBlocks))
 	for _, blk := range blocks {
 		if blk == nil || blk.BlockType == nom.BlockTypeContractSend || blk.Hash == types.ZeroHash {
 			continue
@@ -1226,12 +1258,19 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 		if expectedChainID != 0 && blk.ChainIdentifier != expectedChainID {
 			continue
 		}
-		if _, dup := seenHashes[blk.Hash]; dup {
+		dedupKey := TxGossipDedupKey(blk)
+		if _, dup := seenKeys[dedupKey]; dup {
 			continue
 		}
 		isEmbedded := types.IsEmbeddedAddress(blk.Address)
-		if !isEmbedded && (len(blk.PublicKey) != 32 || len(blk.Signature) != 64) {
-			continue
+		if blk.Version < 2 {
+			if !isEmbedded && (len(blk.PublicKey) != 32 || len(blk.Signature) != 64) {
+				continue
+			}
+		} else {
+			if nom.ValidateAccountBlockWitnessCaps(blk) != nil {
+				continue
+			}
 		}
 		if gossipTxFilteredAt(ms, frontier, blk) {
 			continue
@@ -1253,7 +1292,7 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 				}
 			}
 		}
-		seenHashes[blk.Hash] = struct{}{}
+		seenKeys[dedupKey] = struct{}{}
 		targets = append(targets, blk)
 		if len(targets) >= maxParallelGossipPreverifyBlocks {
 			break
@@ -1330,25 +1369,48 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 // read loop therefore keeps serving sync requests/replies (e.g. BlocksMsg for
 // the downloader) while a reorg is in flight. Filter verdicts, refusals and
 // drops never penalize the peer.
-func (pm *ProtocolManager) handleTxMsg(ctx context.Context, pp *ProtocolPeer, blocks []*nom.AccountBlock, wireBytes int) {
+func (pm *ProtocolManager) chargePeerInvalidWitness(pp *ProtocolPeer) error {
+	if pp == nil || pp.budget == nil {
+		return nil
+	}
+	if bErr := pp.budget.ChargeInvalidWitness(); errors.Is(bErr, ErrRequestBudgetExceeded) {
+		pm.quarantinePeer(pp.ID(), pp.RemoteAddr(), bErr.Error())
+		return p2p.DiscUselessPeer
+	}
+	return nil
+}
+
+func (pm *ProtocolManager) handleTxMsg(ctx context.Context, pp *ProtocolPeer, blocks []*nom.AccountBlock, wireBytes int) error {
+	validBlocks := make([]*nom.AccountBlock, 0, len(blocks))
 	for _, blk := range blocks {
-		if blk != nil {
-			pp.queue.MarkKnownTx(blk.Hash)
+		if blk == nil {
+			continue
 		}
+		pp.queue.MarkKnownTx(TxGossipDedupKey(blk))
+		if nom.ValidateAccountBlockWitnessCaps(blk) != nil {
+			if discErr := pm.chargePeerInvalidWitness(pp); discErr != nil {
+				return discErr
+			}
+			continue
+		}
+		validBlocks = append(validBlocks, blk)
+	}
+	if len(validBlocks) == 0 {
+		return nil
 	}
 	var preverified map[*nom.AccountBlock]*verifier.PreverifiedBlock
 	if pp.deferredPending.Load() == 0 {
-		preverified = pm.preverifyGossipTxBatch(ctx, blocks)
+		preverified = pm.preverifyGossipTxBatch(ctx, validBlocks)
 	}
 	var accepted []*nom.AccountBlock
-	for i, blk := range blocks {
+	for i, blk := range validBlocks {
 		if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
 			continue
 		}
 		if pp.deferredPending.Load() > 0 {
 			// Earlier blocks from this peer are still awaiting deferred
 			// admission: queue behind them to preserve gossip order.
-			pm.deferTxs(pp, blocks[i:], wireBytes)
+			pm.deferTxs(pp, validBlocks[i:], wireBytes)
 			break
 		}
 		var pv *verifier.PreverifiedBlock
@@ -1357,7 +1419,7 @@ func (pm *ProtocolManager) handleTxMsg(ctx context.Context, pp *ProtocolPeer, bl
 		}
 		err := pm.admitGossipTxWithPreverified(ctx, blk, chain.AdmissionWaitPolicy{NoWait: true}, pv)
 		if errors.Is(err, chain.ErrAccountPoolReorgInProgress) {
-			pm.deferTxs(pp, blocks[i:], wireBytes)
+			pm.deferTxs(pp, validBlocks[i:], wireBytes)
 			break
 		}
 		if err == nil {
@@ -1367,6 +1429,7 @@ func (pm *ProtocolManager) handleTxMsg(ctx context.Context, pp *ProtocolPeer, bl
 	if len(accepted) > 0 {
 		pm.BroadcastTxs(accepted)
 	}
+	return nil
 }
 
 // deferTxs queues blocks (a TxMsg tail) for pp's deferred admission worker,

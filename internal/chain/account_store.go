@@ -94,12 +94,14 @@ func AccountChangesHash(overlay *storage.FlatOverlay) types.Hash {
 //  2. Writable over an account-scoped *storage.FlatOverlay (prefix empty; base has [0x03]||addr).
 //  3. Writable over a momentum-scoped *storage.FlatOverlay (prefix [0x03] || addr[20]).
 type AccountStore struct {
-	address   types.Address
-	reader    storage.KVReader
-	hot       *storage.HotStateCache
-	overlay   *storage.FlatOverlay
-	prefix    []byte
-	prefixBuf [1 + types.AddressSize]byte
+	address    types.Address
+	reader     storage.KVReader
+	hot        *storage.HotStateCache
+	overlay    *storage.FlatOverlay
+	witnesses  nom.WitnessReader
+	witnessMem *nom.WitnessMemStore
+	prefix     []byte
+	prefixBuf  [1 + types.AddressSize]byte
 }
 
 func (s *AccountStore) setPrefix(keyPrefix []byte) {
@@ -121,6 +123,9 @@ func NewAccountStoreReader(addr types.Address, reader storage.KVReader, hot *sto
 		address: addr,
 		reader:  reader,
 		hot:     hot,
+	}
+	if sg, ok := reader.(nom.SidecarGetter); ok && sg != nil {
+		s.witnesses = nom.NewSidecarGetterWitnessReader(sg)
 	}
 	s.setPrefix(keyPrefix)
 	return s
@@ -144,6 +149,37 @@ func NewAccountStorePrefixedOverlay(addr types.Address, overlay *storage.FlatOve
 	}
 	s.setPrefix(keyPrefix)
 	return s
+}
+
+// SetWitnessReader attaches a [0x11] WitnessReader for transparent rehydration
+// of stripped Version >= 2 account blocks in ByHeight / ByHash / MoreByHeight,
+// preserving any already-staged in-memory witnesses on writable overlays (L-9).
+func (s *AccountStore) SetWitnessReader(r nom.WitnessReader) {
+	if s == nil {
+		return
+	}
+	s.witnesses = r
+	if s.witnessMem != nil && r != s.witnessMem {
+		s.witnessMem.SetBase(r)
+	}
+}
+
+func (s *AccountStore) setSharedWitnessMem(mem *nom.WitnessMemStore) {
+	if s == nil || mem == nil {
+		return
+	}
+	s.witnessMem = mem
+	s.witnesses = mem
+}
+
+func (s *AccountStore) effectiveWitnessReader() nom.WitnessReader {
+	if s == nil {
+		return nil
+	}
+	if s.witnessMem != nil {
+		return s.witnessMem
+	}
+	return s.witnesses
 }
 
 // Address returns the Zenon address owned by this AccountStore.
@@ -374,6 +410,9 @@ func (s *AccountStore) ByHeight(height uint64) (*nom.AccountBlock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: account block height %d: %v", ErrCorruptEncoding, height, err)
 	}
+	if err := nom.RehydrateBlockWitnesses(blk, s.effectiveWitnessReader()); err != nil {
+		return nil, fmt.Errorf("%w: account block height %d witness: %v", ErrCorruptEncoding, height, err)
+	}
 	return blk, nil
 }
 
@@ -426,6 +465,10 @@ func (s *AccountStore) MoreByHeight(height, count uint64) ([]*nom.AccountBlock, 
 		if decErr != nil {
 			_ = it.Close()
 			return nil, fmt.Errorf("%w: account block in range: %v", ErrCorruptEncoding, decErr)
+		}
+		if wErr := nom.RehydrateBlockWitnesses(blk, s.effectiveWitnessReader()); wErr != nil {
+			_ = it.Close()
+			return nil, fmt.Errorf("%w: account block in range witness: %v", ErrCorruptEncoding, wErr)
 		}
 		out = append(out, blk)
 	}
@@ -679,9 +722,17 @@ func (s *AccountStore) SetFrontier(block *nom.AccountBlock) error {
 		return fmt.Errorf("%w: block=%s store=%s", ErrAccountAddressMismatch, block.Address, s.address)
 	}
 
-	blkBytes, err := block.SerializeProto()
+	blkBytes, err := block.SerializeStrippedBodyProto()
 	if err != nil {
 		return err
+	}
+	if nom.HasAnyV2Witnesses([]*nom.AccountBlock{block}) {
+		if s.witnessMem == nil {
+			s.witnessMem = nom.NewWitnessMemStore(s.witnesses)
+		}
+		if err := s.witnessMem.StageBlock(block); err != nil {
+			return err
+		}
 	}
 	hhBytes := nom.SerializeHashHeightProto(block.Identifier())
 

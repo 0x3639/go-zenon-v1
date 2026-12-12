@@ -18,12 +18,15 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
-// Physical top-level key prefixes in VersionedStore (spec/03 §4.2).
+// Physical top-level key prefixes in VersionedStore (spec/03 §4.2, ZNN-IMP-PQ-V1 §4.3.1).
+// Note: 0x10 is reserved for smt-v1 Sparse Merkle Tree nodes/metadata; 0x11 is
+// reserved for write-once AccountBlock v2 witness sidecar records.
 const (
-	PrefixFrontier byte = 0x55 // [0x55] || logicalKey
-	PrefixPatch    byte = 0x66 // [0x66] || be_u64(height)
-	PrefixRollback byte = 0x77 // [0x77] || be_u64(height)
-	PrefixMetadata byte = 0x6d // [0x6d] || metaKey
+	PrefixWitnessSidecar byte = 0x11 // [0x11] || blockHash[32] (or || witnessCommitment[32])
+	PrefixFrontier       byte = 0x55 // [0x55] || logicalKey
+	PrefixPatch          byte = 0x66 // [0x66] || be_u64(height)
+	PrefixRollback       byte = 0x77 // [0x77] || be_u64(height)
+	PrefixMetadata       byte = 0x6d // [0x6d] || metaKey
 
 	frontierLiveTag byte = 0x01 // tag prefix when PreserveEmptyValues is enabled
 
@@ -1226,10 +1229,34 @@ func (s *VersionedStore) lookupFrontierLocked(logicalKey []byte) ([]byte, bool, 
 	return val, true, nil
 }
 
+// SidecarEntry describes one write-once [PrefixWitnessSidecar] || RelKey -> Value
+// record committed atomically inside the same KVBatch as a height's frontier
+// and patch writes without entering Momentum.ChangesHash or [0x77] rollbacks.
+type SidecarEntry struct {
+	RelKey []byte
+	Value  []byte
+}
+
+// ErrInvalidSidecarKey is returned when a SidecarEntry carries an empty RelKey.
+var ErrInvalidSidecarKey = errors.New("storage: empty witness sidecar key")
+
 // Add commits height == currentHeight + 1 with forward patch p, computing and
 // storing the exact inverse rollback patch [0x77], optional forward patch [0x66],
 // updating HotStateCache deterministically, and publishing a new FrontierView.
 func (s *VersionedStore) Add(height uint64, hash types.Hash, patch *Patch) error {
+	return s.AddWithSidecars(height, hash, patch, nil)
+}
+
+// AddWithSidecars commits height == currentHeight + 1 identically to Add while
+// atomically writing any [0x11] || entry.RelKey -> entry.Value witness sidecar
+// records inside the exact same KVEngine batch prior to publishing FrontierView.
+func (s *VersionedStore) AddWithSidecars(height uint64, hash types.Hash, patch *Patch, sidecars []SidecarEntry) error {
+	for i := range sidecars {
+		if len(sidecars[i].RelKey) == 0 {
+			return ErrInvalidSidecarKey
+		}
+	}
+
 	s.beginWriter()
 	defer s.endWriter()
 
@@ -1278,6 +1305,14 @@ func (s *VersionedStore) Add(height uint64, hash types.Hash, patch *Patch) error
 
 	batch := s.engine.NewBatch()
 	defer batch.Close()
+
+	for i := range sidecars {
+		physKey := append(s.writeKeyBuf[:0], PrefixWitnessSidecar)
+		physKey = append(physKey, sidecars[i].RelKey...)
+		if err := batch.Set(physKey, sidecars[i].Value); err != nil {
+			return err
+		}
+	}
 
 	if err := s.applyFrontierPatch(batch, patch); err != nil {
 		return err
@@ -1885,6 +1920,9 @@ func (s *VersionedStore) ResetAll() error {
 	batch := s.engine.NewBatch()
 	defer batch.Close()
 
+	if err := batch.DeleteRange([]byte{PrefixWitnessSidecar}, []byte{PrefixWitnessSidecar + 1}); err != nil {
+		return err
+	}
 	if err := batch.DeleteRange([]byte{PrefixFrontier}, []byte{PrefixFrontier + 1}); err != nil {
 		return err
 	}
@@ -1908,6 +1946,27 @@ func (s *VersionedStore) ResetAll() error {
 	s.publishViewLocked(0, types.ZeroHash, nextEpoch)
 	s.endHotMutation(nextEpoch)
 	return nil
+}
+
+// GetSidecar reads [PrefixWitnessSidecar] || relKey directly from this pinned
+// MVCC FrontierView snapshot (lock-free, zero-alloc via PrefixedKVReader when
+// supported by the underlying engine). Callers MUST close the returned Closer.
+func (v *FrontierView) GetSidecar(relKey []byte) ([]byte, io.Closer, error) {
+	if len(relKey) == 0 {
+		return nil, nil, ErrInvalidSidecarKey
+	}
+	if v == nil || v.snap == nil || v.closedFlag.Load() {
+		return nil, nil, ErrClosed
+	}
+	if v.prefReader != nil {
+		return v.prefReader.GetPrefixed(PrefixWitnessSidecar, relKey)
+	}
+	buf := borrowKeyBuf()
+	fullKey := append(buf[:0], PrefixWitnessSidecar)
+	fullKey = append(fullKey, relKey...)
+	raw, closer, err := v.snap.Get(fullKey)
+	releaseKeyBuf(buf)
+	return raw, closer, err
 }
 
 // GetForwardPatch retrieves and decodes [PrefixPatch] || be_u64(height) directly
@@ -2102,6 +2161,7 @@ type BatchCommitter struct {
 	curHeight     uint64
 	curHash       types.Hash
 	staged        map[string]OverlayEntry
+	sidecars      map[string][]byte
 	heights       []stagedHeight
 	lookupScratch []byte
 	done          bool
@@ -2341,6 +2401,29 @@ func (bc *BatchCommitter) stageInternal(height uint64, hash types.Hash, patch *P
 	return nil
 }
 
+// StageSidecars stages [PrefixWitnessSidecar] || entry.RelKey -> entry.Value
+// records to be written atomically inside Commit()'s coalesced KVBatch.
+func (bc *BatchCommitter) StageSidecars(entries []SidecarEntry) error {
+	if bc == nil || bc.done {
+		return ErrClosed
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	for i := range entries {
+		if len(entries[i].RelKey) == 0 {
+			return ErrInvalidSidecarKey
+		}
+	}
+	if bc.sidecars == nil {
+		bc.sidecars = make(map[string][]byte, len(entries))
+	}
+	for i := range entries {
+		bc.sidecars[string(entries[i].RelKey)] = cloneBytes(entries[i].Value)
+	}
+	return nil
+}
+
 // Commit writes all staged frontier mutations, per-height forward/rollback
 // patches, and metadata in one coalesced KVBatch, updates HotStateCache, and
 // publishes the final FrontierView atomically. Always releases the base view.
@@ -2387,6 +2470,21 @@ func (bc *BatchCommitter) Commit() error {
 
 	batch := s.engine.NewBatch()
 	defer batch.Close()
+
+	if len(bc.sidecars) > 0 {
+		scKeys := make([]string, 0, len(bc.sidecars))
+		for k := range bc.sidecars {
+			scKeys = append(scKeys, k)
+		}
+		slices.Sort(scKeys)
+		for _, k := range scKeys {
+			physKey := append(s.writeKeyBuf[:0], PrefixWitnessSidecar)
+			physKey = append(physKey, k...)
+			if err := batch.Set(physKey, bc.sidecars[k]); err != nil {
+				return err
+			}
+		}
+	}
 
 	if err := s.applyFrontierPatch(batch, coalescedPatch); err != nil {
 		return err
@@ -2446,5 +2544,7 @@ func (bc *BatchCommitter) Abort() {
 	}
 	clear(bc.staged)
 	bc.staged = nil
+	clear(bc.sidecars)
+	bc.sidecars = nil
 	bc.heights = nil
 }

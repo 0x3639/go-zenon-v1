@@ -900,6 +900,9 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 	if prof != pow.PlasmaProfileDefault {
 		vars, _ := pow.PlasmaVariablesForProfile(prof)
 		pCfg.DefaultMaxBasePlasmaInMomentum = vars.MaxBasePlasmaInMomentum
+		if pCfg.Phase1AMaxBasePlasmaInMomentum < vars.MaxBasePlasmaInMomentum {
+			pCfg.Phase1AMaxBasePlasmaInMomentum = vars.MaxBasePlasmaInMomentum
+		}
 		pCfg.DefaultFusedPlasmaTarget = vars.FusedPlasmaTarget
 		pCfg.DefaultPowPlasmaTarget = vars.PowPlasmaTarget
 		pCfg.DefaultMaxPriceChangePercent = vars.MaxPriceChangePercent

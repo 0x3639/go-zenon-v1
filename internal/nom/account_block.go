@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math"
 	"strconv"
 
 	"github.com/0x3639/go-zenon-v1/internal/codec/jsonx"
@@ -32,10 +33,13 @@ const (
 
 // AccountBlock codec sentinel errors.
 var (
-	ErrNilAccountBlock        = errors.New("nom: nil account block")
-	ErrMaxDescendantDepth     = errors.New("nom: descendant block depth exceeds 10000")
-	ErrInvalidAccountBlock    = errors.New("nom: invalid account block encoding")
-	ErrInvalidAccountBlockRLP = errors.New("nom: invalid account block RLP list")
+	ErrNilAccountBlock                = errors.New("nom: nil account block")
+	ErrMaxDescendantDepth             = errors.New("nom: descendant block depth exceeds 10000")
+	ErrInvalidAccountBlock            = errors.New("nom: invalid account block encoding")
+	ErrInvalidAccountBlockRLP         = errors.New("nom: invalid account block RLP list")
+	ErrInvalidAccountBlockWitnessCaps = errors.New("nom: account block witness violates protocol bounds")
+	ErrCorruptWitnessSidecar          = errors.New("nom: corrupt or mismatched [0x11] witness sidecar")
+	ErrMissingWitnessSidecar          = errors.New("nom: missing [0x11] witness sidecar for stripped v2 account block")
 )
 
 // AccountBlock represents a transaction on an account chain.
@@ -62,6 +66,13 @@ type AccountBlock struct {
 	ChangesHash          types.Hash
 	PublicKey            []byte
 	Signature            []byte
+	ProofWitness         []byte
+	EquiXSolution        []byte
+
+	// StoredWitnessCommitment holds Proto tag 26 when decoded from a stripped
+	// [0x02] storage record before (or after) [0x11] witness rehydration.
+	StoredWitnessCommitment    types.Hash
+	HasStoredWitnessCommitment bool
 }
 
 // IsSendBlockType reports whether blockType is UserSend (2) or ContractSend (4).
@@ -165,6 +176,48 @@ func (ab *AccountBlock) ComputeHash() types.Hash {
 	return types.Hash(s.CloneSum())
 }
 
+// WitnessCommitment computes the canonical length-framed FIPS-202 SHA3-256
+// digest over ab's 4 uncommitted witness slices (ZNN-SPEC-PHASE1-v4 §3.2, C03):
+//
+//	SHA3-256(LP(PublicKey) || LP(Signature) || LP(ProofWitness) || LP(EquiXSolution))
+//
+// where LP(x) = be_u32(len(x)) || x. Executes on the stack with 0 heap allocs.
+func (ab *AccountBlock) WitnessCommitment() types.Hash {
+	if ab == nil {
+		return types.ZeroHash
+	}
+	var s crypto.KeccakSponge
+	var lp [4]byte
+	writeLP := func(b []byte) {
+		n := uint64(len(b))
+		if n > math.MaxUint32 {
+			n = math.MaxUint32
+		}
+		binary.BigEndian.PutUint32(lp[:], uint32(n))
+		_, _ = s.Write(lp[:])
+		_, _ = s.Write(b)
+	}
+	writeLP(ab.PublicKey)
+	writeLP(ab.Signature)
+	writeLP(ab.ProofWitness)
+	writeLP(ab.EquiXSolution)
+	return types.Hash(s.CloneSum())
+}
+
+func (ab *AccountBlock) effectiveStorageWitnessCommitment() types.Hash {
+	if ab == nil {
+		return types.ZeroHash
+	}
+	if ab.HasStoredWitnessCommitment &&
+		len(ab.PublicKey) == 0 &&
+		len(ab.Signature) == 0 &&
+		len(ab.ProofWitness) == 0 &&
+		len(ab.EquiXSolution) == 0 {
+		return ab.StoredWitnessCommitment
+	}
+	return ab.WitnessCommitment()
+}
+
 func cloneBytesPreserveNil(b []byte) []byte {
 	if b == nil {
 		return nil
@@ -197,6 +250,8 @@ func (ab *AccountBlock) Copy() *AccountBlock {
 		c.Data = cloneBytesPreserveNil(src.Data)
 		c.PublicKey = cloneBytesPreserveNil(src.PublicKey)
 		c.Signature = cloneBytesPreserveNil(src.Signature)
+		c.ProofWitness = cloneBytesPreserveNil(src.ProofWitness)
+		c.EquiXSolution = cloneBytesPreserveNil(src.EquiXSolution)
 		if src.DescendantBlocks != nil {
 			c.DescendantBlocks = make([]*AccountBlock, len(src.DescendantBlocks))
 		} else {
@@ -263,6 +318,8 @@ func (ab *AccountBlock) EqualBytes(other *AccountBlock) bool {
 			a.ChangesHash != b.ChangesHash ||
 			!bytes.Equal(a.PublicKey, b.PublicKey) ||
 			!bytes.Equal(a.Signature, b.Signature) ||
+			!bytes.Equal(a.ProofWitness, b.ProofWitness) ||
+			!bytes.Equal(a.EquiXSolution, b.EquiXSolution) ||
 			len(a.DescendantBlocks) != len(b.DescendantBlocks) {
 			return false
 		}
@@ -331,9 +388,27 @@ func rlpUint256Size(v common.Uint256) uint64 {
 }
 
 // SerializeProto serializes ab into canonical Zenon AccountBlockProto wire bytes
-// (tags 1..15, skipping tag 16, 17..23; spec/03 §3.1.2) in O(N) linear time
-// using 2-pass sizing + single-buffer iterative streaming up to MaxDescendantDepth (10,000).
+// (tags 1..15, skipping tag 16, 17..25; spec/03 §3.1.2, ZNN-IMP-PQ-V1 §4.3.1)
+// in O(N) linear time using 2-pass sizing + single-buffer iterative streaming
+// up to MaxDescendantDepth (10,000).
 func (ab *AccountBlock) SerializeProto() ([]byte, error) {
+	return ab.serializeProto(false)
+}
+
+// SerializeStrippedBodyProto serializes ab for AccountStore [0x02] || be_u64(height)
+// storage (ZNN-IMP-PQ-V1 §4.3.1, R4-07, F-01):
+//   - Any node with Version < 2 is serialized identically to SerializeProto()
+//     (preserving 100% Phase-0 Momentum.ChangesHash bit-parity).
+//   - Any node with Version >= 2 omits raw witness tags 22..25 (PublicKey,
+//     Signature, ProofWitness, EquiXSolution) and writes tag 26
+//     (WitnessCommitment HashProto, 37 bytes), committing Momentum.ChangesHash
+//     cryptographically to every v2 witness while keeping raw witness bytes in
+//     Pebble namespace [0x11] || blockHash[32].
+func (ab *AccountBlock) SerializeStrippedBodyProto() ([]byte, error) {
+	return ab.serializeProto(true)
+}
+
+func (ab *AccountBlock) serializeProto(stripV2Witness bool) ([]byte, error) {
 	nodes, err := flattenAccountBlockBFS(ab)
 	if err != nil {
 		return nil, err
@@ -344,6 +419,9 @@ func (ab *AccountBlock) SerializeProto() ([]byte, error) {
 	for i := len(nodes) - 1; i >= 0; i-- {
 		node := nodes[i]
 		b := node.blk
+		if b.Version < 2 && (len(b.ProofWitness) > 0 || len(b.EquiXSolution) > 0) {
+			return nil, ErrInvalidAccountBlock
+		}
 		// Fixed-size always-present fields:
 		// hash(36) + previousHash(36) + address(24) + toAddress(24) +
 		// amount(34) + tokenStandard(12) + fromBlockHash(36) + nonce(11) + changesHash(37) = 250.
@@ -386,11 +464,22 @@ func (ab *AccountBlock) SerializeProto() ([]byte, error) {
 		if b.TotalPlasma != 0 {
 			sz += 2 + proto.SizeVarint(b.TotalPlasma)
 		}
-		if len(b.PublicKey) > 0 {
-			sz += 2 + proto.SizeBytes(len(b.PublicKey))
-		}
-		if len(b.Signature) > 0 {
-			sz += 2 + proto.SizeBytes(len(b.Signature))
+		if stripV2Witness && b.Version >= 2 {
+			// Tag 26: 2B tag + 1B len(34) + 34B HashProto = 37 bytes.
+			sz += 37
+		} else {
+			if len(b.PublicKey) > 0 {
+				sz += 2 + proto.SizeBytes(len(b.PublicKey))
+			}
+			if len(b.Signature) > 0 {
+				sz += 2 + proto.SizeBytes(len(b.Signature))
+			}
+			if len(b.ProofWitness) > 0 {
+				sz += 2 + proto.SizeBytes(len(b.ProofWitness))
+			}
+			if len(b.EquiXSolution) > 0 {
+				sz += 2 + proto.SizeBytes(len(b.EquiXSolution))
+			}
 		}
 		msgLen[i] = sz
 	}
@@ -463,11 +552,22 @@ func (ab *AccountBlock) SerializeProto() ([]byte, error) {
 			out = proto.AppendTagVarint(out, 20, b.TotalPlasma)
 		}
 		out = proto.AppendTagBytes(out, 21, AppendHashProto(hashBuf[:0], b.ChangesHash))
-		if len(b.PublicKey) > 0 {
-			out = proto.AppendTagBytes(out, 22, b.PublicKey)
-		}
-		if len(b.Signature) > 0 {
-			out = proto.AppendTagBytes(out, 23, b.Signature)
+		if stripV2Witness && b.Version >= 2 {
+			wc := b.effectiveStorageWitnessCommitment()
+			out = proto.AppendTagBytes(out, 26, AppendHashProto(hashBuf[:0], wc))
+		} else {
+			if len(b.PublicKey) > 0 {
+				out = proto.AppendTagBytes(out, 22, b.PublicKey)
+			}
+			if len(b.Signature) > 0 {
+				out = proto.AppendTagBytes(out, 23, b.Signature)
+			}
+			if len(b.ProofWitness) > 0 {
+				out = proto.AppendTagBytes(out, 24, b.ProofWitness)
+			}
+			if len(b.EquiXSolution) > 0 {
+				out = proto.AppendTagBytes(out, 25, b.EquiXSolution)
+			}
 		}
 		stack = stack[:topIdx]
 	}
@@ -495,6 +595,7 @@ func DeserializeAccountBlockProto(data []byte) (*AccountBlock, error) {
 
 		blk := &AccountBlock{}
 		var hasHash, hasPrev, hasMA, hasAddr, hasTo, hasZTS, hasFrom, hasNonce, hasChanges bool
+		var hasTag22, hasTag23, hasTag24, hasTag25, hasTag26 bool
 		var childRaws [][]byte
 
 		b := task.raw
@@ -763,15 +864,22 @@ func DeserializeAccountBlockProto(data []byte) (*AccountBlock, error) {
 				if typ != proto.WireBytes {
 					return nil, ErrInvalidWireType
 				}
+				if hasTag22 {
+					return nil, ErrInvalidAccountBlock
+				}
 				raw, vn, err := proto.ConsumeBytes(b[pos:])
 				if err != nil {
 					return nil, err
 				}
 				pos += vn
 				blk.PublicKey = append([]byte(nil), raw...)
+				hasTag22 = true
 			case 23:
 				if typ != proto.WireBytes {
 					return nil, ErrInvalidWireType
+				}
+				if hasTag23 {
+					return nil, ErrInvalidAccountBlock
 				}
 				raw, vn, err := proto.ConsumeBytes(b[pos:])
 				if err != nil {
@@ -779,6 +887,54 @@ func DeserializeAccountBlockProto(data []byte) (*AccountBlock, error) {
 				}
 				pos += vn
 				blk.Signature = append([]byte(nil), raw...)
+				hasTag23 = true
+			case 24:
+				if typ != proto.WireBytes {
+					return nil, ErrInvalidWireType
+				}
+				if hasTag24 {
+					return nil, ErrInvalidAccountBlock
+				}
+				raw, vn, err := proto.ConsumeBytes(b[pos:])
+				if err != nil {
+					return nil, err
+				}
+				pos += vn
+				blk.ProofWitness = append([]byte(nil), raw...)
+				hasTag24 = true
+			case 25:
+				if typ != proto.WireBytes {
+					return nil, ErrInvalidWireType
+				}
+				if hasTag25 {
+					return nil, ErrInvalidAccountBlock
+				}
+				raw, vn, err := proto.ConsumeBytes(b[pos:])
+				if err != nil {
+					return nil, err
+				}
+				pos += vn
+				blk.EquiXSolution = append([]byte(nil), raw...)
+				hasTag25 = true
+			case 26:
+				if typ != proto.WireBytes {
+					return nil, ErrInvalidWireType
+				}
+				if hasTag26 {
+					return nil, ErrInvalidAccountBlock
+				}
+				raw, vn, err := proto.ConsumeBytes(b[pos:])
+				if err != nil {
+					return nil, err
+				}
+				pos += vn
+				h, err := DecodeHashProto(raw)
+				if err != nil {
+					return nil, err
+				}
+				blk.StoredWitnessCommitment = h
+				blk.HasStoredWitnessCommitment = true
+				hasTag26 = true
 			default:
 				sn, err := proto.SkipField(b[pos:], num, typ)
 				if err != nil {
@@ -789,6 +945,12 @@ func DeserializeAccountBlockProto(data []byte) (*AccountBlock, error) {
 		}
 
 		if !hasHash || !hasPrev || !hasMA || !hasAddr || !hasTo || !hasZTS || !hasFrom || !hasNonce || !hasChanges {
+			return nil, ErrInvalidAccountBlock
+		}
+		if blk.Version < 2 && (hasTag24 || hasTag25 || hasTag26) {
+			return nil, ErrInvalidAccountBlock
+		}
+		if hasTag26 && (hasTag22 || hasTag23 || hasTag24 || hasTag25) {
 			return nil, ErrInvalidAccountBlock
 		}
 
@@ -814,9 +976,13 @@ func DeserializeAccountBlockProto(data []byte) (*AccountBlock, error) {
 	return root, nil
 }
 
-// EncodeRLP encodes ab into Zenon's canonical 22-element RLP list in O(N)
-// linear time using 2-pass sizing + single-buffer iterative streaming up to
-// MaxDescendantDepth (10,000) (spec/03 §3.2).
+// EncodeRLP encodes ab into Zenon's canonical RLP list with strict versioned
+// arity (spec/03 §3.2, ZNN-IMP-PQ-V1 §4.3.1, F-07):
+//   - Version < 2: exact 22-element RLP list
+//   - Version >= 2: exact 24-element RLP list (ProofWitness, EquiXSolution; 0x80 when empty)
+//
+// Runs in O(N) linear time using 2-pass sizing + single-buffer iterative
+// streaming up to MaxDescendantDepth (10,000).
 func (ab *AccountBlock) EncodeRLP() ([]byte, error) {
 	nodes, err := flattenAccountBlockBFS(ab)
 	if err != nil {
@@ -830,6 +996,9 @@ func (ab *AccountBlock) EncodeRLP() ([]byte, error) {
 	for i := len(nodes) - 1; i >= 0; i-- {
 		node := nodes[i]
 		b := node.blk
+		if b.Version < 2 && (len(b.ProofWitness) > 0 || len(b.EquiXSolution) > 0) {
+			return nil, ErrInvalidAccountBlockRLP
+		}
 		var dLen uint64
 		for c := 0; c < node.numChild; c++ {
 			dLen += encodedLen[node.firstChild+c]
@@ -853,6 +1022,10 @@ func (ab *AccountBlock) EncodeRLP() ([]byte, error) {
 		p += rlpUint64Size(b.TotalPlasma)
 		p += uint64(rlp.BytesSize(b.PublicKey))
 		p += uint64(rlp.BytesSize(b.Signature))
+		if b.Version >= 2 {
+			p += uint64(rlp.BytesSize(b.ProofWitness))
+			p += uint64(rlp.BytesSize(b.EquiXSolution))
+		}
 
 		payloadLen[i] = p
 		encodedLen[i] = rlp.ListSize(p)
@@ -905,6 +1078,10 @@ func (ab *AccountBlock) EncodeRLP() ([]byte, error) {
 		out = rlp.AppendBytes(out, b.ChangesHash[:])
 		out = rlp.AppendBytes(out, b.PublicKey)
 		out = rlp.AppendBytes(out, b.Signature)
+		if b.Version >= 2 {
+			out = rlp.AppendBytes(out, b.ProofWitness)
+			out = rlp.AppendBytes(out, b.EquiXSolution)
+		}
 		stack = stack[:topIdx]
 	}
 
@@ -1077,6 +1254,23 @@ func decodeAccountBlockRLPStream(b []byte) (*AccountBlock, []byte, error) {
 			return nil, nil, err
 		}
 		blk.Signature = cloneRLPBytes(raw)
+		if blk.Version >= 2 {
+			// Strict 24-element RLP arity for Version >= 2 (F-07).
+			if len(rem) == 0 {
+				return nil, nil, ErrInvalidAccountBlockRLP
+			}
+			if raw, rem, err = rlp.SplitString(rem); err != nil {
+				return nil, nil, err
+			}
+			blk.ProofWitness = cloneRLPBytes(raw)
+			if len(rem) == 0 {
+				return nil, nil, ErrInvalidAccountBlockRLP
+			}
+			if raw, rem, err = rlp.SplitString(rem); err != nil {
+				return nil, nil, err
+			}
+			blk.EquiXSolution = cloneRLPBytes(raw)
+		}
 		if len(rem) != 0 {
 			return nil, nil, ErrInvalidAccountBlockRLP
 		}
@@ -1133,6 +1327,8 @@ var accountBlockJSONFields = []string{
 	"changesHash",          // 19
 	"publicKey",            // 20
 	"signature",            // 21
+	"proofWitness",         // 22
+	"equiXSolution",        // 23
 }
 
 func appendJSONBytesRequired(dst []byte, b []byte) []byte {
@@ -1239,6 +1435,12 @@ func (ab *AccountBlock) MarshalJSON() ([]byte, error) {
 		out = appendJSONBytesNullable(out, b.PublicKey)
 		out = append(out, `,"signature":`...)
 		out = appendJSONBytesNullable(out, b.Signature)
+		if b.Version >= 2 || len(b.ProofWitness) > 0 || len(b.EquiXSolution) > 0 {
+			out = append(out, `,"proofWitness":`...)
+			out = appendJSONBytesNullable(out, b.ProofWitness)
+			out = append(out, `,"equiXSolution":`...)
+			out = appendJSONBytesNullable(out, b.EquiXSolution)
+		}
 		out = append(out, '}')
 
 		stack = stack[:topIdx]
@@ -1312,10 +1514,12 @@ func (ab *AccountBlock) UnmarshalJSON(data []byte) error {
 	}
 
 	type unmarshalFrame struct {
-		blk      *AccountBlock
-		inArray  bool
-		depth    int
-		hasNonce bool
+		blk              *AccountBlock
+		inArray          bool
+		depth            int
+		hasNonce         bool
+		rawProofWitness  []byte
+		rawEquiXSolution []byte
 	}
 
 	*ab = AccountBlock{}
@@ -1368,6 +1572,22 @@ func (ab *AccountBlock) UnmarshalJSON(data []byte) error {
 		if !ok {
 			if !stack[topIdx].hasNonce {
 				return ErrInvalidNonceHex
+			}
+			if f.blk.Version >= 2 {
+				if stack[topIdx].rawProofWitness != nil {
+					b, err := decodeJSONBase64Nullable(stack[topIdx].rawProofWitness)
+					if err != nil {
+						return err
+					}
+					f.blk.ProofWitness = b
+				}
+				if stack[topIdx].rawEquiXSolution != nil {
+					b, err := decodeJSONBase64Nullable(stack[topIdx].rawEquiXSolution)
+					if err != nil {
+						return err
+					}
+					f.blk.EquiXSolution = b
+				}
 			}
 			stack = stack[:topIdx]
 			continue
@@ -1538,6 +1758,10 @@ func (ab *AccountBlock) UnmarshalJSON(data []byte) error {
 				return err
 			}
 			f.blk.Signature = b
+		case 22:
+			stack[topIdx].rawProofWitness = append([]byte(nil), raw...)
+		case 23:
+			stack[topIdx].rawEquiXSolution = append([]byte(nil), raw...)
 		}
 	}
 

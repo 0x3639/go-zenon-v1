@@ -19,6 +19,10 @@ const (
 	LookupMissPenalty uint64 = 8
 	// LookupMissExtraCost is the additional penalty charged on top of the 1-per-unique lookup.
 	LookupMissExtraCost uint64 = LookupMissPenalty - 1 // 7
+	// InvalidWitnessPenalty is the lookup-bucket penalty charged per inbound
+	// AccountBlock v2 violating Stage-1 witness bounds or Stage-2 witness checks
+	// (ZNN-IMP-PQ-V1 §4.3.3, M02).
+	InvalidWitnessPenalty uint64 = 512
 
 	// ReplyBytesRatePerSec is the steady-state outbound reply byte rate (16 MiB/s).
 	ReplyBytesRatePerSec uint64 = 16 * 1024 * 1024
@@ -263,6 +267,13 @@ func (rb *RequestBudget) ChargeGetBlockHashes(amount, returnedLen uint64) error 
 func (rb *RequestBudget) ChargeGetBlocks(uniqueCount, missCount, replyBytes uint64) error {
 	cost := 1 + uniqueCount + LookupMissExtraCost*missCount
 	return rb.Charge(cost, replyBytes)
+}
+
+// ChargeInvalidWitness charges InvalidWitnessPenalty (512 lookups) against rb's
+// lookup bucket when an inbound v2 witness violates Stage-1 witness bounds or
+// Stage-2 signature/proof checks (ZNN-IMP-PQ-V1 §4.3.3).
+func (rb *RequestBudget) ChargeInvalidWitness() error {
+	return rb.Charge(InvalidWitnessPenalty, 0)
 }
 
 // AdmitOrPace performs pre-work admission for an inbound P2P query (P6-07):
