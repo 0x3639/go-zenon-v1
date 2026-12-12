@@ -509,6 +509,46 @@ func (kp *PQKeyPair) Zeroize() {
 	kp.mldsaPriv = nil
 }
 
+// ExtractPureMLDSA44KeyPair extracts the pure AlgMLDSA44 (0x01) half of an
+// AlgHybridEdMLDSA44 (0x81) keypair (used to sign the 0x01 PoP for
+// AuthRegistry.UpgradeHybridToPureMLDSA44).
+func (kp *PQKeyPair) ExtractPureMLDSA44KeyPair() (*PQKeyPair, error) {
+	if kp == nil || kp.algID != AlgHybridEdMLDSA44 || kp.mldsaPriv == nil || len(kp.pubWire) != WireHybridPubSize {
+		return nil, ErrUnsupportedPQAlg
+	}
+	pubWire := make([]byte, WireMLDSA44PubSize)
+	pubWire[0] = AlgMLDSA44
+	copy(pubWire[1:], kp.pubWire[1+Ed25519PubKeySize:])
+	return &PQKeyPair{
+		algID:     AlgMLDSA44,
+		pubWire:   pubWire,
+		mldsaPriv: kp.mldsaPriv,
+	}, nil
+}
+
+// SignHybridMLDSAHalfBound signs msg32 under BoundSigningDigest(domainCtx, kp.pubWire, msg32)
+// for an AlgHybridEdMLDSA44 (0x81) keypair using ONLY its ML-DSA-44 half, filling the
+// unused 64-byte Ed25519 slot with canonical zero bytes as required by post-sunset
+// VerifyHybridMLDSAHalfBound (AuthRegistry.UpgradeHybridToPureMLDSA44).
+func (kp *PQKeyPair) SignHybridMLDSAHalfBound(domainCtx string, msg32 []byte) ([]byte, error) {
+	if kp == nil || kp.algID != AlgHybridEdMLDSA44 || kp.mldsaPriv == nil {
+		return nil, ErrUnsupportedPQAlg
+	}
+	digest, err := BoundSigningDigest(domainCtx, kp.pubWire, msg32)
+	if err != nil {
+		return nil, err
+	}
+	mldsaSig, err := SignMLDSA44Hedged(kp.mldsaPriv, digest[:], domainCtx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, WireHybridSigSize)
+	out[0] = AlgHybridEdMLDSA44
+	// out[1 : 1+Ed25519SigSize] intentionally left all-zero (non-malleable L-1 invariant).
+	copy(out[1+Ed25519SigSize:], mldsaSig)
+	return out, nil
+}
+
 // SignLegacyEd25519 produces a raw 64-byte RFC 8032 Ed25519 signature over msg32
 // strictly when kp.algID == AlgEd25519 (for pre-Spork #10 v1 AccountBlocks and
 // Momentum v1..v2 headers), returning ErrUnsupportedPQAlg for all non-Ed25519 suites.

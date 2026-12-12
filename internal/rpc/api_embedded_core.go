@@ -13,6 +13,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -322,6 +323,24 @@ type rpcPillarEpochHistory struct {
 type rpcPillarEpochHistoryList struct {
 	Count int64                   `json:"count"`
 	List  []rpcPillarEpochHistory `json:"list"`
+}
+
+type rpcPillarProtocolVersion struct {
+	Name             string `json:"name"`
+	MaxVersion       uint16 `json:"maxVersion"`
+	UpdatedEpoch     uint64 `json:"updatedEpoch"`
+	PrevVersion      uint16 `json:"prevVersion"`
+	PrevUpdatedEpoch uint64 `json:"prevUpdatedEpoch"`
+}
+
+type rpcPillarConsensusKeys struct {
+	Name                   string           `json:"name"`
+	ConsensusAlgId         uint8            `json:"consensusAlgId"`
+	ConsensusPubKey        B64Bytes         `json:"consensusPubKey"`
+	XmssDagRoot            NullableB64Bytes `json:"xmssDagRoot"`
+	XmssQcRoot             NullableB64Bytes `json:"xmssQcRoot"`
+	Mlkem768PubKey         NullableB64Bytes `json:"mlkem768PubKey"`
+	TransportMldsa44PubKey NullableB64Bytes `json:"transportMldsa44PubKey"`
 }
 
 type pillarRankingFlight struct {
@@ -810,6 +829,102 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 			List:  page,
 		}, nil
 	})
+
+	d.RegisterMethod("embedded.pillar.getProtocolVersion", func(_ context.Context, raw json.RawMessage) (any, error) {
+		params, err := decodeParams(raw, 1, 1)
+		if err != nil {
+			return nil, err
+		}
+		name, err := decodeArg[string](params, 0)
+		if err != nil {
+			return nil, err
+		}
+		if len(name) > MaxPillarNameLen {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "pillar name exceeds 40 bytes"}
+		}
+		ms, rel, err := requireMomentumStore(b)
+		if err != nil {
+			return nil, err
+		}
+		defer rel()
+		vctx, err := b.contractVmContext(ms, types.PillarContract)
+		if err != nil {
+			return nil, err
+		}
+		pi, err := pillar.GetPillarInfo(vctx, name)
+		if errors.Is(err, vmerr.ErrDataNonExistent) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if pi == nil || !pi.IsActive() {
+			return nil, nil
+		}
+		pv, ok, err := pillar.GetPillarProtocolVersion(vctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || pv == nil {
+			return &rpcPillarProtocolVersion{Name: name}, nil
+		}
+		return &rpcPillarProtocolVersion{
+			Name:             name,
+			MaxVersion:       pv.MaxVersion,
+			UpdatedEpoch:     pv.UpdatedEpoch,
+			PrevVersion:      pv.PrevVersion,
+			PrevUpdatedEpoch: pv.PrevUpdatedEpoch,
+		}, nil
+	})
+
+	d.RegisterMethod("embedded.pillar.getConsensusKeys", func(_ context.Context, raw json.RawMessage) (any, error) {
+		params, err := decodeParams(raw, 1, 1)
+		if err != nil {
+			return nil, err
+		}
+		name, err := decodeArg[string](params, 0)
+		if err != nil {
+			return nil, err
+		}
+		if len(name) > MaxPillarNameLen {
+			return nil, &RPCError{Code: ErrCodeDefault, Message: "pillar name exceeds 40 bytes"}
+		}
+		ms, rel, err := requireMomentumStore(b)
+		if err != nil {
+			return nil, err
+		}
+		defer rel()
+		vctx, err := b.contractVmContext(ms, types.PillarContract)
+		if err != nil {
+			return nil, err
+		}
+		pi, err := pillar.GetPillarInfo(vctx, name)
+		if errors.Is(err, vmerr.ErrDataNonExistent) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if pi == nil || !pi.IsActive() {
+			return nil, nil
+		}
+		ck, ok, err := pillar.GetPillarConsensusKeys(vctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || ck == nil {
+			return nil, nil
+		}
+		return &rpcPillarConsensusKeys{
+			Name:                   name,
+			ConsensusAlgId:         ck.ConsensusAlgId,
+			ConsensusPubKey:        B64Bytes(ck.ConsensusPubKey),
+			XmssDagRoot:            NullableB64Bytes(ck.XmssDagRoot),
+			XmssQcRoot:             NullableB64Bytes(ck.XmssQcRoot),
+			Mlkem768PubKey:         NullableB64Bytes(ck.Mlkem768PubKey),
+			TransportMldsa44PubKey: NullableB64Bytes(ck.TransportMldsa44PubKey),
+		}, nil
+	})
 }
 
 // -----------------------------------------------------------------------------
@@ -837,10 +952,14 @@ type rpcFusionEntryList struct {
 }
 
 type rpcGetRequiredPoWParam struct {
-	Address   string   `json:"address"`
-	BlockType uint64   `json:"blockType"`
-	ToAddress *string  `json:"toAddress"`
-	Data      B64Bytes `json:"data"`
+	Address      string           `json:"address"`
+	BlockType    uint64           `json:"blockType"`
+	ToAddress    *string          `json:"toAddress"`
+	Data         B64Bytes         `json:"data"`
+	Version      uint64           `json:"version,omitempty"`
+	PublicKey    NullableB64Bytes `json:"publicKey,omitempty"`
+	Signature    NullableB64Bytes `json:"signature,omitempty"`
+	ProofWitness NullableB64Bytes `json:"proofWitness,omitempty"`
 }
 
 type rpcGetRequiredPoWResponse struct {
@@ -1099,10 +1218,51 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		}
 
 		probe := &nom.AccountBlock{
-			Address:   addr,
-			ToAddress: toAddr,
-			BlockType: req.BlockType,
-			Data:      []byte(req.Data),
+			Version:      req.Version,
+			Address:      addr,
+			ToAddress:    toAddr,
+			BlockType:    req.BlockType,
+			Data:         []byte(req.Data),
+			PublicKey:    []byte(req.PublicKey),
+			Signature:    []byte(req.Signature),
+			ProofWitness: []byte(req.ProofWitness),
+		}
+		if probe.Version >= 2 && len(probe.Signature) == 0 {
+			var (
+				algID   uint8
+				haveAlg bool
+			)
+			if len(probe.PublicKey) > 0 {
+				algID = probe.PublicKey[0]
+				haveAlg = true
+			} else if addr != types.ZeroAddress {
+				var nextIncH uint64 = 2
+				if f := vctx.FrontierMomentum(); f != nil && f.Height >= 1 {
+					nextIncH = f.Height + 1
+				}
+				if effRec, hasAuth, rErr := ms.EffectiveAuthRecordAt(addr, nextIncH); rErr == nil && hasAuth && effRec.HasActiveKey() {
+					algID = effRec.ActiveAlgId
+					haveAlg = true
+				} else if cachedPK, hasCached, cErr := ms.GetAccountStore(addr).GetCachedPublicKey(); cErr == nil && hasCached && len(cachedPK) > 0 {
+					algID = cachedPK[0]
+					haveAlg = true
+				} else if b != nil && b.AccountPool != nil {
+					if frontAS, relAS := b.AccountPool.GetFrontierAccountStore(addr); frontAS != nil {
+						if cachedPK, hasCached, cErr := frontAS.GetCachedPublicKey(); cErr == nil && hasCached && len(cachedPK) > 0 {
+							algID = cachedPK[0]
+							haveAlg = true
+						}
+						relAS()
+					}
+				}
+			}
+			if haveAlg {
+				if wantSigLen, ok := crypto.ExpectedWireSigSize(algID); ok {
+					dummySig := make([]byte, wantSigLen)
+					dummySig[0] = algID
+					probe.Signature = dummySig
+				}
+			}
 		}
 		basePlasma, err := pow.GetBasePlasmaForAccountBlock(probe, ms.SporkMask())
 		if err != nil {

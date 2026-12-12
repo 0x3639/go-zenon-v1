@@ -19,6 +19,13 @@ var DefaultSeeders = []string{
 // DefaultBootstrapPeers is the default list of libp2p bootstrap multiaddrs (empty by default, spec/08 §1.1).
 var DefaultBootstrapPeers []string
 
+// DefaultPQSeeders is the default list of Post-Quantum libp2p bootstrap multiaddrs
+// (/ip4/<ip>/tcp/35995/p2p/<Qm...>, 34-byte SHA2-256 ML-DSA-44 peer.IDs), merged
+// into Libp2p.BootstrapPeers whenever the node uses a PQ P2P identity (UsePQIdentity
+// or post-LegacyCryptoSunsetSpork). Empty by default like DefaultBootstrapPeers until
+// Mainnet seeder operators publish their authenticated ML-DSA-44 multiaddrs.
+var DefaultPQSeeders = []string{}
+
 // ParseDefaultSeeders parses and validates all 12 Mainnet DefaultSeeders.
 func ParseDefaultSeeders() ([]*Enode, error) {
 	out := make([]*Enode, 0, len(DefaultSeeders))

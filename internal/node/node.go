@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/points"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/legacy"
@@ -100,9 +102,15 @@ type Options struct {
 	// ProducerKey optionally supplies an already-unlocked Ed25519 producer KeyPair
 	// (useful for deterministic tests and devnets).
 	ProducerKey *wallet.KeyPair
+	// ProducerSigner optionally supplies a polymorphic BlockSigner (such as *wallet.PQKeyPair
+	// for 0x02 native PQ or AuthRegistry-rotated 0x00 Pillar producers).
+	ProducerSigner wallet.BlockSigner
 	// NetKey optionally supplies an in-memory secp256k1 P2P PrivateKey instead of
 	// loading/creating <DataPath>/network-private-key.
 	NetKey *p2p.PrivateKey
+	// PQNetKey optionally supplies an in-memory ML-DSA-44 P2P PQPrivateKey instead of
+	// loading/creating <DataPath>/network-pq-private-key.
+	PQNetKey *p2p.PQPrivateKey
 	// Clock supplies deterministic or wall-clock time (defaults to RealClock).
 	Clock common.Clock
 	// LogWriter is the destination for RingLogger (defaults to os.Stderr).
@@ -168,41 +176,44 @@ type Node struct {
 	fatalErr  error
 
 	// Owned subsystems in startup order:
-	dirLock       *dirLock
-	logger        *common.RingLogger
-	sharedCache   *pebble.SharedCache
-	hotCache      *storage.HotStateCache
-	nomDB         *pebble.DB
-	cacheDB       *pebble.DB
-	consensusDB   *pebble.DB
-	networkDB     *pebble.DB
-	peerstoreDB   *pebble.DB
-	nomStore      *storage.VersionedStore
-	chainCache    *cache.ChainCache
-	params        *common.ProtocolParams
-	sporkIdx      *chain.SporkIndex
-	timeIdx       *chain.TimestampIndex
-	delegIdx      *chain.DelegationIndex
-	accountPool   *chain.AccountPool
-	momentumPool  *chain.MomentumPool
-	genesisHash   types.Hash
-	electionStore *election.ElectionStore
-	pointStore    *points.PointStore
-	legacyDpos    *engine.LegacyDposV1
-	consensus     *engine.ConsensusSwitcher
-	supervisor    *supervisor.Supervisor
-	momentumVM    *supervisor.MomentumVM
-	walletMgr     *wallet.Manager
-	producerKey   *wallet.KeyPair
-	ownsProdKey   bool
-	netKey        *p2p.PrivateKey
-	ownsNetKey    bool
-	selfNodeID    p2p.NodeID
-	protoMgr      *protocol.ProtocolManager
-	p2pServer     *switcher.SwitcherServer
-	rpcServer     *rpc.Server
-	pillarWorker  *pillar.PillarWorker
-	slotTG        *common.TaskGroup
+	dirLock        *dirLock
+	logger         *common.RingLogger
+	sharedCache    *pebble.SharedCache
+	hotCache       *storage.HotStateCache
+	nomDB          *pebble.DB
+	cacheDB        *pebble.DB
+	consensusDB    *pebble.DB
+	networkDB      *pebble.DB
+	peerstoreDB    *pebble.DB
+	nomStore       *storage.VersionedStore
+	chainCache     *cache.ChainCache
+	params         *common.ProtocolParams
+	sporkIdx       *chain.SporkIndex
+	timeIdx        *chain.TimestampIndex
+	delegIdx       *chain.DelegationIndex
+	accountPool    *chain.AccountPool
+	momentumPool   *chain.MomentumPool
+	genesisHash    types.Hash
+	electionStore  *election.ElectionStore
+	pointStore     *points.PointStore
+	legacyDpos     *engine.LegacyDposV1
+	consensus      *engine.ConsensusSwitcher
+	supervisor     *supervisor.Supervisor
+	momentumVM     *supervisor.MomentumVM
+	walletMgr      *wallet.Manager
+	producerKey    *wallet.KeyPair
+	producerSigner wallet.BlockSigner
+	ownsProdKey    bool
+	netKey         *p2p.PrivateKey
+	ownsNetKey     bool
+	pqNetKey       *p2p.PQPrivateKey
+	ownsPQNetKey   bool
+	selfNodeID     p2p.NodeID
+	protoMgr       *protocol.ProtocolManager
+	p2pServer      *switcher.SwitcherServer
+	rpcServer      *rpc.Server
+	pillarWorker   *pillar.PillarWorker
+	slotTG         *common.TaskGroup
 }
 
 // New constructs an unstarted Node validated against cfg and opts.
@@ -241,6 +252,7 @@ func New(cfg *Config, opts Options) (*Node, error) {
 // order (protocol/P2P ALWAYS starts last). On any error, all partially started
 // resources are torn down in reverse topological order before returning.
 func (n *Node) Start(ctx context.Context) error {
+	crypto.AssertMLDSAReady()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -475,10 +487,12 @@ func (n *Node) startLocked(ctx context.Context) error {
 		return err
 	}
 
-	// Load or generate shared secp256k1 P2P key before building RPC & ProtocolManager.
+	// Load or generate shared secp256k1 + ML-DSA-44 P2P keys before building RPC & ProtocolManager.
 	var (
-		nk         *p2p.PrivateKey
-		ownsNetKey bool
+		nk           *p2p.PrivateKey
+		ownsNetKey   bool
+		pqNK         *p2p.PQPrivateKey
+		ownsPQNetKey bool
 	)
 	if n.opts.NetKey != nil {
 		nk = n.opts.NetKey
@@ -489,6 +503,19 @@ func (n *Node) startLocked(ctx context.Context) error {
 			return fmt.Errorf("node: load/generate network key: %w", err)
 		}
 		ownsNetKey = true
+	}
+	if n.opts.PQNetKey != nil {
+		pqNK = n.opts.PQNetKey
+	} else {
+		pqKeyPath := filepath.Join(n.cfg.DataPath, p2p.NetworkPQPrivateKeyFilename)
+		pqNK, err = p2p.LoadOrGeneratePQPrivateKey(pqKeyPath)
+		if err != nil {
+			if ownsNetKey {
+				nk.Zeroize()
+			}
+			return fmt.Errorf("node: load/generate PQ network key: %w", err)
+		}
+		ownsPQNetKey = true
 	}
 
 	// Construct ProtocolManager (unstarted!) so RPC SubmitTx and PillarWorker can hold
@@ -514,12 +541,21 @@ func (n *Node) startLocked(ctx context.Context) error {
 		if ownsNetKey {
 			nk.Zeroize()
 		}
+		if ownsPQNetKey {
+			pqNK.Zeroize()
+		}
 		return fmt.Errorf("node: init ProtocolManager: %w", err)
+	}
+	initSelfID := nk.NodeID()
+	if n.cfg.Net.UsePQIdentity && pqNK != nil {
+		initSelfID = pqNK.NodeID()
 	}
 	n.stateMu.Lock()
 	n.netKey = nk
 	n.ownsNetKey = ownsNetKey
-	n.selfNodeID = nk.NodeID()
+	n.pqNetKey = pqNK
+	n.ownsPQNetKey = ownsPQNetKey
+	n.selfNodeID = initSelfID
 	n.protoMgr = pm
 	n.stateMu.Unlock()
 
@@ -534,14 +570,15 @@ func (n *Node) startLocked(ctx context.Context) error {
 	n.rpcServer = rpcSrv
 	n.stateMu.Unlock()
 
-	// 8. Pillar worker (if Producer key is configured).
-	if n.producerKey != nil {
+	// 8. Pillar worker (if Producer key / signer is configured).
+	if n.producerSigner != nil {
 		pw, err := pillar.NewPillarWorker(pillar.WorkerConfig{
 			MomentumPool:   momentumPool,
 			AccountPool:    accountPool,
 			MomentumVM:     mvm,
 			Supervisor:     sup,
 			ProducerKey:    n.producerKey,
+			ProducerSigner: n.producerSigner,
 			Params:         params,
 			EpochStats:     cons,
 			SealVerifier:   cons,
@@ -575,10 +612,16 @@ func (n *Node) startLocked(ctx context.Context) error {
 		}
 	}
 
+	var pqNodeIDHex string
+	if pqNK != nil {
+		pqNodeIDHex = pqNK.NodeID().Hex()
+	}
 	n.logger.Info("zenon node started",
 		"height", momentumPool.Height(),
 		"genesis", genesisHash.String(),
-		"producer", n.producerKey != nil,
+		"producer", n.producerSigner != nil,
+		"pqNodeId", pqNodeIDHex,
+		"pqDialAddr", n.SelfPQDialAddr(),
 	)
 	return nil
 }
@@ -597,8 +640,10 @@ func (n *Node) startP2PLocked(ctx context.Context) error {
 	protos := []p2p.Protocol{n.protoMgr.Protocol()}
 
 	swCfg := switcher.Config{
-		Key:     n.netKey,
-		Backend: n.cfg.Net.P2PBackend,
+		Key:       n.netKey,
+		PQKey:     n.pqNetKey,
+		Backend:   n.cfg.Net.P2PBackend,
+		PQSeeders: append([]string(nil), n.cfg.Net.PQSeeders...),
 		Legacy: legacy.ServerConfig{
 			Key:             n.netKey,
 			Name:            n.cfg.Name,
@@ -615,6 +660,9 @@ func (n *Node) startP2PLocked(ctx context.Context) error {
 		},
 		Libp2p: libp2p.ServerConfig{
 			Key:               n.netKey,
+			PQKey:             n.pqNetKey,
+			UsePQIdentity:     n.cfg.Net.UsePQIdentity,
+			ReadQueueByteCap:  n.cfg.Net.ReadQueueByteCap,
 			Name:              n.cfg.Name,
 			ListenAddr:        listenAddr,
 			Protocols:         protos,
@@ -669,7 +717,7 @@ func (n *Node) startSlotSchedulerLocked(ctx context.Context, ticker election.Tic
 	mp := n.momentumPool
 	ps := n.pointStore
 	pw := n.pillarWorker
-	prodAddr := n.producerKey.Address
+	prodAddr := n.producerSigner.SignerAddress()
 
 	tg.Go(func(loopCtx context.Context) {
 		var lastSubmittedSlot uint64
@@ -1045,8 +1093,16 @@ func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig, params *common
 }
 
 func (n *Node) initProducerKey() error {
+	if n.opts.ProducerSigner != nil {
+		n.producerSigner = n.opts.ProducerSigner
+		if kp, ok := n.opts.ProducerSigner.(*wallet.KeyPair); ok {
+			n.producerKey = kp
+		}
+		return nil
+	}
 	if n.opts.ProducerKey != nil {
 		n.producerKey = n.opts.ProducerKey
+		n.producerSigner = n.opts.ProducerKey
 		return nil
 	}
 	if n.cfg.Producer == nil {
@@ -1061,13 +1117,81 @@ func (n *Node) initProducerKey() error {
 		return fmt.Errorf("node: open producer keyfile %q: %w", pc.KeyFilePath, err)
 	}
 
-	var kp *wallet.KeyPair
+	effAlg := ks.DefaultAlgID
+	if pc.AlgID != nil {
+		effAlg = *pc.AlgID
+	}
+
 	if pc.Address != "" {
 		targetAddr, err := types.ParseAddress(pc.Address)
 		if err != nil {
 			return fmt.Errorf("node: invalid Producer.Address %q: %w", pc.Address, err)
 		}
-		kp, err = ks.DeriveForIndexPath(pc.Index)
+		// When AlgId is omitted on a PQ-default BIP-39 keyfile and targetAddr is an
+		// unrotated classical 0x00 address, default to Ed25519 unless an on-chain
+		// AuthRecord already rotates targetAddr to a PQ algorithm (R2-L4).
+		if pc.AlgID == nil && targetAddr[0] == types.UserAddrByte && len(ks.Entropy) > 0 {
+			if rec, hasRec := n.loadOnChainAuthRecord(targetAddr); hasRec {
+				if rec.PendingEffectiveHeight > 0 && rec.PendingAlgId != crypto.AlgEd25519 {
+					effAlg = rec.PendingAlgId
+				} else if rec.HasActiveKey() && rec.ActiveAlgId != crypto.AlgEd25519 {
+					effAlg = rec.ActiveAlgId
+				} else {
+					effAlg = crypto.AlgEd25519
+				}
+			} else {
+				effAlg = crypto.AlgEd25519
+			}
+		}
+		if effAlg != crypto.AlgEd25519 {
+			signer, dErr := ks.DeriveSignerForAlg(effAlg, pc.Index)
+			if dErr != nil {
+				return fmt.Errorf("node: derive PQ producer index %d (alg 0x%02x): %w", pc.Index, effAlg, dErr)
+			}
+			pqKP, _ := signer.(*wallet.PQKeyPair)
+			if pqKP.Address == targetAddr {
+				n.producerSigner = pqKP
+				n.ownsProdKey = true
+				return nil
+			}
+			if types.IsPQUserAddress(targetAddr) {
+				pqKP.Zeroize()
+				found, _, _, findErr := ks.FindPQAddress(targetAddr, wallet.MaxSearchIndex)
+				if findErr != nil {
+					return fmt.Errorf("node: PQ producer address %s not found in keyfile: %w", targetAddr, findErr)
+				}
+				n.producerSigner = found
+				n.ownsProdKey = true
+				return nil
+			}
+			// AuthRegistry-rotated classical 0x00 Pillar address signed by PQ key at pc.Index:
+			//   - If an on-chain AuthRecord exists for targetAddr, pqKP MUST match its active or pending key.
+			//   - If no on-chain AuthRecord exists yet (e.g. node catching up before H_rotation),
+			//     require either BIP-39 keyfile ownership of targetAddr OR an explicit Producer.AlgId opt-in.
+			if !n.isAuthorizedPQForClassicalProducer(ks, targetAddr, effAlg, pqKP.PublicKeyWire()[1:], pc.AlgID != nil) {
+				pqKP.Zeroize()
+				return fmt.Errorf("node: PQ producer key (alg 0x%02x, index %d) is not authorized for classical address %s", effAlg, pc.Index, targetAddr)
+			}
+			bound, bErr := wallet.NewPQKeyPairForAddress(targetAddr, pqKP.Key)
+			if bErr != nil {
+				pqKP.Zeroize()
+				return fmt.Errorf("node: bind PQ producer key to address %s: %w", targetAddr, bErr)
+			}
+			n.producerSigner = bound
+			n.ownsProdKey = true
+			return nil
+		}
+		if types.IsPQUserAddress(targetAddr) {
+			found, _, _, findErr := ks.FindPQAddress(targetAddr, wallet.MaxSearchIndex)
+			if findErr != nil {
+				return fmt.Errorf("node: PQ producer address %s not found in keyfile: %w", targetAddr, findErr)
+			}
+			n.producerSigner = found
+			n.ownsProdKey = true
+			return nil
+		}
+
+		kp, err := ks.DeriveForIndexPath(pc.Index)
 		if err != nil {
 			return fmt.Errorf("node: derive producer index %d: %w", pc.Index, err)
 		}
@@ -1079,16 +1203,76 @@ func (n *Node) initProducerKey() error {
 			}
 			kp = found
 		}
-	} else {
-		kp, err = ks.DeriveForIndexPath(pc.Index)
-		if err != nil {
-			return fmt.Errorf("node: derive producer index %d: %w", pc.Index, err)
-		}
+		n.producerKey = kp
+		n.producerSigner = kp
+		n.ownsProdKey = true
+		return nil
 	}
 
+	if effAlg != crypto.AlgEd25519 {
+		signer, err := ks.DeriveSignerForAlg(effAlg, pc.Index)
+		if err != nil {
+			return fmt.Errorf("node: derive PQ producer index %d (alg 0x%02x): %w", pc.Index, effAlg, err)
+		}
+		n.producerSigner = signer
+		n.ownsProdKey = true
+		return nil
+	}
+
+	kp, err := ks.DeriveForIndexPath(pc.Index)
+	if err != nil {
+		return fmt.Errorf("node: derive producer index %d: %w", pc.Index, err)
+	}
 	n.producerKey = kp
+	n.producerSigner = kp
 	n.ownsProdKey = true
 	return nil
+}
+
+func (n *Node) loadOnChainAuthRecord(targetAddr types.Address) (chain.AuthRecord, bool) {
+	if n.momentumPool == nil {
+		return chain.AuthRecord{}, false
+	}
+	ms, rel := n.momentumPool.GetFrontierMomentumStore()
+	if ms == nil {
+		return chain.AuthRecord{}, false
+	}
+	defer rel()
+	recKey := chain.AuthRecordStorageKey(targetAddr)
+	rawRec, exists, err := ms.GetAccountStore(types.AuthRegistryContract).GetStorage(recKey[:])
+	if err != nil || !exists || len(rawRec) == 0 {
+		return chain.AuthRecord{}, false
+	}
+	rec, err := chain.DecodeAuthRecord(rawRec)
+	if err != nil {
+		return chain.AuthRecord{}, false
+	}
+	return rec, rec.HasActiveKey() || rec.PendingEffectiveHeight > 0
+}
+
+func (n *Node) isAuthorizedPQForClassicalProducer(ks *wallet.KeyStore, targetAddr types.Address, algID uint8, rawPub []byte, explicitAlg bool) bool {
+	if targetAddr[0] != types.UserAddrByte {
+		return false
+	}
+	if rec, hasRec := n.loadOnChainAuthRecord(targetAddr); hasRec {
+		if rec.ActiveAlgId == algID && bytes.Equal(rec.ActivePublicKey, rawPub) {
+			return true
+		}
+		if rec.PendingAlgId == algID && bytes.Equal(rec.PendingPublicKey, rawPub) {
+			return true
+		}
+		return false
+	}
+	if explicitAlg {
+		return true
+	}
+	if ks != nil {
+		if legKP, _, err := ks.FindAddress(targetAddr, wallet.MaxSearchIndex); err == nil && legKP != nil {
+			legKP.Zeroize()
+			return true
+		}
+	}
+	return false
 }
 
 // Stop executes the strict reverse-topological idempotent teardown
@@ -1158,8 +1342,12 @@ func (n *Node) stopLocked() error {
 	n.protoMgr = nil
 	netKey := n.netKey
 	ownsNetKey := n.ownsNetKey
+	pqNetKey := n.pqNetKey
+	ownsPQNetKey := n.ownsPQNetKey
 	n.netKey = nil
 	n.ownsNetKey = false
+	n.pqNetKey = nil
+	n.ownsPQNetKey = false
 	n.selfNodeID = p2p.NodeID{}
 	n.stateMu.Unlock()
 
@@ -1168,6 +1356,9 @@ func (n *Node) stopLocked() error {
 	}
 	if netKey != nil && ownsNetKey {
 		netKey.Zeroize()
+	}
+	if pqNetKey != nil && ownsPQNetKey {
+		pqNetKey.Zeroize()
 	}
 
 	// 4. Consensus & VM references.
@@ -1188,13 +1379,23 @@ func (n *Node) stopLocked() error {
 	}
 
 	// 5. Wallet & Producer key scrubbing.
+	if n.producerSigner != nil {
+		if n.ownsProdKey {
+			if pqKP, ok := n.producerSigner.(*wallet.PQKeyPair); ok {
+				pqKP.Zeroize()
+			} else if kp, ok := n.producerSigner.(*wallet.KeyPair); ok {
+				kp.Zeroize()
+			}
+		}
+		n.producerSigner = nil
+	}
 	if n.producerKey != nil {
 		if n.ownsProdKey {
 			n.producerKey.Zeroize()
 		}
 		n.producerKey = nil
-		n.ownsProdKey = false
 	}
+	n.ownsProdKey = false
 	if n.walletMgr != nil {
 		n.walletMgr.Stop()
 		n.walletMgr = nil
@@ -1449,6 +1650,18 @@ func (n *Node) SelfDialAddr() string {
 		return srv.ListenAddr()
 	}
 	return n.SelfEnode()
+}
+
+// SelfPQDialAddr returns the dialable /p2p/<pqPeerID> multiaddr bound to this
+// node's ML-DSA-44 P2P identity when running Modern libp2p (empty under Legacy DevP2P).
+func (n *Node) SelfPQDialAddr() string {
+	n.stateMu.RLock()
+	srv := n.p2pServer
+	n.stateMu.RUnlock()
+	if srv == nil {
+		return ""
+	}
+	return srv.PQListenAddr()
 }
 
 func (n *Node) recordFatalError(err error) {

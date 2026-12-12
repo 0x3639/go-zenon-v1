@@ -294,6 +294,23 @@ func (e *LegacyDposV1) VerifySeal(parent *chain.MomentumStore, m *nom.Momentum) 
 	return e.VerifyMomentumProducer(parent, m)
 }
 
+// ResolveMomentumProducer resolves the canonical elected slot producer address
+// for a committed or candidate momentum m (height > 1) against ms.
+func (e *LegacyDposV1) ResolveMomentumProducer(ms *chain.MomentumStore, m *nom.Momentum) (types.Address, bool) {
+	if ms == nil || m == nil || m.Height <= 1 {
+		return types.ZeroAddress, false
+	}
+	tick, err := e.ticker.ToTick(m.TimestampUnix)
+	if err != nil {
+		return types.ZeroAddress, false
+	}
+	ed, proofBlock, err := e.points.ResolveElection(ms, tick)
+	if err != nil || ed == nil || proofBlock == nil {
+		return types.ZeroAddress, false
+	}
+	return election.SlotProducerAt(ed, e.ticker, tick, m.TimestampUnix)
+}
+
 // VerifyMomentumProducer validates m's producer address and strict on-grid slot
 // timestamp against parent's proof-block election schedule, supporting in-place
 // AuthRegistry-rotated 0x00 Pillars, native 0x02 PQ producer addresses, and

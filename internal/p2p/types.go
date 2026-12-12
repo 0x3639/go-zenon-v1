@@ -40,14 +40,28 @@ const (
 
 // Sentinel errors returned by internal/p2p components.
 var (
-	ErrInvalidNodeID     = errors.New("p2p: invalid node ID")
-	ErrMsgTooLarge       = errors.New("p2p: message payload exceeds maximum size")
-	ErrServerStopped     = errors.New("p2p: server stopped")
-	ErrServerRunning     = errors.New("p2p: server already running")
-	ErrInvalidEnode      = errors.New("p2p: invalid enode URL")
-	ErrInvalidPrivateKey = errors.New("p2p: invalid network private key")
-	ErrPipeClosed        = io.ErrClosedPipe
+	ErrInvalidNodeID       = errors.New("p2p: invalid node ID")
+	ErrMsgTooLarge         = errors.New("p2p: message payload exceeds maximum size")
+	ErrServerStopped       = errors.New("p2p: server stopped")
+	ErrServerRunning       = errors.New("p2p: server already running")
+	ErrInvalidEnode        = errors.New("p2p: invalid enode URL")
+	ErrInvalidPrivateKey   = errors.New("p2p: invalid network private key")
+	ErrInvalidPQPrivateKey = errors.New("p2p: invalid PQ network private key")
+	ErrPipeClosed          = io.ErrClosedPipe
 )
+
+// PQNodeIDTag occupies bytes [32:64] of a Post-Quantum 64-byte NodeID (D-6).
+// Because its big-endian 256-bit value (0xffffffff...ffffffff5a505131) strictly
+// exceeds the secp256k1 field prime p (0xffffffff...fffffffefffffc2f), the PQ
+// NodeID domain is 100% mathematically disjoint from every valid secp256k1
+// uncompressed public key (X || Y), so legacy RLPx / Discovery v4 curve checks
+// fail closed automatically on PQ NodeIDs.
+var PQNodeIDTag = [32]byte{
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 'Z', 'P', 'Q', '1',
+}
 
 // NodeID is a 64-byte uncompressed secp256k1 public key (BE_32(X) || BE_32(Y))
 // uniquely identifying a Zenon network node.
@@ -82,6 +96,74 @@ func NodeIDFromBytes(b []byte) (NodeID, error) {
 	}
 	copy(id[:], b)
 	return id, nil
+}
+
+// PQNodeIDFromDigest maps a non-zero 32-byte SHA2-256 libp2p ML-DSA-44 public-key
+// multihash digest bijectively into a 64-byte Zenon NodeID (digest32 || PQNodeIDTag, D-6).
+func PQNodeIDFromDigest(digest [32]byte) (NodeID, error) {
+	var id NodeID
+	if digest == ([32]byte{}) {
+		return id, fmt.Errorf("%w: zero PQ node ID digest", ErrInvalidNodeID)
+	}
+	copy(id[0:32], digest[:])
+	copy(id[32:64], PQNodeIDTag[:])
+	return id, nil
+}
+
+// IsPQNodeID reports whether id is a Post-Quantum NodeID carrying a non-zero
+// 32-byte SHA2-256 multihash digest and the canonical PQNodeIDTag suffix.
+func (id NodeID) IsPQNodeID() bool {
+	var tag [32]byte
+	copy(tag[:], id[32:64])
+	if tag != PQNodeIDTag {
+		return false
+	}
+	var zero [32]byte
+	var head [32]byte
+	copy(head[:], id[0:32])
+	return head != zero
+}
+
+// PQDigest extracts the 32-byte SHA2-256 multihash digest if id.IsPQNodeID().
+func (id NodeID) PQDigest() ([32]byte, bool) {
+	var d [32]byte
+	if !id.IsPQNodeID() {
+		return d, false
+	}
+	copy(d[:], id[0:32])
+	return d, true
+}
+
+// AnyNodeIDFromBytes validates a 64-byte NodeID as either an on-curve secp256k1
+// public key OR a tagged Post-Quantum NodeID (D-6, permitted strictly on
+// /znn/tls-pq/1.0.0-authenticated libp2p connections).
+func AnyNodeIDFromBytes(b []byte) (NodeID, error) {
+	var id NodeID
+	if len(b) != 64 {
+		return id, fmt.Errorf("%w: expected 64 bytes, got %d", ErrInvalidNodeID, len(b))
+	}
+	copy(id[:], b)
+	if id.IsPQNodeID() {
+		return id, nil
+	}
+	return NodeIDFromBytes(b)
+}
+
+// ParseAnyNodeID decodes a 128-character hex NodeID accepting either a classical
+// secp256k1 NodeID or a tagged Post-Quantum NodeID.
+func ParseAnyNodeID(hexStr string) (NodeID, error) {
+	var id NodeID
+	if len(hexStr) == 130 && (hexStr[0:2] == "0x" || hexStr[0:2] == "0X") {
+		hexStr = hexStr[2:]
+	}
+	if len(hexStr) != 128 {
+		return id, fmt.Errorf("%w: expected 128 hex chars, got %d", ErrInvalidNodeID, len(hexStr))
+	}
+	b, err := hex.DecodeString(hexStr)
+	if err != nil {
+		return id, fmt.Errorf("%w: %v", ErrInvalidNodeID, err)
+	}
+	return AnyNodeIDFromBytes(b)
 }
 
 // IsZero reports whether all 64 bytes of id are zero.
@@ -249,6 +331,7 @@ func Send(w MsgWriter, code uint64, payload []byte) error {
 // PeerInfo describes a connected remote peer for stats.networkInfo and diagnostics.
 type PeerInfo struct {
 	ID         NodeID
+	PQID       NodeID
 	Name       string
 	RemoteAddr string
 	ListenPort uint16
@@ -318,6 +401,17 @@ func EncodeProtoHandshake(h ProtoHandshake) []byte {
 // DecodeProtoHandshake decodes a canonical RLP base handshake message and
 // validates that ID is an on-curve 64-byte secp256k1 NodeID.
 func DecodeProtoHandshake(raw []byte) (ProtoHandshake, error) {
+	return decodeProtoHandshake(raw, false)
+}
+
+// DecodeProtoHandshakeAllowPQ decodes a canonical RLP base handshake message on
+// a /znn/tls-pq/1.0.0-authenticated stream, accepting both classical secp256k1
+// and bijective Post-Quantum NodeIDs (D-6).
+func DecodeProtoHandshakeAllowPQ(raw []byte) (ProtoHandshake, error) {
+	return decodeProtoHandshake(raw, true)
+}
+
+func decodeProtoHandshake(raw []byte, allowPQ bool) (ProtoHandshake, error) {
 	var h ProtoHandshake
 	list, rest, err := rlp.SplitList(raw)
 	if err != nil {
@@ -373,7 +467,12 @@ func DecodeProtoHandshake(raw []byte) (ProtoHandshake, error) {
 	if err != nil {
 		return h, fmt.Errorf("p2p: handshake node ID: %w", err)
 	}
-	id, err := NodeIDFromBytes(idBytes)
+	var id NodeID
+	if allowPQ {
+		id, err = AnyNodeIDFromBytes(idBytes)
+	} else {
+		id, err = NodeIDFromBytes(idBytes)
+	}
 	if err != nil {
 		return h, fmt.Errorf("p2p: handshake node ID: %w", err)
 	}

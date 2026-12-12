@@ -10,6 +10,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
@@ -335,6 +336,9 @@ type originCapConn struct {
 
 func (c *originCapConn) RemotePeer() peer.ID           { return c.remotePeer }
 func (c *originCapConn) RemoteMultiaddr() ma.Multiaddr { return c.remoteMA }
+func (c *originCapConn) ConnState() network.ConnectionState {
+	return network.ConnectionState{Security: noise.ID}
+}
 
 type originCapStream struct {
 	network.Stream

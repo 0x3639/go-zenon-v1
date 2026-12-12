@@ -18,6 +18,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/codec/jsonx"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/switcher"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
@@ -63,6 +64,7 @@ var (
 type ProducerConfig struct {
 	Address     string `json:"Address"`
 	Index       uint32 `json:"Index"`
+	AlgID       *uint8 `json:"AlgId,omitempty"`
 	KeyFilePath string `json:"KeyFilePath"`
 	Password    string `json:"Password"`
 }
@@ -160,8 +162,11 @@ type NetConfig struct {
 	MaxPeers          int      `json:"MaxPeers"`
 	MaxPendingPeers   int      `json:"MaxPendingPeers"`
 	Seeders           []string `json:"Seeders"`
+	PQSeeders         []string `json:"PQSeeders,omitempty"`
 	BootstrapPeers    []string `json:"BootstrapPeers"`
 	NATPortMap        bool     `json:"NATPortMap"`
+	UsePQIdentity     bool     `json:"UsePQIdentity,omitempty"`
+	ReadQueueByteCap  int64    `json:"ReadQueueByteCap,omitempty"`
 	// PeerstoreDir configures the persistent peerstore DB path.
 	// Nil defaults to <DataPath>/network; pointer to "" disables disk persistence.
 	PeerstoreDir *string `json:"PeerstoreDir,omitempty"`
@@ -240,6 +245,8 @@ func DefaultConfig() *Config {
 	dataPath := DefaultDataPath()
 	seeders := make([]string, len(p2p.DefaultSeeders))
 	copy(seeders, p2p.DefaultSeeders)
+	pqSeeders := make([]string, len(p2p.DefaultPQSeeders))
+	copy(pqSeeders, p2p.DefaultPQSeeders)
 	return &Config{
 		DataPath:   dataPath,
 		WalletPath: filepath.Join(dataPath, "wallet"),
@@ -273,6 +280,7 @@ func DefaultConfig() *Config {
 			MaxPeers:          p2p.DefaultMaxPeers,
 			MaxPendingPeers:   p2p.DefaultMaxPendingPeers,
 			Seeders:           seeders,
+			PQSeeders:         pqSeeders,
 			BootstrapPeers:    []string{},
 			NATPortMap:        false,
 			PeerstoreDir:      nil,
@@ -288,6 +296,10 @@ func (c *Config) Clone() *Config {
 	cp := *c
 	if c.Producer != nil {
 		p := *c.Producer
+		if c.Producer.AlgID != nil {
+			a := *c.Producer.AlgID
+			p.AlgID = &a
+		}
 		cp.Producer = &p
 	}
 	if c.RPC.Endpoints != nil {
@@ -304,6 +316,9 @@ func (c *Config) Clone() *Config {
 	}
 	if c.Net.Seeders != nil {
 		cp.Net.Seeders = append([]string(nil), c.Net.Seeders...)
+	}
+	if c.Net.PQSeeders != nil {
+		cp.Net.PQSeeders = append([]string(nil), c.Net.PQSeeders...)
 	}
 	if c.Net.BootstrapPeers != nil {
 		cp.Net.BootstrapPeers = append([]string(nil), c.Net.BootstrapPeers...)
@@ -489,8 +504,11 @@ func (c *Config) Validate() error {
 	if c.RPC.WSPort < 0 || c.RPC.WSPort > 65535 {
 		return fmt.Errorf("%w: invalid RPC.WSPort %d", ErrInvalidConfig, c.RPC.WSPort)
 	}
-	if c.Net.MaxPeers < 0 || c.Net.MaxPendingPeers < 0 || c.Net.MinPeers < 0 || c.Net.MinConnectedPeers < 0 {
-		return fmt.Errorf("%w: negative peer limit", ErrInvalidConfig)
+	if c.Net.MaxPeers < 0 || c.Net.MaxPendingPeers < 0 || c.Net.MinPeers < 0 || c.Net.MinConnectedPeers < 0 || c.Net.ReadQueueByteCap < 0 {
+		return fmt.Errorf("%w: negative peer or bandwidth limit", ErrInvalidConfig)
+	}
+	if c.Producer != nil && c.Producer.AlgID != nil && *c.Producer.AlgID != crypto.AlgEd25519 && !crypto.IsSupportedUserAuthAlg(*c.Producer.AlgID) {
+		return fmt.Errorf("%w: unsupported Producer.AlgId 0x%02x", ErrInvalidConfig, *c.Producer.AlgID)
 	}
 	if c.SharedCacheBytes < 0 || c.HotCacheBytes < 0 {
 		return fmt.Errorf("%w: negative cache size", ErrInvalidConfig)

@@ -169,13 +169,14 @@ func NewPQKeyPairForAddress(addr types.Address, key *crypto.PQKeyPair) (*PQKeyPa
 }
 
 // DerivePQForIndex derives a native 0x02 PQKeyPair for algID in {0x01, 0x02, 0x03}
-// at m/44'/73404'/1'/<algID>'/<index>' from this KeyStore's BIP-39 seed.
+// at m/44'/73404'/1'/<algID>'/<index>' from this KeyStore's seed (supporting both
+// BIP-39 and standalone 256-bit SeedModePQ256 KeyStores).
 func (ks *KeyStore) DerivePQForIndex(algID uint8, index uint32) (*PQKeyPair, error) {
 	if ks == nil {
 		return nil, ErrKeyStoreLocked
 	}
 	ks.mu.RLock()
-	if len(ks.Entropy) == 0 || len(ks.Seed) == 0 {
+	if len(ks.Seed) == 0 {
 		ks.mu.RUnlock()
 		return nil, ErrKeyStoreLocked
 	}
@@ -194,6 +195,166 @@ func (ks *KeyStore) DerivePQForIndex(algID uint8, index uint32) (*PQKeyPair, err
 		return nil, err
 	}
 	return out, nil
+}
+
+// DeriveHybridForIndex derives a 0x02 AlgHybridEdMLDSA44 (0x81) PQKeyPair combining
+// SLIP-0010 Ed25519 at m/44'/73404'/<index>' and ML-DSA-44 at m/44'/73404'/1'/1'/<index>'.
+func (ks *KeyStore) DeriveHybridForIndex(index uint32) (*PQKeyPair, error) {
+	if ks == nil {
+		return nil, ErrKeyStoreLocked
+	}
+	ks.mu.RLock()
+	if len(ks.Seed) == 0 {
+		ks.mu.RUnlock()
+		return nil, ErrKeyStoreLocked
+	}
+	if len(ks.Entropy) == 0 {
+		ks.mu.RUnlock()
+		return nil, ErrBIP39Required
+	}
+	seedCopy := make([]byte, len(ks.Seed))
+	copy(seedCopy, ks.Seed)
+	ks.mu.RUnlock()
+	defer clear(seedCopy)
+
+	edLeaf, err := crypto.DeriveZenonKey(seedCopy, index)
+	if err != nil {
+		return nil, err
+	}
+	defer edLeaf.Zeroize()
+
+	pqLeaf, err := crypto.DeriveZenonPQKey(seedCopy, crypto.AlgMLDSA44, index)
+	if err != nil {
+		return nil, err
+	}
+	defer pqLeaf.Zeroize()
+
+	hybridKey, err := crypto.NewHybridEdMLDSA44KeyPair(edLeaf.Key[:], pqLeaf.Key[:])
+	if err != nil {
+		return nil, err
+	}
+	out, err := NewPQKeyPair(hybridKey)
+	if err != nil {
+		hybridKey.Zeroize()
+		return nil, err
+	}
+	return out, nil
+}
+
+// DeriveSignerForAlg derives a BlockSigner for algID in {0x00, 0x01, 0x02, 0x03, 0x81} at index.
+func (ks *KeyStore) DeriveSignerForAlg(algID uint8, index uint32) (BlockSigner, error) {
+	switch algID {
+	case crypto.AlgEd25519:
+		return ks.DeriveForIndexPath(index)
+	case crypto.AlgHybridEdMLDSA44:
+		return ks.DeriveHybridForIndex(index)
+	case crypto.AlgMLDSA44, crypto.AlgFNDSA512, crypto.AlgSLHDSA128s:
+		return ks.DerivePQForIndex(algID, index)
+	default:
+		return nil, crypto.ErrUnsupportedPQAlg
+	}
+}
+
+// FindPQAddress searches derived indices [0, maxSearchIndex) across PQ/hybrid suites
+// (prioritizing ks.DefaultAlgID when non-zero) for a native 0x02 PQ user address.
+func (ks *KeyStore) FindPQAddress(addr types.Address, maxSearchIndex uint32) (*PQKeyPair, uint8, uint32, error) {
+	if ks == nil {
+		return nil, 0, 0, ErrKeyStoreLocked
+	}
+	if !types.IsPQUserAddress(addr) {
+		return nil, 0, 0, ErrAddressNotFound
+	}
+	limit := maxSearchIndex
+	if limit == 0 {
+		limit = MaxSearchIndex
+	}
+
+	ks.mu.RLock()
+	defAlg := ks.DefaultAlgID
+	hasBIP39 := len(ks.Entropy) > 0
+	ks.mu.RUnlock()
+
+	candidates := make([]uint8, 0, 4)
+	addCand := func(a uint8) {
+		if a == crypto.AlgEd25519 {
+			return
+		}
+		if a == crypto.AlgHybridEdMLDSA44 && !hasBIP39 {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == a {
+				return
+			}
+		}
+		candidates = append(candidates, a)
+	}
+	if defAlg != 0 {
+		addCand(defAlg)
+	}
+	addCand(crypto.AlgMLDSA44)
+	addCand(crypto.AlgFNDSA512)
+	addCand(crypto.AlgSLHDSA128s)
+	addCand(crypto.AlgHybridEdMLDSA44)
+
+	for _, alg := range candidates {
+		for i := uint32(0); i < limit; i++ {
+			var (
+				kp  *PQKeyPair
+				err error
+			)
+			if alg == crypto.AlgHybridEdMLDSA44 {
+				kp, err = ks.DeriveHybridForIndex(i)
+			} else {
+				kp, err = ks.DerivePQForIndex(alg, i)
+			}
+			if err != nil {
+				return nil, 0, 0, err
+			}
+			if kp.Address == addr {
+				return kp, alg, i, nil
+			}
+			kp.Zeroize()
+		}
+	}
+	return nil, 0, 0, ErrAddressNotFound
+}
+
+// SignAccountBlockHashV2 signs a 32-byte AccountBlock v2 header hash under
+// BoundSigningDigest(crypto.DomainAccountBlockV2, pubWire, blockHash[:]).
+func SignAccountBlockHashV2(signer BlockSigner, blockHash types.Hash) (pubWire, sigWire []byte, err error) {
+	if signer == nil || !signer.Valid() {
+		return nil, nil, ErrInvalidPQSigner
+	}
+	pubWire = signer.PublicKeyWire()
+	sigWire, err = signer.SignBound(crypto.DomainAccountBlockV2, blockHash[:])
+	if err != nil {
+		return nil, nil, err
+	}
+	return pubWire, sigWire, nil
+}
+
+// SignMomentumHashV3 signs a 32-byte Momentum v3 hash:
+//   - Classical AlgEd25519 (0x00) unrotated Pillar: raw 32B pubKey + 64B Ed25519 signature over momentumHash.
+//   - Post-Quantum / Hybrid ({0x01, 0x02, 0x03, 0x81}): [algID]||rawPub + BoundSigningDigest(DomainMomentumV3).
+func SignMomentumHashV3(signer BlockSigner, momentumHash types.Hash) (pubKey, sig []byte, err error) {
+	if signer == nil || !signer.Valid() {
+		return nil, nil, ErrInvalidPQSigner
+	}
+	if signer.AlgID() == crypto.AlgEd25519 {
+		pubKey = signer.PublicKeyV1()
+		sig, err = signer.SignV1(momentumHash[:])
+		if err != nil {
+			return nil, nil, err
+		}
+		return pubKey, sig, nil
+	}
+	pubKey = signer.PublicKeyWire()
+	sig, err = signer.SignBound(crypto.DomainMomentumV3, momentumHash[:])
+	if err != nil {
+		return nil, nil, err
+	}
+	return pubKey, sig, nil
 }
 
 // SignerAddress implements BlockSigner for *PQKeyPair.

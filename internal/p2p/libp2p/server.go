@@ -30,6 +30,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/p2p/libp2p/tlspq"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 )
 
@@ -57,6 +58,7 @@ const (
 
 	libp2pWriteQueueSize = 64
 	libp2pReadQueueSize  = 64
+	maxRecentLibp2pPeers = 256
 )
 
 var (
@@ -115,6 +117,99 @@ func PeerIDFromNodeID(id p2p.NodeID) (peer.ID, error) {
 		return "", fmt.Errorf("libp2p: deriving peer ID: %w", err)
 	}
 	return pid, nil
+}
+
+// AnyNodeIDFromPeerID extracts either a bijective 64-byte Post-Quantum NodeID
+// (from a 34-byte SHA2-256 ML-DSA-44 multihash peer.ID, D-6) or a 64-byte
+// classical secp256k1 NodeID (from a secp256k1 identity-multihash peer.ID).
+func AnyNodeIDFromPeerID(pid peer.ID) (p2p.NodeID, error) {
+	if pqID, err := tlspq.PQNodeIDFromPeerID(pid); err == nil {
+		return pqID, nil
+	}
+	return NodeIDFromPeerID(pid)
+}
+
+// PeerIDFromAnyNodeID maps either a 64-byte Post-Quantum NodeID or a 64-byte
+// classical secp256k1 NodeID bijectively to its canonical libp2p peer.ID (D-6).
+func PeerIDFromAnyNodeID(id p2p.NodeID) (peer.ID, error) {
+	if id.IsPQNodeID() {
+		return tlspq.PeerIDFromPQNodeID(id)
+	}
+	return PeerIDFromNodeID(id)
+}
+
+// PQEndpointToMultiaddr converts a (bijective 64-byte PQ NodeID, literal IP, TCP listen port)
+// tuple into a dialable /ip4/<ip>/tcp/<port>/p2p/<peerID> (or /ip6/...) multiaddr.
+func PQEndpointToMultiaddr(id p2p.NodeID, ip net.IP, port uint16) (string, error) {
+	if !id.IsPQNodeID() {
+		return "", p2p.ErrInvalidNodeID
+	}
+	if port == 0 {
+		return "", errors.New("libp2p: zero listen port")
+	}
+	if len(ip) == 0 || ip.IsUnspecified() {
+		return "", errors.New("libp2p: unspecified peer IP")
+	}
+	pid, err := tlspq.PeerIDFromPQNodeID(id)
+	if err != nil {
+		return "", err
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return fmt.Sprintf("/ip4/%s/tcp/%d/p2p/%s", ip4.String(), port, pid.String()), nil
+	}
+	if ip16 := ip.To16(); ip16 != nil {
+		return fmt.Sprintf("/ip6/%s/tcp/%d/p2p/%s", ip16.String(), port, pid.String()), nil
+	}
+	return "", errors.New("libp2p: invalid peer IP")
+}
+
+// ExtractRemoteIPPort parses either a libp2p multiaddr ("/ip4/1.2.3.4/tcp/35995...")
+// or a classical "host:port" endpoint string into its literal IP and TCP port.
+func ExtractRemoteIPPort(remoteAddr string) (net.IP, uint16, bool) {
+	trimmed := strings.TrimSpace(remoteAddr)
+	if trimmed == "" {
+		return nil, 0, false
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		m, err := ma.NewMultiaddr(trimmed)
+		if err != nil {
+			return nil, 0, false
+		}
+		var ipStr string
+		if v4, err := m.ValueForProtocol(ma.P_IP4); err == nil {
+			ipStr = v4
+		} else if v6, err := m.ValueForProtocol(ma.P_IP6); err == nil {
+			ipStr = v6
+		} else {
+			return nil, 0, false
+		}
+		ip := net.ParseIP(ipStr)
+		if ip == nil {
+			return nil, 0, false
+		}
+		var port uint16
+		if pStr, err := m.ValueForProtocol(ma.P_TCP); err == nil {
+			if pNum, pErr := strconv.ParseUint(pStr, 10, 16); pErr == nil {
+				port = uint16(pNum)
+			}
+		}
+		return ip, port, true
+	}
+	hostStr, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return nil, 0, false
+	}
+	ip := net.ParseIP(hostStr)
+	if ip == nil {
+		return nil, 0, false
+	}
+	pNum, _ := strconv.ParseUint(portStr, 10, 16)
+	return ip, uint16(pNum), true
+}
+
+type recentLibp2pPeer struct {
+	info   p2p.PeerInfo
+	seenAt time.Time
 }
 
 // WriteStreamFrame writes one /znn/eth/1 frame:
@@ -266,10 +361,23 @@ type peerDialState struct {
 
 // ServerConfig configures a Modern Libp2pServer (spec/08 §1.3).
 type ServerConfig struct {
-	Key        *p2p.PrivateKey
-	Name       string
-	ListenAddr string
-	Protocols  []p2p.Protocol
+	Key *p2p.PrivateKey
+	// PQKey optionally supplies the ML-DSA-44 host key enabling /znn/tls-pq/1.0.0
+	// (X25519MLKEM768 + ML-DSA-44 RFC 8446 exporter authentication). Required when
+	// UsePQIdentity or RequirePQSecurity is true.
+	PQKey *p2p.PQPrivateKey
+	// UsePQIdentity binds the libp2p Host primary identity (and SelfID) to PQKey
+	// rather than Key (implied automatically when RequirePQSecurity is true or Key is nil).
+	UsePQIdentity bool
+	// RequirePQSecurity disables Noise XX (noise.ID) and rejects classical Secp256k1
+	// identities, enforcing pure /znn/tls-pq/1.0.0 post-LegacyCryptoSunsetSpork (Spork #14).
+	RequirePQSecurity bool
+	// ReadQueueByteCap overrides the per-peer subprotocol read-queue byte budget
+	// (defaults to 16 MiB when <= 0; clamped >= p2p.MaxMsgSize for datacenter Pillar nodes, D-4).
+	ReadQueueByteCap int64
+	Name             string
+	ListenAddr       string
+	Protocols        []p2p.Protocol
 	// BootstrapPeers are operator-configured libp2p multiaddrs. Their peer IDs are
 	// trusted and permanently exempt from the inbound per-origin cap.
 	BootstrapPeers []string
@@ -301,6 +409,8 @@ type ServerConfig struct {
 // Libp2pServer implements p2p.Server over go-libp2p (TCP + Noise XX + Yamux + Kademlia DHT + /znn/eth/1).
 type Libp2pServer struct {
 	cfg                 ServerConfig
+	usePQIdentity       bool
+	readQueueByteCap    int64
 	selfID              p2p.NodeID
 	caps                []p2p.Cap
 	clock               common.Clock
@@ -311,12 +421,14 @@ type Libp2pServer struct {
 
 	mu                   sync.RWMutex
 	host                 host.Host
+	pqTransport          *tlspq.Transport
 	kdht                 *dht.IpfsDHT
 	peerDB               *PeerDB
 	bootstrapInfos       []peer.AddrInfo
 	bootstrapIDs         map[peer.ID]struct{}
 	dialHints            []dialHint
 	peers                map[p2p.NodeID]*libp2pPeer
+	recentPeers          map[p2p.NodeID]recentLibp2pPeer
 	inFlightHandshakes   map[peer.ID]struct{}
 	inFlightOriginCounts map[string]int
 	originCounts         map[string]int
@@ -341,7 +453,12 @@ type Libp2pServer struct {
 
 // NewServer constructs a Libp2pServer ready to Start.
 func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
-	if cfg.Key == nil {
+	usePQIdentity := cfg.UsePQIdentity || cfg.RequirePQSecurity || (cfg.Key == nil && cfg.PQKey != nil)
+	if usePQIdentity {
+		if cfg.PQKey == nil {
+			return nil, p2p.ErrInvalidPQPrivateKey
+		}
+	} else if cfg.Key == nil {
 		return nil, p2p.ErrInvalidPrivateKey
 	}
 	if cfg.Name == "" {
@@ -362,6 +479,13 @@ func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
 	if cfg.DialHintTTL <= 0 {
 		cfg.DialHintTTL = DefaultDialHintTTL
 	}
+	readCap := int64(libp2pReadQueueByteCap)
+	if cfg.ReadQueueByteCap > 0 {
+		readCap = cfg.ReadQueueByteCap
+		if readCap < int64(p2p.MaxMsgSize) {
+			readCap = int64(p2p.MaxMsgSize)
+		}
+	}
 	clock := cfg.Clock
 	if clock == nil {
 		clock = common.NewRealClock()
@@ -381,9 +505,18 @@ func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
 	}
 	maxPerOrigin := MaxInboundPerOrigin(maxIn)
 
+	var selfID p2p.NodeID
+	if usePQIdentity {
+		selfID = cfg.PQKey.NodeID()
+	} else {
+		selfID = cfg.Key.NodeID()
+	}
+
 	return &Libp2pServer{
 		cfg:                  cfg,
-		selfID:               cfg.Key.NodeID(),
+		usePQIdentity:        usePQIdentity,
+		readQueueByteCap:     readCap,
+		selfID:               selfID,
 		caps:                 caps,
 		clock:                clock,
 		logger:               cfg.Logger,
@@ -392,6 +525,7 @@ func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
 		inboundSem:           make(chan struct{}, maxIn),
 		bootstrapIDs:         make(map[peer.ID]struct{}),
 		peers:                make(map[p2p.NodeID]*libp2pPeer),
+		recentPeers:          make(map[p2p.NodeID]recentLibp2pPeer),
 		inFlightHandshakes:   make(map[peer.ID]struct{}),
 		inFlightOriginCounts: make(map[string]int),
 		originCounts:         make(map[string]int),
@@ -400,8 +534,9 @@ func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
 	}, nil
 }
 
-// Start creates the libp2p Host (TCP + Noise XX + Yamux), starts Kademlia Server DHT
-// (/znn/kad/1.0.0), registers /znn/eth/1, and dials valid bootstrap peers and dial hints.
+// Start creates the libp2p Host (TCP + /znn/tls-pq/1.0.0 [+ Noise XX pre-Spork-14] + Yamux),
+// starts Kademlia Server DHT (/znn/kad/1.0.0), registers /znn/eth/1, and dials valid
+// bootstrap peers and dial hints.
 func (s *Libp2pServer) Start(ctx context.Context) error {
 	s.mu.Lock()
 	if s.started {
@@ -413,7 +548,15 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 		return p2p.ErrServerStopped
 	}
 
-	lp2pKey, err := Secp256k1PrivKeyToLibp2p(s.cfg.Key)
+	var (
+		lp2pKey lp2pcrypto.PrivKey
+		err     error
+	)
+	if s.usePQIdentity {
+		lp2pKey, err = tlspq.PQPrivKeyToLibp2p(s.cfg.PQKey)
+	} else {
+		lp2pKey, err = Secp256k1PrivKeyToLibp2p(s.cfg.Key)
+	}
 	if err != nil {
 		s.mu.Unlock()
 		return err
@@ -437,11 +580,31 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 		golibp2p.ListenAddrStrings(listenMA),
 		golibp2p.NoTransports,
 		golibp2p.Transport(tcp.NewTCPTransport),
-		golibp2p.Security(noise.ID, noise.New),
+	}
+	var pqTransport *tlspq.Transport
+	if s.cfg.PQKey != nil {
+		var tErr error
+		pqTransport, tErr = tlspq.NewTransport(tlspq.TransportConfig{
+			PQKey:         s.cfg.PQKey,
+			HostPrivKey:   lp2pKey,
+			RequirePurePQ: s.cfg.RequirePQSecurity,
+		})
+		if tErr != nil {
+			s.mu.Unlock()
+			return tErr
+		}
+		opts = append(opts, golibp2p.Security(string(tlspq.ProtocolID), func() (*tlspq.Transport, error) {
+			return pqTransport, nil
+		}))
+	}
+	if !s.cfg.RequirePQSecurity && !s.usePQIdentity {
+		opts = append(opts, golibp2p.Security(noise.ID, noise.New))
+	}
+	opts = append(opts,
 		golibp2p.Muxer("/yamux/1.0.0", yamux.DefaultTransport),
 		golibp2p.ConnectionManager(cm),
 		golibp2p.DisableRelay(),
-	}
+	)
 	if s.cfg.NATPortMap {
 		opts = append(opts, golibp2p.NATPortMap())
 	}
@@ -510,6 +673,7 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 	}
 
 	s.host = h
+	s.pqTransport = pqTransport
 	s.kdht = kdht
 	s.peerDB = peerDB
 	s.bootstrapInfos = bootstrapInfos
@@ -657,6 +821,107 @@ func (s *Libp2pServer) ListenMultiaddrs() []string {
 	return out
 }
 
+// PQPeerID returns this server's 34-byte SHA2-256 ML-DSA-44 peer.ID when PQKey is configured.
+func (s *Libp2pServer) PQPeerID() peer.ID {
+	if s.cfg.PQKey == nil {
+		return ""
+	}
+	pid, err := tlspq.PeerIDFromPQNodeID(s.cfg.PQKey.NodeID())
+	if err != nil {
+		return ""
+	}
+	return pid
+}
+
+// PQListenAddr returns the first bound TCP multiaddr tagged with this server's
+// ML-DSA-44 PQ peer.ID ("/ip4/.../tcp/.../p2p/<pqPeerID>") when PQKey is configured.
+func (s *Libp2pServer) PQListenAddr() string {
+	pqPID := s.PQPeerID()
+	if pqPID == "" {
+		return ""
+	}
+	s.mu.RLock()
+	h := s.host
+	s.mu.RUnlock()
+	if h == nil {
+		return ""
+	}
+	addrs := h.Addrs()
+	if len(addrs) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s/p2p/%s", addrs[0].String(), pqPID.String())
+}
+
+// PQListenMultiaddrs returns full /p2p/<pqPeerID> multiaddr strings for every bound address.
+func (s *Libp2pServer) PQListenMultiaddrs() []string {
+	pqPID := s.PQPeerID()
+	if pqPID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	h := s.host
+	s.mu.RUnlock()
+	if h == nil {
+		return nil
+	}
+	addrs := h.Addrs()
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		out = append(out, fmt.Sprintf("%s/p2p/%s", a.String(), pqPID.String()))
+	}
+	return out
+}
+
+func (s *Libp2pServer) recordRecentPeerLocked(info p2p.PeerInfo, now time.Time) {
+	if info.ID.IsZero() {
+		return
+	}
+	if _, exists := s.recentPeers[info.ID]; !exists && len(s.recentPeers) >= maxRecentLibp2pPeers {
+		var (
+			oldestID p2p.NodeID
+			oldestAt time.Time
+			first    = true
+		)
+		for id, rec := range s.recentPeers {
+			if first || rec.seenAt.Before(oldestAt) {
+				oldestID = id
+				oldestAt = rec.seenAt
+				first = false
+			}
+		}
+		if !first {
+			delete(s.recentPeers, oldestID)
+		}
+	}
+	s.recentPeers[info.ID] = recentLibp2pPeer{
+		info:   info,
+		seenAt: now,
+	}
+}
+
+// RecentPeers returns peers admitted or disconnected within window so staggered
+// LegacyCryptoSunsetSpork cutovers preserve mesh dial hints even if a peer tore
+// down its hybrid listener moments before this node's spork poller ticked.
+func (s *Libp2pServer) RecentPeers(window time.Duration) []p2p.PeerInfo {
+	if window <= 0 {
+		return nil
+	}
+	cutoff := s.clock.Now().Add(-window)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]p2p.PeerInfo, 0, len(s.recentPeers))
+	for _, rec := range s.recentPeers {
+		if rec.seenAt.Before(cutoff) {
+			continue
+		}
+		cp := rec.info
+		cp.Caps = append([]p2p.Cap(nil), rec.info.Caps...)
+		out = append(out, cp)
+	}
+	return out
+}
+
 // Peers returns a snapshot of connected peers.
 func (s *Libp2pServer) Peers() []p2p.PeerInfo {
 	s.mu.RLock()
@@ -687,6 +952,9 @@ func (s *Libp2pServer) AddPeer(raw string) error {
 	}
 	ai, err := peer.AddrInfoFromString(trimmed)
 	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidMultiaddr, err)
+	}
+	if _, err := s.nodeIDForCandidate(ai.ID); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidMultiaddr, err)
 	}
 	s.mu.RLock()
@@ -731,9 +999,69 @@ func (s *Libp2pServer) parsePeerAddrList(raws []string, self peer.ID, kind strin
 		if ai.ID == self {
 			continue
 		}
+		if _, err := s.nodeIDForCandidate(ai.ID); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("libp2p: skipping incompatible "+kind+" peer ID", "peer", ai.ID, "err", err)
+			}
+			continue
+		}
 		out = append(out, *ai)
 	}
 	return out
+}
+
+// nodeIDForCandidate resolves pid into an admissible p2p.NodeID according to
+// this server's configured security regime (D-6):
+//   - RequirePQSecurity: strictly 34-byte SHA2-256 ML-DSA-44 peer.IDs only.
+//   - PQKey != nil (hybrid transition): both PQ and classical Secp256k1 peer.IDs.
+//   - Classical-only: Secp256k1 identity-multihash peer.IDs only.
+func (s *Libp2pServer) nodeIDForCandidate(pid peer.ID) (p2p.NodeID, error) {
+	if s.cfg.RequirePQSecurity {
+		return tlspq.PQNodeIDFromPeerID(pid)
+	}
+	if s.cfg.PQKey != nil {
+		return AnyNodeIDFromPeerID(pid)
+	}
+	return NodeIDFromPeerID(pid)
+}
+
+// resolveStreamNodeID enforces D-6 transport-identity binding on a live stream:
+//   - /znn/tls-pq/1.0.0: accepts PQNodeID (and classical Secp256k1 only when !RequirePQSecurity).
+//   - /noise: forbidden when RequirePQSecurity; otherwise strictly classical Secp256k1 only.
+func (s *Libp2pServer) resolveStreamNodeID(pid peer.ID, secProto lp2pproto.ID) (p2p.NodeID, error) {
+	switch secProto {
+	case tlspq.ProtocolID:
+		if s.cfg.PQKey == nil {
+			return p2p.NodeID{}, p2p.ErrInvalidPQPrivateKey
+		}
+		if s.cfg.RequirePQSecurity {
+			return tlspq.PQNodeIDFromPeerID(pid)
+		}
+		return AnyNodeIDFromPeerID(pid)
+	case lp2pproto.ID(noise.ID):
+		if s.cfg.RequirePQSecurity || s.usePQIdentity {
+			return p2p.NodeID{}, tlspq.ErrClassicalIdentityForbidden
+		}
+		return NodeIDFromPeerID(pid)
+	default:
+		return p2p.NodeID{}, fmt.Errorf("libp2p: unsupported stream security protocol %q", secProto)
+	}
+}
+
+// RequirePQSecurity reports whether classical Noise XX and Secp256k1 identities
+// are disabled on this server.
+func (s *Libp2pServer) RequirePQSecurity() bool {
+	return s.cfg.RequirePQSecurity
+}
+
+// UsePQIdentity reports whether this server's primary libp2p identity is ML-DSA-44.
+func (s *Libp2pServer) UsePQIdentity() bool {
+	return s.usePQIdentity
+}
+
+// EffectiveReadQueueByteCap returns the clamped per-peer subprotocol read-queue byte cap.
+func (s *Libp2pServer) EffectiveReadQueueByteCap() int64 {
+	return s.readQueueByteCap
 }
 
 func parseMultiaddrSlice(rawAddrs []string) []ma.Multiaddr {
@@ -815,12 +1143,31 @@ func (s *Libp2pServer) recordPeerDialFailure(pid peer.ID) {
 	s.dialCooldowns[pid] = st
 }
 
+func (s *Libp2pServer) isSelfNodeID(id p2p.NodeID) bool {
+	if id == s.selfID {
+		return true
+	}
+	return s.cfg.PQKey != nil && id == s.cfg.PQKey.NodeID()
+}
+
+func (s *Libp2pServer) isNodeOrPQConnectedLocked(id p2p.NodeID) bool {
+	if _, ok := s.peers[id]; ok {
+		return true
+	}
+	for _, p := range s.peers {
+		if p.id == id || (!p.pqID.IsZero() && p.pqID == id) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Libp2pServer) dialAddrInfoAuto(ai peer.AddrInfo) bool {
 	if ai.ID == "" || len(ai.Addrs) == 0 {
 		return false
 	}
-	nodeID, err := NodeIDFromPeerID(ai.ID)
-	if err != nil || nodeID == s.selfID {
+	nodeID, err := s.nodeIDForCandidate(ai.ID)
+	if err != nil || s.isSelfNodeID(nodeID) {
 		return false
 	}
 	now := s.clock.Now()
@@ -830,7 +1177,7 @@ func (s *Libp2pServer) dialAddrInfoAuto(ai peer.AddrInfo) bool {
 		s.mu.Unlock()
 		return false
 	}
-	if _, connected := s.peers[nodeID]; connected {
+	if s.isNodeOrPQConnectedLocked(nodeID) {
 		s.mu.Unlock()
 		return false
 	}
@@ -940,7 +1287,7 @@ func (s *Libp2pServer) maintainPeersOnce(ctx context.Context) {
 	// Candidates are kept one per peer ID. A repeated ID adds its addresses to the
 	// existing candidate rather than being dropped, so a stale address from one source
 	// cannot hide a live one from another (LUP-179).
-	cands := newDialCandidates(h.ID())
+	cands := newDialCandidatesWithResolver(h.ID(), s.nodeIDForCandidate)
 	bootTargets, hintOnly := bootstrapDialTargets(bootInfos, hintInfos, peerDB)
 	var bootTier, hintTier []int
 	for _, ai := range bootTargets {
@@ -1134,13 +1481,21 @@ func peerDBAddrs(peerDB *PeerDB, pid peer.ID) []ma.Multiaddr {
 
 // dialCandidates collects maintain-loop dial candidates, one per peer ID.
 type dialCandidates struct {
-	self  peer.ID
-	infos []peer.AddrInfo
-	index map[peer.ID]int
+	self    peer.ID
+	resolve func(peer.ID) (p2p.NodeID, error)
+	infos   []peer.AddrInfo
+	index   map[peer.ID]int
 }
 
 func newDialCandidates(self peer.ID) *dialCandidates {
-	return &dialCandidates{self: self, index: make(map[peer.ID]int)}
+	return newDialCandidatesWithResolver(self, NodeIDFromPeerID)
+}
+
+func newDialCandidatesWithResolver(self peer.ID, resolve func(peer.ID) (p2p.NodeID, error)) *dialCandidates {
+	if resolve == nil {
+		resolve = NodeIDFromPeerID
+	}
+	return &dialCandidates{self: self, resolve: resolve, index: make(map[peer.ID]int)}
 }
 
 // add merges ai into the set and, when its peer ID is new, appends its index to tier.
@@ -1153,7 +1508,7 @@ func (c *dialCandidates) add(tier []int, ai peer.AddrInfo) []int {
 		c.infos[i].Addrs = appendUniqueAddrs(c.infos[i].Addrs, ai.Addrs...)
 		return tier
 	}
-	if _, err := NodeIDFromPeerID(ai.ID); err != nil {
+	if _, err := c.resolve(ai.ID); err != nil {
 		return tier
 	}
 	c.index[ai.ID] = len(c.infos)
@@ -1272,7 +1627,7 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 	if s.cfg.EnforceLoopbackOriginCap && !isBootstrap {
 		exempt = false
 	}
-	expectedNodeID, err := NodeIDFromPeerID(ai.ID)
+	expectedNodeID, err := s.resolveStreamNodeID(ai.ID, stream.Conn().ConnState().Security)
 	if err != nil {
 		writeStreamDisc(stream, p2p.DiscInvalidIdentity, discWriteTimeout)
 		_ = stream.Reset()
@@ -1321,12 +1676,12 @@ func (s *Libp2pServer) closeConnIfDisconnected(stream network.Stream, id p2p.Nod
 
 func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
 	remotePeerID := stream.Conn().RemotePeer()
-	expectedNodeID, err := NodeIDFromPeerID(remotePeerID)
+	expectedNodeID, err := s.resolveStreamNodeID(remotePeerID, stream.Conn().ConnState().Security)
 	if err != nil {
 		rejectStreamWithReason(stream, p2p.DiscInvalidIdentity)
 		return
 	}
-	if expectedNodeID == s.selfID {
+	if s.isSelfNodeID(expectedNodeID) {
 		rejectStreamWithReason(stream, p2p.DiscSelf)
 		return
 	}
@@ -1346,7 +1701,7 @@ func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
 		rejectStreamWithReason(stream, p2p.DiscQuitting)
 		return
 	}
-	if _, exists := s.peers[expectedNodeID]; exists {
+	if s.isNodeOrPQConnectedLocked(expectedNodeID) {
 		s.mu.Unlock()
 		rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
 		return
@@ -1470,7 +1825,7 @@ func (s *Libp2pServer) setupStream(
 		}
 	}()
 
-	if expectedNodeID == s.selfID {
+	if s.isSelfNodeID(expectedNodeID) {
 		writeStreamDisc(stream, p2p.DiscSelf, discWriteTimeout)
 		_ = stream.Reset()
 		return false
@@ -1515,7 +1870,18 @@ func (s *Libp2pServer) setupStream(
 		s.closeConnIfDisconnected(stream, expectedNodeID)
 		return false
 	}
-	remoteHS, err := p2p.DecodeProtoHandshake(firstMsg.Payload)
+	var (
+		remoteHS p2p.ProtoHandshake
+		err      error
+	)
+	if stream.Conn().ConnState().Security == tlspq.ProtocolID {
+		remoteHS, err = p2p.DecodeProtoHandshakeAllowPQ(firstMsg.Payload)
+		if err == nil && s.cfg.RequirePQSecurity && !remoteHS.ID.IsPQNodeID() {
+			err = tlspq.ErrClassicalIdentityForbidden
+		}
+	} else {
+		remoteHS, err = p2p.DecodeProtoHandshake(firstMsg.Payload)
+	}
 	if err != nil {
 		writeStreamDisc(stream, p2p.DiscProtocolError, discWriteTimeout)
 		_ = stream.Reset()
@@ -1536,7 +1902,7 @@ func (s *Libp2pServer) setupStream(
 		s.closeConnIfDisconnected(stream, expectedNodeID)
 		return false
 	}
-	if remoteHS.ID == s.selfID {
+	if s.isSelfNodeID(remoteHS.ID) {
 		writeStreamDisc(stream, p2p.DiscSelf, discWriteTimeout)
 		_ = stream.Reset()
 		return false
@@ -1555,7 +1921,31 @@ func (s *Libp2pServer) setupStream(
 		remoteAddrStr = remoteMA.String()
 	}
 
-	lp := newLibp2pPeer(tg.Context(), stream, remotePeerID, remoteHS, remoteAddrStr, inbound, origin, matched)
+	var (
+		pqPeerID peer.ID
+		pqNodeID p2p.NodeID
+	)
+	if stream.Conn().ConnState().Security == tlspq.ProtocolID {
+		if remoteHS.ID.IsPQNodeID() {
+			pqPeerID = remotePeerID
+			pqNodeID = remoteHS.ID
+		} else {
+			s.mu.RLock()
+			pqTr := s.pqTransport
+			s.mu.RUnlock()
+			if pqTr != nil {
+				if pid, ok := pqTr.PQPeerIDFor(remotePeerID); ok {
+					if nid, nErr := tlspq.PQNodeIDFromPeerID(pid); nErr == nil {
+						pqPeerID = pid
+						pqNodeID = nid
+					}
+				}
+			}
+		}
+	}
+
+	lp := newLibp2pPeerWithBudget(tg.Context(), stream, remotePeerID, remoteHS, remoteAddrStr, inbound, origin, matched, s.readQueueByteCap)
+	lp.pqID = pqNodeID
 
 	// Admission under mu (L3): atomically transition from inFlightHandshakes -> peers!
 	s.mu.Lock()
@@ -1566,7 +1956,7 @@ func (s *Libp2pServer) setupStream(
 		_ = stream.Reset()
 		return false
 	}
-	if _, exists := s.peers[remoteHS.ID]; exists {
+	if s.isNodeOrPQConnectedLocked(remoteHS.ID) {
 		s.mu.Unlock()
 		writeStreamDisc(stream, p2p.DiscAlreadyConnected, discWriteTimeout)
 		_ = stream.Reset()
@@ -1604,6 +1994,7 @@ func (s *Libp2pServer) setupStream(
 	// (inbound, or an unclaimed AddPeer dial) leaves the owner's marker alone.
 	s.releaseDialClaimLocked(claim)
 	s.peers[remoteHS.ID] = lp
+	s.recordRecentPeerLocked(lp.info(), s.clock.Now())
 	s.peerWG.Add(1)
 	peerDB := s.peerDB
 	s.mu.Unlock()
@@ -1612,13 +2003,21 @@ func (s *Libp2pServer) setupStream(
 	// PeerDB with inbound ephemeral TCP client ports (OWNERSHIP.tsv line 13).
 	// A peer on a connection we did not dial only refreshes an existing record:
 	// TouchInbound keeps Addrs and FailCount and never inserts an unknown peer
-	// (LUP-176).
+	// (LUP-176). When authenticated over /znn/tls-pq/1.0.0 in hybrid pre-sunset mode,
+	// also record the peer's verified ML-DSA-44 peer.ID so post-Spork-14 pure-PQ
+	// PeerDB seeds preserve outbound connectivity across cutover and restarts.
 	h.ConnManager().Protect(remotePeerID, PeerProtectionTag)
 	if peerDB != nil {
 		if !dialConfirmed {
 			_, _ = peerDB.TouchInbound(remotePeerID, origin)
+			if pqPeerID != "" && pqPeerID != remotePeerID {
+				_, _ = peerDB.TouchInbound(pqPeerID, origin)
+			}
 		} else if remoteAddrStr != "" {
 			_, _, _ = peerDB.Upsert(remotePeerID, []string{remoteAddrStr}, origin)
+			if pqPeerID != "" && pqPeerID != remotePeerID {
+				_, _, _ = peerDB.Upsert(pqPeerID, []string{remoteAddrStr}, origin)
+			}
 		}
 	}
 
@@ -1626,6 +2025,7 @@ func (s *Libp2pServer) setupStream(
 		h.ConnManager().Unprotect(remotePeerID, PeerProtectionTag)
 		_ = stream.Reset()
 		s.mu.Lock()
+		s.recordRecentPeerLocked(lp.info(), s.clock.Now())
 		if cur, ok := s.peers[remoteHS.ID]; ok && cur == lp {
 			delete(s.peers, remoteHS.ID)
 			if countedOrigin && s.originCounts[origin] > 0 {
@@ -1651,6 +2051,7 @@ type libp2pPeer struct {
 	stream     network.Stream
 	peerID     peer.ID
 	id         p2p.NodeID
+	pqID       p2p.NodeID
 	name       string
 	remoteAddr string
 	listenPort uint16
@@ -1678,6 +2079,23 @@ func newLibp2pPeer(
 	origin string,
 	protocols []p2p.Protocol,
 ) *libp2pPeer {
+	return newLibp2pPeerWithBudget(parent, stream, pid, hs, remoteAddr, inbound, origin, protocols, libp2pReadQueueByteCap)
+}
+
+func newLibp2pPeerWithBudget(
+	parent context.Context,
+	stream network.Stream,
+	pid peer.ID,
+	hs p2p.ProtoHandshake,
+	remoteAddr string,
+	inbound bool,
+	origin string,
+	protocols []p2p.Protocol,
+	readByteCap int64,
+) *libp2pPeer {
+	if readByteCap <= 0 {
+		readByteCap = libp2pReadQueueByteCap
+	}
 	var listenPort uint16
 	if hs.ListenPort <= 0xffff {
 		listenPort = uint16(hs.ListenPort)
@@ -1696,7 +2114,7 @@ func newLibp2pPeer(
 		tg:         common.NewTaskGroup(parent),
 		writeCh:    make(chan p2p.Msg, libp2pWriteQueueSize),
 		readCh:     make(chan queuedReadMsg, libp2pReadQueueSize),
-		readBudget: newReadByteBudget(libp2pReadQueueByteCap),
+		readBudget: newReadByteBudget(readByteCap),
 	}
 	lp.discReason.Store(uint32(p2p.DiscRequested))
 	return lp
@@ -1710,6 +2128,7 @@ func (p *libp2pPeer) Inbound() bool      { return p.inbound }
 func (p *libp2pPeer) info() p2p.PeerInfo {
 	return p2p.PeerInfo{
 		ID:         p.id,
+		PQID:       p.pqID,
 		Name:       p.name,
 		RemoteAddr: p.remoteAddr,
 		ListenPort: p.listenPort,

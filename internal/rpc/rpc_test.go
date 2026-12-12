@@ -370,6 +370,7 @@ func TestRegistryCompletenessAll15NamespacesAnd82Methods(t *testing.T) {
 		"embedded.token", "embedded.sentinel", "embedded.pillar", "embedded.plasma",
 		"embedded.stake", "embedded.swap", "embedded.spork", "embedded.accelerator",
 		"embedded.htlc", "embedded.ptlc", "embedded.bridge", "embedded.liquidity",
+		"embedded.auth",
 	}
 	if len(mods) != len(wantNamespaces) {
 		t.Fatalf("rpc.modules count = %d, want %d (%v)", len(mods), len(wantNamespaces), mods)
@@ -400,6 +401,7 @@ func TestRegistryCompletenessAll15NamespacesAnd82Methods(t *testing.T) {
 		"ledger.getMomentumsByHeight",
 		"ledger.getMomentumsByPage",
 		"ledger.getDetailedMomentumsByHeight",
+		"ledger.getStateProof",
 		"ledger.subscribe",
 		"ledger.unsubscribe",
 		// stats (4)
@@ -419,6 +421,8 @@ func TestRegistryCompletenessAll15NamespacesAnd82Methods(t *testing.T) {
 		"embedded.pillar.getDelegatedPillar",
 		"embedded.pillar.getPillarEpochHistory",
 		"embedded.pillar.getPillarsHistoryByEpoch",
+		"embedded.pillar.getProtocolVersion",
+		"embedded.pillar.getConsensusKeys",
 		// embedded.plasma (4)
 		"embedded.plasma.get",
 		"embedded.plasma.getEntriesByAddress",
@@ -479,6 +483,10 @@ func TestRegistryCompletenessAll15NamespacesAnd82Methods(t *testing.T) {
 		"embedded.liquidity.getUncollectedReward",
 		"embedded.liquidity.getFrontierRewardByPage",
 		"embedded.liquidity.getTimeChallengesInfo",
+		// embedded.auth (3)
+		"embedded.auth.getAuthInfo",
+		"embedded.auth.getExposureStatus",
+		"embedded.auth.getSecurityInfo",
 	}
 
 	registered := make(map[string]bool)

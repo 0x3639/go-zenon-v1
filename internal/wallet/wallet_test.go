@@ -324,7 +324,7 @@ func TestKeyFileEncryptDecryptSchemaAtomicWriteAndFastReject(t *testing.T) {
 		t.Fatalf("bad salt err = %v, want %v", err, ErrInvalidSaltLength)
 	}
 	badVerKF := *loaded
-	badVerKF.Version = 2
+	badVerKF.Version = 99
 	if _, err := badVerKF.Decrypt(password); !errors.Is(err, ErrUnsupportedKeyFileVersion) {
 		t.Fatalf("bad version err = %v, want %v", err, ErrUnsupportedKeyFileVersion)
 	}

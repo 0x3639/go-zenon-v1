@@ -79,6 +79,7 @@ func NewMockNode(ctx context.Context, opts MockNodeOptions) (*MockNode, error) {
 	cfg.Net.MinPeers = 0
 	cfg.Net.MinConnectedPeers = 0
 	cfg.Net.Seeders = nil
+	cfg.Net.PQSeeders = nil
 	cfg.Net.BootstrapPeers = nil
 	cfg.Net.PeerstoreDir = &emptyPeerstore
 

@@ -24,6 +24,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/switcher"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
@@ -602,8 +603,8 @@ func TestMultiNode_ThreePillarsAndObserver_P2P_RPC_WS_AndLiveSporkActivations(t 
 		t.Fatalf("rpc.modules: %v", err)
 	}
 	var modules map[string]string
-	if err := json.Unmarshal(modRaw, &modules); err != nil || len(modules) != 15 {
-		t.Fatalf("expected 15 RPC namespaces, got %d (%s)", len(modules), string(modRaw))
+	if err := json.Unmarshal(modRaw, &modules); err != nil || len(modules) != 16 {
+		t.Fatalf("expected 16 RPC namespaces, got %d (%s)", len(modules), string(modRaw))
 	}
 	netRaw, err := observer.HTTPCall("stats.networkInfo", []any{})
 	if err != nil {
@@ -1763,4 +1764,179 @@ func TestNodeStopDrainsActiveHTTPRequestsBeforeClosingStorage(t *testing.T) {
 	if n.RPC() != nil || n.NomStore() != nil || n.MomentumPool() != nil {
 		t.Fatalf("expected all subsystems cleared after Stop()")
 	}
+}
+
+func TestNodePQSeedersAndProducerAlgIDAndClassicalAuthGuard(t *testing.T) {
+	t.Parallel()
+
+	def := DefaultConfig()
+	if len(def.Net.PQSeeders) != 0 {
+		t.Fatalf("DefaultConfig().Net.PQSeeders = %v, want empty until Mainnet operators publish authenticated PQ multiaddrs (R2-M1)", def.Net.PQSeeders)
+	}
+
+	dir := t.TempDir()
+	pillarKP := NewDeterministicKeyPair(71)
+	sporkKP := NewDeterministicKeyPair(72)
+	genCfg, err := BuildTestGenesis(77, 1700000000, []*wallet.KeyPair{pillarKP}, sporkKP, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+
+	// 1. A BIP-39 v2 KeyFile with DefaultAlgID=ML-DSA-44 MUST select AlgEd25519 both when
+	//    explicit "AlgId": 0 is passed AND when AlgId is omitted on an unrotated 0x00 address (LOW-4, R2-L4, R2-L6).
+	bipKS, err := wallet.NewRandomKeyStore()
+	if err != nil {
+		t.Fatalf("NewRandomKeyStore: %v", err)
+	}
+	defer bipKS.Zeroize()
+	edKP0, err := bipKS.DeriveForIndexPath(0)
+	if err != nil {
+		t.Fatalf("DeriveForIndexPath(0): %v", err)
+	}
+	defer edKP0.Zeroize()
+	bipV2KF, err := bipKS.EncryptV2("prod-pw", crypto.AlgMLDSA44)
+	if err != nil {
+		t.Fatalf("EncryptV2: %v", err)
+	}
+	bipV2Path := filepath.Join(dir, "bip-v2.key")
+	if err := bipV2KF.Write(bipV2Path); err != nil {
+		t.Fatalf("bipV2KF.Write: %v", err)
+	}
+
+	algZero := uint8(crypto.AlgEd25519)
+	emptyPeerstore := ""
+	cfg1 := DefaultConfig()
+	cfg1.DataPath = filepath.Join(dir, "node1")
+	cfg1.WalletPath = filepath.Join(cfg1.DataPath, "wallet")
+	cfg1.RPC.EnableHTTP = true
+	cfg1.RPC.EnableWS = false
+	cfg1.RPC.HTTPHost = "127.0.0.1"
+	cfg1.RPC.HTTPPort = 0
+	cfg1.Net.ListenHost = "127.0.0.1"
+	cfg1.Net.ListenPort = 0
+	cfg1.Net.P2PBackend = switcher.ModeLibp2p
+	cfg1.Net.Seeders = nil
+	cfg1.Net.PQSeeders = nil
+	cfg1.Net.PeerstoreDir = &emptyPeerstore
+	cfg1.Producer = &ProducerConfig{
+		Address:     edKP0.Address.String(),
+		Index:       0,
+		AlgID:       &algZero,
+		KeyFilePath: bipV2Path,
+		Password:    "prod-pw",
+	}
+	n1, err := New(cfg1, Options{
+		GenesisConfig:    genCfg,
+		DisableDiscovery: true,
+	})
+	if err != nil {
+		t.Fatalf("New(n1): %v", err)
+	}
+	if err := n1.Start(context.Background()); err != nil {
+		t.Fatalf("n1.Start with explicit AlgId=0 on v2 keyfile: %v", err)
+	}
+	if n1.producerSigner == nil || n1.producerSigner.AlgID() != crypto.AlgEd25519 {
+		_ = n1.Stop()
+		t.Fatalf("n1.producerSigner AlgID = 0x%02x, want AlgEd25519 (0x00)", n1.producerSigner.AlgID())
+	}
+	// Verify stats.networkInfo exposes Self.PQPublicKey and Self.PQMultiaddr so operators can discover their PQ multiaddr (R2-M1).
+	resp, err := http.Post("http://"+n1.HTTPAddr(), "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"stats.networkInfo","params":[]}`))
+	if err != nil {
+		_ = n1.Stop()
+		t.Fatalf("stats.networkInfo POST: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var netEnv struct {
+		Result rpc.NetworkInfoResponse `json:"result"`
+	}
+	if err := json.Unmarshal(bodyBytes, &netEnv); err != nil {
+		_ = n1.Stop()
+		t.Fatalf("unmarshal stats.networkInfo: %v", err)
+	}
+	if netEnv.Result.Self.PQPublicKey == "" || !strings.Contains(netEnv.Result.Self.PQMultiaddr, "/p2p/") {
+		_ = n1.Stop()
+		t.Fatalf("stats.networkInfo missing PQ identity fields: %+v", netEnv.Result.Self)
+	}
+	_ = n1.Stop()
+
+	// 1b. Omitted AlgId (nil) on a PQ-default BIP-39 v2 keyfile for an unrotated 0x00 address MUST also use AlgEd25519 (R2-L4).
+	cfg1b := cfg1.Clone()
+	cfg1b.DataPath = filepath.Join(dir, "node1b")
+	cfg1b.WalletPath = filepath.Join(cfg1b.DataPath, "wallet")
+	cfg1b.RPC.EnableHTTP = false
+	cfg1b.Producer.AlgID = nil
+	n1b, err := New(cfg1b, Options{GenesisConfig: genCfg, DisableP2P: true, DisableDiscovery: true})
+	if err != nil {
+		t.Fatalf("New(n1b): %v", err)
+	}
+	if err := n1b.Start(context.Background()); err != nil {
+		t.Fatalf("n1b.Start: %v", err)
+	}
+	if n1b.producerSigner == nil || n1b.producerSigner.AlgID() != crypto.AlgEd25519 {
+		_ = n1b.Stop()
+		t.Fatalf("n1b.producerSigner AlgID = 0x%02x, want AlgEd25519 on unrotated 0x00 address", n1b.producerSigner.AlgID())
+	}
+	_ = n1b.Stop()
+
+	// 2. An unrelated standalone PQ keyfile without explicit AlgId MUST fail closed when bound to an unrotated 0x00 Producer.Address,
+	//    while an explicit AlgId opt-in allows a catching-up rotated Pillar node to boot before H_rotation (R2-L4).
+	pqOnlyKS, err := wallet.NewRandomPQSeedKeyStore(crypto.AlgMLDSA44)
+	if err != nil {
+		t.Fatalf("NewRandomPQSeedKeyStore: %v", err)
+	}
+	defer pqOnlyKS.Zeroize()
+	pqOnlyKF, err := pqOnlyKS.Encrypt("pq-pw")
+	if err != nil {
+		t.Fatalf("pqOnlyKS.Encrypt: %v", err)
+	}
+	pqOnlyPath := filepath.Join(dir, "pq-only.key")
+	if err := pqOnlyKF.Write(pqOnlyPath); err != nil {
+		t.Fatalf("pqOnlyKF.Write: %v", err)
+	}
+
+	cfg2 := cfg1.Clone()
+	cfg2.DataPath = filepath.Join(dir, "node2")
+	cfg2.WalletPath = filepath.Join(cfg2.DataPath, "wallet")
+	cfg2.RPC.EnableHTTP = false
+	cfg2.Producer = &ProducerConfig{
+		Address:     pillarKP.Address.String(),
+		Index:       0,
+		KeyFilePath: pqOnlyPath,
+		Password:    "pq-pw",
+	}
+	n2, err := New(cfg2, Options{
+		GenesisConfig:    genCfg,
+		DisableP2P:       true,
+		DisableDiscovery: true,
+	})
+	if err != nil {
+		t.Fatalf("New(n2): %v", err)
+	}
+	if err := n2.Start(context.Background()); err == nil {
+		_ = n2.Stop()
+		t.Fatalf("expected unauthorized standalone PQ keyfile without explicit AlgId for 0x00 Producer.Address to fail closed")
+	}
+
+	algMLDSA := uint8(crypto.AlgMLDSA44)
+	cfg3 := cfg2.Clone()
+	cfg3.DataPath = filepath.Join(dir, "node3")
+	cfg3.WalletPath = filepath.Join(cfg3.DataPath, "wallet")
+	cfg3.Producer.AlgID = &algMLDSA
+	n3, err := New(cfg3, Options{
+		GenesisConfig:    genCfg,
+		DisableP2P:       true,
+		DisableDiscovery: true,
+	})
+	if err != nil {
+		t.Fatalf("New(n3): %v", err)
+	}
+	if err := n3.Start(context.Background()); err != nil {
+		t.Fatalf("n3.Start catching-up rotated Pillar with explicit AlgId=1: %v", err)
+	}
+	if n3.producerSigner == nil || n3.producerSigner.AlgID() != crypto.AlgMLDSA44 || n3.producerSigner.SignerAddress() != pillarKP.Address {
+		_ = n3.Stop()
+		t.Fatalf("unexpected catching-up rotated Pillar signer: %+v", n3.producerSigner)
+	}
+	_ = n3.Stop()
 }

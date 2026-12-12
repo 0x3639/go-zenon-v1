@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ import (
 
 const (
 	KeyFileVersion           = 1
+	KeyFileVersionV2         = 2
 	KeyFileCipherName        = "aes-256-gcm"
 	KeyFileKDF               = "argon2.IDKey"
 	Argon2Time        uint32 = 1
@@ -96,19 +98,33 @@ type CryptoData struct {
 }
 
 // KeyFile represents the on-disk JSON wallet file format (spec/03 §1.6, spec/04 §3.4).
-// Field declaration order matches canonical on-disk keyfile JSON key order:
-// Path, baseAddress, crypto, version, timestamp.
+// Version 1 preserves canonical Phase-0 field layout verbatim; Version 2 adds
+// authenticated DefaultAlgID and SeedMode metadata for PQ and standalone 256-bit
+// rotation-seed wallets without breaking Version 1 compatibility.
 type KeyFile struct {
-	Path        string        `json:"Path"`
-	BaseAddress types.Address `json:"baseAddress"`
-	Crypto      CryptoData    `json:"crypto"`
-	Version     int           `json:"version"`
-	Timestamp   int64         `json:"timestamp"`
+	Path         string        `json:"Path"`
+	BaseAddress  types.Address `json:"baseAddress"`
+	Crypto       CryptoData    `json:"crypto"`
+	Version      int           `json:"version"`
+	Timestamp    int64         `json:"timestamp"`
+	DefaultAlgID *uint8        `json:"defaultAlgId,omitempty"`
+	SeedMode     string        `json:"seedMode,omitempty"`
 }
 
-// Encrypt encrypts ks's raw entropy into a KeyFile using the current Unix timestamp.
+func keyFileV2AAD(seedMode string, algID uint8, baseAddr types.Address) []byte {
+	return []byte(fmt.Sprintf("zenon:v2:%s:%d:%s", seedMode, algID, baseAddr.String()))
+}
+
+// Encrypt encrypts ks into a KeyFile using the current Unix timestamp
+// (Version 1 for classical BIP-39 wallets; Version 2 automatically for standalone PQ-seed wallets).
 func (ks *KeyStore) Encrypt(password string) (*KeyFile, error) {
 	return ks.EncryptAt(password, time.Now().Unix())
+}
+
+// EncryptV2 encrypts ks into a KeyFile Version 2 recording defaultAlgID ({0x00, 0x01, 0x02, 0x03, 0x81})
+// and authenticating the metadata in AES-256-GCM AAD.
+func (ks *KeyStore) EncryptV2(password string, defaultAlgID uint8) (*KeyFile, error) {
+	return ks.EncryptV2At(password, defaultAlgID, time.Now().Unix())
 }
 
 // EncryptAt encrypts ks's raw entropy into a KeyFile with an explicit Unix timestamp.
@@ -116,6 +132,14 @@ func (ks *KeyStore) EncryptAt(password string, timestamp int64) (*KeyFile, error
 	if ks == nil {
 		return nil, ErrKeyStoreLocked
 	}
+	ks.mu.RLock()
+	isPQOnly := len(ks.PQSeed) == PQSeedBytes && len(ks.Entropy) == 0
+	defAlg := ks.DefaultAlgID
+	ks.mu.RUnlock()
+	if isPQOnly || defAlg != crypto.AlgEd25519 {
+		return ks.EncryptV2At(password, defAlg, timestamp)
+	}
+
 	ks.mu.RLock()
 	if !isValidEntropyLength(len(ks.Entropy)) {
 		ks.mu.RUnlock()
@@ -127,6 +151,82 @@ func (ks *KeyStore) EncryptAt(password string, timestamp int64) (*KeyFile, error
 	ks.mu.RUnlock()
 	defer clear(entCopy)
 
+	return sealKeyFilePayload(password, entCopy, []byte(KeyFileAAD), baseAddr, KeyFileVersion, timestamp, nil, "")
+}
+
+// EncryptV2At encrypts ks into a Version 2 KeyFile with an explicit Unix timestamp.
+func (ks *KeyStore) EncryptV2At(password string, defaultAlgID uint8, timestamp int64) (*KeyFile, error) {
+	if ks == nil {
+		return nil, ErrKeyStoreLocked
+	}
+	if defaultAlgID != crypto.AlgEd25519 && !crypto.IsSupportedUserAuthAlg(defaultAlgID) {
+		return nil, crypto.ErrUnsupportedPQAlg
+	}
+
+	ks.mu.RLock()
+	var (
+		secret   []byte
+		seedMode string
+	)
+	if len(ks.PQSeed) == PQSeedBytes && len(ks.Entropy) == 0 {
+		if !isStandalonePQAlg(defaultAlgID) {
+			ks.mu.RUnlock()
+			return nil, crypto.ErrUnsupportedPQAlg
+		}
+		secret = make([]byte, PQSeedBytes)
+		copy(secret, ks.PQSeed)
+		seedMode = SeedModePQ256
+	} else if isValidEntropyLength(len(ks.Entropy)) {
+		secret = make([]byte, len(ks.Entropy))
+		copy(secret, ks.Entropy)
+		seedMode = SeedModeBIP39
+	} else {
+		ks.mu.RUnlock()
+		return nil, ErrKeyStoreLocked
+	}
+	ks.mu.RUnlock()
+	defer clear(secret)
+
+	var baseAddr types.Address
+	switch defaultAlgID {
+	case crypto.AlgEd25519:
+		kp, err := ks.DeriveForIndexPath(0)
+		if err != nil {
+			return nil, err
+		}
+		baseAddr = kp.Address
+		kp.Zeroize()
+	case crypto.AlgHybridEdMLDSA44:
+		kp, err := ks.DeriveHybridForIndex(0)
+		if err != nil {
+			return nil, err
+		}
+		baseAddr = kp.Address
+		kp.Zeroize()
+	default:
+		kp, err := ks.DerivePQForIndex(defaultAlgID, 0)
+		if err != nil {
+			return nil, err
+		}
+		baseAddr = kp.Address
+		kp.Zeroize()
+	}
+
+	algCopy := defaultAlgID
+	aad := keyFileV2AAD(seedMode, algCopy, baseAddr)
+	return sealKeyFilePayload(password, secret, aad, baseAddr, KeyFileVersionV2, timestamp, &algCopy, seedMode)
+}
+
+func sealKeyFilePayload(
+	password string,
+	plaintext []byte,
+	aad []byte,
+	baseAddr types.Address,
+	version int,
+	timestamp int64,
+	defaultAlg *uint8,
+	seedMode string,
+) (*KeyFile, error) {
 	salt := make([]byte, Argon2SaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return nil, err
@@ -150,7 +250,7 @@ func (ks *KeyStore) EncryptAt(password string, timestamp int64) (*KeyFile, error
 	if err != nil {
 		return nil, err
 	}
-	ciphertext := gcm.Seal(nil, nonce, entCopy, []byte(KeyFileAAD))
+	ciphertext := gcm.Seal(nil, nonce, plaintext, aad)
 
 	return &KeyFile{
 		BaseAddress: baseAddr,
@@ -161,8 +261,10 @@ func (ks *KeyStore) EncryptAt(password string, timestamp int64) (*KeyFile, error
 			KDF:          KeyFileKDF,
 			Nonce:        nonce,
 		},
-		Timestamp: timestamp,
-		Version:   KeyFileVersion,
+		Timestamp:    timestamp,
+		Version:      version,
+		DefaultAlgID: defaultAlg,
+		SeedMode:     seedMode,
 	}, nil
 }
 
@@ -172,7 +274,29 @@ func (kf *KeyFile) ValidateHeader() error {
 	if kf == nil {
 		return ErrInvalidCipherData
 	}
-	if kf.Version != KeyFileVersion {
+	switch kf.Version {
+	case KeyFileVersion:
+		if kf.DefaultAlgID != nil || kf.SeedMode != "" {
+			return ErrInvalidCipherData
+		}
+	case KeyFileVersionV2:
+		if kf.DefaultAlgID == nil {
+			return ErrInvalidCipherData
+		}
+		alg := *kf.DefaultAlgID
+		if alg != crypto.AlgEd25519 && !crypto.IsSupportedUserAuthAlg(alg) {
+			return ErrInvalidCipherData
+		}
+		switch kf.SeedMode {
+		case SeedModeBIP39:
+		case SeedModePQ256:
+			if !isStandalonePQAlg(alg) {
+				return ErrInvalidCipherData
+			}
+		default:
+			return ErrInvalidCipherData
+		}
+	default:
 		return ErrUnsupportedKeyFileVersion
 	}
 	if kf.Crypto.CipherName != KeyFileCipherName {
@@ -194,8 +318,8 @@ func (kf *KeyFile) ValidateHeader() error {
 }
 
 // Decrypt validates the KeyFile header (including 12-byte nonce before Argon2id),
-// decrypts the entropy using Argon2id + AES-256-GCM (AAD="zenon"), reconstructs the KeyStore,
-// and verifies that the derived BaseAddress matches kf.BaseAddress.
+// decrypts the entropy or standalone 256-bit PQ seed using Argon2id + AES-256-GCM,
+// reconstructs the KeyStore, and verifies that the derived BaseAddress matches kf.BaseAddress.
 func (kf *KeyFile) Decrypt(password string) (*KeyStore, error) {
 	if err := kf.ValidateHeader(); err != nil {
 		return nil, err
@@ -223,20 +347,73 @@ func (kf *KeyFile) Decrypt(password string) (*KeyStore, error) {
 		return nil, err
 	}
 
-	entropy, err := gcm.Open(nil, kf.Crypto.Nonce, kf.Crypto.CipherData, []byte(KeyFileAAD))
+	aad := []byte(KeyFileAAD)
+	if kf.Version == KeyFileVersionV2 {
+		aad = keyFileV2AAD(kf.SeedMode, *kf.DefaultAlgID, kf.BaseAddress)
+	}
+
+	secret, err := gcm.Open(nil, kf.Crypto.Nonce, kf.Crypto.CipherData, aad)
 	if err != nil {
 		return nil, ErrDecryptFailed
 	}
-	defer clear(entropy)
+	defer clear(secret)
 
-	ks, err := NewKeyStoreFromEntropy(entropy)
+	if kf.Version == KeyFileVersion {
+		ks, err := NewKeyStoreFromEntropy(secret)
+		if err != nil {
+			return nil, err
+		}
+		if ks.BaseAddress != kf.BaseAddress {
+			ks.Zeroize()
+			return nil, ErrKeyFileAddressMismatch
+		}
+		return ks, nil
+	}
+
+	alg := *kf.DefaultAlgID
+	if kf.SeedMode == SeedModePQ256 {
+		ks, err := NewKeyStoreFromPQSeed(secret, alg)
+		if err != nil {
+			return nil, err
+		}
+		if ks.BaseAddress != kf.BaseAddress {
+			ks.Zeroize()
+			return nil, ErrKeyFileAddressMismatch
+		}
+		return ks, nil
+	}
+
+	ks, err := NewKeyStoreFromEntropy(secret)
 	if err != nil {
 		return nil, err
 	}
-	if ks.BaseAddress != kf.BaseAddress {
+	ks.DefaultAlgID = alg
+	var expectedAddr types.Address
+	switch alg {
+	case crypto.AlgEd25519:
+		expectedAddr = ks.BaseAddress
+	case crypto.AlgHybridEdMLDSA44:
+		kp, dErr := ks.DeriveHybridForIndex(0)
+		if dErr != nil {
+			ks.Zeroize()
+			return nil, dErr
+		}
+		expectedAddr = kp.Address
+		kp.Zeroize()
+	default:
+		kp, dErr := ks.DerivePQForIndex(alg, 0)
+		if dErr != nil {
+			ks.Zeroize()
+			return nil, dErr
+		}
+		expectedAddr = kp.Address
+		kp.Zeroize()
+	}
+	if expectedAddr != kf.BaseAddress {
 		ks.Zeroize()
 		return nil, ErrKeyFileAddressMismatch
 	}
+	ks.BaseAddress = expectedAddr
 	return ks, nil
 }
 

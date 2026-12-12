@@ -31,13 +31,27 @@ func (p *nodeNetworkProvider) NetworkInfo() rpc.NetworkInfoResponse {
 	p.node.stateMu.RLock()
 	srv := p.node.p2pServer
 	selfID := p.node.selfNodeID
+	pqNetKey := p.node.pqNetKey
 	p.node.stateMu.RUnlock()
 
-	var selfPub string
+	var (
+		selfPub    string
+		selfPQPub  string
+		selfPQAddr string
+	)
 	if srv != nil {
 		selfPub = srv.SelfID().Hex()
-	} else if !selfID.IsZero() {
-		selfPub = selfID.Hex()
+		if pqID := srv.PQSelfID(); !pqID.IsZero() {
+			selfPQPub = pqID.Hex()
+		}
+		selfPQAddr = srv.PQListenAddr()
+	} else {
+		if !selfID.IsZero() {
+			selfPub = selfID.Hex()
+		}
+		if pqNetKey != nil {
+			selfPQPub = pqNetKey.NodeID().Hex()
+		}
 	}
 
 	var peerInfos []p2p.PeerInfo
@@ -46,10 +60,15 @@ func (p *nodeNetworkProvider) NetworkInfo() rpc.NetworkInfoResponse {
 	}
 	peers := make([]rpc.PeerNetworkInfo, 0, len(peerInfos))
 	for _, pi := range peerInfos {
+		var peerPQ string
+		if !pi.PQID.IsZero() {
+			peerPQ = pi.PQID.Hex()
+		}
 		peers = append(peers, rpc.PeerNetworkInfo{
-			PublicKey: pi.ID.Hex(),
-			IP:        extractPeerIP(pi.RemoteAddr),
-			Name:      pi.Name,
+			PublicKey:   pi.ID.Hex(),
+			PQPublicKey: peerPQ,
+			IP:          extractPeerIP(pi.RemoteAddr),
+			Name:        pi.Name,
 		})
 	}
 
@@ -57,9 +76,11 @@ func (p *nodeNetworkProvider) NetworkInfo() rpc.NetworkInfoResponse {
 		NumPeers: len(peers),
 		Peers:    peers,
 		Self: rpc.PeerNetworkInfo{
-			PublicKey: selfPub,
-			IP:        "127.0.0.1",
-			Name:      "*self*",
+			PublicKey:   selfPub,
+			PQPublicKey: selfPQPub,
+			PQMultiaddr: selfPQAddr,
+			IP:          "127.0.0.1",
+			Name:        "*self*",
 		},
 	}
 }

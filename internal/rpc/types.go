@@ -167,9 +167,11 @@ func toRPCError(err error) *RPCError {
 
 // PeerNetworkInfo describes one connected P2P peer for stats.networkInfo.
 type PeerNetworkInfo struct {
-	PublicKey string `json:"publicKey"`
-	IP        string `json:"ip"`
-	Name      string `json:"name"`
+	PublicKey   string `json:"publicKey"`
+	PQPublicKey string `json:"pqPublicKey,omitempty"`
+	PQMultiaddr string `json:"pqMultiaddr,omitempty"`
+	IP          string `json:"ip"`
+	Name        string `json:"name"`
 }
 
 // NetworkInfoResponse matches stats.networkInfo (spec/08 §3.2).

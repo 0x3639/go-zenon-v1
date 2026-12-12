@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 )
 
-// AllNamespaces returns the exact 15 standard Zenon JSON-RPC 2.0 namespaces
-// (spec/08 §3.2 rpc.modules).
+// AllNamespaces returns the 16 Zenon JSON-RPC 2.0 namespaces
+// (spec/08 §3.2 rpc.modules + Post-Quantum embedded.auth).
 func AllNamespaces() []string {
 	return []string{
 		"rpc",
@@ -24,6 +24,7 @@ func AllNamespaces() []string {
 		"embedded.ptlc",
 		"embedded.bridge",
 		"embedded.liquidity",
+		"embedded.auth",
 	}
 }
 
@@ -37,6 +38,9 @@ func registerAllAPIs(d *Dispatcher, b *Backend, subs *SubscriptionManager, enabl
 	}
 	registerEmbeddedCoreAPIs(d, b, enabled)
 	registerEmbeddedExtAPIs(d, b, enabled)
+	if enabled["embedded.auth"] {
+		registerEmbeddedAuthAPI(d, b)
+	}
 }
 
 func registerRPCAPI(d *Dispatcher) {

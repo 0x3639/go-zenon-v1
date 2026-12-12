@@ -3,6 +3,7 @@ package wallet
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha3"
 	"errors"
 	"sync"
 
@@ -15,14 +16,23 @@ const (
 	EntropyBytes128 = 16
 	// DefaultEntropyBytes is 256-bit entropy (24 BIP-39 words).
 	DefaultEntropyBytes = 32
+	// PQSeedBytes is the 32-byte (256-bit) standalone CSPRNG seed size for non-mnemonic PQ KeyFile v2 wallets.
+	PQSeedBytes = 32
 	// MaxSearchIndex is the default maximum number of derived accounts scanned by FindAddress.
 	MaxSearchIndex uint32 = 128
+
+	// SeedModeBIP39 indicates a BIP-39 mnemonic-backed KeyStore.
+	SeedModeBIP39 = "bip39"
+	// SeedModePQ256 indicates a standalone 256-bit CSPRNG PQ seed KeyStore (no classical BIP-39 mnemonic).
+	SeedModePQ256 = "pq-seed-256"
 )
 
 var (
 	ErrInvalidEntropyLength = errors.New("wallet: entropy must be 16, 20, 24, 28, or 32 bytes")
+	ErrInvalidPQSeedLength  = errors.New("wallet: standalone PQ seed must be 32 bytes")
 	ErrKeyStoreLocked       = errors.New("wallet: keystore is zeroized or uninitialized")
 	ErrAddressNotFound      = errors.New("wallet: address not found within search index limit")
+	ErrBIP39Required        = errors.New("wallet: classical Ed25519 derivation requires a BIP-39 keystore")
 )
 
 func isValidEntropyLength(n int) bool {
@@ -66,11 +76,66 @@ func (kp *KeyPair) Zeroize() {
 // Mnemonic() call) so Zeroize() scrubs every byte of mnemonic memory in place.
 // Callers must invoke Zeroize() when done to wipe sensitive key material from memory.
 type KeyStore struct {
-	mu          sync.RWMutex
-	Entropy     []byte
-	Seed        []byte
-	mnemonicBuf []byte
-	BaseAddress types.Address
+	mu           sync.RWMutex
+	Entropy      []byte
+	PQSeed       []byte // non-nil (32B) iff SeedMode == SeedModePQ256
+	Seed         []byte
+	mnemonicBuf  []byte
+	DefaultAlgID uint8
+	SeedMode     string
+	BaseAddress  types.Address
+}
+
+func isStandalonePQAlg(algID uint8) bool {
+	return algID == crypto.AlgMLDSA44 || algID == crypto.AlgFNDSA512 || algID == crypto.AlgSLHDSA128s
+}
+
+// NewRandomPQSeedKeyStore generates a fresh 256-bit CSPRNG standalone PQ KeyStore
+// (no classical BIP-39 mnemonic or 0x00 base address) for defaultAlgID in {0x01, 0x02, 0x03}.
+func NewRandomPQSeedKeyStore(defaultAlgID uint8) (*KeyStore, error) {
+	if !isStandalonePQAlg(defaultAlgID) {
+		return nil, crypto.ErrUnsupportedPQAlg
+	}
+	seed32 := make([]byte, PQSeedBytes)
+	defer clear(seed32)
+	if _, err := rand.Read(seed32); err != nil {
+		return nil, err
+	}
+	return NewKeyStoreFromPQSeed(seed32, defaultAlgID)
+}
+
+// NewKeyStoreFromPQSeed constructs a standalone 256-bit PQ KeyStore (SeedModePQ256)
+// whose BaseAddress is the index-0 0x02 PQ address for defaultAlgID in {0x01, 0x02, 0x03}.
+func NewKeyStoreFromPQSeed(seed32 []byte, defaultAlgID uint8) (*KeyStore, error) {
+	if !isStandalonePQAlg(defaultAlgID) {
+		return nil, crypto.ErrUnsupportedPQAlg
+	}
+	if len(seed32) != PQSeedBytes {
+		return nil, ErrInvalidPQSeedLength
+	}
+	pqCopy := make([]byte, PQSeedBytes)
+	copy(pqCopy, seed32)
+
+	expanded := make([]byte, 64)
+	sh := sha3.NewSHAKE256()
+	_, _ = sh.Write([]byte("zenon-pq-seed-256:v2"))
+	_, _ = sh.Write(pqCopy)
+	_, _ = sh.Read(expanded)
+
+	ks := &KeyStore{
+		PQSeed:       pqCopy,
+		Seed:         expanded,
+		DefaultAlgID: defaultAlgID,
+		SeedMode:     SeedModePQ256,
+	}
+	kp0, err := ks.DerivePQForIndex(defaultAlgID, 0)
+	if err != nil {
+		ks.Zeroize()
+		return nil, err
+	}
+	ks.BaseAddress = kp0.Address
+	kp0.Zeroize()
+	return ks, nil
 }
 
 // NewRandomKeyStore generates a new KeyStore with 32 bytes (256 bits) of CSPRNG entropy.
@@ -100,9 +165,11 @@ func NewKeyStoreFromEntropy(entropy []byte) (*KeyStore, error) {
 	seed := crypto.MnemonicBytesToSeed(mnemonicBuf, nil)
 
 	ks := &KeyStore{
-		Entropy:     entCopy,
-		Seed:        seed,
-		mnemonicBuf: mnemonicBuf,
+		Entropy:      entCopy,
+		Seed:         seed,
+		mnemonicBuf:  mnemonicBuf,
+		DefaultAlgID: crypto.AlgEd25519,
+		SeedMode:     SeedModeBIP39,
 	}
 
 	kp0, err := ks.DeriveForIndexPath(0)
@@ -174,9 +241,13 @@ func (ks *KeyStore) DeriveForIndexPath(index uint32) (*KeyPair, error) {
 		return nil, ErrKeyStoreLocked
 	}
 	ks.mu.RLock()
-	if len(ks.Entropy) == 0 || len(ks.Seed) == 0 {
+	if len(ks.Seed) == 0 {
 		ks.mu.RUnlock()
 		return nil, ErrKeyStoreLocked
+	}
+	if len(ks.Entropy) == 0 {
+		ks.mu.RUnlock()
+		return nil, ErrBIP39Required
 	}
 	entCopy := make([]byte, len(ks.Entropy))
 	copy(entCopy, ks.Entropy)
@@ -242,10 +313,14 @@ func (ks *KeyStore) Zeroize() {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	clear(ks.Entropy)
+	clear(ks.PQSeed)
 	clear(ks.Seed)
 	clear(ks.mnemonicBuf)
 	ks.Entropy = nil
+	ks.PQSeed = nil
 	ks.Seed = nil
 	ks.mnemonicBuf = nil
+	ks.DefaultAlgID = 0
+	ks.SeedMode = ""
 	ks.BaseAddress = types.ZeroAddress
 }

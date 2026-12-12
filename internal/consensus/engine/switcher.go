@@ -425,6 +425,34 @@ func (s *ConsensusSwitcher) acquireV2() *v2Slot {
 // Name returns "consensus-switcher".
 func (s *ConsensusSwitcher) Name() string { return switcherEngineName }
 
+type momentumProducerResolver interface {
+	ResolveMomentumProducer(ms *chain.MomentumStore, m *nom.Momentum) (types.Address, bool)
+}
+
+// ResolveMomentumProducer resolves the canonical elected slot producer address
+// for momentum m against ms via the active consensus engine at m.Height.
+func (s *ConsensusSwitcher) ResolveMomentumProducer(ms *chain.MomentumStore, m *nom.Momentum) (types.Address, bool) {
+	if ms == nil || m == nil || m.Height <= 1 {
+		return types.ZeroAddress, false
+	}
+	s.mu.RLock()
+	v1, hasV2 := s.v1, s.v2 != nil
+	s.mu.RUnlock()
+
+	if hasV2 && s.sporkID != types.ZeroHash && s.sporks != nil && s.sporks.IsSporkActiveAt(m.Height, s.sporkID) {
+		if sl := s.acquireV2(); sl != nil {
+			defer sl.release()
+			if r, ok := sl.eng.(momentumProducerResolver); ok {
+				return r.ResolveMomentumProducer(ms, m)
+			}
+		}
+	}
+	if r, ok := v1.(momentumProducerResolver); ok {
+		return r.ResolveMomentumProducer(ms, m)
+	}
+	return types.ZeroAddress, false
+}
+
 func (s *ConsensusSwitcher) currentHeight() uint64 {
 	s.mu.RLock()
 	mp := s.pool

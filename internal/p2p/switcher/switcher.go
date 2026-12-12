@@ -31,13 +31,19 @@ const (
 var (
 	ErrInvalidBackendMode = errors.New("p2p switcher: invalid backend mode (want \"\", \"auto\", \"libp2p\", or \"legacy\")")
 	ErrBackendSwapping    = errors.New("p2p switcher: backend cutover in progress")
+	ErrLegacySunsetActive = errors.New("p2p switcher: legacy P2P transport is disabled after LegacyCryptoSunsetSpork")
 )
 
 // Config configures a SwitcherServer managing Legacy DevP2P -> Modern libp2p cutover
-// gated on types.Libp2pSpork (spec/08 §1.3, OWNERSHIP.tsv line 11).
+// gated on types.Libp2pSpork and pure-PQ /znn/tls-pq/1.0.0 cutover gated on
+// types.LegacyCryptoSunsetSpork (spec/08 §1.3, OWNERSHIP.tsv line 11).
 type Config struct {
-	Key           *p2p.PrivateKey
-	Backend       string // "", "auto", "libp2p", "legacy"
+	Key     *p2p.PrivateKey
+	PQKey   *p2p.PQPrivateKey
+	Backend string // "", "auto", "libp2p", "legacy"
+	// PQSeeders are operator-configured ML-DSA-44 /p2p/<Qm...> multiaddrs merged
+	// into Libp2p.BootstrapPeers whenever pure-PQ /znn/tls-pq/1.0.0 security is active.
+	PQSeeders     []string
 	Legacy        legacy.ServerConfig
 	Libp2p        libp2p.ServerConfig
 	IsSporkActive func(types.SporkId) bool
@@ -54,7 +60,8 @@ type Config struct {
 }
 
 // SwitcherServer implements p2p.Server with live Libp2pSpork cutover from
-// legacy.LegacyServer to libp2p.Libp2pServer (OWNERSHIP.tsv line 11).
+// legacy.LegacyServer to libp2p.Libp2pServer and live LegacyCryptoSunsetSpork
+// cutover to pure-PQ /znn/tls-pq/1.0.0 (OWNERSHIP.tsv line 11).
 //
 // Lock ordering (rank L2): stopMu -> mu.
 // Network I/O (legacy.Stop / libp2p.Start) is ALWAYS performed outside mu.
@@ -64,19 +71,27 @@ type SwitcherServer struct {
 	selfID p2p.NodeID
 	logger common.Logger
 
-	stopMu   sync.Mutex
-	mu       sync.RWMutex
-	active   p2p.Server
-	backend  string
-	started  bool
-	stopped  bool
-	tg       *common.TaskGroup
-	swapOnce sync.Once
+	stopMu       sync.Mutex
+	mu           sync.RWMutex
+	active       p2p.Server
+	backend      string
+	pqOnlyActive bool
+	started      bool
+	stopped      bool
+	tg           *common.TaskGroup
+	swapOnce     sync.Once
+	pqSwapOnce   sync.Once
 }
 
 // NewServer constructs a SwitcherServer.
 func NewServer(cfg Config) (*SwitcherServer, error) {
-	if cfg.Key == nil {
+	if cfg.PQKey != nil && cfg.Libp2p.PQKey == nil {
+		cfg.Libp2p.PQKey = cfg.PQKey
+	}
+	if cfg.PQKey == nil && cfg.Libp2p.PQKey != nil {
+		cfg.PQKey = cfg.Libp2p.PQKey
+	}
+	if cfg.Key == nil && !(cfg.Libp2p.PQKey != nil && (cfg.Libp2p.UsePQIdentity || cfg.Libp2p.RequirePQSecurity)) {
 		return nil, p2p.ErrInvalidPrivateKey
 	}
 	mode := strings.ToLower(strings.TrimSpace(cfg.Backend))
@@ -87,6 +102,9 @@ func NewServer(cfg Config) (*SwitcherServer, error) {
 	case ModeAuto, ModeLibp2p, ModeLegacy:
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrInvalidBackendMode, cfg.Backend)
+	}
+	if mode == ModeLegacy && cfg.Key == nil {
+		return nil, p2p.ErrInvalidPrivateKey
 	}
 
 	if cfg.Legacy.Key == nil {
@@ -114,11 +132,19 @@ func NewServer(cfg Config) (*SwitcherServer, error) {
 		}
 	}
 
+	var selfID p2p.NodeID
+	if (cfg.Libp2p.UsePQIdentity || cfg.Libp2p.RequirePQSecurity || cfg.Key == nil) && cfg.Libp2p.PQKey != nil {
+		selfID = cfg.Libp2p.PQKey.NodeID()
+	} else if cfg.Key != nil {
+		selfID = cfg.Key.NodeID()
+	}
+
 	return &SwitcherServer{
-		cfg:    cfg,
-		mode:   mode,
-		selfID: cfg.Key.NodeID(),
-		logger: cfg.Logger,
+		cfg:          cfg,
+		mode:         mode,
+		selfID:       selfID,
+		pqOnlyActive: cfg.Libp2p.RequirePQSecurity,
+		logger:       cfg.Logger,
 	}, nil
 }
 
@@ -162,6 +188,52 @@ func BuildCutoverBootstrapPeers(selfID p2p.NodeID, seeders []string) []string {
 // stay subject to libp2p's per-origin caps (LUP-179).
 func BuildCutoverDialHints(selfID p2p.NodeID, peers []p2p.PeerInfo, discNodes []*p2p.Enode) []string {
 	return cutoverMultiaddrs(selfID, peers, nil, discNodes)
+}
+
+// BuildPQCutoverDialHints converts connected or recently seen hybrid/PQ libp2p
+// peer snapshots into deduplicated pure-PQ /p2p/<pqPeerID> dial-hint multiaddrs
+// for LegacyCryptoSunsetSpork (Spork #14) cutover. Dynamic peers remain untrusted
+// dial hints subject to per-origin inbound caps (LUP-179).
+func BuildPQCutoverDialHints(pqSelfID p2p.NodeID, peers []p2p.PeerInfo) []string {
+	if len(peers) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(peers))
+	var out []string
+	for _, pi := range peers {
+		pqID := pi.PQID
+		if pqID.IsZero() && pi.ID.IsPQNodeID() {
+			pqID = pi.ID
+		}
+		if !pqID.IsPQNodeID() || pqID == pqSelfID {
+			continue
+		}
+		ip, remotePort, ok := libp2p.ExtractRemoteIPPort(pi.RemoteAddr)
+		if !ok {
+			continue
+		}
+		var listenPort uint16
+		if pi.Inbound {
+			listenPort = pi.ListenPort
+		} else if remotePort > 0 {
+			listenPort = remotePort
+		} else {
+			listenPort = pi.ListenPort
+		}
+		if listenPort == 0 {
+			continue
+		}
+		maddr, err := libp2p.PQEndpointToMultiaddr(pqID, ip, listenPort)
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[maddr]; dup {
+			continue
+		}
+		seen[maddr] = struct{}{}
+		out = append(out, maddr)
+	}
+	return out
 }
 
 // cutoverMultiaddrs converts legacy peer snapshots, enode:// strings and
@@ -288,7 +360,33 @@ func withoutStrings(list, exclude []string) []string {
 	return out
 }
 
-func (s *SwitcherServer) buildLibp2pServer() (p2p.Server, error) {
+// preserveBoundListenAddrLocked substitutes oldListen's bound TCP port into
+// s.cfg.Libp2p.ListenAddr ONLY when Libp2p.ListenAddr was configured with port 0
+// (ephemeral port), preserving the configured host (e.g. "", "0.0.0.0", "::",
+// "127.0.0.1") verbatim so wildcard or dual-stack listeners are never narrowed.
+func (s *SwitcherServer) preserveBoundListenAddrLocked(oldListen string) {
+	_, boundPort, ok := libp2p.ExtractRemoteIPPort(oldListen)
+	if !ok || boundPort == 0 {
+		return
+	}
+	cfgAddr := strings.TrimSpace(s.cfg.Libp2p.ListenAddr)
+	if cfgAddr == "" {
+		return
+	}
+	if strings.HasPrefix(cfgAddr, "/") {
+		if strings.Contains(cfgAddr, "/tcp/0") {
+			s.cfg.Libp2p.ListenAddr = strings.Replace(cfgAddr, "/tcp/0", fmt.Sprintf("/tcp/%d", boundPort), 1)
+		}
+		return
+	}
+	cfgHost, cfgPortStr, err := net.SplitHostPort(cfgAddr)
+	if err != nil || cfgPortStr != "0" {
+		return
+	}
+	s.cfg.Libp2p.ListenAddr = net.JoinHostPort(cfgHost, strconv.Itoa(int(boundPort)))
+}
+
+func (s *SwitcherServer) buildLibp2pServer(forcePQOnly bool) (p2p.Server, error) {
 	if s.cfg.NewLibp2p != nil {
 		return s.cfg.NewLibp2p()
 	}
@@ -297,6 +395,10 @@ func (s *SwitcherServer) buildLibp2pServer() (p2p.Server, error) {
 	lpCfg.BootstrapPeers = append([]string(nil), s.cfg.Libp2p.BootstrapPeers...)
 	lpCfg.DialHints = append([]string(nil), s.cfg.Libp2p.DialHints...)
 	s.mu.RUnlock()
+	if forcePQOnly {
+		lpCfg.UsePQIdentity = true
+		lpCfg.RequirePQSecurity = true
+	}
 	return libp2p.NewServer(lpCfg)
 }
 
@@ -307,12 +409,26 @@ func (s *SwitcherServer) isLibp2pSporkActive() bool {
 	return s.cfg.IsSporkActive(types.Libp2pSpork)
 }
 
-// Start starts the initial backend according to Backend mode and Libp2pSpork state.
-// In "auto" mode when Libp2pSpork is not yet active, starts legacy.Server and launches
-// a 1s spork watcher inside TaskGroup for live cutover.
+func (s *SwitcherServer) isSunsetSporkActive() bool {
+	if s.cfg.IsSporkActive == nil {
+		return false
+	}
+	return s.cfg.IsSporkActive(types.LegacyCryptoSunsetSpork)
+}
+
+// Start starts the initial backend according to Backend mode and Libp2pSpork /
+// LegacyCryptoSunsetSpork state.
 func (s *SwitcherServer) Start(ctx context.Context) error {
 	s.stopMu.Lock()
 	defer s.stopMu.Unlock()
+
+	sunsetActive := s.isSunsetSporkActive()
+	if sunsetActive && s.mode == ModeLegacy {
+		return ErrLegacySunsetActive
+	}
+	if sunsetActive && s.cfg.NewLibp2p == nil && s.cfg.Libp2p.PQKey == nil {
+		return p2p.ErrInvalidPQPrivateKey
+	}
 
 	s.mu.Lock()
 	if s.started {
@@ -325,18 +441,27 @@ func (s *SwitcherServer) Start(ctx context.Context) error {
 	}
 	tg := common.NewTaskGroup(ctx)
 	s.tg = tg
+	selfID := s.selfID
 	s.mu.Unlock()
 
-	startLibp2p := s.mode == ModeLibp2p || (s.mode == ModeAuto && s.isLibp2pSporkActive())
+	forcePQOnly := sunsetActive || s.cfg.Libp2p.RequirePQSecurity
+	startLibp2p := forcePQOnly || s.mode == ModeLibp2p ||
+		(s.mode == ModeAuto && (s.isLibp2pSporkActive() || s.cfg.Libp2p.UsePQIdentity || s.cfg.Key == nil))
 	var (
 		srv         p2p.Server
 		backendName string
 		err         error
 	)
 	if startLibp2p {
-		if s.mode == ModeAuto && len(s.cfg.Legacy.Seeders) > 0 {
+		usePQHost := forcePQOnly || s.cfg.Libp2p.UsePQIdentity || s.cfg.Key == nil
+		if usePQHost && len(s.cfg.PQSeeders) > 0 {
+			s.mu.Lock()
+			s.cfg.Libp2p.BootstrapPeers = mergeUniqueStrings(s.cfg.Libp2p.BootstrapPeers, s.cfg.PQSeeders)
+			s.mu.Unlock()
+		}
+		if !forcePQOnly && s.mode == ModeAuto && len(s.cfg.Legacy.Seeders) > 0 {
 			// Configured Seeders are operator-chosen, so they may join the exempt bootstrap set.
-			migrated := BuildCutoverBootstrapPeers(s.selfID, s.cfg.Legacy.Seeders)
+			migrated := BuildCutoverBootstrapPeers(selfID, s.cfg.Legacy.Seeders)
 			if len(migrated) > 0 {
 				s.mu.Lock()
 				s.cfg.Libp2p.BootstrapPeers = mergeUniqueStrings(s.cfg.Libp2p.BootstrapPeers, migrated)
@@ -344,7 +469,7 @@ func (s *SwitcherServer) Start(ctx context.Context) error {
 			}
 		}
 		backendName = ModeLibp2p
-		srv, err = s.buildLibp2pServer()
+		srv, err = s.buildLibp2pServer(forcePQOnly)
 	} else {
 		backendName = ModeLegacy
 		srv, err = s.cfg.NewLegacy()
@@ -361,10 +486,17 @@ func (s *SwitcherServer) Start(ctx context.Context) error {
 	s.mu.Lock()
 	s.active = srv
 	s.backend = backendName
+	if forcePQOnly {
+		s.pqOnlyActive = true
+	}
+	if srvID := srv.SelfID(); !srvID.IsZero() {
+		s.selfID = srvID
+	}
+	needWatcher := s.cfg.IsSporkActive != nil && !s.pqOnlyActive
 	s.started = true
 	s.mu.Unlock()
 
-	if s.mode == ModeAuto && backendName == ModeLegacy {
+	if needWatcher {
 		tg.Go(s.watchSporkLoop)
 	}
 	return nil
@@ -379,9 +511,27 @@ func (s *SwitcherServer) watchSporkLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if s.isLibp2pSporkActive() {
+			s.mu.RLock()
+			curBackend := s.backend
+			pqDone := s.pqOnlyActive
+			s.mu.RUnlock()
+
+			sunset := s.isSunsetSporkActive()
+			if curBackend == ModeLegacy && (sunset || (s.mode == ModeAuto && s.isLibp2pSporkActive())) {
 				s.swapOnce.Do(func() {
-					s.swap(ctx)
+					s.swap(ctx, sunset)
+				})
+				s.mu.RLock()
+				pqDone = s.pqOnlyActive
+				s.mu.RUnlock()
+				if pqDone || s.cfg.IsSporkActive == nil {
+					return
+				}
+				continue
+			}
+			if !pqDone && sunset {
+				s.pqSwapOnce.Do(func() {
+					s.swapToPQOnly(ctx)
 				})
 				return
 			}
@@ -394,7 +544,7 @@ func (s *SwitcherServer) watchSporkLoop(ctx context.Context) {
 // non-exempt Libp2pServer DialHints (LUP-179), stops legacy.Server OUTSIDE mu, and binds
 // & starts libp2p.Server with exponential retry backoff (1s..60s) (OWNERSHIP.tsv line 11,
 // spec/08 §1.3).
-func (s *SwitcherServer) swap(ctx context.Context) {
+func (s *SwitcherServer) swap(ctx context.Context, forcePQOnly bool) {
 	s.stopMu.Lock()
 	defer s.stopMu.Unlock()
 
@@ -403,40 +553,136 @@ func (s *SwitcherServer) swap(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
+	if forcePQOnly && (s.mode == ModeLegacy || (s.cfg.NewLibp2p == nil && s.cfg.Libp2p.PQKey == nil)) {
+		if s.logger != nil {
+			s.logger.Error("p2p switcher: LegacyCryptoSunsetSpork active; shutting down legacy DevP2P RLPx transport",
+				"mode", s.mode, "hasPQKey", s.cfg.Libp2p.PQKey != nil)
+		}
+		oldSrv := s.active
+		s.active = nil
+		s.backend = ""
+		s.pqOnlyActive = true
+		s.mu.Unlock()
+		if oldSrv != nil {
+			_ = oldSrv.Stop()
+		}
+		return
+	}
 	oldSrv := s.active
 	s.active = nil
+	selfID := s.selfID
 	seedersSnap := append([]string(nil), s.cfg.Legacy.Seeders...)
+	pqSeedersSnap := append([]string(nil), s.cfg.PQSeeders...)
 	s.mu.Unlock()
 
 	// Only operator-configured Seeders become (origin-cap exempt) bootstrap peers.
-	migratedSeeders := BuildCutoverBootstrapPeers(s.selfID, seedersSnap)
-	var migratedHints []string
+	var migratedSeeders, migratedHints []string
+	if forcePQOnly || s.cfg.Libp2p.UsePQIdentity || s.cfg.Key == nil {
+		migratedSeeders = append(migratedSeeders, pqSeedersSnap...)
+	}
+	if !forcePQOnly {
+		migratedSeeders = append(migratedSeeders, BuildCutoverBootstrapPeers(selfID, seedersSnap)...)
+	}
+	var oldBoundListen string
 	if oldSrv != nil {
-		peerSnap := oldSrv.Peers()
-		var discNodes []*p2p.Enode
-		if legSrv, ok := oldSrv.(*legacy.LegacyServer); ok {
-			peerSnap = append(peerSnap, legSrv.RecentPeers(2*time.Minute)...)
-			if disc := legSrv.Discovery(); disc != nil {
-				discNodes = disc.Closest(s.selfID.KeccakHash(), legacy.DiscV4BucketSize)
+		oldBoundListen = oldSrv.ListenAddr()
+		if !forcePQOnly {
+			peerSnap := oldSrv.Peers()
+			var discNodes []*p2p.Enode
+			if legSrv, ok := oldSrv.(*legacy.LegacyServer); ok {
+				peerSnap = append(peerSnap, legSrv.RecentPeers(2*time.Minute)...)
+				if disc := legSrv.Discovery(); disc != nil {
+					discNodes = disc.Closest(selfID.KeccakHash(), legacy.DiscV4BucketSize)
+				}
 			}
+			// Dynamic legacy peers (including inbound ones) are dialed but never exempt.
+			migratedHints = BuildCutoverDialHints(selfID, peerSnap, discNodes)
 		}
-		// Dynamic legacy peers (including inbound ones) are dialed but never exempt.
-		migratedHints = BuildCutoverDialHints(s.selfID, peerSnap, discNodes)
 		if s.logger != nil {
-			s.logger.Info("p2p switcher: Libp2pSpork active; stopping legacy server before libp2p cutover",
-				"migratedPeers", len(migratedHints), "migratedSeeders", len(migratedSeeders))
+			s.logger.Info("p2p switcher: spork active; stopping legacy server before libp2p cutover",
+				"forcePQOnly", forcePQOnly, "migratedPeers", len(migratedHints), "migratedSeeders", len(migratedSeeders))
 		}
 		_ = oldSrv.Stop()
 	}
 
+	s.mu.Lock()
+	s.preserveBoundListenAddrLocked(oldBoundListen)
 	if len(migratedSeeders) > 0 || len(migratedHints) > 0 {
-		s.mu.Lock()
 		s.cfg.Libp2p.BootstrapPeers = mergeUniqueStrings(s.cfg.Libp2p.BootstrapPeers, migratedSeeders)
 		s.cfg.Libp2p.DialHints = mergeUniqueStrings(s.cfg.Libp2p.DialHints,
 			withoutStrings(migratedHints, s.cfg.Libp2p.BootstrapPeers))
+	}
+	s.mu.Unlock()
+
+	s.startAndInstallLibp2pLocked(ctx, forcePQOnly)
+}
+
+// swapToPQOnly stops a pre-Spork-14 hybrid Libp2pServer (which still accepted
+// Noise XX / classical Secp256k1 peers) OUTSIDE mu and starts a pure-PQ
+// /znn/tls-pq/1.0.0 Libp2pServer once LegacyCryptoSunsetSpork activates.
+func (s *SwitcherServer) swapToPQOnly(ctx context.Context) {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+
+	s.mu.Lock()
+	if s.stopped || s.pqOnlyActive {
 		s.mu.Unlock()
+		return
+	}
+	if s.cfg.NewLibp2p == nil && s.cfg.Libp2p.PQKey == nil {
+		if s.logger != nil {
+			s.logger.Error("p2p switcher: LegacyCryptoSunsetSpork active without PQKey; shutting down classical P2P transport")
+		}
+		oldSrv := s.active
+		s.active = nil
+		s.backend = ""
+		s.pqOnlyActive = true
+		s.mu.Unlock()
+		if oldSrv != nil {
+			_ = oldSrv.Stop()
+		}
+		return
+	}
+	oldSrv := s.active
+	s.active = nil
+	var pqSelfID p2p.NodeID
+	if s.cfg.Libp2p.PQKey != nil {
+		pqSelfID = s.cfg.Libp2p.PQKey.NodeID()
+	}
+	pqSeedersSnap := append([]string(nil), s.cfg.PQSeeders...)
+	s.mu.Unlock()
+
+	var (
+		migratedPQHints []string
+		oldBoundListen  string
+	)
+	if oldSrv != nil {
+		oldBoundListen = oldSrv.ListenAddr()
+		peerSnap := oldSrv.Peers()
+		if lpSrv, ok := oldSrv.(*libp2p.Libp2pServer); ok {
+			peerSnap = append(peerSnap, lpSrv.RecentPeers(2*time.Minute)...)
+		}
+		migratedPQHints = BuildPQCutoverDialHints(pqSelfID, peerSnap)
+		if s.logger != nil {
+			s.logger.Info("p2p switcher: LegacyCryptoSunsetSpork active; stopping hybrid libp2p server for pure-PQ /znn/tls-pq/1.0.0 cutover",
+				"migratedPQPeers", len(migratedPQHints), "pqSeeders", len(pqSeedersSnap))
+		}
+		_ = oldSrv.Stop()
 	}
 
+	s.mu.Lock()
+	s.preserveBoundListenAddrLocked(oldBoundListen)
+	if len(pqSeedersSnap) > 0 || len(migratedPQHints) > 0 {
+		s.cfg.Libp2p.BootstrapPeers = mergeUniqueStrings(s.cfg.Libp2p.BootstrapPeers, pqSeedersSnap)
+		s.cfg.Libp2p.DialHints = mergeUniqueStrings(s.cfg.Libp2p.DialHints,
+			withoutStrings(migratedPQHints, s.cfg.Libp2p.BootstrapPeers))
+	}
+	s.mu.Unlock()
+
+	s.startAndInstallLibp2pLocked(ctx, true)
+}
+
+func (s *SwitcherServer) startAndInstallLibp2pLocked(ctx context.Context, forcePQOnly bool) {
 	backoff := s.cfg.SwapRetryBase
 	for {
 		if ctx.Err() != nil {
@@ -449,7 +695,8 @@ func (s *SwitcherServer) swap(ctx context.Context) {
 			return
 		}
 
-		newSrv, err := s.buildLibp2pServer()
+		purePQ := forcePQOnly || s.isSunsetSporkActive()
+		newSrv, err := s.buildLibp2pServer(purePQ)
 		if err == nil {
 			err = newSrv.Start(ctx)
 		}
@@ -462,10 +709,16 @@ func (s *SwitcherServer) swap(ctx context.Context) {
 			}
 			s.active = newSrv
 			s.backend = ModeLibp2p
+			if purePQ {
+				s.pqOnlyActive = true
+			}
+			if srvID := newSrv.SelfID(); !srvID.IsZero() {
+				s.selfID = srvID
+			}
 			s.mu.Unlock()
 
 			if s.logger != nil {
-				s.logger.Info("p2p switcher: libp2p cutover complete", "listen", newSrv.ListenAddr())
+				s.logger.Info("p2p switcher: libp2p cutover complete", "listen", newSrv.ListenAddr(), "purePQ", purePQ)
 			}
 			if s.cfg.OnSwapped != nil {
 				s.cfg.OnSwapped(newSrv)
@@ -526,9 +779,40 @@ func (s *SwitcherServer) ActiveBackend() string {
 	return s.backend
 }
 
-// SelfID returns the shared 64-byte secp256k1 NodeID (identical across Legacy and libp2p).
+// IsPQOnlyActive reports whether the switcher has enforced pure-PQ
+// /znn/tls-pq/1.0.0 security (Noise XX and Legacy RLPx disabled).
+func (s *SwitcherServer) IsPQOnlyActive() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.pqOnlyActive
+}
+
+// SelfID returns the active 64-byte NodeID (classical secp256k1 pre-sunset or
+// bijective ML-DSA-44 PQ NodeID under pure-PQ / UsePQIdentity mode).
 func (s *SwitcherServer) SelfID() p2p.NodeID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.selfID
+}
+
+// PQSelfID returns the node's bijective 64-byte ML-DSA-44 PQ NodeID when PQKey is configured.
+func (s *SwitcherServer) PQSelfID() p2p.NodeID {
+	if s.cfg.Libp2p.PQKey == nil {
+		return p2p.NodeID{}
+	}
+	return s.cfg.Libp2p.PQKey.NodeID()
+}
+
+// PQListenAddr returns the active libp2p server's /p2p/<pqPeerID> multiaddr
+// when PQKey is configured (empty under Legacy DevP2P or while stopped/swapping).
+func (s *SwitcherServer) PQListenAddr() string {
+	s.mu.RLock()
+	active := s.active
+	s.mu.RUnlock()
+	if lpSrv, ok := active.(*libp2p.Libp2pServer); ok {
+		return lpSrv.PQListenAddr()
+	}
+	return ""
 }
 
 // ListenAddr delegates to the active backend (empty while stopped or mid-swap).

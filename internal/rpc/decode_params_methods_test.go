@@ -88,8 +88,8 @@ func TestOversizedParamsArrayParityAcrossAllMethods(t *testing.T) {
 
 	methods := d.MethodNames()
 	sort.Strings(methods)
-	if len(methods) != 82 {
-		t.Fatalf("registered methods = %d, want 82", len(methods))
+	if len(methods) != 88 {
+		t.Fatalf("registered methods = %d, want 88", len(methods))
 	}
 	var worstAlloc uint64
 	var worstMethod string

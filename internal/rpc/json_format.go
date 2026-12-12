@@ -12,6 +12,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/codec/jsonx"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
@@ -203,7 +204,42 @@ type RPCMomentum struct {
 	Signature       NullableB64Bytes   `json:"signature"`
 	NextFusionPrice uint64             `json:"nextFusionPrice"`
 	NextWorkPrice   uint64             `json:"nextWorkPrice"`
+	StateRoot       string             `json:"stateRoot,omitempty"`
 	Producer        string             `json:"producer"`
+}
+
+func resolveRPCMomentumProducer(pub []byte) types.Address {
+	if len(pub) == crypto.Ed25519PubKeySize {
+		return types.PubKeyToAddress(pub)
+	}
+	if len(pub) == crypto.WireEd25519PubSize && pub[0] == crypto.AlgEd25519 {
+		return types.PubKeyToAddress(pub[1:])
+	}
+	if len(pub) > 0 {
+		if wantLen, ok := crypto.ExpectedWirePubKeySize(pub[0]); ok && len(pub) == wantLen && pub[0] != crypto.AlgEd25519 {
+			if pqAddr, err := types.DerivePQAddressFromWire(pub); err == nil {
+				return pqAddr
+			}
+		}
+	}
+	return types.PubKeyToAddress(pub)
+}
+
+type rpcMomentumProducerResolver interface {
+	ResolveMomentumProducer(ms *chain.MomentumStore, m *nom.Momentum) (types.Address, bool)
+}
+
+func (b *Backend) toRPCMomentum(ms *chain.MomentumStore, m *nom.Momentum) *RPCMomentum {
+	out := ToRPCMomentum(m)
+	if out == nil || b == nil || b.Consensus == nil || ms == nil || m.Height <= 1 || len(m.PublicKey) == crypto.Ed25519PubKeySize {
+		return out
+	}
+	if r, ok := b.Consensus.(rpcMomentumProducerResolver); ok {
+		if prodAddr, ok := r.ResolveMomentumProducer(ms, m); ok {
+			out.Producer = prodAddr.String()
+		}
+	}
+	return out
 }
 
 // ToRPCMomentum converts a domain *nom.Momentum into its exact JSON-RPC schema.
@@ -219,6 +255,10 @@ func ToRPCMomentum(m *nom.Momentum) *RPCMomentum {
 			Height:  hdr.Height,
 		}
 	}
+	var stateRoot string
+	if m.Version >= 3 {
+		stateRoot = m.StateRoot.String()
+	}
 	return &RPCMomentum{
 		Version:         m.Version,
 		ChainIdentifier: m.ChainIdentifier,
@@ -233,7 +273,8 @@ func ToRPCMomentum(m *nom.Momentum) *RPCMomentum {
 		Signature:       NullableB64Bytes(m.Signature),
 		NextFusionPrice: m.NextFusionPrice,
 		NextWorkPrice:   m.NextWorkPrice,
-		Producer:        types.PubKeyToAddress(m.PublicKey).String(),
+		StateRoot:       stateRoot,
+		Producer:        resolveRPCMomentumProducer(m.PublicKey).String(),
 	}
 }
 
@@ -306,6 +347,8 @@ type RPCDescendantBlock struct {
 	ChangesHash          string                `json:"changesHash"`
 	PublicKey            NullableB64Bytes      `json:"publicKey"`
 	Signature            NullableB64Bytes      `json:"signature"`
+	ProofWitness         NullableB64Bytes      `json:"proofWitness,omitempty"`
+	EquiXSolution        NullableB64Bytes      `json:"equiXSolution,omitempty"`
 }
 
 // RPCAccountBlock is the JSON wire representation of nom.AccountBlock with
@@ -335,12 +378,23 @@ type RPCAccountBlock struct {
 	ChangesHash          string                 `json:"changesHash"`
 	PublicKey            NullableB64Bytes       `json:"publicKey"`
 	Signature            NullableB64Bytes       `json:"signature"`
+	ProofWitness         NullableB64Bytes       `json:"proofWitness,omitempty"`
+	EquiXSolution        NullableB64Bytes       `json:"equiXSolution,omitempty"`
 	Token                *RPCToken              `json:"token"`
 	ConfirmationDetail   *RPCConfirmationDetail `json:"confirmationDetail"`
 	PairedAccountBlock   *RPCAccountBlock       `json:"pairedAccountBlock"`
 }
 
 func buildRPCDescendantBlock(src *nom.AccountBlock) *RPCDescendantBlock {
+	var proofW, equix NullableB64Bytes
+	if src.Version >= 2 {
+		if len(src.ProofWitness) > 0 {
+			proofW = NullableB64Bytes(src.ProofWitness)
+		}
+		if len(src.EquiXSolution) > 0 {
+			equix = NullableB64Bytes(src.EquiXSolution)
+		}
+	}
 	return &RPCDescendantBlock{
 		Version:              src.Version,
 		ChainIdentifier:      src.ChainIdentifier,
@@ -364,6 +418,8 @@ func buildRPCDescendantBlock(src *nom.AccountBlock) *RPCDescendantBlock {
 		ChangesHash:          src.ChangesHash.String(),
 		PublicKey:            NullableB64Bytes(src.PublicKey),
 		Signature:            NullableB64Bytes(src.Signature),
+		ProofWitness:         proofW,
+		EquiXSolution:        equix,
 	}
 }
 
@@ -509,6 +565,15 @@ func buildBaseRPCAccountBlock(blk *nom.AccountBlock) *RPCAccountBlock {
 	if data == nil {
 		data = []byte{}
 	}
+	var proofW, equix NullableB64Bytes
+	if blk.Version >= 2 {
+		if len(blk.ProofWitness) > 0 {
+			proofW = NullableB64Bytes(blk.ProofWitness)
+		}
+		if len(blk.EquiXSolution) > 0 {
+			equix = NullableB64Bytes(blk.EquiXSolution)
+		}
+	}
 	return &RPCAccountBlock{
 		Version:              blk.Version,
 		ChainIdentifier:      blk.ChainIdentifier,
@@ -532,6 +597,8 @@ func buildBaseRPCAccountBlock(blk *nom.AccountBlock) *RPCAccountBlock {
 		ChangesHash:          blk.ChangesHash.String(),
 		PublicKey:            NullableB64Bytes(blk.PublicKey),
 		Signature:            NullableB64Bytes(blk.Signature),
+		ProofWitness:         proofW,
+		EquiXSolution:        equix,
 	}
 }
 
@@ -749,6 +816,8 @@ func parseAccountBlockTree(src *descendantSource) (*nom.AccountBlock, bool, erro
 		ChangesHash          types.Hash               `json:"changesHash"`
 		PublicKey            NullableB64Bytes         `json:"publicKey"`
 		Signature            NullableB64Bytes         `json:"signature"`
+		ProofWitness         NullableB64Bytes         `json:"proofWitness"`
+		EquiXSolution        NullableB64Bytes         `json:"equiXSolution"`
 	}
 
 	// parseOne decodes the block at src.buf[start:end] with the same
@@ -800,6 +869,8 @@ func parseAccountBlockTree(src *descendantSource) (*nom.AccountBlock, bool, erro
 			ChangesHash:     w.ChangesHash,
 			PublicKey:       []byte(w.PublicKey),
 			Signature:       []byte(w.Signature),
+			ProofWitness:    []byte(w.ProofWitness),
+			EquiXSolution:   []byte(w.EquiXSolution),
 		}
 		if blk.TotalPlasma == 0 && w.TotalPlasma != 0 {
 			blk.TotalPlasma = w.TotalPlasma
