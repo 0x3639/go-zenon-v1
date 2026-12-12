@@ -13,6 +13,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
@@ -284,10 +285,22 @@ func DeletePtlcReclaimLock(ctx abi_common.VmContext, id types.Hash) error {
 // Point, Destination, Preimage & Witness Validation (spec/07 §4)
 // -----------------------------------------------------------------------------
 
-// IsPayableDestination reports whether addr is a payable user address:
-// addr[0] == 0x00 && addr != ZeroAddress (spec/07 §4).
+// IsPayableDestination reports whether addr is a classical 0x00 payable user
+// address: addr[0] == 0x00 && addr != ZeroAddress (spec/07 §4).
 func IsPayableDestination(addr types.Address) bool {
 	return addr[0] == 0x00 && addr != types.ZeroAddress
+}
+
+// IsPayableDestinationForEra reports whether addr is a payable user address
+// ({0x00} pre-Spork #10; {0x00, 0x02} once SporkBitPQAccounts is active, F-10.2).
+func IsPayableDestinationForEra(addr types.Address, pqAccountsActive bool) bool {
+	if addr == types.ZeroAddress {
+		return false
+	}
+	if pqAccountsActive && addr[0] == types.PQUserAddrByte {
+		return true
+	}
+	return addr[0] == types.UserAddrByte
 }
 
 // ValidatePointLock validates pointType and pointLock bytes per spec/07 §4:
@@ -333,14 +346,14 @@ func ValidatePointLock(pointType uint8, pointLock []byte, allowSecp256k1 bool) e
 	}
 }
 
-func validateCreateDestination(pointType uint8, dest types.Address) error {
+func validateCreateDestination(pointType uint8, dest types.Address, pqAccountsActive bool) error {
 	if pointType == PointTypeSecp256k1Point {
-		if !IsPayableDestination(dest) {
+		if !IsPayableDestinationForEra(dest, pqAccountsActive) {
 			return vmerr.ErrInvalidDestination
 		}
 		return nil
 	}
-	if dest != types.ZeroAddress && !IsPayableDestination(dest) {
+	if dest != types.ZeroAddress && !IsPayableDestinationForEra(dest, pqAccountsActive) {
 		return vmerr.ErrInvalidDestination
 	}
 	return nil
@@ -488,14 +501,20 @@ type Contract struct {
 	methods map[[4]byte]abi_common.EmbeddedMethod
 }
 
-// NewContract constructs an immutable PtlcContract instance configured with params.
+// NewContract constructs an immutable pre-Spork-#10 PtlcContract instance configured with params.
 func NewContract(params *common.ProtocolParams) *Contract {
+	return NewContractForEra(params, false)
+}
+
+// NewContractForEra constructs an immutable PtlcContract instance for the active
+// spork era, allowing 0x02 PQUserAddrByte destinations when pqAccountsActive is true (F-10.2).
+func NewContractForEra(params *common.ProtocolParams, pqAccountsActive bool) *Contract {
 	p := abi_common.ResolveParams(params)
 	list := []abi_common.EmbeddedMethod{
-		&CreateMethod{},
-		&CreateWithReclaimLockMethod{},
-		&UnlockMethod{params: p},
-		&ProxyUnlockMethod{params: p},
+		&CreateMethod{pqAccountsActive: pqAccountsActive},
+		&CreateWithReclaimLockMethod{pqAccountsActive: pqAccountsActive},
+		&UnlockMethod{params: p, pqAccountsActive: pqAccountsActive},
+		&ProxyUnlockMethod{params: p, pqAccountsActive: pqAccountsActive},
 		&ReclaimMethod{},
 		&ReclaimWithSignatureMethod{params: p},
 	}
@@ -516,7 +535,9 @@ func (c *Contract) GetMethod(selector [4]byte) (abi_common.EmbeddedMethod, bool)
 }
 
 // CreateMethod implements Ptlc.Create(int64,uint8,bytes,address) (0x22cec8ee).
-type CreateMethod struct{}
+type CreateMethod struct {
+	pqAccountsActive bool
+}
 
 func (*CreateMethod) Name() string      { return "Create" }
 func (*CreateMethod) Selector() [4]byte { return SelectorCreate }
@@ -525,7 +546,7 @@ func (*CreateMethod) ABI() *abi.Method {
 	return &m
 }
 
-func (*CreateMethod) validateSend(block *nom.AccountBlock, repack bool) (*CreateParam, error) {
+func (m *CreateMethod) validateSend(block *nom.AccountBlock, repack bool) (*CreateParam, error) {
 	if block == nil {
 		return nil, vmerr.ErrInvalidArguments
 	}
@@ -536,7 +557,7 @@ func (*CreateMethod) validateSend(block *nom.AccountBlock, repack bool) (*Create
 	if err := ValidatePointLock(param.PointType, param.PointLock, true); err != nil {
 		return nil, err
 	}
-	if err := validateCreateDestination(param.PointType, param.Destination); err != nil {
+	if err := validateCreateDestination(param.PointType, param.Destination, m.pqAccountsActive); err != nil {
 		return nil, err
 	}
 	if block.Amount.IsZero() {
@@ -594,7 +615,9 @@ func (m *CreateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 }
 
 // CreateWithReclaimLockMethod implements Ptlc.CreateWithReclaimLock(...) (0x589d760a).
-type CreateWithReclaimLockMethod struct{}
+type CreateWithReclaimLockMethod struct {
+	pqAccountsActive bool
+}
 
 func (*CreateWithReclaimLockMethod) Name() string      { return "CreateWithReclaimLock" }
 func (*CreateWithReclaimLockMethod) Selector() [4]byte { return SelectorCreateWithReclaimLock }
@@ -603,7 +626,7 @@ func (*CreateWithReclaimLockMethod) ABI() *abi.Method {
 	return &m
 }
 
-func (*CreateWithReclaimLockMethod) validateSend(block *nom.AccountBlock, repack bool) (*CreateWithReclaimLockParam, error) {
+func (m *CreateWithReclaimLockMethod) validateSend(block *nom.AccountBlock, repack bool) (*CreateWithReclaimLockParam, error) {
 	if block == nil {
 		return nil, vmerr.ErrInvalidArguments
 	}
@@ -614,7 +637,7 @@ func (*CreateWithReclaimLockMethod) validateSend(block *nom.AccountBlock, repack
 	if err := ValidatePointLock(param.PointType, param.PointLock, true); err != nil {
 		return nil, err
 	}
-	if err := validateCreateDestination(param.PointType, param.Destination); err != nil {
+	if err := validateCreateDestination(param.PointType, param.Destination, m.pqAccountsActive); err != nil {
 		return nil, err
 	}
 	// Secp256k1Point is FORBIDDEN as a reclaim lock (allowSecp256k1 = false -> ErrInvalidPointType).
@@ -689,6 +712,7 @@ func (m *CreateWithReclaimLockMethod) ReceiveBlock(ctx abi_common.VmContext, sen
 func receiveUnlock(
 	ctx abi_common.VmContext,
 	fallbackParams *common.ProtocolParams,
+	pqAccountsActive bool,
 	sendBlock *nom.AccountBlock,
 	id types.Hash,
 	dest types.Address,
@@ -703,7 +727,8 @@ func receiveUnlock(
 	if err != nil {
 		return nil, err
 	}
-	if !IsPayableDestination(dest) {
+	pqActive := pqAccountsActive || (ctx.SporkMask()&uint64(pow.SporkBitPQAccounts)) != 0
+	if !IsPayableDestinationForEra(dest, pqActive) {
 		return nil, vmerr.ErrInvalidDestination
 	}
 	if entry.Destination != types.ZeroAddress && dest != entry.Destination {
@@ -738,7 +763,8 @@ func receiveUnlock(
 
 // UnlockMethod implements Ptlc.Unlock(hash,bytes) (0xd33791d3).
 type UnlockMethod struct {
-	params *common.ProtocolParams
+	params           *common.ProtocolParams
+	pqAccountsActive bool
 }
 
 func (*UnlockMethod) Name() string      { return "Unlock" }
@@ -782,12 +808,13 @@ func (m *UnlockMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	if err != nil {
 		return nil, err
 	}
-	return receiveUnlock(ctx, m.params, sendBlock, param.Id, sendBlock.Address, param.Signature)
+	return receiveUnlock(ctx, m.params, m.pqAccountsActive, sendBlock, param.Id, sendBlock.Address, param.Signature)
 }
 
 // ProxyUnlockMethod implements Ptlc.ProxyUnlock(hash,address,bytes) (0x8bffc216).
 type ProxyUnlockMethod struct {
-	params *common.ProtocolParams
+	params           *common.ProtocolParams
+	pqAccountsActive bool
 }
 
 func (*ProxyUnlockMethod) Name() string      { return "ProxyUnlock" }
@@ -797,7 +824,7 @@ func (*ProxyUnlockMethod) ABI() *abi.Method {
 	return &m
 }
 
-func (*ProxyUnlockMethod) validateSend(block *nom.AccountBlock, repack bool) (*ProxyUnlockParam, error) {
+func (m *ProxyUnlockMethod) validateSend(block *nom.AccountBlock, repack bool) (*ProxyUnlockParam, error) {
 	if block == nil {
 		return nil, vmerr.ErrInvalidArguments
 	}
@@ -808,7 +835,7 @@ func (*ProxyUnlockMethod) validateSend(block *nom.AccountBlock, repack bool) (*P
 	if !block.Amount.IsZero() {
 		return nil, vmerr.ErrInvalidTokenOrAmount
 	}
-	if !IsPayableDestination(param.Destination) {
+	if !IsPayableDestinationForEra(param.Destination, m.pqAccountsActive) {
 		return nil, vmerr.ErrInvalidDestination
 	}
 	if len(param.Signature) != 32 && len(param.Signature) != 64 {
@@ -834,7 +861,7 @@ func (m *ProxyUnlockMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *no
 	if err != nil {
 		return nil, err
 	}
-	return receiveUnlock(ctx, m.params, sendBlock, param.Id, param.Destination, param.Signature)
+	return receiveUnlock(ctx, m.params, m.pqAccountsActive, sendBlock, param.Id, param.Destination, param.Signature)
 }
 
 // ReclaimMethod implements Ptlc.Reclaim(hash) (0x7e003c8d).

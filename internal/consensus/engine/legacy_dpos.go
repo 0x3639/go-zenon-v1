@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/points"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
@@ -62,6 +64,7 @@ type LegacyDposV1 struct {
 	running                bool
 	finalityRollbackWindow uint64
 	pool                   *chain.MomentumPool
+	params                 *common.ProtocolParams
 	listenerRegistered     bool
 }
 
@@ -121,6 +124,24 @@ func (e *LegacyDposV1) EpochDelegationsCacheCap() int {
 		return 0
 	}
 	return e.epochDelegationsCache.Cap()
+}
+
+// SetParams configures optional ProtocolParams overrides used when evaluating
+// Phase 1A spork masks at InclusionMomentumHeight (defaults to AlphanetParams).
+func (e *LegacyDposV1) SetParams(params *common.ProtocolParams) {
+	e.mu.Lock()
+	e.params = params
+	e.mu.Unlock()
+}
+
+func (e *LegacyDposV1) effectiveParams() *common.ProtocolParams {
+	e.mu.Lock()
+	p := e.params
+	e.mu.Unlock()
+	if p == nil {
+		return common.AlphanetParams()
+	}
+	return p
 }
 
 // SetFinalityRollbackWindow overrides the legacy finality rollback window
@@ -270,7 +291,9 @@ func (e *LegacyDposV1) VerifySeal(parent *chain.MomentumStore, m *nom.Momentum) 
 }
 
 // VerifyMomentumProducer validates m's producer address and strict on-grid slot
-// timestamp against parent's proof-block election schedule.
+// timestamp against parent's proof-block election schedule, supporting in-place
+// AuthRegistry-rotated 0x00 Pillars, native 0x02 PQ producer addresses, and
+// InclusionMomentumHeight (m.Height) Spork #14 sunset enforcement (Landmine #2).
 func (e *LegacyDposV1) VerifyMomentumProducer(parent *chain.MomentumStore, m *nom.Momentum) error {
 	if parent == nil {
 		return ErrNilMomentumStore
@@ -278,7 +301,10 @@ func (e *LegacyDposV1) VerifyMomentumProducer(parent *chain.MomentumStore, m *no
 	if m == nil {
 		return ErrInvalidMomentum
 	}
-	if len(m.PublicKey) != ed25519PubKeyLen {
+	if len(m.PublicKey) == 0 {
+		return fmt.Errorf("%w: empty producer public key", ErrMProducerInvalid)
+	}
+	if m.Version < 3 && len(m.PublicKey) != ed25519PubKeyLen {
 		return fmt.Errorf("%w: invalid ed25519 public key length %d", ErrMProducerInvalid, len(m.PublicKey))
 	}
 
@@ -298,11 +324,85 @@ func (e *LegacyDposV1) VerifyMomentumProducer(parent *chain.MomentumStore, m *no
 		return fmt.Errorf("%w: no proof block before %d for tick %d", ErrMProducerInvalid, e.ticker.GenProofTime(tick), tick)
 	}
 
-	producerAddr := types.PubKeyToAddress(m.PublicKey)
-	if !election.VerifySlotProducer(ed, e.ticker, tick, m.TimestampUnix, producerAddr) {
+	expectedProducer, ok := election.SlotProducerAt(ed, e.ticker, tick, m.TimestampUnix)
+	if !ok {
 		return ErrMProducerInvalid
 	}
-	return nil
+
+	if m.Version < 3 {
+		if types.PubKeyToAddress(m.PublicKey) != expectedProducer {
+			return ErrMProducerInvalid
+		}
+		return nil
+	}
+
+	var incMask uint64
+	if m.Height > 1 {
+		incMask, err = parent.SporkMaskAtHeight(m.Height, e.effectiveParams())
+		if err != nil {
+			return err
+		}
+	}
+	isPQAtInc := incMask&common.SporkBitPQAccounts != 0
+	isSunsetAtInc := incMask&common.SporkBitLegacyCryptoSunset != 0
+
+	if !isPQAtInc {
+		edPub, ok := chain.ExtractMomentumProducerEd25519PK(m.PublicKey)
+		if !ok || crypto.ValidateEd25519PublicKey(edPub) != nil || types.PubKeyToAddress(edPub) != expectedProducer {
+			return ErrMProducerInvalid
+		}
+		return nil
+	}
+
+	if isSunsetAtInc {
+		if len(m.PublicKey) == ed25519PubKeyLen || !crypto.IsPurePQAlg(m.PublicKey[0]) {
+			return fmt.Errorf("%w: legacy or hybrid producer key disabled at height %d", ErrMProducerInvalid, m.Height)
+		}
+	}
+
+	effRec, hasAuth, err := parent.EffectiveAuthRecordAt(expectedProducer, m.Height)
+	if err != nil {
+		return err
+	}
+	if hasAuth && effRec.HasActiveKey() {
+		if !bytes.Equal(m.PublicKey, effRec.ActivePubKeyWire()) {
+			return ErrMProducerInvalid
+		}
+		return nil
+	}
+
+	switch expectedProducer[0] {
+	case types.PQUserAddrByte:
+		algID, vErr := crypto.ValidatePublicKeyWire(m.PublicKey)
+		if vErr != nil || algID == crypto.AlgEd25519 {
+			return ErrMProducerInvalid
+		}
+		cachedWire, hasCached, cErr := parent.GetAccountStore(expectedProducer).GetCachedPublicKey()
+		if cErr != nil {
+			return cErr
+		}
+		if hasCached {
+			if !bytes.Equal(m.PublicKey, cachedWire) {
+				return ErrMProducerInvalid
+			}
+			return nil
+		}
+		derived, dErr := types.DerivePQAddressFromWire(m.PublicKey)
+		if dErr != nil || derived != expectedProducer {
+			return ErrMProducerInvalid
+		}
+		return nil
+
+	case types.UserAddrByte:
+		edPub, ok := chain.ExtractMomentumProducerEd25519PK(m.PublicKey)
+		if !ok || crypto.ValidateEd25519PublicKey(edPub) != nil || types.PubKeyToAddress(edPub) != expectedProducer {
+			return ErrMProducerInvalid
+		}
+		return nil
+
+	default:
+		return ErrMProducerInvalid
+	}
 }
 
 func cloneWeightMap(src map[string]common.Uint256) map[string]common.Uint256 {

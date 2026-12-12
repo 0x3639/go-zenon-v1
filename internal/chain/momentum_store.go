@@ -14,6 +14,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/storage/smt"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
@@ -68,6 +69,9 @@ type MomentumStore struct {
 	pinnedView       *storage.FrontierView
 	witnesses        nom.WitnessReader
 	witnessMem       *nom.WitnessMemStore
+	stateTree        *smt.Tree
+	extRevIdx        *ExternalEd25519RevealIndex
+	keyCache         *ActiveKeyCache
 	rollbackSeq      *atomic.Uint64
 	frontierHdrCache *atomic.Pointer[cachedMomentumHeader]
 	localFrontierHdr atomic.Pointer[cachedMomentumHeader]
@@ -240,6 +244,57 @@ func (ms *MomentumStore) WitnessReader() nom.WitnessReader {
 	return nil
 }
 
+// SetStateTree attaches an optional persistent smt-v1 Tree for O(|patch|)
+// StateRoot staging in MomentumVM.
+func (ms *MomentumStore) SetStateTree(tree *smt.Tree) {
+	if ms == nil {
+		return
+	}
+	ms.stateTree = tree
+}
+
+// StateTree returns the attached persistent smt-v1 Tree, or nil.
+func (ms *MomentumStore) StateTree() *smt.Tree {
+	if ms == nil {
+		return nil
+	}
+	return ms.stateTree
+}
+
+// SetExternalRevealIndex attaches the owning MomentumPool's ExternalEd25519RevealIndex
+// so MomentumVM can seed AuthRegistry[0x03] deterministically at H_spork10 Step 0 (D-5).
+func (ms *MomentumStore) SetExternalRevealIndex(idx *ExternalEd25519RevealIndex) {
+	if ms == nil {
+		return
+	}
+	ms.extRevIdx = idx
+}
+
+// ExternalRevealIndex returns the attached ExternalEd25519RevealIndex, or nil.
+func (ms *MomentumStore) ExternalRevealIndex() *ExternalEd25519RevealIndex {
+	if ms == nil {
+		return nil
+	}
+	return ms.extRevIdx
+}
+
+// SetActiveKeyCache attaches the 512 MiB sharded ActiveKeyCache holding
+// pre-expanded PQ verifier keys (D-4, F-08).
+func (ms *MomentumStore) SetActiveKeyCache(kc *ActiveKeyCache) {
+	if ms == nil {
+		return
+	}
+	ms.keyCache = kc
+}
+
+// ActiveKeyCache returns the attached ActiveKeyCache, or nil.
+func (ms *MomentumStore) ActiveKeyCache() *ActiveKeyCache {
+	if ms == nil {
+		return nil
+	}
+	return ms.keyCache
+}
+
 // SetRollbackSeq attaches the owning MomentumPool's monotonic rollback seqlock
 // counter (odd while a rollback is in flight, even at rest) so ChainCache spork
 // reads can detect any concurrent rollback (including identical-branch ABA) and
@@ -300,6 +355,9 @@ func (ms *MomentumStore) WithReader(reader storage.KVReader) *MomentumStore {
 		canonStore:       ms.canonStore,
 		pinnedView:       ms.resolvePinnedView(),
 		witnesses:        wr,
+		stateTree:        ms.stateTree,
+		extRevIdx:        ms.extRevIdx,
+		keyCache:         ms.keyCache,
 		rollbackSeq:      ms.rollbackSeq,
 		hdrCacheDisabled: true,
 	}

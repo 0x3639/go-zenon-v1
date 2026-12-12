@@ -20,6 +20,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
@@ -75,17 +76,18 @@ var (
 	ErrNotReadyToProduce    = errors.New("pillar: node is not ready to produce momentums")
 )
 
-// Budgets holds the exact 5 resource budgets enforced by ContentSelector
-// (spec/08 §2.3, spec/09 §3.8).
+// Budgets holds the exact 6 resource budgets enforced by ContentSelector
+// (spec/08 §2.3, spec/09 §3.8, ZNN-IMP-PQ-V1 Phase1AMaxProofWitnessBytes).
 type Budgets struct {
-	MaxWireBytes      uint64 // MaxDetailedMomentumWireSize (8,384,512; starts with 289B base)
-	MaxProtoBytes     uint64 // MaxMomentumContentBytes (8,388,608)
-	MaxUserPlasma     uint64 // vars.MaxBasePlasmaInMomentum (math.MaxUint64 when unbounded pre-DP)
-	MaxContractBlocks uint64 // vars.MaxBasePlasmaInMomentum / 52,500 post-DP (PreDPMaxAccountBlocks pre-DP)
-	MaxAccountBlocks  uint64 // vars.MaxBasePlasmaInMomentum / 21,000 post-DP (100 pre-DP)
+	MaxWireBytes         uint64 // MaxDetailedMomentumWireSize (8,384,512; starts with 289B base)
+	MaxProtoBytes        uint64 // MaxMomentumContentBytes (8,388,608)
+	MaxUserPlasma        uint64 // vars.MaxBasePlasmaInMomentum (math.MaxUint64 when unbounded pre-DP)
+	MaxContractBlocks    uint64 // vars.MaxBasePlasmaInMomentum / 52,500 post-DP (PreDPMaxAccountBlocks pre-DP)
+	MaxAccountBlocks     uint64 // vars.MaxBasePlasmaInMomentum / 21,000 post-DP (100 pre-DP)
+	MaxProofWitnessBytes uint64 // Phase1AMaxProofWitnessBytes (524,288; 0 means unbounded in synthetic Budgets literals)
 }
 
-// ComputeBudgets computes the exact 5 ContentSelector budgets for the active
+// ComputeBudgets computes the exact ContentSelector budgets for the active
 // DynamicPlasmaSpork state, PlasmaVariables, and ProtocolParams.
 func ComputeBudgets(isDP bool, vars pow.PlasmaVariables, params *common.ProtocolParams) Budgets {
 	if params == nil {
@@ -105,14 +107,19 @@ func ComputeBudgets(isDP bool, vars pow.PlasmaVariables, params *common.Protocol
 	if cfg.MaxMomentumContentPreDP > 0 {
 		preDPMax = uint64(cfg.MaxMomentumContentPreDP)
 	}
+	maxProofWitness := 4 * uint64(crypto.MaxSingleProofWitnessBytes)
+	if cfg.Phase1AMaxProofWitnessBytes > 0 {
+		maxProofWitness = uint64(cfg.Phase1AMaxProofWitnessBytes)
+	}
 
 	if !isDP {
 		return Budgets{
-			MaxWireBytes:      maxWire,
-			MaxProtoBytes:     maxProto,
-			MaxUserPlasma:     math.MaxUint64,
-			MaxContractBlocks: preDPMax,
-			MaxAccountBlocks:  preDPMax,
+			MaxWireBytes:         maxWire,
+			MaxProtoBytes:        maxProto,
+			MaxUserPlasma:        math.MaxUint64,
+			MaxContractBlocks:    preDPMax,
+			MaxAccountBlocks:     preDPMax,
+			MaxProofWitnessBytes: maxProofWitness,
 		}
 	}
 
@@ -120,11 +127,12 @@ func ComputeBudgets(isDP bool, vars pow.PlasmaVariables, params *common.Protocol
 		vars = pow.DefaultPlasmaVariablesFromParams(params)
 	}
 	return Budgets{
-		MaxWireBytes:      maxWire,
-		MaxProtoBytes:     maxProto,
-		MaxUserPlasma:     vars.MaxBasePlasmaInMomentum,
-		MaxContractBlocks: vars.MaxBasePlasmaInMomentum / ContractBlockBasePlasma,
-		MaxAccountBlocks:  vars.MaxBasePlasmaInMomentum / UserBlockBasePlasma,
+		MaxWireBytes:         maxWire,
+		MaxProtoBytes:        maxProto,
+		MaxUserPlasma:        vars.MaxBasePlasmaInMomentum,
+		MaxContractBlocks:    vars.MaxBasePlasmaInMomentum / ContractBlockBasePlasma,
+		MaxAccountBlocks:     vars.MaxBasePlasmaInMomentum / UserBlockBasePlasma,
+		MaxProofWitnessBytes: maxProofWitness,
 	}
 }
 
@@ -143,6 +151,7 @@ const (
 	SkipUserPlasma      SkipReason = "user_plasma_budget"
 	SkipContractBlocks  SkipReason = "contract_block_budget"
 	SkipAccountBlocks   SkipReason = "account_block_budget"
+	SkipProofWitness    SkipReason = "proof_witness_budget"
 	SkipValidation      SkipReason = "validation"
 	SkipEncoding        SkipReason = "encoding"
 )
@@ -172,16 +181,17 @@ type SelectionRequest struct {
 // SelectionResult reports the selected blocks, final budget usage, Dynamic Plasma
 // resource attribution, and every skipped address with its first skip reason.
 type SelectionResult struct {
-	Selected           []*nom.AccountBlock
-	UsedWireBytes      uint64
-	UsedProtoBytes     uint64
-	UsedUserPlasma     uint64
-	UsedFusedPlasma    uint64
-	UsedWorkPlasma     uint64
-	UsedContractBlocks uint64
-	UsedAccountBlocks  uint64
-	SkippedAddresses   map[types.Address]SkipReason
-	Cancelled          bool
+	Selected              []*nom.AccountBlock
+	UsedWireBytes         uint64
+	UsedProtoBytes        uint64
+	UsedUserPlasma        uint64
+	UsedFusedPlasma       uint64
+	UsedWorkPlasma        uint64
+	UsedContractBlocks    uint64
+	UsedAccountBlocks     uint64
+	UsedProofWitnessBytes uint64
+	SkippedAddresses      map[types.Address]SkipReason
+	Cancelled             bool
 }
 
 // ContentSelectorConfig configures a ContentSelector bound to live chain stores.
@@ -553,6 +563,13 @@ func SelectCandidates(ctx context.Context, req SelectionRequest) *SelectionResul
 			continue
 		}
 
+		proofWitnessDelta := uint64(len(blk.ProofWitness))
+		if proofWitnessDelta > 0 && budgets.MaxProofWitnessBytes > 0 &&
+			proofWitnessDelta > budgets.MaxProofWitnessBytes-res.UsedProofWitnessBytes {
+			res.SkippedAddresses[addr] = SkipProofWitness
+			continue
+		}
+
 		// 5. Optional stateful / VM block verification callback.
 		if req.ValidateBlock != nil {
 			if err := req.ValidateBlock(blk); err != nil {
@@ -568,6 +585,7 @@ func SelectCandidates(ctx context.Context, req SelectionRequest) *SelectionResul
 		res.UsedProtoBytes += protoDelta
 		res.UsedUserPlasma += item.basePlasma
 		res.UsedAccountBlocks++
+		res.UsedProofWitnessBytes += proofWitnessDelta
 
 		if req.IsDP {
 			bf, bw := pow.ComputeBasePlasma(false, blk.FusedPlasma, blk.Difficulty, item.basePlasma, req.FusionPrice, req.WorkPrice, true)
@@ -780,9 +798,13 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	}
 	cfg := params.Config()
 	isDP := parentMom.Height > 1 && parentStore.IsSporkActive(types.Hash(cfg.DynamicPlasmaSporkID))
-	vars := pow.DefaultPlasmaVariablesFromParams(params)
+	incMask, err := sporkMaskAtHeight(parentStore, parentMom.Height+1, params)
+	if err != nil {
+		return nil, err
+	}
+	vars := pow.DefaultPlasmaVariablesForSporkMask(params, incMask)
 	if isDP {
-		vars, err = loadPlasmaVariables(parentStore, params)
+		vars, err = loadPlasmaVariables(parentStore, params, incMask)
 		if err != nil {
 			return nil, err
 		}
@@ -833,7 +855,19 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	preBlocks := buildCandidatePreverifiedBlocks(ctx, contractQueues, userQueues, budgets.MaxAccountBlocks, isDP, pF, pW, contractReceiveRules)
 	preMom := &verifier.PreverifiedMomentum{Blocks: preBlocks}
 
-	lazyVctx := verifier.NewStoreContext(parentStore, cs.mp, cs.ap, params)
+	// Pre-compute Step-0 AuthRegistry overlay ONCE for (parentStore, nextHeight)
+	// and share it across all candidate validations in this slot (Round-2 H-1 & M-1).
+	evalParentStore := parentStore
+	step0Ov, _, step0Err := sup.PrepareStep0AuthOverlay(parentStore, nextHeight)
+	if step0Err != nil {
+		return nil, step0Err
+	}
+	if step0Ov != nil {
+		defer storage.ReleaseOverlay(step0Ov)
+		evalParentStore = parentStore.WithAccountOverlay(types.AuthRegistryContract, step0Ov)
+	}
+
+	lazyVctx := verifier.NewStoreContext(evalParentStore, cs.mp, cs.ap, params).WithInclusionHeight(nextHeight)
 	if cs.storeLoader != nil {
 		lazyVctx = lazyVctx.WithMomentumStoreLoader(cs.storeLoader)
 	}
@@ -842,7 +876,7 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	// Incremental per-account overlays for user blocks so multi-block user
 	// accounts validate in O(k) during SelectCandidates instead of replaying
 	// 0..k-1 AccountPool patches per block (O(k^2)) under L1 AcquireInsert().
-	lazyUserBaseVctx := verifier.NewStoreContext(parentStore, nil, nil, params)
+	lazyUserBaseVctx := verifier.NewStoreContext(evalParentStore, nil, nil, params).WithInclusionHeight(nextHeight)
 	if cs.storeLoader != nil {
 		lazyUserBaseVctx = lazyUserBaseVctx.WithMomentumStoreLoader(cs.storeLoader)
 	}
@@ -886,7 +920,9 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 			ContractReceiveRules: contractReceiveRules,
 			External:             true,
 			StoreLoader:          cs.storeLoader,
-			MomentumStore:        parentStore,
+			MomentumStore:        evalParentStore,
+			InclusionHeight:      nextHeight,
+			Step0Prepared:        true,
 		}
 		if types.IsEmbeddedAddress(blk.Address) {
 			blockVctx := vctx
@@ -903,9 +939,9 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		}
 		blockVctx := baseCtx
 		if acctOv, exists := perAccountOverlays[blk.Address]; exists {
-			ovMS := parentStore.WithAccountOverlay(blk.Address, acctOv)
+			ovMS := evalParentStore.WithAccountOverlay(blk.Address, acctOv)
 			if len(selV2WitnessPtrs) > 0 {
-				ovMS.SetWitnessReader(nom.NewBlockPointerWitnessReader(selV2WitnessPtrs, parentStore.WitnessReader()))
+				ovMS.SetWitnessReader(nom.NewBlockPointerWitnessReader(selV2WitnessPtrs, evalParentStore.WitnessReader()))
 			}
 			blockVctx = baseCtx.WithMomentumStore(ovMS)
 		}
@@ -920,7 +956,7 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 			}
 			acctOv, exists := perAccountOverlays[blk.Address]
 			if !exists {
-				acctOv = storage.AcquireOverlay(parentStore.GetAccountStore(blk.Address).KVReader(), nil, nil)
+				acctOv = storage.AcquireOverlay(evalParentStore.GetAccountStore(blk.Address).KVReader(), nil, nil)
 				perAccountOverlays[blk.Address] = acctOv
 			}
 			if tx.Changes != nil {
@@ -968,6 +1004,16 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		nextFusion = pow.NextResourcePrice(pF, sel.UsedFusedPlasma, vars.FusedPlasmaTarget, vars)
 		nextWork = pow.NextResourcePrice(pW, sel.UsedWorkPlasma, vars.PowPlasmaTarget, vars)
 	}
+	if (incMask & uint64(pow.SporkBitStateRoot)) != 0 {
+		version = cfg.MomentumVersionV3
+		if version == 0 {
+			version = 3
+		}
+		if !isDP {
+			nextFusion = pow.MinResourcePrice
+			nextWork = pow.MinResourcePrice
+		}
+	}
 
 	// Sort and index-align AccountBlocks identically to Momentum.Content
 	// (AccountBlocks[i].Header() == Content[i] for every i) BEFORE VM execution
@@ -1009,7 +1055,121 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		BuildChangesHash: true,
 	})
 	if err != nil {
-		return nil, err
+		// Safety net (Round-2 H-1 & H-3): If any selected block fails full
+		// MomentumVM execution (e.g. an intra-momentum user block mutating state
+		// observed by an AuthRegistryContract receive, or a stale pooled block),
+		// evict the offending block and its dependent tail heights from
+		// AccountPool, strip them (and any attached ContractSend descendants)
+		// from orderedBlocks, recompute dynamic prices if a user block was
+		// stripped, and retry ApplyMomentum so the slot is never lost.
+		curBlocks := orderedBlocks
+		maxRetries := len(curBlocks)
+		if maxRetries > 16 {
+			maxRetries = 16
+		}
+		for retry := 0; retry < maxRetries && err != nil; retry++ {
+			var blkErr *supervisor.BlockExecError
+			if !errors.As(err, &blkErr) || blkErr == nil {
+				break
+			}
+			cs.ap.EvictUncommittedFromHeight(blkErr.Address, blkErr.Height)
+			if sel.SkippedAddresses == nil {
+				sel.SkippedAddresses = make(map[types.Address]SkipReason)
+			}
+			sel.SkippedAddresses[blkErr.Address] = SkipValidation
+
+			var dropDesc map[types.AccountHeader]struct{}
+			if types.IsEmbeddedAddress(blkErr.Address) {
+				for _, b := range curBlocks {
+					if b != nil && b.Address == blkErr.Address && b.Height >= blkErr.Height {
+						for _, d := range b.DescendantBlocks {
+							if d != nil {
+								if dropDesc == nil {
+									dropDesc = make(map[types.AccountHeader]struct{}, len(b.DescendantBlocks))
+								}
+								dropDesc[d.Header()] = struct{}{}
+							}
+						}
+					}
+				}
+			}
+			filtered := make([]*nom.AccountBlock, 0, len(curBlocks))
+			strippedUser := false
+			for _, b := range curBlocks {
+				if b == nil {
+					continue
+				}
+				if b.Address == blkErr.Address && b.Height >= blkErr.Height {
+					if !types.IsEmbeddedAddress(b.Address) {
+						strippedUser = true
+					}
+					continue
+				}
+				if dropDesc != nil && b.BlockType == nom.BlockTypeContractSend && b.Address == blkErr.Address {
+					if _, drop := dropDesc[b.Header()]; drop {
+						continue
+					}
+				}
+				filtered = append(filtered, b)
+			}
+			if len(filtered) == len(curBlocks) {
+				break
+			}
+			curBlocks = filtered
+
+			retryMom := candidateMom.Copy()
+			retryContent := make(nom.MomentumContent, len(curBlocks))
+			var usedF, usedW, usedPlasma, usedContracts, usedWitness uint64
+			usedWire := MomentumWireBaseBytes
+			var usedProto uint64
+			for i, b := range curBlocks {
+				retryContent[i] = b.Header()
+				usedWitness += uint64(len(b.ProofWitness))
+				if rlpB, rErr := b.EncodeRLP(); rErr == nil {
+					usedWire += uint64(len(rlpB)) + AccountBlockWireOverhead
+				}
+				if pB, pErr := b.SerializeProto(); pErr == nil {
+					usedProto += uint64(len(pB))
+				}
+				if types.IsEmbeddedAddress(b.Address) {
+					usedContracts++
+				} else if baseP, bErr := resolveBase(b); bErr == nil {
+					usedPlasma += baseP
+					if isDP {
+						bf, bw := pow.ComputeBasePlasma(false, b.FusedPlasma, b.Difficulty, baseP, pF, pW, true)
+						usedF += bf
+						usedW += bw
+					}
+				}
+			}
+			retryMom.Content = retryContent
+			if isDP && strippedUser {
+				retryMom.NextFusionPrice = pow.NextResourcePrice(pF, usedF, vars.FusedPlasmaTarget, vars)
+				retryMom.NextWorkPrice = pow.NextResourcePrice(pW, usedW, vars.PowPlasmaTarget, vars)
+			}
+			sel.Selected = append([]*nom.AccountBlock(nil), curBlocks...)
+			sel.UsedWireBytes = usedWire
+			sel.UsedProtoBytes = usedProto
+			sel.UsedUserPlasma = usedPlasma
+			sel.UsedFusedPlasma = usedF
+			sel.UsedWorkPlasma = usedW
+			sel.UsedContractBlocks = usedContracts
+			sel.UsedAccountBlocks = uint64(len(curBlocks))
+			sel.UsedProofWitnessBytes = usedWitness
+			candidateMom = retryMom
+			tx, err = cs.mvm.ApplyMomentum(parentStore, &nom.DetailedMomentum{
+				Momentum:      retryMom,
+				AccountBlocks: curBlocks,
+			}, supervisor.ApplyMomentumOptions{
+				NowUnix:          nowUnix,
+				StoreLoader:      cs.storeLoader,
+				Preverified:      preMom,
+				BuildChangesHash: true,
+			})
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Populate canonical PublicKey, Hash (over final ChangesHash), and Ed25519 Signature.
@@ -1038,14 +1198,14 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	}, nil
 }
 
-func loadPlasmaVariables(ms *chain.MomentumStore, params *common.ProtocolParams) (pow.PlasmaVariables, error) {
+func loadPlasmaVariables(ms *chain.MomentumStore, params *common.ProtocolParams, sporkMask uint64) (pow.PlasmaVariables, error) {
 	k := plasma.PlasmaVariablesKey()
 	raw, ok, err := ms.GetAccountStore(types.PlasmaContract).GetStorage(k[:])
 	if err != nil {
 		return pow.PlasmaVariables{}, err
 	}
 	if !ok || len(raw) == 0 {
-		return pow.DefaultPlasmaVariablesFromParams(params), nil
+		return pow.DefaultPlasmaVariablesForSporkMask(params, sporkMask), nil
 	}
 	return pow.DecodeABI(raw)
 }

@@ -30,6 +30,17 @@ type VmContext interface {
 	IsSporkActive(id types.Hash) bool
 	SporkMask() uint64
 
+	// InclusionHeight returns the height of the Momentum including the executing
+	// block (m.Height during MomentumVM / frontier.Height+1 during AutoReceiver),
+	// or 0 when unspecified (in which case EffectiveInclusionHeight falls back to
+	// FrontierMomentum().Height + 1).
+	InclusionHeight() uint64
+
+	// InclusionMomentumStore returns the live MomentumStore of the including
+	// Momentum (observing Step-0 promotions and prior intra-Momentum commits),
+	// falling back to GetMomentumStore() when unspecified.
+	InclusionMomentumStore() *chain.MomentumStore
+
 	// GetStorage reads the embedded contract's [0x04] || key storage value.
 	// Returns (nil, nil) (or storage.ErrNotFound) when the key is absent.
 	GetStorage(key []byte) ([]byte, error)
@@ -106,6 +117,53 @@ func EmbeddedRefundSporkID(ctx VmContext, fallback *common.ProtocolParams) types
 // EpochRewardTermsSporkID returns the configured EpochRewardTermsSpork ID from ctx/fallback params.
 func EpochRewardTermsSporkID(ctx VmContext, fallback *common.ProtocolParams) types.Hash {
 	return types.Hash(resolveContextParams(ctx, fallback).Config().EpochRewardTermsSporkID)
+}
+
+// StateRootSporkID returns the configured StateRootSpork (#9) ID from ctx/fallback params.
+func StateRootSporkID(ctx VmContext, fallback *common.ProtocolParams) types.Hash {
+	return types.Hash(resolveContextParams(ctx, fallback).Config().StateRootSporkID)
+}
+
+// PQAccountsSporkID returns the configured PQAccountsSpork (#10) ID from ctx/fallback params.
+func PQAccountsSporkID(ctx VmContext, fallback *common.ProtocolParams) types.Hash {
+	return types.Hash(resolveContextParams(ctx, fallback).Config().PQAccountsSporkID)
+}
+
+// LegacyCryptoSunsetSporkID returns the configured LegacyCryptoSunsetSpork (#14) ID from ctx/fallback params.
+func LegacyCryptoSunsetSporkID(ctx VmContext, fallback *common.ProtocolParams) types.Hash {
+	return types.Hash(resolveContextParams(ctx, fallback).Config().LegacyCryptoSunsetSporkID)
+}
+
+// EffectiveInclusionHeight returns ctx.InclusionHeight() when > 0, otherwise
+// falling back to FrontierMomentum().Height + 1 (or 0 when no frontier exists).
+func EffectiveInclusionHeight(ctx VmContext) uint64 {
+	if ctx == nil {
+		return 0
+	}
+	if h := ctx.InclusionHeight(); h > 0 {
+		return h
+	}
+	if fm := ctx.FrontierMomentum(); fm != nil && fm.Height > 0 {
+		return fm.Height + 1
+	}
+	if ms := ctx.GetMomentumStore(); ms != nil {
+		if hh, err := ms.Identifier(); err == nil && hh.Height > 0 {
+			return hh.Height + 1
+		}
+	}
+	return 0
+}
+
+// EffectiveInclusionMomentumStore returns ctx.InclusionMomentumStore() when
+// non-nil, otherwise falling back to ctx.GetMomentumStore().
+func EffectiveInclusionMomentumStore(ctx VmContext) *chain.MomentumStore {
+	if ctx == nil {
+		return nil
+	}
+	if ims := ctx.InclusionMomentumStore(); ims != nil {
+		return ims
+	}
+	return ctx.GetMomentumStore()
 }
 
 // ResolveSporkAddress returns the genesis spork authority address from params,

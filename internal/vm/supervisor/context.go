@@ -27,37 +27,41 @@ const sporkInfoStoragePrefix byte = 0x01
 
 // AccountVmContextConfig configures a per-transaction AccountVmContext.
 type AccountVmContextConfig struct {
-	Address          types.Address
-	Overlay          *storage.FlatOverlay // optional; built over BaseAccountStore when nil
-	BaseAccountStore *chain.AccountStore  // read-only backing account state when Overlay is nil
-	MomentumStore    *chain.MomentumStore
-	FrontierMomentum *nom.Momentum // optional; resolved from MomentumStore if nil
-	Block            *nom.AccountBlock
-	SporkHeight      uint64 // optional; defaults to Block.MomentumAcknowledged.Height or FrontierMomentum.Height
-	Params           *common.ProtocolParams
-	EpochStats       engine.EpochStatsProvider
-	ChainCache       *cache.ChainCache
-	StoreLoader      verifier.MomentumStoreLoader
+	Address                types.Address
+	Overlay                *storage.FlatOverlay // optional; built over BaseAccountStore when nil
+	BaseAccountStore       *chain.AccountStore  // read-only backing account state when Overlay is nil
+	MomentumStore          *chain.MomentumStore
+	FrontierMomentum       *nom.Momentum // optional; resolved from MomentumStore if nil
+	Block                  *nom.AccountBlock
+	SporkHeight            uint64               // optional; defaults to Block.MomentumAcknowledged.Height or FrontierMomentum.Height
+	InclusionHeight        uint64               // optional; defaults to FrontierMomentum.Height + 1 when 0
+	InclusionMomentumStore *chain.MomentumStore // optional; live inclusion MomentumStore (falls back to MomentumStore)
+	Params                 *common.ProtocolParams
+	EpochStats             engine.EpochStatsProvider
+	ChainCache             *cache.ChainCache
+	StoreLoader            verifier.MomentumStoreLoader
 }
 
 // AccountVmContext implements abi_common.VmContext over a single-goroutine
 // account-scoped *storage.FlatOverlay with Save/Reset/Done checkpoints and
 // canonical AccountChanges / ChangesHash export (spec/05 §4, OWNERSHIP.tsv).
 type AccountVmContext struct {
-	address          types.Address
-	overlay          *storage.FlatOverlay
-	ownedOverlay     bool
-	accountStore     *chain.AccountStore
-	momentumStore    *chain.MomentumStore
-	frontierMomentum *nom.Momentum
-	frontierResolved bool
-	block            *nom.AccountBlock
-	sporkHeight      uint64
-	sporkErr         error
-	params           *common.ProtocolParams
-	epochStats       engine.EpochStatsProvider
-	chainCache       *cache.ChainCache
-	storeLoader      verifier.MomentumStoreLoader
+	address                types.Address
+	overlay                *storage.FlatOverlay
+	ownedOverlay           bool
+	accountStore           *chain.AccountStore
+	momentumStore          *chain.MomentumStore
+	frontierMomentum       *nom.Momentum
+	frontierResolved       bool
+	block                  *nom.AccountBlock
+	sporkHeight            uint64
+	inclusionHeight        uint64
+	inclusionMomentumStore *chain.MomentumStore
+	sporkErr               error
+	params                 *common.ProtocolParams
+	epochStats             engine.EpochStatsProvider
+	chainCache             *cache.ChainCache
+	storeLoader            verifier.MomentumStoreLoader
 }
 
 var _ abi_common.VmContext = (*AccountVmContext)(nil)
@@ -106,19 +110,21 @@ func NewAccountVmContext(cfg AccountVmContextConfig) *AccountVmContext {
 	}
 
 	return &AccountVmContext{
-		address:          cfg.Address,
-		overlay:          ov,
-		ownedOverlay:     ownedOverlay,
-		accountStore:     acctStore,
-		momentumStore:    cfg.MomentumStore,
-		frontierMomentum: frontier,
-		frontierResolved: frontier != nil,
-		block:            cfg.Block,
-		sporkHeight:      sporkHeight,
-		params:           params,
-		epochStats:       cfg.EpochStats,
-		chainCache:       cfg.ChainCache,
-		storeLoader:      cfg.StoreLoader,
+		address:                cfg.Address,
+		overlay:                ov,
+		ownedOverlay:           ownedOverlay,
+		accountStore:           acctStore,
+		momentumStore:          cfg.MomentumStore,
+		frontierMomentum:       frontier,
+		frontierResolved:       frontier != nil,
+		block:                  cfg.Block,
+		sporkHeight:            sporkHeight,
+		inclusionHeight:        cfg.InclusionHeight,
+		inclusionMomentumStore: cfg.InclusionMomentumStore,
+		params:                 params,
+		epochStats:             cfg.EpochStats,
+		chainCache:             cfg.ChainCache,
+		storeLoader:            cfg.StoreLoader,
 	}
 }
 
@@ -180,6 +186,50 @@ func (c *AccountVmContext) EpochStatsProvider() engine.EpochStatsProvider { retu
 
 // SporkHeight returns the momentum height used for spork queries in this context.
 func (c *AccountVmContext) SporkHeight() uint64 { return c.sporkHeight }
+
+// InclusionHeight returns the configured Momentum inclusion height (or 0 when unset).
+func (c *AccountVmContext) InclusionHeight() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.inclusionHeight
+}
+
+// InclusionMomentumStore returns the live MomentumStore of the including Momentum
+// (observing Step-0 promotions and intra-Momentum commits), falling back to
+// c.momentumStore when no distinct inclusion store was supplied.
+func (c *AccountVmContext) InclusionMomentumStore() *chain.MomentumStore {
+	if c == nil {
+		return nil
+	}
+	if c.inclusionMomentumStore != nil {
+		return c.inclusionMomentumStore
+	}
+	return c.momentumStore
+}
+
+// InclusionSporkMaskErr returns the 64-bit spork mask with downward closure
+// evaluated at EffectiveInclusionHeight(c) (falling back to SporkMaskErr()
+// when no inclusion height can be resolved).
+func (c *AccountVmContext) InclusionSporkMaskErr() (uint64, error) {
+	if c == nil {
+		return 0, nil
+	}
+	incH := abi_common.EffectiveInclusionHeight(c)
+	ms := c.InclusionMomentumStore()
+	if incH == 0 || ms == nil {
+		return c.SporkMaskErr()
+	}
+	if incH <= 1 {
+		return 0, nil
+	}
+	if !ms.ReadOnly() {
+		if hh, err := ms.Identifier(); err == nil && hh.Height == 0 {
+			return sporkMaskFromOverlay(ms, incH, c.params)
+		}
+	}
+	return ms.SporkMaskAtHeight(incH, c.params)
+}
 
 // SporkErr returns the first storage/decode error observed during an
 // IsSporkActive or SporkMask call on this context, allowing callers to fail closed.

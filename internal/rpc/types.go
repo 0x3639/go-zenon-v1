@@ -440,8 +440,15 @@ func (c *rpcVmContext) Params() *common.ProtocolParams                { return c
 func (c *rpcVmContext) EpochStatsProvider() engine.EpochStatsProvider { return c.cons }
 func (c *rpcVmContext) IsSporkActive(id types.Hash) bool              { return c.ms.IsSporkActive(id) }
 func (c *rpcVmContext) SporkMask() uint64                             { return c.ms.SporkMask() }
-func (c *rpcVmContext) SetStorage(_, _ []byte) error                  { return errReadOnlyContext }
-func (c *rpcVmContext) DeleteStorage(_ []byte) error                  { return errReadOnlyContext }
+func (c *rpcVmContext) InclusionHeight() uint64 {
+	if hh, err := c.ms.Identifier(); err == nil && hh.Height > 0 {
+		return hh.Height + 1
+	}
+	return 0
+}
+func (c *rpcVmContext) InclusionMomentumStore() *chain.MomentumStore { return c.ms }
+func (c *rpcVmContext) SetStorage(_, _ []byte) error                 { return errReadOnlyContext }
+func (c *rpcVmContext) DeleteStorage(_ []byte) error                 { return errReadOnlyContext }
 func (c *rpcVmContext) AddBalance(_ types.ZenonTokenStandard, _ common.Uint256) error {
 	return errReadOnlyContext
 }

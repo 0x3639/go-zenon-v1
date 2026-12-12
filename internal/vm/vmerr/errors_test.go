@@ -102,10 +102,19 @@ func TestAllVMSentinelsVerbatim(t *testing.T) {
 		{"ErrSecurityNotInitialized", ErrSecurityNotInitialized, "security not initialized"},
 		{"ErrInvalidPercentages", ErrInvalidPercentages, "invalid percentages"},
 		{"ErrABDataTrailingBytes", ErrABDataTrailingBytes, "account-block data has trailing bytes past ABI-encoded arguments"},
+		{"ErrAuthStaleGeneration", ErrAuthStaleGeneration, "auth rotation generation is stale"},
+		{"ErrAuthNonceOverflow", ErrAuthNonceOverflow, "auth rotation nonce overflow"},
+		{"ErrAuthPendingRotationExists", ErrAuthPendingRotationExists, "auth pending rotation already exists"},
+		{"ErrAuthInvalidPop", ErrAuthInvalidPop, "invalid auth proof-of-possession signature"},
+		{"ErrAuthTargetAlreadyPQ", ErrAuthTargetAlreadyPQ, "target account already has post-quantum authorization"},
+		{"ErrAuthAddressDerivationMismatch", ErrAuthAddressDerivationMismatch, "public key does not match target address derivation"},
+		{"ErrAuthUnknownExposure", ErrAuthUnknownExposure, "legacy ed25519 exposure state is unknown"},
+		{"ErrAuthInvalidPoKoS", ErrAuthInvalidPoKoS, "invalid proof of knowledge of seed"},
+		{"ErrSporkReadinessNotMet", ErrSporkReadinessNotMet, "spork activation readiness threshold not met"},
 	}
 
-	if len(wantVM) != 84 {
-		t.Fatalf("expected 84 spec/05 §2.1 table entries, got %d", len(wantVM))
+	if len(wantVM) != 93 {
+		t.Fatalf("expected 93 VM/contract table entries, got %d", len(wantVM))
 	}
 	for _, tc := range wantVM {
 		if tc.err == nil {
@@ -179,7 +188,12 @@ func TestAllVerifierVerdictsVerbatimAndCount(t *testing.T) {
 		{"ErrABSequencerNothing", ErrABSequencerNothing, "account-block failed to pass sequencer checks. Nothing to receive"},
 		{"ErrABSequencerNotNext", ErrABSequencerNotNext, "account-block failed to pass sequencer checks. Not next in line to receive"},
 		{"ErrABDataMustBeEmpty", ErrABDataMustBeEmpty, "account-block data must be empty on receive blocks"},
-		// 25 ErrM* verdicts.
+		{"ErrABUnsupportedAddressClass", ErrABUnsupportedAddressClass, "account-block address class is not supported"},
+		{"ErrABLegacyCryptoDisabled", ErrABLegacyCryptoDisabled, "account-block legacy cryptography is disabled"},
+		{"ErrABPublicKeyMustBeCached", ErrABPublicKeyMustBeCached, "account-block publicKey must be omitted when cached"},
+		{"ErrABWitnessBoundsInvalid", ErrABWitnessBoundsInvalid, "account-block witness bounds are invalid"},
+		{"ErrABProofWitnessInvalid", ErrABProofWitnessInvalid, "account-block proofWitness is invalid"},
+		// 27 ErrM* verdicts.
 		{"ErrMMissing", ErrMMissing, "missing momentum"},
 		{"ErrMVersionMissing", ErrMVersionMissing, "momentum version is missing"},
 		{"ErrMVersionInvalid", ErrMVersionInvalid, "momentum version is invalid"},
@@ -205,11 +219,13 @@ func TestAllVerifierVerdictsVerbatimAndCount(t *testing.T) {
 		{"ErrMBlockPriceTooSmall", ErrMBlockPriceTooSmall, "block price is too small"},
 		{"ErrMFusionPriceMismatch", ErrMFusionPriceMismatch, "mismatch in momentum fusion price"},
 		{"ErrMWorkPriceMismatch", ErrMWorkPriceMismatch, "mismatch in momentum work price"},
+		{"ErrMStateRootMismatch", ErrMStateRootMismatch, "momentum state-root is different than the one computed"},
+		{"ErrMProofWitnessTooBig", ErrMProofWitnessTooBig, "exceeded maximum allowed proofWitness bytes in momentum"},
 	}
 
 	all := AllVerifierVerdicts()
-	if len(wantVerdicts) != 74 || len(all) != 74 {
-		t.Fatalf("verdict count mismatch: want 74, got wantVerdicts=%d AllVerifierVerdicts=%d", len(wantVerdicts), len(all))
+	if len(wantVerdicts) != 81 || len(all) != 81 {
+		t.Fatalf("verdict count mismatch: want 81, got wantVerdicts=%d AllVerifierVerdicts=%d", len(wantVerdicts), len(all))
 	}
 
 	for _, tc := range wantVerdicts {

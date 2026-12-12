@@ -52,6 +52,8 @@ func (c *testVmCtx) Params() *common.ProtocolParams                { return c.pa
 func (c *testVmCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
 func (c *testVmCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
 func (c *testVmCtx) SporkMask() uint64                             { return 0 }
+func (c *testVmCtx) InclusionHeight() uint64                       { return 0 }
+func (c *testVmCtx) InclusionMomentumStore() *chain.MomentumStore  { return c.GetMomentumStore() }
 func (c *testVmCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
 	if err != nil || !ok {

@@ -8,10 +8,14 @@ import (
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/storage/smt"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/auth_registry"
 	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
@@ -41,11 +45,29 @@ type ApplyMomentumOptions struct {
 	// SkipBlockVerify skips verifier.VerifyAccountBlock / VerifyAccountBlockTransaction
 	// for individual blocks in detailed.AccountBlocks.
 	SkipBlockVerify bool
-	// BuildChangesHash writes the computed Momentum.ChangesHash onto the returned
+	// BuildChangesHash writes the computed Momentum.ChangesHash (and Momentum v3
+	// smt-v1 StateRoot when SporkBitStateRoot is active) onto the returned
 	// transaction's Momentum copy instead of rejecting a mismatch against
-	// detailed.Momentum.ChangesHash (used by Pillar candidate synthesis).
+	// detailed.Momentum.ChangesHash / StateRoot (used by Pillar candidate synthesis).
 	BuildChangesHash bool
+	// SMTStagingSession optionally supplies an in-memory multi-momentum smt-v1
+	// staging session (used by Pipeline Stage-4 coalesced batches).
+	SMTStagingSession *smt.StagingSession
 }
+
+// BlockExecError identifies the exact AccountBlock in DetailedMomentum.AccountBlocks
+// that failed validation during MomentumVM.ApplyMomentum so ContentSelector can
+// evict only the offending block (and any dependent tail heights on that address)
+// and retry slot synthesis without losing the slot (Round-2 H-1).
+type BlockExecError struct {
+	Address types.Address
+	Height  uint64
+	Hash    types.Hash
+	Err     error
+}
+
+func (e *BlockExecError) Error() string { return e.Err.Error() }
+func (e *BlockExecError) Unwrap() error { return e.Err }
 
 // MomentumVM executes a DetailedMomentum deterministically on top of its parent
 // MomentumStore, replaying every confirmed AccountBlock's stored patch (INCLUDING
@@ -88,7 +110,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 	params := mvm.supervisor.Params()
 	m := detailed.Momentum
 
-	parentVctx := verifier.NewStoreContext(parentStore, nil, nil, params)
+	parentVctx := verifier.NewStoreContext(parentStore, nil, nil, params).WithInclusionHeight(m.Height)
 	if opts.StoreLoader != nil {
 		parentVctx = parentVctx.WithMomentumStoreLoader(opts.StoreLoader)
 	}
@@ -120,7 +142,36 @@ func (mvm *MomentumVM) ApplyMomentum(
 	defer storage.ReleaseOverlay(momOverlay)
 	momStore := chain.NewMomentumStoreOverlay(momOverlay, nil, nil)
 	momStore.SetWitnessReader(parentStore.WitnessReader())
+	momStore.SetActiveKeyCache(parentStore.ActiveKeyCache())
 	var intraMomWitnesses *nom.WitnessMemStore
+
+	incMask, err := parentStore.SporkMaskAtHeight(m.Height, params)
+	if err != nil {
+		return nil, vmerr.InternalError(err)
+	}
+	isStateRootAtInc := (incMask & uint64(pow.SporkBitStateRoot)) != 0
+	isPQAtInc := (incMask & uint64(pow.SporkBitPQAccounts)) != 0
+
+	// Step 0 (Landmine #8, D-5, R4-03): When SporkBitPQAccounts (#10) is active at
+	// m.Height, deterministically seed AuthRegistry[0x03] (at H_spork10 from
+	// ExternalEd25519RevealIndex, or at H > H_spork10 from prevM.PublicKey) and
+	// promote all due pending rotations (effectiveHeight <= m.Height) onto both
+	// momStore and an isolated step0AuthOverlay so m.Content sees promoted keys
+	// while mailboxes, balances, and confirmations stay pinned at parentStore.
+	baseEvalStore := parentStore
+	baseEvalVctx := parentVctx
+	if isPQAtInc {
+		step0Ov, step0Patch, sErr := mvm.supervisor.PrepareStep0AuthOverlay(parentStore, m.Height)
+		if sErr != nil {
+			return nil, vmerr.InternalError(sErr)
+		}
+		if step0Ov != nil {
+			defer storage.ReleaseOverlay(step0Ov)
+			applyAccountPatchToMomOverlay(momOverlay, types.AuthRegistryContract, step0Patch)
+			baseEvalStore = parentStore.WithAccountOverlay(types.AuthRegistryContract, step0Ov)
+			baseEvalVctx = parentVctx.WithMomentumStore(baseEvalStore)
+		}
+	}
 
 	// Per-account staging overlays allow multiple contiguous blocks for the same
 	// address within the same momentum while keeping global momentum state
@@ -166,39 +217,62 @@ func (mvm *MomentumVM) ApplyMomentum(
 			continue
 		}
 
-		// Build per-block verifier context: immutable parentStore for global state,
-		// with perAccountOverlays[blk.Address] overlaid ONLY for blk.Address if an
-		// earlier block in this same momentum already advanced blk.Address's chain.
-		evalStore := parentStore
+		// Build per-block verifier context: baseEvalStore (parentStore + Step-0
+		// AuthRegistry promotions) for global state, with perAccountOverlays[blk.Address]
+		// overlaid ONLY for blk.Address if an earlier block in this same momentum
+		// already advanced blk.Address's chain.
+		evalStore := baseEvalStore
 		if acctOv, exists := perAccountOverlays[blk.Address]; exists {
-			evalStore = parentStore.WithAccountOverlay(blk.Address, acctOv)
-			if intraMomWitnesses != nil {
-				evalStore.SetWitnessReader(intraMomWitnesses)
-			}
+			evalStore = baseEvalStore.WithAccountOverlay(blk.Address, acctOv)
+		}
+		if intraMomWitnesses != nil && evalStore != parentStore {
+			evalStore.SetWitnessReader(intraMomWitnesses)
 		}
 
-		blockVctx := parentVctx
-		if evalStore != parentStore {
-			blockVctx = parentVctx.WithMomentumStore(evalStore)
+		blockVctx := baseEvalVctx
+		if evalStore != baseEvalStore {
+			blockVctx = baseEvalVctx.WithMomentumStore(evalStore)
 		}
 
 		applyOpts := ApplyOptions{
-			StrictPoW:            false,
-			ContractReceiveRules: contractReceiveRules,
-			External:             true,
-			SkipVerify:           opts.SkipBlockVerify,
-			StoreLoader:          opts.StoreLoader,
-			MomentumStore:        parentStore,
+			StrictPoW:              false,
+			ContractReceiveRules:   contractReceiveRules,
+			External:               true,
+			SkipVerify:             opts.SkipBlockVerify,
+			StoreLoader:            opts.StoreLoader,
+			MomentumStore:          baseEvalStore,
+			InclusionHeight:        m.Height,
+			InclusionMomentumStore: momStore,
+			Step0Prepared:          true,
 		}
 
 		tx, err := mvm.supervisor.ApplyBlock(blockVctx, blk, applyOpts)
 		if err != nil {
+			var failedGen *vmerr.AutoReceiveFailedGenerationMismatchError
+			if !vmerr.IsInternalError(err) && !errors.As(err, &failedGen) && !errors.Is(err, vmerr.ErrVmRunPanic) {
+				err = &BlockExecError{
+					Address: blk.Address,
+					Height:  blk.Height,
+					Hash:    blk.Hash,
+					Err:     err,
+				}
+			}
 			return nil, vmerr.UncommittedBodyError(err)
 		}
 
 		storedAccountPatch, err := buildStoredAccountPatch(tx.Block, tx.Changes)
 		if err != nil {
 			return nil, vmerr.InternalError(err)
+		}
+
+		if nom.HasAnyV2Witnesses([]*nom.AccountBlock{tx.Block}) {
+			if intraMomWitnesses == nil {
+				intraMomWitnesses = nom.NewWitnessMemStore(parentStore.WitnessReader())
+				momStore.SetWitnessReader(intraMomWitnesses)
+			}
+			if err := intraMomWitnesses.StageBlock(tx.Block); err != nil {
+				return nil, vmerr.InternalError(err)
+			}
 		}
 
 		// Advance perAccountOverlays[blk.Address] ONLY when another block for
@@ -212,18 +286,10 @@ func (mvm *MomentumVM) ApplyMomentum(
 				}
 				acctOv, exists := perAccountOverlays[blk.Address]
 				if !exists {
-					acctOv = storage.AcquireOverlay(parentStore.GetAccountStore(blk.Address).KVReader(), nil, nil)
+					acctOv = storage.AcquireOverlay(baseEvalStore.GetAccountStore(blk.Address).KVReader(), nil, nil)
 					perAccountOverlays[blk.Address] = acctOv
 				}
 				applyPatchToOverlay(acctOv, storedAccountPatch)
-				if nom.HasAnyV2Witnesses([]*nom.AccountBlock{tx.Block}) {
-					if intraMomWitnesses == nil {
-						intraMomWitnesses = nom.NewWitnessMemStore(parentStore.WitnessReader())
-					}
-					if err := intraMomWitnesses.StageBlock(tx.Block); err != nil {
-						return nil, vmerr.InternalError(err)
-					}
-				}
 			}
 		}
 
@@ -261,6 +327,32 @@ func (mvm *MomentumVM) ApplyMomentum(
 		}
 	}
 
+	// Post-m.Content PTLC PointTypeEd25519 external reveal indexing (D-5, R4-02):
+	// deterministic across BuildChangesHash=true and false because executedBlocks
+	// are derived solely from m.Content.
+	if isPQAtInc {
+		for _, eb := range executedBlocks {
+			if eb == nil || eb.BlockType != nom.BlockTypeContractReceive || eb.Address != types.PtlcContract {
+				continue
+			}
+			if !chain.IsSucceededContractReceiveData(eb.Data) {
+				continue
+			}
+			sendBlk, sErr := momStore.GetAccountBlockByHash(eb.FromBlockHash)
+			if sErr != nil {
+				return nil, vmerr.InternalError(sErr)
+			}
+			if sendBlk == nil {
+				continue
+			}
+			for _, pk32 := range chain.ExtractPtlcCallDataEd25519PKs(sendBlk.Data) {
+				if rErr := auth_registry.RecordExternalEd25519Reveal(momStore.GetAccountStore(types.AuthRegistryContract), pk32[:]); rErr != nil {
+					return nil, vmerr.InternalError(rErr)
+				}
+			}
+		}
+	}
+
 	// Canonical Momentum.ChangesHash EXCLUDES momentum's own [0x00/0x01/0x02]
 	// while INCLUDING all confirmed accounts' [0x03]||addr||[0x00/0x01/0x02] +
 	// account state + [0x04] + [0x05] + [0x08] + [0x09] (spec/03 §4.1).
@@ -277,12 +369,61 @@ func (mvm *MomentumVM) ApplyMomentum(
 		return nil, vmerr.ErrMChangesHashInvalid
 	}
 
+	var stagedSMT *smt.StagedPatch
+	if isStateRootAtInc {
+		prevM, fErr := parentStore.FrontierHeader()
+		if fErr != nil {
+			return nil, vmerr.InternalError(fErr)
+		}
+		parentHasStateRoot := prevM != nil && prevM.Version >= 3
+		var baseRoot types.Hash
+		if parentHasStateRoot {
+			baseRoot = prevM.StateRoot
+		}
+
+		var computedStateRoot types.Hash
+		var smtErr error
+		if opts.SMTStagingSession != nil {
+			stagedSMT, computedStateRoot, smtErr = opts.SMTStagingSession.StageTransition(
+				parentHasStateRoot,
+				baseRoot,
+				parentReader,
+				momChanges,
+			)
+		} else if tree := parentStore.StateTree(); tree != nil {
+			if !parentHasStateRoot || !tree.Initialized() {
+				stagedSMT, computedStateRoot, smtErr = tree.StageFromLogicalReaderAndPatch(parentReader, momChanges)
+			} else if has, hErr := tree.HasRoot(baseRoot); hErr != nil {
+				smtErr = hErr
+			} else if has {
+				stagedSMT, computedStateRoot, smtErr = tree.StageNomPatchAtRoot(baseRoot, momChanges)
+			} else {
+				stagedSMT, computedStateRoot, smtErr = tree.StageFromLogicalReaderAndPatch(parentReader, momChanges)
+			}
+		} else {
+			computedStateRoot, smtErr = smt.ComputeEphemeralStateRoot(parentReader, momChanges)
+		}
+		if smtErr != nil {
+			return nil, vmerr.InternalError(smtErr)
+		}
+
+		if opts.BuildChangesHash {
+			outMom.StateRoot = computedStateRoot
+		} else if computedStateRoot != outMom.StateRoot {
+			if len(outMom.Content) > 0 {
+				return nil, vmerr.UncommittedBodyError(vmerr.ErrMStateRootMismatch)
+			}
+			return nil, vmerr.ErrMStateRootMismatch
+		}
+	}
+
 	outTx := &chain.MomentumTransaction{
 		Detailed: &nom.DetailedMomentum{
 			Momentum:      outMom,
 			AccountBlocks: executedBlocks,
 		},
-		Changes: momChanges,
+		Changes:   momChanges,
+		StagedSMT: stagedSMT,
 	}
 
 	if opts.SealVerifier != nil {
@@ -297,11 +438,16 @@ func (mvm *MomentumVM) ApplyMomentum(
 				Momentum:      verifyMom,
 				AccountBlocks: executedBlocks,
 			},
-			Changes: momChanges,
+			Changes:   momChanges,
+			StagedSMT: stagedSMT,
 		}
 		if err := verifier.VerifyMomentumTransaction(parentVctx, verifyTx, opts.SealVerifier); err != nil {
 			return nil, err
 		}
+	}
+
+	if opts.SMTStagingSession != nil && stagedSMT != nil {
+		opts.SMTStagingSession.RecordStaged(stagedSMT)
 	}
 
 	return outTx, nil
@@ -672,4 +818,207 @@ func (r *momentumStoreKVReader) NewIter(lower, upper []byte) (storage.KVIterator
 		}, nil
 	}
 	return emptyKVIterator{}, nil
+}
+
+// prepareStep0AuthOverlay executes Step-0 AuthRegistryContract transitions at
+// incHeight over parentStore:
+//  1. At H_spork10 (first height where SporkBitPQAccounts is active), seeds
+//     AuthRegistry[0x03] with all historical Phase-0/1.0 external Ed25519 reveals
+//     (Pillar 0x00 Momentum headers + succeeded PTLC PointTypeEd25519 locks, D-5).
+//  2. At H > H_spork10, records prevM.PublicKey into AuthRegistry[0x03] if prevM
+//     was sealed with a 0x00 Ed25519 producer key.
+//  3. Promotes all pending AuthRegistry key rotations with effectiveHeight <= incHeight.
+//
+// Returns (nil, nil, nil) with zero retained allocations when SporkBitPQAccounts
+// is inactive at incHeight or when Step 0 produces no AuthRegistry mutations.
+func prepareStep0AuthOverlay(
+	parentStore *chain.MomentumStore,
+	incHeight uint64,
+	params *common.ProtocolParams,
+) (*storage.FlatOverlay, *storage.Patch, error) {
+	if parentStore == nil || incHeight <= 1 {
+		return nil, nil, nil
+	}
+	incMask, err := parentStore.SporkMaskAtHeight(incHeight, params)
+	if err != nil {
+		return nil, nil, err
+	}
+	if (incMask & uint64(pow.SporkBitPQAccounts)) == 0 {
+		return nil, nil, nil
+	}
+
+	parentHH, err := parentStore.Identifier()
+	if err != nil {
+		return nil, nil, err
+	}
+	parentMask, err := parentStore.SporkMaskAtHeight(parentHH.Height, params)
+	if err != nil {
+		return nil, nil, err
+	}
+	wasPQAtParent := (parentMask & uint64(pow.SporkBitPQAccounts)) != 0
+
+	step0Ov := storage.AcquireOverlay(parentStore.GetAccountStore(types.AuthRegistryContract).KVReader(), nil, nil)
+	step0AS := chain.NewAccountStoreOverlay(types.AuthRegistryContract, step0Ov)
+
+	if !wasPQAtParent {
+		window, total, eErr := resolveHistoricalExternalRevealsWindowForStep0(
+			parentStore,
+			parentHH,
+			parentHH.Height,
+			0,
+			auth_registry.MaxStep0SeedRevealsPerMomentum,
+		)
+		if eErr != nil {
+			storage.ReleaseOverlay(step0Ov)
+			return nil, nil, eErr
+		}
+		if len(window) > 0 {
+			if sErr := auth_registry.SeedExternalEd25519RevealsWindow(
+				step0AS,
+				window,
+				total,
+				parentHH.Height,
+				0,
+			); sErr != nil {
+				storage.ReleaseOverlay(step0Ov)
+				return nil, nil, sErr
+			}
+			if uint64(len(window)) >= total {
+				if idx := parentStore.ExternalRevealIndex(); idx != nil {
+					idx.ClearAnchorCache(parentHH.Height)
+				}
+			}
+		}
+	} else {
+		if cur, hasCur, cErr := parentStore.GetAuthExternalSeedCursor(); cErr != nil {
+			storage.ReleaseOverlay(step0Ov)
+			return nil, nil, cErr
+		} else if hasCur {
+			window, total, eErr := resolveHistoricalExternalRevealsWindowForStep0(
+				parentStore,
+				parentHH,
+				cur.AnchorHeight,
+				cur.NextOffset,
+				auth_registry.MaxStep0SeedRevealsPerMomentum,
+			)
+			if eErr != nil {
+				storage.ReleaseOverlay(step0Ov)
+				return nil, nil, eErr
+			}
+			if sErr := auth_registry.SeedExternalEd25519RevealsWindow(
+				step0AS,
+				window,
+				total,
+				cur.AnchorHeight,
+				cur.NextOffset,
+			); sErr != nil {
+				storage.ReleaseOverlay(step0Ov)
+				return nil, nil, sErr
+			}
+			if cur.NextOffset+uint64(len(window)) >= total {
+				if idx := parentStore.ExternalRevealIndex(); idx != nil {
+					idx.ClearAnchorCache(cur.AnchorHeight)
+				}
+			}
+		}
+		if parentHH.Height >= 2 {
+			prevM, fErr := parentStore.FrontierHeader()
+			if fErr != nil {
+				storage.ReleaseOverlay(step0Ov)
+				return nil, nil, fErr
+			}
+			if prevM != nil {
+				if rawPK, ok := chain.ExtractMomentumProducerEd25519PK(prevM.PublicKey); ok {
+					if rErr := auth_registry.RecordExternalEd25519Reveal(step0AS, rawPK); rErr != nil {
+						storage.ReleaseOverlay(step0Ov)
+						return nil, nil, rErr
+					}
+				}
+			}
+		}
+	}
+
+	if pErr := auth_registry.PromoteDuePendingRotations(step0AS, incHeight); pErr != nil {
+		storage.ReleaseOverlay(step0Ov)
+		return nil, nil, pErr
+	}
+
+	patch := chain.AccountChanges(step0Ov)
+	if patch == nil || len(patch.Entries()) == 0 {
+		storage.ReleaseOverlay(step0Ov)
+		return nil, nil, nil
+	}
+	return step0Ov, patch, nil
+}
+
+func resolveHistoricalExternalRevealsWindowForStep0(
+	parentStore *chain.MomentumStore,
+	parentHH types.HashHeight,
+	anchorHeight uint64,
+	startOffset uint64,
+	maxBatch int,
+) ([]chain.ExternalEd25519Reveal, uint64, error) {
+	if parentStore == nil || anchorHeight <= 1 || parentHH.Height < anchorHeight {
+		return nil, 0, nil
+	}
+	idx := parentStore.ExternalRevealIndex()
+	if idx != nil {
+		idxHH := idx.Identifier()
+		if idxHH == parentHH {
+			w, tot := idx.EntriesBatchAtOrBefore(anchorHeight, startOffset, maxBatch)
+			return w, tot, nil
+		}
+		if idxHH.Height >= anchorHeight && idxHH.Height <= parentHH.Height {
+			if canon, err := parentStore.IsCanonical(idxHH); err == nil && canon {
+				w, tot := idx.EntriesBatchAtOrBefore(anchorHeight, startOffset, maxBatch)
+				return w, tot, nil
+			}
+		}
+		if idxHH.Height > 0 && idxHH.Height < anchorHeight {
+			if canon, err := parentStore.IsCanonical(idxHH); err == nil && canon {
+				workIdx := idx.Clone()
+				parentReader := parentStore.KVReader()
+				okDelta := true
+				for h := idxHH.Height + 1; h <= anchorHeight; h++ {
+					mh, hErr := parentStore.HeaderByHeight(h)
+					if hErr != nil || mh == nil {
+						okDelta = false
+						break
+					}
+					if aErr := workIdx.ApplyMomentumView(mh.Height, mh.Hash, mh.PublicKey, parentReader); aErr != nil {
+						okDelta = false
+						break
+					}
+				}
+				if okDelta {
+					w, tot := workIdx.EntriesBatchAtOrBefore(anchorHeight, startOffset, maxBatch)
+					return w, tot, nil
+				}
+			}
+		}
+	}
+	rebuilt := chain.NewExternalEd25519RevealIndex()
+	if err := rebuilt.RebuildFromReader(parentStore.KVReader(), anchorHeight); err != nil {
+		return nil, 0, err
+	}
+	w, tot := rebuilt.EntriesBatchAtOrBefore(anchorHeight, startOffset, maxBatch)
+	return w, tot, nil
+}
+
+func applyAccountPatchToMomOverlay(momOv *storage.FlatOverlay, addr types.Address, acctPatch *storage.Patch) {
+	if momOv == nil || acctPatch == nil {
+		return
+	}
+	pref := chain.AccountStorePrefix(addr)
+	var keyBuf [128]byte
+	for _, e := range acctPatch.Entries() {
+		fullKey := storage.AppendPrefixedKey(keyBuf[:0], pref[:], e.Key)
+		keyCopy := make([]byte, len(fullKey))
+		copy(keyCopy, fullKey)
+		if e.Deleted {
+			momOv.Delete(keyCopy)
+		} else {
+			momOv.Put(keyCopy, e.Value)
+		}
+	}
 }

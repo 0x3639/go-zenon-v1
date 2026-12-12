@@ -693,6 +693,15 @@ func NewVersionedStore(engine KVEngine, opts VersionedOptions) (*VersionedStore,
 	return s, nil
 }
 
+// Engine returns the underlying KVEngine backing s (used by sibling physical
+// namespaces such as [0x10] smt-v1 StateTree; nil only when s is nil).
+func (s *VersionedStore) Engine() KVEngine {
+	if s == nil {
+		return nil
+	}
+	return s.engine
+}
+
 // HotCache returns the configured HotStateCache (may be nil).
 func (s *VersionedStore) HotCache() *HotStateCache {
 	return s.opts.HotCache

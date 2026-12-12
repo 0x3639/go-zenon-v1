@@ -37,9 +37,13 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
+	"github.com/0x3639/go-zenon-v1/internal/crypto/zkverify"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/storage/smt"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/auth_registry"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
 	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
@@ -183,11 +187,115 @@ func ValidateStructuralCorrespondence(dm *nom.DetailedMomentum) error {
 	return nil
 }
 
+type stage2PreverifyEnv struct {
+	view       *storage.FrontierView
+	sporkIdx   *chain.SporkIndex
+	keyCache   *chain.ActiveKeyCache
+	params     *common.ProtocolParams
+	allowStark bool
+}
+
+func shouldAllowStage2StarkPreverify(
+	dm *nom.DetailedMomentum,
+	structErr error,
+	pm *verifier.PreverifiedMomentum,
+	params *common.ProtocolParams,
+) bool {
+	if structErr != nil || dm == nil || dm.Momentum == nil || pm == nil || !pm.HashOK || !pm.SigOK {
+		return false
+	}
+	maxProofWitnessBytes := uint64(crypto.MaxSingleProofWitnessBytes) * 4
+	if params != nil && params.Config().Phase1AMaxProofWitnessBytes > 0 {
+		maxProofWitnessBytes = uint64(params.Config().Phase1AMaxProofWitnessBytes)
+	}
+	var totalWitness uint64
+	hasWitness := false
+	for _, blk := range dm.AccountBlocks {
+		if blk != nil && len(blk.ProofWitness) > 0 {
+			hasWitness = true
+			totalWitness += uint64(len(blk.ProofWitness))
+			if totalWitness > maxProofWitnessBytes {
+				return false
+			}
+		}
+	}
+	return hasWitness
+}
+
+func preverifySingleBlockStage2(blk *nom.AccountBlock, incHeight uint64, env stage2PreverifyEnv) *verifier.PreverifiedBlock {
+	var isPostSunset bool
+	if env.sporkIdx != nil && incHeight > 1 {
+		isPostSunset = (env.sporkIdx.SporkMaskAt(incHeight) & common.SporkBitLegacyCryptoSunset) != 0
+	}
+	pv := verifier.PreverifyAccountBlockWithView(blk, env.view, incHeight, isPostSunset, env.keyCache)
+	sigVerified := pv != nil && pv.HashOK && pv.SigOK &&
+		(pv.ValidMask&(verifier.PreverifyAuthSig|verifier.PreverifySig)) != 0 &&
+		(blk == nil || blk.Difficulty == 0 || (pv.ValidMask&verifier.PreverifyPoW != 0 && pv.PoWOK))
+	if env.allowStark &&
+		sigVerified &&
+		env.view != nil &&
+		blk != nil &&
+		blk.Version >= 2 &&
+		len(blk.ProofWitness) > 0 &&
+		len(blk.ProofWitness) <= crypto.MaxSingleProofWitnessBytes &&
+		blk.BlockType == nom.BlockTypeUserSend &&
+		blk.ToAddress == types.AuthRegistryContract &&
+		len(blk.Data) >= 4 {
+		var sel [4]byte
+		copy(sel[:], blk.Data[:4])
+		if sel == auth_registry.SelectorRescueWithPoKoS {
+			var param auth_registry.RescueWithPoKoSParam
+			if err := auth_registry.ABI().UnpackMethod(&param, "RescueWithPoKoS", blk.Data); err == nil {
+				roMS := chain.NewMomentumStoreReader(env.view, nil, env.sporkIdx, nil)
+				var expectedNonce uint64
+				if rec, hasRec, rErr := roMS.EffectiveAuthRecordAt(param.TargetAddress, incHeight); rErr == nil && hasRec {
+					expectedNonce = rec.RotationNonce
+				}
+				chainID := blk.ChainIdentifier
+				if chainID == 0 && env.params != nil {
+					chainID = env.params.ChainIdentifier()
+				}
+				genesisHash := auth_registry.ResolveGenesisHash(roMS, env.params)
+				popIn := auth_registry.AuthPopInput{
+					ChainIdentifier:       chainID,
+					GenesisMomentumHash:   genesisHash,
+					OpByte:                auth_registry.AuthPopOpRescuePoKoS,
+					TargetAddress:         param.TargetAddress,
+					SenderAddress:         blk.Address,
+					SenderHeight:          blk.Height,
+					ExpectedRotationNonce: expectedNonce,
+					PrevActivePubKeyHash:  types.ZeroHash,
+					AlgId:                 param.AlgId,
+					NewPublicKeyRaw:       param.NewPublicKey,
+				}
+				if auth_registry.VerifyAuthPopSignature(popIn, param.NewKeyPopSignature) == nil {
+					if hasExp, expPK, rErr := auth_registry.ResolveLegacyEd25519Exposure(roMS, nil, param.TargetAddress); rErr == nil {
+						pi := zkverify.PoKoSPublicInputs{
+							GenesisHash:     genesisHash,
+							ChainIdentifier: chainID,
+							TargetAddress:   param.TargetAddress,
+							HasExposedPK:    hasExp,
+							ExpectedPubKeyA: expPK,
+							PopDigest:       auth_registry.AuthPopDigest(popIn),
+						}
+						_ = auth_registry.PreverifyAndCachePoKoSProof(pi, blk.ProofWitness)
+					}
+				}
+			}
+		}
+	}
+	return pv
+}
+
 // PreverifyDetailedMomentum executes Stage-2 stateless cryptographic checks on
 // dm outside all DB locks, attaching pointer-bound verdicts to Preverified.
 // Never aborts out-of-order: Stage 4 consults Preverified at the exact verifier
 // check step so error precedence matches serial verification 100%.
 func PreverifyDetailedMomentum(dm *nom.DetailedMomentum, params *common.ProtocolParams) *PreverifiedDetailed {
+	return preverifyDetailedMomentumWithEnv(dm, stage2PreverifyEnv{params: params})
+}
+
+func preverifyDetailedMomentumWithEnv(dm *nom.DetailedMomentum, env stage2PreverifyEnv) *PreverifiedDetailed {
 	out := &PreverifiedDetailed{
 		Detailed:  dm,
 		StructErr: ValidateStructuralCorrespondence(dm),
@@ -195,11 +303,14 @@ func PreverifyDetailedMomentum(dm *nom.DetailedMomentum, params *common.Protocol
 	if dm == nil || dm.Momentum == nil {
 		return out
 	}
+	params := env.params
 	if params == nil {
 		params = common.AlphanetParams()
+		env.params = params
 	}
 
-	pm := verifier.PreverifyMomentum(dm.Momentum)
+	pm := verifier.PreverifyMomentumWithCache(dm.Momentum, env.keyCache)
+	env.allowStark = shouldAllowStage2StarkPreverify(dm, out.StructErr, pm, params)
 	if len(dm.AccountBlocks) > 0 {
 		pm.Blocks = make(map[*nom.AccountBlock]*verifier.PreverifiedBlock, len(dm.AccountBlocks))
 		contractRules := vmerr.ContractReceiveRulesActiveWithParams(params, dm.Momentum.Height)
@@ -219,7 +330,7 @@ func PreverifyDetailedMomentum(dm *nom.DetailedMomentum, params *common.Protocol
 			// Pre-verify all non-ContractSend blocks, and also ContractSend descendants
 			// once post-14,567,887 contract receive rules enforce descendant hashes.
 			if blk.BlockType != nom.BlockTypeContractSend || contractRules {
-				pm.Blocks[blk] = verifier.PreverifyAccountBlock(blk)
+				pm.Blocks[blk] = preverifySingleBlockStage2(blk, dm.Momentum.Height, env)
 			}
 			if len(blk.DescendantBlocks) > 0 {
 				for _, desc := range blk.DescendantBlocks {
@@ -243,24 +354,27 @@ const minParallelSingleMomentumBlocks = 64
 func preverifyDetailedMomentumParallel(
 	ctx context.Context,
 	dm *nom.DetailedMomentum,
-	params *common.ProtocolParams,
+	env stage2PreverifyEnv,
 	workers int,
 ) (*PreverifiedDetailed, error) {
 	if workers <= 1 || dm == nil || dm.Momentum == nil || len(dm.AccountBlocks) < minParallelSingleMomentumBlocks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return PreverifyDetailedMomentum(dm, params), nil
+		return preverifyDetailedMomentumWithEnv(dm, env), nil
 	}
+	params := env.params
 	if params == nil {
 		params = common.AlphanetParams()
+		env.params = params
 	}
 
 	out := &PreverifiedDetailed{
 		Detailed:  dm,
 		StructErr: ValidateStructuralCorrespondence(dm),
 	}
-	pm := verifier.PreverifyMomentum(dm.Momentum)
+	pm := verifier.PreverifyMomentumWithCache(dm.Momentum, env.keyCache)
+	env.allowStark = shouldAllowStage2StarkPreverify(dm, out.StructErr, pm, params)
 	contractRules := vmerr.ContractReceiveRulesActiveWithParams(params, dm.Momentum.Height)
 
 	seen := make(map[*nom.AccountBlock]struct{}, len(dm.AccountBlocks))
@@ -291,7 +405,7 @@ func preverifyDetailedMomentumParallel(
 	pm.Blocks = make(map[*nom.AccountBlock]*verifier.PreverifiedBlock, len(targets))
 	if len(targets) < minParallelSingleMomentumBlocks {
 		for _, blk := range targets {
-			pm.Blocks[blk] = verifier.PreverifyAccountBlock(blk)
+			pm.Blocks[blk] = preverifySingleBlockStage2(blk, dm.Momentum.Height, env)
 		}
 		out.Preverified = pm
 		return out, nil
@@ -323,7 +437,7 @@ func preverifyDetailedMomentumParallel(
 				if wctx.Err() != nil {
 					return
 				}
-				verdicts[i] = verifier.PreverifyAccountBlock(targets[i])
+				verdicts[i] = preverifySingleBlockStage2(targets[i], dm.Momentum.Height, env)
 			}
 		}) {
 			doneWg.Done()
@@ -351,6 +465,15 @@ func PreverifyBatch(
 	workers int,
 	params *common.ProtocolParams,
 ) ([]*PreverifiedDetailed, error) {
+	return preverifyBatchWithEnv(ctx, batch, workers, stage2PreverifyEnv{params: params})
+}
+
+func preverifyBatchWithEnv(
+	ctx context.Context,
+	batch []*nom.DetailedMomentum,
+	workers int,
+	env stage2PreverifyEnv,
+) ([]*PreverifiedDetailed, error) {
 	if len(batch) == 0 {
 		return nil, nil
 	}
@@ -364,7 +487,7 @@ func PreverifyBatch(
 		workers = runtime.GOMAXPROCS(0)
 	}
 	if len(batch) == 1 {
-		res, err := preverifyDetailedMomentumParallel(ctx, batch[0], params, workers)
+		res, err := preverifyDetailedMomentumParallel(ctx, batch[0], env, workers)
 		if err != nil {
 			return nil, err
 		}
@@ -383,7 +506,7 @@ func PreverifyBatch(
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			results[i] = PreverifyDetailedMomentum(dm, params)
+			results[i] = preverifyDetailedMomentumWithEnv(dm, env)
 		}
 		return results, nil
 	}
@@ -407,7 +530,7 @@ func PreverifyBatch(
 				if wctx.Err() != nil {
 					return
 				}
-				results[idx] = PreverifyDetailedMomentum(batch[idx], params)
+				results[idx] = preverifyDetailedMomentumWithEnv(batch[idx], env)
 			}
 		}) {
 			doneWg.Done()
@@ -611,6 +734,11 @@ func PrefetchBatch(
 				if types.IsEmbeddedAddress(blk.Address) {
 					addKey(makeAccountSeqCursorKey(blk.Address))
 					addKey(makeMailboxSeqNumKey(blk.Address))
+				} else if blk.Version >= 2 {
+					ck := chain.NomCachedPubKeyLogicalKey(blk.Address)
+					ak := chain.NomAuthRecordLogicalKey(blk.Address)
+					addKey(ck[:])
+					addKey(ak[:])
 				}
 			}
 			if blk.ToAddress != types.ZeroAddress {
@@ -933,7 +1061,7 @@ func (p *Pipeline) Start(ctx context.Context) error {
 				if !ok {
 					return
 				}
-				pre, err := PreverifyBatch(sctx, req.batch, p.preverifyWorkers, p.params)
+				pre, err := p.Preverify(sctx, req.batch)
 				select {
 				case stage2Out <- preparedStream{req: req, pre: pre, err: err}:
 				case <-sctx.Done():
@@ -1012,9 +1140,24 @@ func (p *Pipeline) Stop() {
 }
 
 // Preverify executes Stage-2 stateless cryptographic pre-verification on batch
-// outside all DB locks using p's configured worker pool and ProtocolParams (P6-08).
+// outside all DB locks using p's configured worker pool, lock-free FrontierView
+// cached-PK/AuthRegistry resolution, and shared ActiveKeyCache (P6-08, F-08).
 func (p *Pipeline) Preverify(ctx context.Context, batch []*nom.DetailedMomentum) ([]*PreverifiedDetailed, error) {
-	return PreverifyBatch(ctx, batch, p.preverifyWorkers, p.params)
+	env := stage2PreverifyEnv{params: p.params}
+	if p.mp != nil {
+		env.sporkIdx = p.mp.SporkIndex()
+		env.keyCache = p.mp.ActiveKeyCache()
+		env.view = p.mp.AcquireFrontierView()
+		if env.view != nil {
+			defer env.view.Release()
+		}
+	} else if p.nomStore != nil {
+		env.view = p.nomStore.AcquireView()
+		if env.view != nil {
+			defer env.view.Release()
+		}
+	}
+	return preverifyBatchWithEnv(ctx, batch, p.preverifyWorkers, env)
 }
 
 // Prefetch executes Stage-3 parallel MVCC snapshot state prefetching on batch
@@ -1075,7 +1218,7 @@ func (p *Pipeline) ImportBatch(
 	// chunk k+1 pre-verifies in parallel while chunk k runs Stage 3 + Stage 4.
 	chunks := splitChunks(batch, p.maxBatchSize)
 	if len(chunks) == 1 {
-		pre, err := PreverifyBatch(ctx, chunks[0], p.preverifyWorkers, p.params)
+		pre, err := p.Preverify(ctx, chunks[0])
 		if err != nil {
 			return res, err
 		}
@@ -1095,7 +1238,7 @@ func (p *Pipeline) ImportBatch(
 		defer close(ch)
 		offset := 0
 		for _, chunk := range chunks {
-			pre, err := PreverifyBatch(sctx, chunk, p.preverifyWorkers, p.params)
+			pre, err := p.Preverify(sctx, chunk)
 			select {
 			case ch <- preChunk{offset: offset, items: pre, err: err}:
 			case <-sctx.Done():
@@ -1448,6 +1591,7 @@ type stagedMomentumCommit struct {
 	mom       *nom.Momentum
 	detailed  *nom.DetailedMomentum
 	fullPatch *storage.Patch
+	stagedSMT *smt.StagedPatch
 }
 
 func (p *Pipeline) executeCoalescedChunk(
@@ -1483,6 +1627,7 @@ func (p *Pipeline) executeCoalescedChunk(
 			stagedHist      *stagedHistory
 			stagedSporkIdx  *chain.SporkIndex
 			stagedWitnesses *nom.WitnessMemStore
+			smtSession      *smt.StagingSession
 			staged          []stagedMomentumCommit
 			baseHeight      uint64
 			useReadAhead    = readAhead
@@ -1511,6 +1656,7 @@ func (p *Pipeline) executeCoalescedChunk(
 			stagedHist = nil
 			stagedSporkIdx = nil
 			stagedWitnesses = nil
+			smtSession = nil
 			staged = nil
 		}
 		defer closeStage()
@@ -1546,6 +1692,9 @@ func (p *Pipeline) executeCoalescedChunk(
 			}
 			stagedHist = newStagedHistory(baseReader)
 			stagedWitnesses = nom.NewWitnessMemStore(nom.NewSidecarGetterWitnessReader(baseView))
+			if tree := p.mp.StateTree(); tree != nil {
+				smtSession = tree.NewStagingSession()
+			}
 
 			mpSpork := p.mp.SporkIndex()
 			if mpSpork != nil && mpSpork.Height() == baseView.Height && mpSpork.Identifier().Hash == baseView.Hash {
@@ -1571,6 +1720,7 @@ func (p *Pipeline) executeCoalescedChunk(
 				commitItems[i] = chain.CoalescedMomentumItem{
 					Detailed:  sc.detailed,
 					FullPatch: sc.fullPatch,
+					StagedSMT: sc.stagedSMT,
 				}
 			}
 			// CommitCoalescedBatch serializes bc.Commit() + index/cache/AccountPool
@@ -1729,12 +1879,15 @@ func (p *Pipeline) executeCoalescedChunk(
 				parentMS.SetChainCache(cc)
 			}
 			parentMS.SetWitnessReader(stagedWitnesses)
+			parentMS.SetExternalRevealIndex(p.mp.ExternalRevealIndex())
+			parentMS.SetActiveKeyCache(p.mp.ActiveKeyCache())
 			parentMS.SetStoreLoader(storeLoader)
 			applyOpts := supervisor.ApplyMomentumOptions{
-				NowUnix:      nowUnix,
-				SealVerifier: p.sealVerifier,
-				StoreLoader:  storeLoader,
-				Preverified:  pv,
+				NowUnix:           nowUnix,
+				SealVerifier:      p.sealVerifier,
+				StoreLoader:       storeLoader,
+				Preverified:       pv,
+				SMTStagingSession: smtSession,
 			}
 
 			tx, err := p.mvm.ApplyMomentum(parentMS, dm, applyOpts)
@@ -1773,6 +1926,7 @@ func (p *Pipeline) executeCoalescedChunk(
 				mom:       m,
 				detailed:  tx.Detailed,
 				fullPatch: fullPatch,
+				stagedSMT: tx.StagedSMT,
 			})
 
 			// Flush immediately at any spork activation or mutation boundary (spec/02 §4.2).

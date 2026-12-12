@@ -79,6 +79,26 @@ func DefaultPlasmaVariablesFromParams(params *common.ProtocolParams) PlasmaVaria
 	}
 }
 
+// DefaultPlasmaVariablesForSporkMask returns the default Dynamic Plasma controller
+// variables for normalized sporkMask, lifting MaxBasePlasmaInMomentum to
+// Phase1AMaxBasePlasmaInMomentum (16,800,000) once SporkBitPQAccounts (Spork #10)
+// is active when PlasmaContract storage [0x03] has not been explicitly overridden
+// by governance (ZNN-SPEC-PHASE1-v4 / dynamic-plasma-and-dos §3).
+func DefaultPlasmaVariablesForSporkMask(params *common.ProtocolParams, sporkMask uint64) PlasmaVariables {
+	vars := DefaultPlasmaVariablesFromParams(params)
+	norm := NormalizeSporkMask(sporkMask)
+	if norm&uint64(SporkBitPQAccounts) != 0 {
+		maxP1A := uint64(16_800_000)
+		if params != nil && params.Config().Phase1AMaxBasePlasmaInMomentum > 0 {
+			maxP1A = params.Config().Phase1AMaxBasePlasmaInMomentum
+		}
+		if vars.MaxBasePlasmaInMomentum < maxP1A {
+			vars.MaxBasePlasmaInMomentum = maxP1A
+		}
+	}
+	return vars
+}
+
 // Named Dynamic Plasma throughput profiles (spec/04 §1.2.2 bounds).
 const (
 	PlasmaProfileDefault = "default" // 20 TPS cap (4.2M), 5 TPS fused target (1.05M)

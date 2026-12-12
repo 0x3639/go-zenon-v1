@@ -104,6 +104,15 @@ var (
 	ErrSecurityNotInitialized               = errors.New("security not initialized")
 	ErrInvalidPercentages                   = errors.New("invalid percentages")
 	ErrABDataTrailingBytes                  = errors.New("account-block data has trailing bytes past ABI-encoded arguments")
+	ErrAuthStaleGeneration                  = errors.New("auth rotation generation is stale")
+	ErrAuthNonceOverflow                    = errors.New("auth rotation nonce overflow")
+	ErrAuthPendingRotationExists            = errors.New("auth pending rotation already exists")
+	ErrAuthInvalidPop                       = errors.New("invalid auth proof-of-possession signature")
+	ErrAuthTargetAlreadyPQ                  = errors.New("target account already has post-quantum authorization")
+	ErrAuthAddressDerivationMismatch        = errors.New("public key does not match target address derivation")
+	ErrAuthUnknownExposure                  = errors.New("legacy ed25519 exposure state is unknown")
+	ErrAuthInvalidPoKoS                     = errors.New("invalid proof of knowledge of seed")
+	ErrSporkReadinessNotMet                 = errors.New("spork activation readiness threshold not met")
 )
 
 // Non-validation internal verifier sentinel (spec/05 §2.2).
@@ -164,6 +173,11 @@ var (
 	ErrABSequencerNothing          = errors.New("account-block failed to pass sequencer checks. Nothing to receive")
 	ErrABSequencerNotNext          = errors.New("account-block failed to pass sequencer checks. Not next in line to receive")
 	ErrABDataMustBeEmpty           = errors.New("account-block data must be empty on receive blocks")
+	ErrABUnsupportedAddressClass   = errors.New("account-block address class is not supported")
+	ErrABLegacyCryptoDisabled      = errors.New("account-block legacy cryptography is disabled")
+	ErrABPublicKeyMustBeCached     = errors.New("account-block publicKey must be omitted when cached")
+	ErrABWitnessBoundsInvalid      = errors.New("account-block witness bounds are invalid")
+	ErrABProofWitnessInvalid       = errors.New("account-block proofWitness is invalid")
 )
 
 // Momentum verifier verdict sentinels (25 ErrM* verdicts, spec/05 §2.2 & §3.3).
@@ -193,10 +207,12 @@ var (
 	ErrMBlockPriceTooSmall      = pow.ErrBlockPriceTooSmall
 	ErrMFusionPriceMismatch     = errors.New("mismatch in momentum fusion price")
 	ErrMWorkPriceMismatch       = errors.New("mismatch in momentum work price")
+	ErrMStateRootMismatch       = errors.New("momentum state-root is different than the one computed")
+	ErrMProofWitnessTooBig      = errors.New("exceeded maximum allowed proofWitness bytes in momentum")
 )
 
 var verifierVerdicts = [...]error{
-	// 49 ErrAB* verdicts.
+	// 54 ErrAB* verdicts (49 Phase 0 + 5 Phase 1A PQ).
 	ErrABVersionMissing,
 	ErrABVersionInvalid,
 	ErrABChainIdentifierMissing,
@@ -246,7 +262,12 @@ var verifierVerdicts = [...]error{
 	ErrABSequencerNothing,
 	ErrABSequencerNotNext,
 	ErrABDataMustBeEmpty,
-	// 25 ErrM* verdicts.
+	ErrABUnsupportedAddressClass,
+	ErrABLegacyCryptoDisabled,
+	ErrABPublicKeyMustBeCached,
+	ErrABWitnessBoundsInvalid,
+	ErrABProofWitnessInvalid,
+	// 27 ErrM* verdicts (25 Phase 0 + 2 Phase 1A PQ).
 	ErrMMissing,
 	ErrMVersionMissing,
 	ErrMVersionInvalid,
@@ -272,10 +293,12 @@ var verifierVerdicts = [...]error{
 	ErrMBlockPriceTooSmall,
 	ErrMFusionPriceMismatch,
 	ErrMWorkPriceMismatch,
+	ErrMStateRootMismatch,
+	ErrMProofWitnessTooBig,
 }
 
-// AllVerifierVerdicts returns a fresh slice containing all 74 verifier verdict
-// sentinels (49 ErrAB* + 25 ErrM*).
+// AllVerifierVerdicts returns a fresh slice containing all 81 verifier verdict
+// sentinels (54 ErrAB* + 27 ErrM*).
 func AllVerifierVerdicts() []error {
 	out := make([]error, len(verifierVerdicts))
 	copy(out, verifierVerdicts[:])

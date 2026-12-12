@@ -6,6 +6,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/accelerator"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/auth_registry"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/bridge"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/htlc"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/liquidity"
@@ -58,8 +59,16 @@ func NewFullRegistryBuilder(params *common.ProtocolParams) *RegistryBuilder {
 		return htlc.NewContract(p, normMask&uint64(pow.SporkBitDynamicPlasma) != 0)
 	})
 
-	// +PtlcSpork: PtlcContract (all 6 methods).
-	b.RegisterContract(ptlc.NewContract(p), uint64(pow.SporkBitPtlc))
+	// +PtlcSpork: PtlcContract (all 6 methods; allows 0x02 PQUserAddrByte destinations once SporkBitPQAccounts is active, F-10.2).
+	b.RegisterContractFactory(types.PtlcContract, func(normMask uint64) abi_common.EmbeddedContract {
+		if normMask&uint64(pow.SporkBitPtlc) == 0 {
+			return nil
+		}
+		return ptlc.NewContractForEra(p, normMask&uint64(pow.SporkBitPQAccounts) != 0)
+	})
+
+	// +PQAccountsSpork (#10): AuthRegistryContract (#14, all 5 methods).
+	b.RegisterContract(auth_registry.NewContract(p), uint64(pow.SporkBitPQAccounts))
 
 	return b
 }

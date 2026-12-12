@@ -215,7 +215,7 @@ func GetPlasmaVariables(ctx abi_common.VmContext) (pow.PlasmaVariables, error) {
 		return pow.PlasmaVariables{}, err
 	}
 	if !ok {
-		return pow.DefaultPlasmaVariablesFromParams(ctx.Params()), nil
+		return pow.DefaultPlasmaVariablesForSporkMask(ctx.Params(), ctx.SporkMask()), nil
 	}
 	var vars pow.PlasmaVariables
 	if err := ABI().UnpackVariable(&vars, "plasmaVariables", raw); err != nil {

@@ -983,6 +983,18 @@ func readCommittedFrontier(addr types.Address, view *storage.FrontierView) (type
 // uncommitted blocks, this NEVER mutates ap.managers and NEVER allocates a
 // FlatOverlay, returning a direct read-only view over the MVCC FrontierView.
 func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStore, func()) {
+	return ap.GetFrontierAccountStoreOverBase(addr, nil, nil)
+}
+
+// GetFrontierAccountStoreOverBase returns a read-only AccountStore at addr's
+// uncommitted frontier layered over an optional custom committed base reader
+// (such as a Step-0 AuthRegistryContract promotion/seed overlay; H-3). When
+// baseReader is nil, it reads directly from ap's committed FrontierView.
+func (ap *AccountPool) GetFrontierAccountStoreOverBase(
+	addr types.Address,
+	baseReader storage.KVReader,
+	basePrefix []byte,
+) (*AccountStore, func()) {
 	pref := AccountStorePrefix(addr)
 
 	ap.mu.RLock()
@@ -990,6 +1002,9 @@ func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStor
 	mgr, ok := ap.managers[addr]
 	if !ok || len(mgr.entries) == 0 {
 		ap.mu.RUnlock()
+		if baseReader != nil {
+			return NewAccountStoreReader(addr, baseReader, nil, basePrefix), ap.releaseFuncFor(view)
+		}
 		return NewAccountStoreReader(addr, view, nil, pref[:]), ap.releaseFuncFor(view)
 	}
 	entries := make([]uncommittedEntry, len(mgr.entries))
@@ -1013,10 +1028,19 @@ func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStor
 		}
 	}
 	if startIdx >= len(entries) {
+		if baseReader != nil {
+			return NewAccountStoreReader(addr, baseReader, nil, basePrefix), ap.releaseFuncFor(view)
+		}
 		return NewAccountStoreReader(addr, view, nil, pref[:]), ap.releaseFuncFor(view)
 	}
 
-	ov := storage.NewFlatOverlay(view, nil, pref[:])
+	underReader := storage.KVReader(view)
+	underPrefix := pref[:]
+	if baseReader != nil {
+		underReader = baseReader
+		underPrefix = basePrefix
+	}
+	ov := storage.NewFlatOverlay(underReader, nil, underPrefix)
 	var v2Ptrs []*nom.AccountBlock
 	for i := startIdx; i < len(entries); i++ {
 		applyPatchToOverlay(ov, entries[i].storedPatch)
@@ -1035,6 +1059,19 @@ func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStor
 //
 // Never mutates ap.managers on a miss.
 func (ap *AccountPool) GetAccountStore(addr types.Address, hh types.HashHeight) (*AccountStore, func(), error) {
+	return ap.GetAccountStoreOverBase(addr, hh, nil, nil)
+}
+
+// GetAccountStoreOverBase returns a read-only AccountStore positioned at exact
+// state (addr, hh), layering any uncommitted entries over an optional custom
+// committed base reader (such as a Step-0 AuthRegistryContract promotion/seed
+// overlay; H-3) when baseReader is non-nil.
+func (ap *AccountPool) GetAccountStoreOverBase(
+	addr types.Address,
+	hh types.HashHeight,
+	baseReader storage.KVReader,
+	basePrefix []byte,
+) (*AccountStore, func(), error) {
 	// Fast-reject malformed non-canonical identifiers with 0 store reads and 0 allocs.
 	if (hh.Height == 0) != (hh.Hash == types.ZeroHash) {
 		return nil, noopRelease, nil
@@ -1054,6 +1091,9 @@ func (ap *AccountPool) GetAccountStore(addr types.Address, hh types.HashHeight) 
 			view.Release()
 			return nil, noopRelease, nil
 		}
+		if baseReader != nil {
+			return NewAccountStoreReader(addr, baseReader, nil, basePrefix), ap.releaseFuncFor(view), nil
+		}
 		pref := AccountStorePrefix(addr)
 		return NewAccountStoreReader(addr, view, nil, pref[:]), ap.releaseFuncFor(view), nil
 	}
@@ -1069,6 +1109,9 @@ func (ap *AccountPool) GetAccountStore(addr types.Address, hh types.HashHeight) 
 
 	// Exact match on committed frontier: direct read-only store!
 	if hh == committedHH {
+		if baseReader != nil {
+			return NewAccountStoreReader(addr, baseReader, nil, basePrefix), ap.releaseFuncFor(view), nil
+		}
 		pref := AccountStorePrefix(addr)
 		return NewAccountStoreReader(addr, view, nil, pref[:]), ap.releaseFuncFor(view), nil
 	}
@@ -1098,7 +1141,13 @@ func (ap *AccountPool) GetAccountStore(addr types.Address, hh types.HashHeight) 
 	}
 
 	pref := AccountStorePrefix(addr)
-	ov := storage.NewFlatOverlay(view, nil, pref[:])
+	underReader := storage.KVReader(view)
+	underPrefix := pref[:]
+	if baseReader != nil {
+		underReader = baseReader
+		underPrefix = basePrefix
+	}
+	ov := storage.NewFlatOverlay(underReader, nil, underPrefix)
 	var v2Ptrs []*nom.AccountBlock
 	for i := startIdx; i <= matchIdx; i++ {
 		applyPatchToOverlay(ov, entries[i].storedPatch)
@@ -2751,6 +2800,136 @@ func (ap *AccountPool) evictSupersededAuthChainsDeferred(addrs []types.Address, 
 	}
 	ap.mu.Unlock()
 	return batches, totalEvicted
+}
+
+// EvictUncommittedAccount removes all uncommitted entries for addr from ap and
+// notifies registered AccountPool deletion listeners outside ap.mu (H-3).
+func (ap *AccountPool) EvictUncommittedAccount(addr types.Address) int {
+	return ap.EvictUncommittedFromHeight(addr, 0)
+}
+
+// EvictUncommittedFromHeight removes all uncommitted entries for addr at or
+// above fromHeight (preserving any earlier valid prefix < fromHeight) and
+// notifies registered AccountPool deletion listeners outside ap.mu.
+func (ap *AccountPool) EvictUncommittedFromHeight(addr types.Address, fromHeight uint64) int {
+	if ap == nil {
+		return 0
+	}
+	ap.mu.Lock()
+	mgr := ap.managers[addr]
+	if mgr == nil || len(mgr.entries) == 0 {
+		ap.mu.Unlock()
+		return 0
+	}
+	firstIdx := 0
+	if fromHeight > 0 {
+		firstIdx = -1
+		for i := range mgr.entries {
+			if mgr.entries[i].block != nil && mgr.entries[i].block.Height >= fromHeight {
+				firstIdx = i
+				break
+			}
+		}
+		if firstIdx < 0 {
+			ap.mu.Unlock()
+			return 0
+		}
+	}
+	del := make([]*nom.AccountBlock, 0, len(mgr.entries)-firstIdx)
+	for i := len(mgr.entries) - 1; i >= firstIdx; i-- {
+		del = append(del, mgr.entries[i].block.Copy())
+	}
+	if firstIdx == 0 {
+		ap.removeManagerLocked(addr, mgr)
+	} else {
+		popped := len(mgr.entries) - firstIdx
+		ap.addBlocksLocked(addr, -popped)
+		clear(mgr.entries[firstIdx:])
+		mgr.entries = mgr.entries[:firstIdx]
+	}
+	ap.mu.Unlock()
+
+	ap.notifyDeletionBatches([]accountDeletionBatch{{
+		addr:    addr,
+		deleted: del,
+	}})
+	return len(del)
+}
+
+// evictStaleEmbeddedReceivesDeferred clears any surviving uncommitted embedded
+// ContractReceive chains whose inclusion-height consensus rules changed:
+//   - AuthRegistryContract receives with verifiedAtHeight < committedHeight
+//     (because pendingEffectiveHeight = InclusionHeight + 1);
+//   - Any embedded contract receive whose block Version mismatches
+//     SporkBitPQAccounts at committedHeight + 1 (e.g. Version=1 receive
+//     generated pre-Spork #10 that missed inclusion before H_spork10; M-1);
+//   - Any embedded contract receive whose inclusion-height spork mask changed
+//     between verifiedAtHeight + 1 and committedHeight + 1 (e.g. Spork #10/#14).
+func (ap *AccountPool) evictStaleEmbeddedReceivesDeferred(
+	committedHeight uint64,
+	sporkIdx *SporkIndex,
+) []accountDeletionBatch {
+	if ap == nil || committedHeight == 0 {
+		return nil
+	}
+	var nextIncMask uint64
+	var wantV2 bool
+	if sporkIdx != nil {
+		nextIncMask = sporkIdx.SporkMaskAt(committedHeight + 1)
+		wantV2 = (nextIncMask & common.SporkBitPQAccounts) != 0
+	}
+
+	ap.mu.Lock()
+	if len(ap.managers) == 0 {
+		ap.mu.Unlock()
+		return nil
+	}
+	var batches []accountDeletionBatch
+	for addr, mgr := range ap.managers {
+		if !types.IsEmbeddedAddress(addr) || mgr == nil || len(mgr.entries) == 0 {
+			continue
+		}
+		firstStale := -1
+		for i := range mgr.entries {
+			e := &mgr.entries[i]
+			stale := false
+			if addr == types.AuthRegistryContract && e.verifiedAtHeight < committedHeight {
+				stale = true
+			} else if sporkIdx != nil {
+				if e.block != nil && (e.block.Version >= 2) != wantV2 {
+					stale = true
+				} else if e.verifiedAtHeight > 0 && e.verifiedAtHeight < committedHeight &&
+					sporkIdx.SporkMaskAt(e.verifiedAtHeight+1) != nextIncMask {
+					stale = true
+				}
+			}
+			if stale {
+				firstStale = i
+				break
+			}
+		}
+		if firstStale < 0 {
+			continue
+		}
+		del := make([]*nom.AccountBlock, 0, len(mgr.entries)-firstStale)
+		for i := len(mgr.entries) - 1; i >= firstStale; i-- {
+			del = append(del, mgr.entries[i].block.Copy())
+		}
+		if firstStale == 0 {
+			ap.removeManagerLocked(addr, mgr)
+		} else {
+			popped := len(mgr.entries) - firstStale
+			ap.addBlocksLocked(addr, -popped)
+			clear(mgr.entries[firstStale:])
+			mgr.entries = mgr.entries[:firstStale]
+		}
+		batches = append(batches, accountDeletionBatch{
+			addr:    addr,
+			deleted: del,
+		})
+	}
+	ap.mu.Unlock()
+	return batches
 }
 
 type accountDeletionBatch struct {

@@ -7,6 +7,9 @@ import (
 	"io"
 	"testing"
 
+	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/p2p"
+	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
@@ -57,5 +60,51 @@ func TestIsValidationRejectionNonComparableErrorsLUP226(t *testing.T) {
 				t.Fatalf("isValidationRejection(%T) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPQ05_BlacklistAndAttribution_StateRootAndV2WitnessTamper(t *testing.T) {
+	t.Parallel()
+
+	mV3 := &nom.Momentum{
+		Version:         3,
+		ChainIdentifier: 1,
+		Height:          10,
+		TimestampUnix:   1_700_000_100,
+		StateRoot:       types.Hash{0: 0xaa},
+	}
+	mV3.Hash = mV3.ComputeHash()
+
+	sessionPeer := p2p.NodeID{0: 0x11}
+	delivererPeer := p2p.NodeID{0: 0x22}
+	attr := BatchAttribution{
+		Session:    sessionPeer,
+		Deliverers: []p2p.NodeID{delivererPeer},
+	}
+	batch := []*nom.DetailedMomentum{{Momentum: mV3}}
+
+	// L-4: Empty-content Momentum v3 ErrMStateRootMismatch is hash-committed -> blacklisted & blames Session!
+	if !shouldBlacklistMomentumHash(mV3, vmerr.ErrMStateRootMismatch) {
+		t.Fatal("expected empty-content v3 ErrMStateRootMismatch to blacklist momentum hash")
+	}
+	if got := attr.culprit(batch, 0, vmerr.ErrMStateRootMismatch); got != sessionPeer {
+		t.Fatalf("empty-content ErrMStateRootMismatch culprit = %x, want sessionPeer %x", got[:4], sessionPeer[:4])
+	}
+
+	// Non-empty-content ErrMStateRootMismatch AND H-1 v2 witness-tampered ErrMFusionPriceMismatch
+	// are wrapped in UncommittedBodyError -> NEVER blacklisted & blames Deliverer!
+	for _, bodyErr := range []error{
+		vmerr.UncommittedBodyError(vmerr.ErrMStateRootMismatch),
+		vmerr.UncommittedBodyError(vmerr.ErrMFusionPriceMismatch),
+		vmerr.UncommittedBodyError(vmerr.ErrMWorkPriceMismatch),
+		vmerr.UncommittedBodyError(vmerr.ErrMBlockPriceTooSmall),
+	} {
+		if shouldBlacklistMomentumHash(mV3, bodyErr) {
+			t.Fatalf("H-1 regression: body-delivery error %v blacklisted canonical momentum hash!", bodyErr)
+		}
+		if got := attr.culprit(batch, 0, bodyErr); got != delivererPeer {
+			t.Fatalf("H-1 regression: body-delivery error %v blamed %x, want deliverer %x",
+				bodyErr, got[:4], delivererPeer[:4])
+		}
 	}
 }

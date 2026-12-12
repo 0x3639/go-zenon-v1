@@ -147,6 +147,8 @@ func (c *rwVmCtx) Params() *common.ProtocolParams                { return c.para
 func (c *rwVmCtx) EpochStatsProvider() engine.EpochStatsProvider { return c.provider }
 func (c *rwVmCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
 func (c *rwVmCtx) SporkMask() uint64                             { return 0 }
+func (c *rwVmCtx) InclusionHeight() uint64                       { return 0 }
+func (c *rwVmCtx) InclusionMomentumStore() *chain.MomentumStore  { return c.ms }
 
 func (c *rwVmCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)

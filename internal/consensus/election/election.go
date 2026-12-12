@@ -136,6 +136,34 @@ func SelectProducers(
 	return producers, sortedDelegations, nil
 }
 
+// SlotProducerAt returns the exact elected slot producer address for an on-grid
+// momentum stamped at mTimestamp within tick (spec/04 §2.4).
+// Returns (ZeroAddress, false) for nil/empty elections or off-grid timestamps.
+func SlotProducerAt(
+	election *ElectionData,
+	ticker Ticker,
+	tick uint64,
+	mTimestamp uint64,
+) (types.Address, bool) {
+	if election == nil || len(election.Producers) == 0 || ticker.BlockTime == 0 || ticker.TickDuration == 0 {
+		return types.ZeroAddress, false
+	}
+	tickStart := ticker.TickStart(tick)
+	tickEnd := ticker.TickEnd(tick)
+	if mTimestamp < tickStart || mTimestamp >= tickEnd {
+		return types.ZeroAddress, false
+	}
+	offset := mTimestamp - tickStart
+	if offset%ticker.BlockTime != 0 {
+		return types.ZeroAddress, false
+	}
+	slotIdx := offset / ticker.BlockTime
+	if slotIdx >= uint64(len(election.Producers)) {
+		return types.ZeroAddress, false
+	}
+	return election.Producers[slotIdx], true
+}
+
 // VerifySlotProducer reports whether producerAddr is the exact elected producer
 // for a momentum stamped at mTimestamp within tick (spec/04 §2.4).
 //
@@ -149,23 +177,8 @@ func VerifySlotProducer(
 	mTimestamp uint64,
 	producerAddr types.Address,
 ) bool {
-	if election == nil || len(election.Producers) == 0 || ticker.BlockTime == 0 || ticker.TickDuration == 0 {
-		return false
-	}
-	tickStart := ticker.TickStart(tick)
-	tickEnd := ticker.TickEnd(tick)
-	if mTimestamp < tickStart || mTimestamp >= tickEnd {
-		return false
-	}
-	offset := mTimestamp - tickStart
-	if offset%ticker.BlockTime != 0 {
-		return false
-	}
-	slotIdx := offset / ticker.BlockTime
-	if slotIdx >= uint64(len(election.Producers)) {
-		return false
-	}
-	return election.Producers[slotIdx] == producerAddr
+	expected, ok := SlotProducerAt(election, ticker, tick, mTimestamp)
+	return ok && expected == producerAddr
 }
 
 // -----------------------------------------------------------------------------

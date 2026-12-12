@@ -290,8 +290,8 @@ func TestIsValidationErrorEveryVerdictThroughNonComparableShapesLUP226(t *testin
 	t.Parallel()
 
 	verdicts := AllVerifierVerdicts()
-	if len(verdicts) != 74 {
-		t.Fatalf("AllVerifierVerdicts() len = %d, want 74", len(verdicts))
+	if len(verdicts) != 81 {
+		t.Fatalf("AllVerifierVerdicts() len = %d, want 81", len(verdicts))
 	}
 
 	shapes := []struct {
@@ -434,8 +434,8 @@ func TestIsValidationErrorCustomIsNonComparableLUP226(t *testing.T) {
 	}
 
 	verdicts := AllVerifierVerdicts()
-	if len(verdicts) != 74 {
-		t.Fatalf("AllVerifierVerdicts() len = %d, want 74", len(verdicts))
+	if len(verdicts) != 81 {
+		t.Fatalf("AllVerifierVerdicts() len = %d, want 81", len(verdicts))
 	}
 	for _, v := range verdicts {
 		if !isValidationErrorNoPanic(t, isOnlyErr{v}) {

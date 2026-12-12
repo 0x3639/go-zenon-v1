@@ -1408,11 +1408,17 @@ func buildFromSortedLiveOps(col *recordCollector, depth int, liveOps []pathOp) n
 	return col.addBranch(h, leftRef.hash, rightRef.hash)
 }
 
+type nodeLoaderFn func(nodeHash types.Hash, expectedDepth int) (*decodedNode, error)
+
 func (t *Tree) resolveChildInfo(ref nodeRef, depth int) (nodeRef, error) {
+	return resolveChildInfoWithLoader(t.loadNode, ref, depth)
+}
+
+func resolveChildInfoWithLoader(load nodeLoaderFn, ref nodeRef, depth int) (nodeRef, error) {
 	if ref.hash == EmptyHash || ref.loaded {
 		return ref, nil
 	}
-	n, err := t.loadNode(ref.hash, depth)
+	n, err := load(ref.hash, depth)
 	if err != nil {
 		return nodeRef{}, err
 	}
@@ -1429,6 +1435,10 @@ func (t *Tree) resolveChildInfo(ref nodeRef, depth int) (nodeRef, error) {
 }
 
 func (t *Tree) updateSubtree(col *recordCollector, curHash types.Hash, depth int, ops []pathOp) (nodeRef, error) {
+	return updateSubtreeWithLoader(t.loadNode, col, curHash, depth, ops)
+}
+
+func updateSubtreeWithLoader(load nodeLoaderFn, col *recordCollector, curHash types.Hash, depth int, ops []pathOp) (nodeRef, error) {
 	if len(ops) == 0 {
 		return nodeRef{hash: curHash}, nil
 	}
@@ -1442,7 +1452,7 @@ func (t *Tree) updateSubtree(col *recordCollector, curHash types.Hash, depth int
 		return buildFromSortedLiveOps(col, depth, live), nil
 	}
 
-	node, err := t.loadNode(curHash, depth)
+	node, err := load(curHash, depth)
 	if err != nil {
 		return nodeRef{}, err
 	}
@@ -1519,7 +1529,7 @@ func (t *Tree) updateSubtree(col *recordCollector, curHash types.Hash, depth int
 
 	var leftRef, rightRef nodeRef
 	if len(leftOps) > 0 {
-		leftRef, err = t.updateSubtree(col, node.left, depth+1, leftOps)
+		leftRef, err = updateSubtreeWithLoader(load, col, node.left, depth+1, leftOps)
 		if err != nil {
 			return nodeRef{}, err
 		}
@@ -1528,7 +1538,7 @@ func (t *Tree) updateSubtree(col *recordCollector, curHash types.Hash, depth int
 	}
 
 	if len(rightOps) > 0 {
-		rightRef, err = t.updateSubtree(col, node.right, depth+1, rightOps)
+		rightRef, err = updateSubtreeWithLoader(load, col, node.right, depth+1, rightOps)
 		if err != nil {
 			return nodeRef{}, err
 		}
@@ -1544,15 +1554,19 @@ func (t *Tree) updateSubtree(col *recordCollector, curHash types.Hash, depth int
 		}, nil
 	}
 	col.retire(curHash)
-	return t.combineChildren(col, depth, leftRef, rightRef)
+	return combineChildrenWithLoader(load, col, depth, leftRef, rightRef)
 }
 
 func (t *Tree) combineChildren(col *recordCollector, depth int, leftRef, rightRef nodeRef) (nodeRef, error) {
+	return combineChildrenWithLoader(t.loadNode, col, depth, leftRef, rightRef)
+}
+
+func combineChildrenWithLoader(load nodeLoaderFn, col *recordCollector, depth int, leftRef, rightRef nodeRef) (nodeRef, error) {
 	if leftRef.hash == EmptyHash && rightRef.hash == EmptyHash {
 		return nodeRef{}, nil
 	}
 	if rightRef.hash == EmptyHash {
-		resolved, err := t.resolveChildInfo(leftRef, depth+1)
+		resolved, err := resolveChildInfoWithLoader(load, leftRef, depth+1)
 		if err != nil {
 			return nodeRef{}, err
 		}
@@ -1568,7 +1582,7 @@ func (t *Tree) combineChildren(col *recordCollector, depth int, leftRef, rightRe
 		return col.addBranch(h, resolved.hash, EmptyHash), nil
 	}
 	if leftRef.hash == EmptyHash {
-		resolved, err := t.resolveChildInfo(rightRef, depth+1)
+		resolved, err := resolveChildInfoWithLoader(load, rightRef, depth+1)
 		if err != nil {
 			return nodeRef{}, err
 		}
@@ -2756,4 +2770,227 @@ func (t *Tree) Reset() error {
 	t.root = EmptyHash
 	t.cache.clear()
 	return nil
+}
+
+// HasRoot reports whether root is EmptyHash or resolves to a valid depth-0 node in t.
+func (t *Tree) HasRoot(root types.Hash) (bool, error) {
+	if t == nil {
+		return false, nil
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.closed {
+		return false, ErrTreeClosed
+	}
+	if !t.initialized {
+		return false, nil
+	}
+	if root == EmptyHash {
+		return true, nil
+	}
+	_, err := t.loadNode(root, 0)
+	if err != nil {
+		if errors.Is(err, ErrSMTRootNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func extractSortedOpsFromPatch(patch *storage.Patch) []pathOp {
+	if patch == nil || patch.Len() == 0 {
+		return nil
+	}
+	ops := make([]pathOp, 0, patch.Len())
+	seq := 0
+	_ = patch.ForEach(func(key, value []byte, deleted bool) error {
+		if IsSMTV1CommittedKey(key) {
+			var valCopy []byte
+			if !deleted {
+				valCopy = make([]byte, len(value))
+				copy(valCopy, value)
+			}
+			ops = append(ops, pathOp{
+				path:    LeafPath(key),
+				value:   valCopy,
+				deleted: deleted,
+				seq:     seq,
+			})
+			seq++
+		}
+		return nil
+	})
+	return sortAndDedupPathOps(ops)
+}
+
+// StageNomPatchAtRoot computes the next smt-v1 StateRoot and staged [0x10] node
+// records from patch against any retained baseRoot (including side-chain ancestor
+// roots during speculative reorg verification) without mutating disk or in-memory state.
+func (t *Tree) StageNomPatchAtRoot(baseRoot types.Hash, patch *storage.Patch) (*StagedPatch, types.Hash, error) {
+	ops := extractSortedOpsFromPatch(patch)
+
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.closed {
+		return nil, EmptyHash, ErrTreeClosed
+	}
+	if !t.initialized {
+		return nil, EmptyHash, ErrTreeUninitialized
+	}
+	if baseRoot != EmptyHash {
+		if _, err := t.loadNode(baseRoot, 0); err != nil {
+			return nil, EmptyHash, err
+		}
+	}
+	return t.stageSortedOpsFromRoot(baseRoot, false, ops)
+}
+
+// StagingSession overlays uncommitted content-addressed smt-v1 nodes in RAM over
+// a persistent *Tree so multi-momentum coalesced chunks (up to 256 momentums in
+// Pipeline Stage 4) can compute and verify consecutive StateRoots purely in RAM
+// before committing to Pebble. Single-goroutine owned during Stage-4 execution.
+type StagingSession struct {
+	base        *Tree
+	initialized bool
+	curRoot     types.Hash
+	nodes       map[types.Hash]*decodedNode
+}
+
+// NewStagingSession constructs an in-memory multi-step StagingSession anchored on t.
+func (t *Tree) NewStagingSession() *StagingSession {
+	if t == nil {
+		return nil
+	}
+	initDone, _, root := t.Frontier()
+	return &StagingSession{
+		base:        t,
+		initialized: initDone,
+		curRoot:     root,
+	}
+}
+
+func (s *StagingSession) loadNode(nodeHash types.Hash, expectedDepth int) (*decodedNode, error) {
+	if nodeHash == EmptyHash {
+		return nil, nil
+	}
+	if s.nodes != nil {
+		if n, ok := s.nodes[nodeHash]; ok {
+			if !n.isBranch && int(n.depth) != expectedDepth {
+				return nil, ErrCorruptSMTNode
+			}
+			return n, nil
+		}
+	}
+	return s.base.loadNode(nodeHash, expectedDepth)
+}
+
+// HasRoot reports whether root is available in either the uncommitted session
+// overlay or the underlying persistent Tree.
+func (s *StagingSession) HasRoot(root types.Hash) (bool, error) {
+	if s == nil || s.base == nil {
+		return false, nil
+	}
+	if !s.initialized {
+		return false, nil
+	}
+	if root == EmptyHash {
+		return true, nil
+	}
+	if s.nodes != nil {
+		if n, ok := s.nodes[root]; ok {
+			if !n.isBranch && n.depth != 0 {
+				return false, ErrCorruptSMTNode
+			}
+			return true, nil
+		}
+	}
+	return s.base.HasRoot(root)
+}
+
+// StageTransition stages either the initial Spork #9 build (when !s.initialized or
+// parentHasStateRoot is false) or an incremental delta against baseRoot without
+// mutating s until RecordStaged is called after Momentum verification succeeds.
+func (s *StagingSession) StageTransition(
+	parentHasStateRoot bool,
+	baseRoot types.Hash,
+	parentReader storage.KVReader,
+	momChanges *storage.Patch,
+) (*StagedPatch, types.Hash, error) {
+	if s == nil || s.base == nil {
+		root, err := ComputeEphemeralStateRoot(parentReader, momChanges)
+		return nil, root, err
+	}
+	if !parentHasStateRoot || !s.initialized {
+		return s.base.StageFromLogicalReaderAndPatch(parentReader, momChanges)
+	}
+	has, err := s.HasRoot(baseRoot)
+	if err != nil {
+		return nil, EmptyHash, err
+	}
+	if !has {
+		return s.base.StageFromLogicalReaderAndPatch(parentReader, momChanges)
+	}
+
+	ops := extractSortedOpsFromPatch(momChanges)
+	if len(ops) == 0 {
+		return &StagedPatch{
+			fromInit: false,
+			baseRoot: baseRoot,
+			nextRoot: baseRoot,
+		}, baseRoot, nil
+	}
+
+	s.base.mu.RLock()
+	defer s.base.mu.RUnlock()
+	if s.base.closed {
+		return nil, EmptyHash, ErrTreeClosed
+	}
+
+	var col recordCollector
+	rootRef, err := updateSubtreeWithLoader(s.loadNode, &col, baseRoot, 0, ops)
+	if err != nil {
+		return nil, EmptyHash, err
+	}
+	cleanRecs, cleanRet := canonicalizeStagedRecords(col.records, col.retired)
+	return &StagedPatch{
+		fromInit: false,
+		baseRoot: baseRoot,
+		nextRoot: rootRef.hash,
+		records:  cleanRecs,
+		retired:  cleanRet,
+	}, rootRef.hash, nil
+}
+
+// RecordStaged publishes staged's newly created nodes into s's in-memory overlay
+// so subsequent momentums in the same coalesced chunk resolve them in O(1).
+func (s *StagingSession) RecordStaged(staged *StagedPatch) {
+	if s == nil || staged == nil {
+		return
+	}
+	if s.nodes == nil && len(staged.records) > 0 {
+		s.nodes = make(map[types.Hash]*decodedNode, len(staged.records)*2)
+	}
+	for i := range staged.records {
+		r := staged.records[i]
+		if r.node != nil {
+			s.nodes[r.node.hash] = r.node
+		}
+	}
+	s.initialized = true
+	s.curRoot = staged.nextRoot
+}
+
+// ComputeEphemeralStateRoot computes the canonical smt-v1 StateRoot from a logical
+// KVReader plus an optional MomentumChanges() overlay patch purely in memory
+// (used when MomentumVM executes without an attached persistent *Tree).
+func ComputeEphemeralStateRoot(logicalReader storage.KVReader, overlayPatch *storage.Patch) (types.Hash, error) {
+	mem := storage.NewMemEngine()
+	defer func() { _ = mem.Close() }()
+	ephem, err := OpenTree(mem, TreeOptions{NodeCacheBytes: 4 << 20})
+	if err != nil {
+		return EmptyHash, err
+	}
+	_, root, err := ephem.StageFromLogicalReaderAndPatch(logicalReader, overlayPatch)
+	return root, err
 }

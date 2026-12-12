@@ -77,14 +77,16 @@ type ptlcScanMilestone struct {
 //
 // Lock rank: L6 (leaf). Never calls out while holding mu.
 type ExternalEd25519RevealIndex struct {
-	mu          sync.RWMutex
-	height      uint64
-	tipHash     types.Hash
-	ptlcScanned uint64
-	byAddr      map[types.Address]ExternalEd25519Reveal
-	byPubKey    map[[crypto.Ed25519PubKeySize]byte]types.Address
-	byHeight    map[uint64][]types.Address
-	milestones  []ptlcScanMilestone
+	mu                  sync.RWMutex
+	height              uint64
+	tipHash             types.Hash
+	ptlcScanned         uint64
+	byAddr              map[types.Address]ExternalEd25519Reveal
+	byPubKey            map[[crypto.Ed25519PubKeySize]byte]types.Address
+	byHeight            map[uint64][]types.Address
+	milestones          []ptlcScanMilestone
+	cachedAnchorHeight  uint64
+	cachedAnchorEntries []ExternalEd25519Reveal
 }
 
 // NewExternalEd25519RevealIndex constructs an empty ExternalEd25519RevealIndex.
@@ -238,6 +240,88 @@ func (idx *ExternalEd25519RevealIndex) EntriesAtOrBefore(maxHeight uint64) []Ext
 	return out
 }
 
+// EntriesBatchAtOrBefore returns up to maxBatch sorted reveals with
+// FirstHeight <= maxHeight starting at startOffset, along with the total count
+// of reveals at or before maxHeight.
+//
+// Caches the immutable sorted snapshot for maxHeight so amortized Step-0
+// catch-up across consecutive momentums (even with hundreds of thousands of
+// historical PTLC reveals) slices O(maxBatch) entries in < 1 µs without
+// re-scanning or re-sorting idx.byAddr (Round-2 M-1).
+func (idx *ExternalEd25519RevealIndex) EntriesBatchAtOrBefore(
+	maxHeight uint64,
+	startOffset uint64,
+	maxBatch int,
+) (batch []ExternalEd25519Reveal, total uint64) {
+	if idx == nil || maxHeight == 0 {
+		return nil, 0
+	}
+	if maxBatch <= 0 {
+		maxBatch = 256
+	}
+	sliceWindow := func(sorted []ExternalEd25519Reveal) ([]ExternalEd25519Reveal, uint64) {
+		tot := uint64(len(sorted))
+		if startOffset >= tot {
+			return nil, tot
+		}
+		end := startOffset + uint64(maxBatch)
+		if end > tot {
+			end = tot
+		}
+		out := make([]ExternalEd25519Reveal, end-startOffset)
+		copy(out, sorted[startOffset:end])
+		return out, tot
+	}
+
+	idx.mu.RLock()
+	if idx.cachedAnchorHeight == maxHeight {
+		out, tot := sliceWindow(idx.cachedAnchorEntries)
+		idx.mu.RUnlock()
+		return out, tot
+	}
+	idx.mu.RUnlock()
+
+	idx.mu.Lock()
+	if idx.cachedAnchorHeight == maxHeight {
+		out, tot := sliceWindow(idx.cachedAnchorEntries)
+		idx.mu.Unlock()
+		return out, tot
+	}
+	var sorted []ExternalEd25519Reveal
+	if len(idx.byAddr) > 0 {
+		sorted = make([]ExternalEd25519Reveal, 0, len(idx.byAddr))
+		for _, rev := range idx.byAddr {
+			if rev.FirstHeight <= maxHeight {
+				sorted = append(sorted, rev)
+			}
+		}
+		slices.SortFunc(sorted, func(a, b ExternalEd25519Reveal) int {
+			return a.Address.Cmp(b.Address)
+		})
+	}
+	if idx.height >= maxHeight {
+		idx.cachedAnchorHeight = maxHeight
+		idx.cachedAnchorEntries = sorted
+	}
+	out, tot := sliceWindow(sorted)
+	idx.mu.Unlock()
+	return out, tot
+}
+
+// ClearAnchorCache releases any cached sorted anchor snapshot for anchorHeight
+// once amortized Step-0 seeding completes so the snapshot does not remain in RAM.
+func (idx *ExternalEd25519RevealIndex) ClearAnchorCache(anchorHeight uint64) {
+	if idx == nil || anchorHeight == 0 {
+		return
+	}
+	idx.mu.Lock()
+	if idx.cachedAnchorHeight == anchorHeight {
+		idx.cachedAnchorHeight = 0
+		idx.cachedAnchorEntries = nil
+	}
+	idx.mu.Unlock()
+}
+
 func parseCanonicalEd25519Reveal(rawPK []byte, height uint64) (ExternalEd25519Reveal, bool) {
 	if len(rawPK) != crypto.Ed25519PubKeySize || height <= 1 {
 		return ExternalEd25519Reveal{}, false
@@ -255,6 +339,13 @@ func parseCanonicalEd25519Reveal(rawPK []byte, height uint64) (ExternalEd25519Re
 	}, true
 }
 
+// ExtractMomentumProducerEd25519PK extracts a 32-byte raw Ed25519 public key from
+// either a 32-byte Phase-0/v1..v3 Momentum.PublicKey or a 33-byte [0x00]||pk32
+// wire-tagged Momentum v3 PublicKey.
+func ExtractMomentumProducerEd25519PK(pubKey []byte) ([]byte, bool) {
+	return extractMomentumProducerEd25519PK(pubKey)
+}
+
 func extractMomentumProducerEd25519PK(pubKey []byte) ([]byte, bool) {
 	switch len(pubKey) {
 	case crypto.Ed25519PubKeySize:
@@ -267,10 +358,22 @@ func extractMomentumProducerEd25519PK(pubKey []byte) ([]byte, bool) {
 	return nil, false
 }
 
+// IsSucceededContractReceiveData matches VM-emitted succeeded ContractReceive
+// status bytes (be_u64(1); rolled-back receives carry be_u64(2), spec/05 §4).
+func IsSucceededContractReceiveData(data []byte) bool {
+	return isSucceededContractReceiveData(data)
+}
+
 // isSucceededContractReceiveData matches VM-emitted succeeded ContractReceive
 // status bytes (be_u64(1); rolled-back receives carry be_u64(2), spec/05 §4).
 func isSucceededContractReceiveData(data []byte) bool {
 	return len(data) == 8 && binary.BigEndian.Uint64(data) == 1
+}
+
+// ExtractPtlcCallDataEd25519PKs extracts any 32-byte PointTypeEd25519 pointLock /
+// reclaimPointLock slices from Ptlc.Create or Ptlc.CreateWithReclaimLock calldata.
+func ExtractPtlcCallDataEd25519PKs(data []byte) [][]byte {
+	return extractPtlcCallDataEd25519PKs(data)
 }
 
 func extractPtlcCallDataEd25519PKs(data []byte) [][]byte {
@@ -497,6 +600,10 @@ func scanPtlcRevealsFromReader(
 }
 
 func (idx *ExternalEd25519RevealIndex) recordRevealLocked(rev ExternalEd25519Reveal) {
+	if idx.cachedAnchorHeight > 0 && rev.FirstHeight <= idx.cachedAnchorHeight {
+		idx.cachedAnchorHeight = 0
+		idx.cachedAnchorEntries = nil
+	}
 	if existing, exists := idx.byAddr[rev.Address]; exists {
 		if rev.FirstHeight < existing.FirstHeight {
 			// Remove from old FirstHeight bucket and re-index under earlier FirstHeight.
@@ -729,10 +836,18 @@ func (idx *ExternalEd25519RevealIndex) RollbackToHash(targetHeight uint64, targe
 		return
 	}
 	if targetHeight == idx.height {
-		if targetHash != types.ZeroHash {
+		if targetHash != types.ZeroHash && targetHash != idx.tipHash {
+			if idx.cachedAnchorHeight >= targetHeight {
+				idx.cachedAnchorHeight = 0
+				idx.cachedAnchorEntries = nil
+			}
 			idx.tipHash = targetHash
 		}
 		return
+	}
+	if idx.cachedAnchorHeight > targetHeight {
+		idx.cachedAnchorHeight = 0
+		idx.cachedAnchorEntries = nil
 	}
 
 	if idx.height-targetHeight <= uint64(len(idx.byHeight)) {
@@ -795,6 +910,8 @@ func (idx *ExternalEd25519RevealIndex) Reset() {
 	idx.ptlcScanned = 0
 	idx.height = 0
 	idx.tipHash = types.ZeroHash
+	idx.cachedAnchorHeight = 0
+	idx.cachedAnchorEntries = nil
 	idx.mu.Unlock()
 }
 
@@ -851,6 +968,8 @@ func (idx *ExternalEd25519RevealIndex) RebuildFromReader(r storage.KVReader, hei
 		idx.ptlcScanned = 0
 		idx.height = 1
 		idx.tipHash = tipHash
+		idx.cachedAnchorHeight = 0
+		idx.cachedAnchorEntries = nil
 		idx.mu.Unlock()
 		return nil
 	}
@@ -941,6 +1060,8 @@ func (idx *ExternalEd25519RevealIndex) RebuildFromReader(r storage.KVReader, hei
 	idx.byPubKey = rebuilt.byPubKey
 	idx.byHeight = rebuilt.byHeight
 	idx.milestones = rebuilt.milestones
+	idx.cachedAnchorHeight = 0
+	idx.cachedAnchorEntries = nil
 	idx.mu.Unlock()
 	return nil
 }

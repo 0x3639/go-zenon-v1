@@ -100,16 +100,41 @@ func (pm *PreverifiedMomentum) matchesSig(m *nom.Momentum) bool {
 		pm.Momentum == m &&
 		pm.MomentumHash == m.Hash &&
 		pm.ValidMask&PreverifySig != 0 &&
+		pm.preimageSnap != nil &&
+		pm.preimageSnap.Version == m.Version &&
 		bytes.Equal(pm.pubKeySnap, m.PublicKey) &&
 		bytes.Equal(pm.sigSnap, m.Signature)
 }
 
-// PreverifyMomentum computes stateless hash and Ed25519 signature verdicts for
-// m completely outside DB locks (spec/02 §4.2). Both verdicts are computed from
+func verifyMomentumSignatureStatic(version uint64, hash types.Hash, pubKey, sig []byte, keyCache *chain.ActiveKeyCache) bool {
+	if len(pubKey) == 0 || len(sig) == 0 {
+		return false
+	}
+	if version < 3 || len(pubKey) == crypto.Ed25519PubKeySize {
+		return len(pubKey) == crypto.Ed25519PubKeySize && crypto.VerifyEd25519(pubKey, hash[:], sig)
+	}
+	if keyCache != nil {
+		parsed, err := keyCache.GetOrParse(types.ZeroAddress, pubKey)
+		if err != nil {
+			return false
+		}
+		return parsed.VerifyBound(crypto.DomainMomentumV3, hash[:], sig)
+	}
+	return crypto.VerifyPQBound(crypto.DomainMomentumV3, pubKey, hash[:], sig)
+}
+
+// PreverifyMomentum computes stateless hash and signature verdicts for m
+// completely outside DB locks (spec/02 §4.2). Both verdicts are computed from
 // the snapshots stored in the result, never from m directly, so each cached
 // verdict describes exactly the field values matchesHash/matchesSig compare
 // against.
 func PreverifyMomentum(m *nom.Momentum) *PreverifiedMomentum {
+	return PreverifyMomentumWithCache(m, nil)
+}
+
+// PreverifyMomentumWithCache computes stateless hash and signature verdicts for
+// m using an optional shared ActiveKeyCache for Momentum v3 PQ producer seals.
+func PreverifyMomentumWithCache(m *nom.Momentum, keyCache *chain.ActiveKeyCache) *PreverifiedMomentum {
 	if m == nil {
 		return nil
 	}
@@ -123,7 +148,7 @@ func PreverifyMomentum(m *nom.Momentum) *PreverifiedMomentum {
 	pm.HashOK = pm.preimageSnap.ComputeHash() == pm.MomentumHash
 	pm.ValidMask |= PreverifyHash
 	if len(pm.sigSnap) > 0 && len(pm.pubKeySnap) > 0 {
-		pm.SigOK = len(pm.pubKeySnap) == 32 && crypto.VerifyEd25519(pm.pubKeySnap, pm.MomentumHash[:], pm.sigSnap)
+		pm.SigOK = verifyMomentumSignatureStatic(pm.preimageSnap.Version, pm.MomentumHash, pm.pubKeySnap, pm.sigSnap, keyCache)
 		pm.ValidMask |= PreverifySig
 	}
 	return pm
@@ -162,7 +187,7 @@ func VerifyMomentumStaticWithPreverified(m *nom.Momentum, pv *PreverifiedMomentu
 		}
 		return nil
 	}
-	if len(m.PublicKey) != 32 || !crypto.VerifyEd25519(m.PublicKey, m.Hash[:], m.Signature) {
+	if !verifyMomentumSignatureStatic(m.Version, m.Hash, m.PublicKey, m.Signature, nil) {
 		return vmerr.ErrMSignatureInvalid
 	}
 	return nil
@@ -222,11 +247,16 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 		return vmerr.ErrMPreviousMissing
 	}
 
-	// Step 2: DynamicPlasmaSpork status at parent momentum.
+	// Step 2: DynamicPlasmaSpork status at parent momentum + Phase 1A spork mask at m.Height.
 	isDP, err := isSporkActiveAtHeight(momentumStore, prevM.Height, types.Hash(params.Config().DynamicPlasmaSporkID))
 	if err != nil {
 		return vmerr.InternalError(err)
 	}
+	incMask, err := sporkMaskAtHeight(momentumStore, m.Height, params)
+	if err != nil {
+		return vmerr.InternalError(err)
+	}
+	isStateRoot := (incMask & uint64(pow.SporkBitStateRoot)) != 0
 
 	// Step 3: chainIdentifier (preserves historical swap: emits ErrABChainIdentifier*).
 	if m.ChainIdentifier == 0 {
@@ -245,7 +275,12 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 		return vmerr.ErrMVersionMissing
 	}
 	expectedVersion := params.Config().MomentumVersionV1
-	if isDP {
+	if isStateRoot {
+		expectedVersion = params.Config().MomentumVersionV3
+		if expectedVersion == 0 {
+			expectedVersion = 3
+		}
+	} else if isDP {
 		expectedVersion = params.Config().MomentumVersionV2
 	}
 	if m.Version != expectedVersion {
@@ -288,8 +323,13 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 		}
 	}
 
+	if m.Version < 3 && m.StateRoot != types.ZeroHash {
+		// For V1/V2 momentums, StateRoot is outside Momentum.ComputeHash().
+		return vmerr.UncommittedBodyError(vmerr.ErrMDataMustBeZero)
+	}
+
 	// Step 9: content.
-	if err := verifyMomentumContent(momentumStore, prevM, detailed, isDP, params); err != nil {
+	if err := verifyMomentumContent(momentumStore, prevM, detailed, isDP, incMask, params); err != nil {
 		return wrapIfBodyTampered(detailed.AccountBlocks, err)
 	}
 
@@ -315,13 +355,13 @@ func VerifyMomentum(ctx *Context, detailed *nom.DetailedMomentum, nowUnix uint64
 	return nil
 }
 
-func loadPlasmaVariables(ms *chain.MomentumStore, params *common.ProtocolParams) (pow.PlasmaVariables, error) {
+func loadPlasmaVariables(ms *chain.MomentumStore, params *common.ProtocolParams, sporkMask uint64) (pow.PlasmaVariables, error) {
 	raw, ok, err := ms.GetAccountStore(types.PlasmaContract).GetStorage(plasmaVariablesStorageKey)
 	if err != nil {
 		return pow.PlasmaVariables{}, err
 	}
 	if !ok {
-		return pow.DefaultPlasmaVariablesFromParams(params), nil
+		return pow.DefaultPlasmaVariablesForSporkMask(params, sporkMask), nil
 	}
 	return pow.DecodeABI(raw)
 }
@@ -418,6 +458,7 @@ func verifyMomentumContent(
 	prevM *nom.Momentum,
 	detailed *nom.DetailedMomentum,
 	isDP bool,
+	incMask uint64,
 	params *common.ProtocolParams,
 ) error {
 	m := detailed.Momentum
@@ -426,7 +467,7 @@ func verifyMomentumContent(
 	maxContent := uint64(params.Config().MaxMomentumContentPreDP)
 	if isDP {
 		var err error
-		vars, err = loadPlasmaVariables(momentumStore, params)
+		vars, err = loadPlasmaVariables(momentumStore, params, incMask)
 		if err != nil {
 			return vmerr.InternalError(err)
 		}
@@ -444,6 +485,20 @@ func verifyMomentumContent(
 		return err
 	}
 
+	maxProofWitnessBytes := uint64(params.Config().Phase1AMaxProofWitnessBytes)
+	if maxProofWitnessBytes == 0 {
+		maxProofWitnessBytes = 4 * uint64(crypto.MaxSingleProofWitnessBytes)
+	}
+	var totalProofWitnessBytes uint64
+	for _, blk := range detailed.AccountBlocks {
+		if len(blk.ProofWitness) > 0 {
+			totalProofWitnessBytes += uint64(len(blk.ProofWitness))
+			if totalProofWitnessBytes > maxProofWitnessBytes {
+				return vmerr.UncommittedBodyError(vmerr.ErrMProofWitnessTooBig)
+			}
+		}
+	}
+
 	if isDP {
 		maxContentBytes := uint64(params.Config().MaxMomentumContentBytes)
 		maxContractBlocks := vars.MaxBasePlasmaInMomentum / pow.EmbeddedSimplePlasma
@@ -454,6 +509,13 @@ func verifyMomentumContent(
 		var totalBasePlasma uint64
 		var usedFused uint64
 		var usedWork uint64
+		hasV2UserBlock := false
+		wrapWitnessDep := func(v2 bool, err error) error {
+			if v2 {
+				return vmerr.UncommittedBodyError(err)
+			}
+			return err
+		}
 
 		for _, blk := range detailed.AccountBlocks {
 			raw, err := blk.SerializeProto()
@@ -475,6 +537,10 @@ func verifyMomentumContent(
 				}
 				continue
 			}
+			isBlkV2 := blk.Version >= 2
+			if isBlkV2 {
+				hasV2UserBlock = true
+			}
 
 			// Never trust wire blk.BasePlasma: recompute canonical base plasma
 			// at blk.MomentumAcknowledged (spec/05 §3.3 #9).
@@ -491,16 +557,16 @@ func verifyMomentumContent(
 			}
 			canonicalBase, err := pow.GetBasePlasmaForAccountBlock(blk, mask)
 			if err != nil {
-				return mapPowBasePlasmaErr(err)
+				return wrapWitnessDep(isBlkV2, mapPowBasePlasmaErr(err))
 			}
 
 			if !pow.ValidPrice(blk.FusedPlasma, blk.Difficulty, canonicalBase, pF, pW, true) {
-				return vmerr.ErrMBlockPriceTooSmall
+				return wrapWitnessDep(isBlkV2, vmerr.ErrMBlockPriceTooSmall)
 			}
 
 			bf, bw := pow.ComputeBasePlasma(false, blk.FusedPlasma, blk.Difficulty, canonicalBase, pF, pW, true)
 			if totalBasePlasma > math.MaxUint64-canonicalBase || totalBasePlasma+canonicalBase > vars.MaxBasePlasmaInMomentum {
-				return vmerr.ErrMContentTooBig
+				return wrapWitnessDep(hasV2UserBlock, vmerr.ErrMContentTooBig)
 			}
 			totalBasePlasma += canonicalBase
 			usedFused += bf
@@ -509,11 +575,11 @@ func verifyMomentumContent(
 
 		computedFusion := pow.NextResourcePrice(pF, usedFused, vars.FusedPlasmaTarget, vars)
 		if m.NextFusionPrice != computedFusion {
-			return fmt.Errorf("have %d, want %d: %w", computedFusion, m.NextFusionPrice, vmerr.ErrMFusionPriceMismatch)
+			return wrapWitnessDep(hasV2UserBlock, fmt.Errorf("have %d, want %d: %w", computedFusion, m.NextFusionPrice, vmerr.ErrMFusionPriceMismatch))
 		}
 		computedWork := pow.NextResourcePrice(pW, usedWork, vars.PowPlasmaTarget, vars)
 		if m.NextWorkPrice != computedWork {
-			return fmt.Errorf("have %d, want %d: %w", computedWork, m.NextWorkPrice, vmerr.ErrMWorkPriceMismatch)
+			return wrapWitnessDep(hasV2UserBlock, fmt.Errorf("have %d, want %d: %w", computedWork, m.NextWorkPrice, vmerr.ErrMWorkPriceMismatch))
 		}
 	}
 

@@ -380,6 +380,7 @@ func isPureHashCommittedHeaderVerdict(err error) bool {
 		errors.Is(err, vmerr.ErrMFusionPriceMismatch) ||
 		errors.Is(err, vmerr.ErrMWorkPriceMismatch) ||
 		errors.Is(err, vmerr.ErrMChangesHashInvalid) ||
+		errors.Is(err, vmerr.ErrMStateRootMismatch) ||
 		errors.Is(err, vmerr.ErrMStaleAcknowledgement)
 }
 

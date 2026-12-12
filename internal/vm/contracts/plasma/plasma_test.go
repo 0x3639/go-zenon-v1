@@ -44,6 +44,8 @@ func (c *plasmaTestCtx) Params() *common.ProtocolParams                { return 
 func (c *plasmaTestCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
 func (c *plasmaTestCtx) IsSporkActive(types.Hash) bool                 { return false }
 func (c *plasmaTestCtx) SporkMask() uint64                             { return 0 }
+func (c *plasmaTestCtx) InclusionHeight() uint64                       { return 0 }
+func (c *plasmaTestCtx) InclusionMomentumStore() *chain.MomentumStore  { return c.GetMomentumStore() }
 func (c *plasmaTestCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
 	if err != nil || !ok {

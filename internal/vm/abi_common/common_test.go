@@ -51,6 +51,8 @@ func (m *mockVmContext) Params() *common.ProtocolParams                { return 
 func (m *mockVmContext) EpochStatsProvider() engine.EpochStatsProvider { return nil }
 func (m *mockVmContext) IsSporkActive(id types.Hash) bool              { return m.sporks[id] }
 func (m *mockVmContext) SporkMask() uint64                             { return m.mask }
+func (m *mockVmContext) InclusionHeight() uint64                       { return 0 }
+func (m *mockVmContext) InclusionMomentumStore() *chain.MomentumStore  { return m.ms }
 
 func (m *mockVmContext) GetStorage(key []byte) ([]byte, error) {
 	val, ok, err := m.as.GetStorage(key)

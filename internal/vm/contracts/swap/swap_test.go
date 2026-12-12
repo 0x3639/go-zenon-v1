@@ -48,6 +48,8 @@ func (c *swapTestCtx) Params() *common.ProtocolParams                { return c.
 func (c *swapTestCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
 func (c *swapTestCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
 func (c *swapTestCtx) SporkMask() uint64                             { return 0 }
+func (c *swapTestCtx) InclusionHeight() uint64                       { return 0 }
+func (c *swapTestCtx) InclusionMomentumStore() *chain.MomentumStore  { return c.GetMomentumStore() }
 func (c *swapTestCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
 	if err != nil || !ok {

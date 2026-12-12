@@ -12,6 +12,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/storage/smt"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
@@ -63,8 +64,9 @@ const (
 // MomentumStore.MomentumChanges()); AddMomentumTransaction guarantees all 3
 // momentum SetFrontier keys are written canonically before committing.
 type MomentumTransaction struct {
-	Detailed *nom.DetailedMomentum
-	Changes  *storage.Patch
+	Detailed  *nom.DetailedMomentum
+	Changes   *storage.Patch
+	StagedSMT *smt.StagedPatch
 }
 
 // ChainEventListener receives committed momentum insert and rollback events.
@@ -86,6 +88,7 @@ type DetailedChainEventListener interface {
 type MomentumPoolConfig struct {
 	NomStore            *storage.VersionedStore
 	ChainCache          *cache.ChainCache
+	StateTree           *smt.Tree
 	SporkIndex          *SporkIndex
 	TimestampIndex      *TimestampIndex
 	DelegationIndex     *DelegationIndex
@@ -110,6 +113,8 @@ type MomentumPoolConfig struct {
 type MomentumPool struct {
 	nomStore    *storage.VersionedStore
 	chainCache  *cache.ChainCache
+	stateTree   *smt.Tree
+	ownsTree    bool
 	sporkIdx    *SporkIndex
 	timeIdx     *TimestampIndex
 	delegIdx    *DelegationIndex
@@ -191,15 +196,31 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 	if keyCache == nil {
 		keyCache = NewActiveKeyCache(DefaultActiveKeyCacheBytes)
 	}
+	stateTree := cfg.StateTree
+	ownsTree := false
+	if stateTree == nil && cfg.NomStore.Engine() != nil {
+		openedTree, err := smt.OpenTree(cfg.NomStore.Engine(), smt.TreeOptions{})
+		if err != nil {
+			return nil, err
+		}
+		stateTree = openedTree
+		ownsTree = true
+	}
 
 	view := cfg.NomStore.AcquireView()
 	if view == nil {
+		if ownsTree && stateTree != nil {
+			_ = stateTree.Close()
+		}
 		return nil, storage.ErrClosed
 	}
 	if view.Height == 0 {
 		if sporkIdx.Height() > 0 || len(sporkIdx.AllSporks()) > 0 {
 			if err := sporkIdx.RebuildFromStore(view); err != nil {
 				view.Release()
+				if ownsTree && stateTree != nil {
+					_ = stateTree.Close()
+				}
 				return nil, err
 			}
 		}
@@ -208,29 +229,50 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		}
 		delegIdx.Reset()
 		extRevIdx.Reset()
+		if stateTree != nil && stateTree.Initialized() {
+			if err := stateTree.Reset(); err != nil {
+				view.Release()
+				if ownsTree {
+					_ = stateTree.Close()
+				}
+				return nil, err
+			}
+		}
 	} else {
 		frontierHH := types.HashHeight{Hash: view.Hash, Height: view.Height}
 		if sporkIdx.Identifier() != frontierHH {
 			if err := sporkIdx.RebuildFromStore(view); err != nil {
 				view.Release()
+				if ownsTree && stateTree != nil {
+					_ = stateTree.Close()
+				}
 				return nil, err
 			}
 		}
 		if timeIdx.Identifier() != frontierHH {
 			if err := timeIdx.RebuildFromReader(view, view.Height); err != nil {
 				view.Release()
+				if ownsTree && stateTree != nil {
+					_ = stateTree.Close()
+				}
 				return nil, err
 			}
 		}
 		if delegIdx.Identifier() != frontierHH {
 			if err := delegIdx.RebuildFromStore(view); err != nil {
 				view.Release()
+				if ownsTree && stateTree != nil {
+					_ = stateTree.Close()
+				}
 				return nil, err
 			}
 		}
 		if extRevIdx.Identifier() != frontierHH {
 			if err := extRevIdx.RebuildFromStore(view); err != nil {
 				view.Release()
+				if ownsTree && stateTree != nil {
+					_ = stateTree.Close()
+				}
 				return nil, err
 			}
 		}
@@ -238,7 +280,17 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		if ok, unknownID := sporkIdx.GotAllActiveSporksImplemented(view.Height); !ok {
 			h := view.Height
 			view.Release()
+			if ownsTree && stateTree != nil {
+				_ = stateTree.Close()
+			}
 			return nil, fmt.Errorf("%w: height=%d spork=%s", ErrUnknownActiveSpork, h, unknownID)
+		}
+		if err := reconcileStateTreeToView(stateTree, sporkIdx, view); err != nil {
+			view.Release()
+			if ownsTree && stateTree != nil {
+				_ = stateTree.Close()
+			}
+			return nil, err
 		}
 	}
 	view.Release()
@@ -246,11 +298,17 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 	if cfg.ChainCache != nil {
 		if cfg.ChainCache.Height() != cfg.NomStore.Height() || cfg.ChainCache.Hash() != cfg.NomStore.Frontier().Hash {
 			if _, err := cfg.ChainCache.Init(&nomMomentumSource{store: cfg.NomStore}); err != nil {
+				if ownsTree && stateTree != nil {
+					_ = stateTree.Close()
+				}
 				return nil, err
 			}
 		}
 		if !sporkIdx.HasFullHistory() && cfg.NomStore.Height() > 0 {
 			if err := sporkIdx.PopulateActivatedHeightsFromCache(cfg.ChainCache); err != nil {
+				if ownsTree && stateTree != nil {
+					_ = stateTree.Close()
+				}
 				return nil, err
 			}
 		}
@@ -259,6 +317,8 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 	mp := &MomentumPool{
 		nomStore:    cfg.NomStore,
 		chainCache:  cfg.ChainCache,
+		stateTree:   stateTree,
+		ownsTree:    ownsTree,
 		sporkIdx:    sporkIdx,
 		timeIdx:     timeIdx,
 		delegIdx:    delegIdx,
@@ -411,10 +471,30 @@ func (mp *MomentumPool) ExternalRevealIndex() *ExternalEd25519RevealIndex {
 	return mp.extRevIdx
 }
 
+// StateTree returns mp's persistent smt-v1 StateRoot tree (may be nil).
+func (mp *MomentumPool) StateTree() *smt.Tree {
+	if mp == nil {
+		return nil
+	}
+	return mp.stateTree
+}
+
 // ActiveKeyCache returns mp's 512 MiB sharded ActiveKeyCache holding pre-expanded
 // PQ verifier keys (D-4, F-08).
 func (mp *MomentumPool) ActiveKeyCache() *ActiveKeyCache {
+	if mp == nil {
+		return nil
+	}
 	return mp.keyCache
+}
+
+// AcquireFrontierView acquires a lock-free MVCC FrontierView snapshot from mp's
+// underlying NomStore (returning nil if closed). Callers must invoke Release().
+func (mp *MomentumPool) AcquireFrontierView() *storage.FrontierView {
+	if mp == nil || mp.nomStore == nil {
+		return nil
+	}
+	return mp.nomStore.AcquireView()
 }
 
 // AccountPool returns mp's attached AccountPool (may be nil).
@@ -505,6 +585,9 @@ func (mp *MomentumPool) GetFrontierMomentumStore() (*MomentumStore, func()) {
 	// concurrent Add/Pop mutations on live HotStateCache.
 	ms := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 	ms.SetChainCache(mp.chainCache)
+	ms.SetStateTree(mp.stateTree)
+	ms.SetExternalRevealIndex(mp.extRevIdx)
+	ms.SetActiveKeyCache(mp.keyCache)
 	ms.SetCanonicalStore(mp.nomStore)
 	ms.SetRollbackSeq(&mp.rollbackSeq)
 	ms.setFrontierHeaderCache(&mp.frontierHdrCache)
@@ -532,6 +615,9 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 	if view.Height == hh.Height && view.Hash == hh.Hash {
 		ms := NewMomentumStoreReaderWithIndexes(view, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 		ms.SetChainCache(mp.chainCache)
+		ms.SetStateTree(mp.stateTree)
+		ms.SetExternalRevealIndex(mp.extRevIdx)
+		ms.SetActiveKeyCache(mp.keyCache)
 		ms.SetCanonicalStore(mp.nomStore)
 		ms.SetRollbackSeq(&mp.rollbackSeq)
 		ms.setFrontierHeaderCache(&mp.frontierHdrCache)
@@ -561,6 +647,9 @@ func (mp *MomentumPool) GetMomentumStoreAt(hh types.HashHeight) (*MomentumStore,
 
 	histMS := NewMomentumStoreReaderWithIndexes(&overlayKVReader{ov: ov}, nil, mp.sporkIdx, mp.timeIdx, mp.delegIdx)
 	histMS.SetChainCache(mp.chainCache)
+	histMS.SetStateTree(mp.stateTree)
+	histMS.SetExternalRevealIndex(mp.extRevIdx)
+	histMS.SetActiveKeyCache(mp.keyCache)
 	histMS.SetAnchorTip(types.HashHeight{Hash: view.Hash, Height: view.Height})
 	histMS.SetCanonicalStore(mp.nomStore)
 	histMS.SetPinnedView(view)
@@ -789,6 +878,7 @@ func (s *HistoricalStepper) Close() {
 type CoalescedMomentumItem struct {
 	Detailed  *nom.DetailedMomentum
 	FullPatch *storage.Patch
+	StagedSMT *smt.StagedPatch
 }
 
 // DeferredChainEvents captures MomentumPool and AccountPool listener
@@ -942,6 +1032,12 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		mp.opMu.Unlock()
 		return nil, joinRollbackErr(err, rbErr)
 	}
+	if err := mp.commitSingleStateTreeLocked(m, fullPatch, tx.StagedSMT, preView); err != nil {
+		preView.Release()
+		rbErr := mp.rollbackNomAndIndexesLocked()
+		mp.opMu.Unlock()
+		return nil, joinRollbackErr(err, rbErr)
+	}
 	preView.Release()
 
 	if err := mp.timeIdx.AppendWithHash(m.Height, m.TimestampUnix, m.Hash); err != nil {
@@ -986,6 +1082,9 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 			if authEvicted, _ := mp.accountPool.evictSupersededAuthChainsDeferred(superseded, m.Height); len(authEvicted) > 0 {
 				apBatches = append(apBatches, authEvicted...)
 			}
+		}
+		if staleEmbRecv := mp.accountPool.evictStaleEmbeddedReceivesDeferred(m.Height, mp.sporkIdx); len(staleEmbRecv) > 0 {
+			apBatches = append(apBatches, staleEmbRecv...)
 		}
 		if needPrune || mp.accountPool.consumeForceAddDirty() {
 			if pruned := mp.pruneStaleAccountPoolAfterCommit(m.Height); len(pruned) > 0 {
@@ -1315,6 +1414,15 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 			postView.Release()
 		}
 	}
+	if postErr == nil && mp.stateTree != nil {
+		postView := mp.nomStore.AcquireView()
+		if postView == nil {
+			postErr = ErrMomentumPoolClosed
+		} else {
+			postErr = mp.commitCoalescedStateTreeLocked(items, postView)
+			postView.Release()
+		}
+	}
 	if postErr == nil {
 		postErr = cachePrep.Commit()
 	}
@@ -1343,6 +1451,9 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 					apBatches = append(apBatches, authEvicted...)
 				}
 			}
+		}
+		if staleEmbRecv := mp.accountPool.evictStaleEmbeddedReceivesDeferred(lastH, mp.sporkIdx); len(staleEmbRecv) > 0 {
+			apBatches = append(apBatches, staleEmbRecv...)
 		}
 		if needPrune || mp.accountPool.consumeForceAddDirty() {
 			if pruned := mp.pruneStaleAccountPoolAfterCommit(lastH); len(pruned) > 0 {
@@ -1599,7 +1710,8 @@ func (mp *MomentumPool) rollbackNomAndIndexesLocked() error {
 	delegErr := mp.delegIdx.RollbackToView(view)
 	timeErr := mp.timeIdx.ResyncTo(view, types.HashHeight{Hash: view.Hash, Height: view.Height})
 	mp.extRevIdx.RollbackToHash(view.Height, view.Hash)
-	return errors.Join(sporkErr, delegErr, timeErr)
+	smtErr := reconcileStateTreeToView(mp.stateTree, mp.sporkIdx, view)
+	return errors.Join(sporkErr, delegErr, timeErr, smtErr)
 }
 
 // rollbackCoalescedBatchLocked reverts a coalesced batch that bc.Commit() has
@@ -1645,7 +1757,11 @@ func (mp *MomentumPool) resyncIndexesToViewLocked(view *storage.FrontierView) er
 	if cacheErr == nil {
 		sporkErr = mp.resyncSporkIndexLocked(view)
 	}
-	return errors.Join(delegErr, timeErr, revErr, cacheErr, sporkErr)
+	var smtErr error
+	if sporkErr == nil {
+		smtErr = reconcileStateTreeToView(mp.stateTree, mp.sporkIdx, view)
+	}
+	return errors.Join(delegErr, timeErr, revErr, cacheErr, sporkErr, smtErr)
 }
 
 // resyncSporkIndexLocked rolls SporkIndex back (or rebuilds it) to view and
@@ -1841,7 +1957,159 @@ func (mp *MomentumPool) syncIndexesAfterPopLocked(targetHeight uint64) error {
 	if err := mp.resyncChainCacheLocked(frontier); err != nil {
 		return err
 	}
-	return mp.resyncSporkIndexLocked(view)
+	if err := mp.resyncSporkIndexLocked(view); err != nil {
+		return err
+	}
+	return reconcileStateTreeToView(mp.stateTree, mp.sporkIdx, view)
+}
+
+func isStateRootActiveAt(sporkIdx *SporkIndex, height uint64) bool {
+	if sporkIdx == nil || height <= 1 {
+		return false
+	}
+	return (sporkIdx.SporkMaskAt(height) & common.SporkBitStateRoot) != 0
+}
+
+func reconcileStateTreeToView(tree *smt.Tree, sporkIdx *SporkIndex, view *storage.FrontierView) error {
+	if tree == nil || view == nil {
+		return nil
+	}
+	wantActive := isStateRootActiveAt(sporkIdx, view.Height)
+	if !wantActive {
+		if tree.Initialized() {
+			return tree.Reset()
+		}
+		return nil
+	}
+	if !tree.Initialized() {
+		_, err := tree.BuildFromLogicalReader(view, view.Height)
+		return err
+	}
+	if tree.Height() > view.Height {
+		if _, err := tree.RollbackTo(view.Height); err != nil {
+			if errors.Is(err, smt.ErrBelowBaseHeight) {
+				if rErr := tree.Reset(); rErr != nil {
+					return rErr
+				}
+				_, bErr := tree.BuildFromLogicalReader(view, view.Height)
+				return bErr
+			}
+			return err
+		}
+	} else if tree.Height() < view.Height {
+		if err := tree.Reset(); err != nil {
+			return err
+		}
+		if _, err := tree.BuildFromLogicalReader(view, view.Height); err != nil {
+			return err
+		}
+	}
+	ms := NewMomentumStoreReader(view, nil, nil, nil)
+	if fm, err := ms.FrontierHeader(); err != nil {
+		return err
+	} else if fm != nil && fm.Version >= 3 && fm.StateRoot != types.ZeroHash && tree.Root() != fm.StateRoot {
+		if rErr := tree.Reset(); rErr != nil {
+			return rErr
+		}
+		rebuiltRoot, bErr := tree.BuildFromLogicalReader(view, view.Height)
+		if bErr != nil {
+			return bErr
+		}
+		if rebuiltRoot != fm.StateRoot {
+			return fmt.Errorf("chain: smt-v1 rebuilt root %s != canonical momentum %d StateRoot %s",
+				rebuiltRoot, fm.Height, fm.StateRoot)
+		}
+	}
+	return nil
+}
+
+func (mp *MomentumPool) commitSingleStateTreeLocked(
+	m *nom.Momentum,
+	fullPatch *storage.Patch,
+	staged *smt.StagedPatch,
+	preView *storage.FrontierView,
+) error {
+	if mp.stateTree == nil || m == nil || !isStateRootActiveAt(mp.sporkIdx, m.Height) {
+		return nil
+	}
+	if staged != nil {
+		if !mp.stateTree.Initialized() && staged.BaseRoot() == smt.EmptyHash {
+			return mp.stateTree.CommitStaged(m.Height, staged)
+		}
+		if mp.stateTree.Initialized() && mp.stateTree.Height()+1 == m.Height && mp.stateTree.Root() == staged.BaseRoot() {
+			return mp.stateTree.CommitStaged(m.Height, staged)
+		}
+	}
+	if !mp.stateTree.Initialized() {
+		initStaged, _, err := mp.stateTree.StageFromLogicalReaderAndPatch(preView, fullPatch)
+		if err != nil {
+			return err
+		}
+		return mp.stateTree.CommitStaged(m.Height, initStaged)
+	}
+	if mp.stateTree.Height()+1 != m.Height {
+		postView := mp.nomStore.AcquireView()
+		if postView == nil {
+			return ErrMomentumPoolClosed
+		}
+		defer postView.Release()
+		return reconcileStateTreeToView(mp.stateTree, mp.sporkIdx, postView)
+	}
+	_, err := mp.stateTree.ApplyNomPatch(m.Height, fullPatch)
+	return err
+}
+
+func (mp *MomentumPool) commitCoalescedStateTreeLocked(
+	items []CoalescedMomentumItem,
+	postView *storage.FrontierView,
+) error {
+	if mp.stateTree == nil || len(items) == 0 {
+		return nil
+	}
+	for idx, item := range items {
+		m := item.Detailed.Momentum
+		if !isStateRootActiveAt(mp.sporkIdx, m.Height) {
+			continue
+		}
+		if item.StagedSMT != nil {
+			if (!mp.stateTree.Initialized() && item.StagedSMT.BaseRoot() == smt.EmptyHash) ||
+				(mp.stateTree.Initialized() && mp.stateTree.Height()+1 == m.Height && mp.stateTree.Root() == item.StagedSMT.BaseRoot()) {
+				if err := mp.stateTree.CommitStaged(m.Height, item.StagedSMT); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if mp.stateTree.Initialized() && mp.stateTree.Height()+1 == m.Height {
+			if _, err := mp.stateTree.ApplyNomPatch(m.Height, item.FullPatch); err != nil {
+				return err
+			}
+			continue
+		}
+		// Fallback when StagedSMT was not attached on the first StateRoot item of a multi-item batch:
+		// if this is the final item of the batch, postView is already at m.Height; otherwise rewind
+		// an ephemeral FlatOverlay from postView down to m.Height to initialize cleanly.
+		if idx == len(items)-1 {
+			return reconcileStateTreeToView(mp.stateTree, mp.sporkIdx, postView)
+		}
+		ov := storage.NewFlatOverlay(postView, nil, nil)
+		for h := postView.Height; h > m.Height; h-- {
+			rb, err := postView.GetRollbackPatch(h)
+			if err != nil {
+				return err
+			}
+			applyPatchToOverlay(ov, rb)
+		}
+		if mp.stateTree.Initialized() {
+			if err := mp.stateTree.Reset(); err != nil {
+				return err
+			}
+		}
+		if _, err := mp.stateTree.BuildFromLogicalReader(&overlayKVReader{ov: ov}, m.Height); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close marks mp closed and releases underlying VersionedStore / ChainCache
@@ -1853,6 +2121,11 @@ func (mp *MomentumPool) Close() error {
 		return nil
 	}
 	var firstErr error
+	if mp.ownsTree && mp.stateTree != nil {
+		if err := mp.stateTree.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if mp.chainCache != nil {
 		if err := mp.chainCache.Close(); err != nil && firstErr == nil {
 			firstErr = err

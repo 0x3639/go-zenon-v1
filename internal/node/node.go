@@ -440,6 +440,7 @@ func (n *Node) startLocked(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("node: init LegacyDposV1: %w", err)
 	}
+	legacyDpos.SetParams(params)
 	cons, err := engine.NewConsensusSwitcher(legacyDpos, types.ZeroHash, sporkIdx)
 	if err != nil {
 		return fmt.Errorf("node: init ConsensusSwitcher: %w", err)

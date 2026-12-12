@@ -43,6 +43,8 @@ func (c *sentinelTestCtx) Params() *common.ProtocolParams                { retur
 func (c *sentinelTestCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
 func (c *sentinelTestCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
 func (c *sentinelTestCtx) SporkMask() uint64                             { return 0 }
+func (c *sentinelTestCtx) InclusionHeight() uint64                       { return 0 }
+func (c *sentinelTestCtx) InclusionMomentumStore() *chain.MomentumStore  { return c.GetMomentumStore() }
 func (c *sentinelTestCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
 	if err != nil || !ok {
