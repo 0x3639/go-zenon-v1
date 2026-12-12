@@ -43,7 +43,7 @@ func (c *plasmaTestCtx) GetBlock() *nom.AccountBlock                   { return 
 func (c *plasmaTestCtx) Params() *common.ProtocolParams                { return c.params }
 func (c *plasmaTestCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
 func (c *plasmaTestCtx) IsSporkActive(types.Hash) bool                 { return false }
-func (c *plasmaTestCtx) SporkMask() uint8                              { return 0 }
+func (c *plasmaTestCtx) SporkMask() uint64                             { return 0 }
 func (c *plasmaTestCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
 	if err != nil || !ok {

@@ -19,7 +19,7 @@ import (
 func TestPhase2_P211_BasePlasmaLookupOrderAndBlockTypeClassification(t *testing.T) {
 	user := types.Address{0x00, 0xaa, 0xbb, 0xcc}
 	peer := types.Address{0x00, 0xdd, 0xee, 0xff}
-	dpMask := uint8(SporkBitDynamicPlasma)
+	dpMask := uint64(SporkBitDynamicPlasma)
 
 	// 1. Oversized data (>16,384B) to an UNDEPLOYED contract (HTLC without HtlcSpork)
 	//    MUST fail with ErrContractDoesntExist (NOT ErrABDataTooBig).

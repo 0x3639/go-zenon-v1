@@ -1450,13 +1450,13 @@ func (ms *MomentumStore) isSporkActiveFromStoreErr(height uint64, id types.Hash)
 	return rec.Activated && rec.EnforcementHeight <= height, nil
 }
 
-// SporkMaskErr returns the canonical 5-bit embedded contract variant mask with
+// SporkMaskErr returns the canonical 64-bit pow/VM spork variant mask with
 // downward closure at ms's frontier height (0 when frontier height <= 1),
 // propagating any storage or decoding errors on historical reads.
 //
 // On a FrontierView-backed read-only store whose frontier matches SporkIndex,
 // this executes with 0 store reads and 0 heap allocations.
-func (ms *MomentumStore) SporkMaskErr() (uint8, error) {
+func (ms *MomentumStore) SporkMaskErr() (uint64, error) {
 	if hh, ok := ms.frontierFromPinnedView(); ok {
 		if hh.Height <= 1 {
 			return 0, nil
@@ -1476,33 +1476,37 @@ func (ms *MomentumStore) SporkMaskErr() (uint8, error) {
 			return mask, nil
 		}
 	}
-	accel, err := ms.isSporkActiveFromStoreErr(hh.Height, types.AcceleratorSpork)
-	if err != nil {
-		return 0, err
+	ids := [11]types.Hash{
+		types.AcceleratorSpork,
+		types.BridgeAndLiquiditySpork,
+		types.HtlcSpork,
+		types.DynamicPlasmaSpork,
+		types.PtlcSpork,
+		types.StateRootSpork,
+		types.PQAccountsSpork,
+		types.MomentumMahiPQSpork,
+		types.ProofFirstZenoSpork,
+		types.BitcoinAndEdgeSpork,
+		types.LegacyCryptoSunsetSpork,
 	}
-	bridgeLiq, err := ms.isSporkActiveFromStoreErr(hh.Height, types.BridgeAndLiquiditySpork)
-	if err != nil {
-		return 0, err
+	var vals [11]bool
+	for i, id := range ids {
+		v, sErr := ms.isSporkActiveFromStoreErr(hh.Height, id)
+		if sErr != nil {
+			return 0, sErr
+		}
+		vals[i] = v
 	}
-	htlc, err := ms.isSporkActiveFromStoreErr(hh.Height, types.HtlcSpork)
-	if err != nil {
-		return 0, err
-	}
-	dp, err := ms.isSporkActiveFromStoreErr(hh.Height, types.DynamicPlasmaSpork)
-	if err != nil {
-		return 0, err
-	}
-	ptlc, err := ms.isSporkActiveFromStoreErr(hh.Height, types.PtlcSpork)
-	if err != nil {
-		return 0, err
-	}
-	return common.SporkVariantKey(accel, bridgeLiq, htlc, dp, ptlc), nil
+	return common.SporkVariantKey64(
+		vals[0], vals[1], vals[2], vals[3], vals[4],
+		vals[5], vals[6], vals[7], vals[8], vals[9], vals[10],
+	), nil
 }
 
-// SporkMask returns the canonical 5-bit embedded contract variant mask with
+// SporkMask returns the canonical 64-bit pow/VM spork variant mask with
 // downward closure at ms's frontier height (0 when frontier height <= 1).
 // Callers that must fail closed on historical storage I/O errors should use SporkMaskErr.
-func (ms *MomentumStore) SporkMask() uint8 {
+func (ms *MomentumStore) SporkMask() uint64 {
 	mask, err := ms.SporkMaskErr()
 	if err != nil {
 		return 0
@@ -1612,7 +1616,13 @@ func hasDefaultSporkIDs(params *common.ProtocolParams) bool {
 		types.Hash(cfg.BridgeAndLiquiditySporkID) == types.BridgeAndLiquiditySpork &&
 		types.Hash(cfg.HtlcSporkID) == types.HtlcSpork &&
 		types.Hash(cfg.DynamicPlasmaSporkID) == types.DynamicPlasmaSpork &&
-		types.Hash(cfg.PtlcSporkID) == types.PtlcSpork
+		types.Hash(cfg.PtlcSporkID) == types.PtlcSpork &&
+		types.Hash(cfg.StateRootSporkID) == types.StateRootSpork &&
+		types.Hash(cfg.PQAccountsSporkID) == types.PQAccountsSpork &&
+		types.Hash(cfg.MomentumMahiPQSporkID) == types.MomentumMahiPQSpork &&
+		types.Hash(cfg.ProofFirstZenoSporkID) == types.ProofFirstZenoSpork &&
+		types.Hash(cfg.BitcoinAndEdgeSporkID) == types.BitcoinAndEdgeSpork &&
+		types.Hash(cfg.LegacyCryptoSunsetSporkID) == types.LegacyCryptoSunsetSpork
 }
 
 // IsSporkActiveAtHeight reports whether spork id was BOTH recorded/landed on
@@ -1666,12 +1676,12 @@ func (ms *MomentumStore) IsSporkActiveAtHeight(id types.Hash, height uint64) (bo
 	return len(actives) == 1 && actives[0], nil
 }
 
-// SporkMaskAtHeight returns the canonical 5-bit embedded contract variant mask
+// SporkMaskAtHeight returns the canonical 64-bit pow/VM spork variant mask
 // with downward closure as of height (always 0 when height <= 1), routing spork
 // IDs through params (defaulting to common.AlphanetParams() when nil) and
 // requiring each spork to have BOTH landed at or before height AND
-// EnforcementHeight <= height (spec/05 §1.2, Phase 2 Finding 3).
-func (ms *MomentumStore) SporkMaskAtHeight(height uint64, params *common.ProtocolParams) (uint8, error) {
+// EnforcementHeight <= height (spec/05 §1.2, Phase 2 Finding 3, ZNN-IMP-PQ-V1 §4.4).
+func (ms *MomentumStore) SporkMaskAtHeight(height uint64, params *common.ProtocolParams) (uint64, error) {
 	if ms == nil {
 		return 0, ErrNilStore
 	}
@@ -1711,16 +1721,22 @@ func (ms *MomentumStore) SporkMaskAtHeight(height uint64, params *common.Protoco
 		params = common.AlphanetParams()
 	}
 	pCfg := params.Config()
-	ids := [5]types.Hash{
+	ids := [11]types.Hash{
 		types.Hash(pCfg.AcceleratorSporkID),
 		types.Hash(pCfg.BridgeAndLiquiditySporkID),
 		types.Hash(pCfg.HtlcSporkID),
 		types.Hash(pCfg.DynamicPlasmaSporkID),
 		types.Hash(pCfg.PtlcSporkID),
+		types.Hash(pCfg.StateRootSporkID),
+		types.Hash(pCfg.PQAccountsSporkID),
+		types.Hash(pCfg.MomentumMahiPQSporkID),
+		types.Hash(pCfg.ProofFirstZenoSporkID),
+		types.Hash(pCfg.BitcoinAndEdgeSporkID),
+		types.Hash(pCfg.LegacyCryptoSunsetSporkID),
 	}
 
 	if height >= frontierHH.Height {
-		var vals [5]bool
+		var vals [11]bool
 		for i, id := range ids {
 			v, err := ms.IsSporkActiveAtHeight(id, height)
 			if err != nil {
@@ -1728,7 +1744,10 @@ func (ms *MomentumStore) SporkMaskAtHeight(height uint64, params *common.Protoco
 			}
 			vals[i] = v
 		}
-		return common.SporkVariantKey(vals[0], vals[1], vals[2], vals[3], vals[4]), nil
+		return common.SporkVariantKey64(
+			vals[0], vals[1], vals[2], vals[3], vals[4],
+			vals[5], vals[6], vals[7], vals[8], vals[9], vals[10],
+		), nil
 	}
 
 	actives, known, err := ms.evalSporksAtHistoricalHeight(frontierHH, types.ZeroHashHeight, height, ids[:])
@@ -1737,7 +1756,7 @@ func (ms *MomentumStore) SporkMaskAtHeight(height uint64, params *common.Protoco
 	}
 	if !known {
 		// Isolated synthetic single-snapshot overlay: evaluate against overlay records.
-		var vals [5]bool
+		var vals [11]bool
 		for i, id := range ids {
 			v, sErr := ms.isSporkActiveFromStoreErr(height, id)
 			if sErr != nil {
@@ -1745,9 +1764,15 @@ func (ms *MomentumStore) SporkMaskAtHeight(height uint64, params *common.Protoco
 			}
 			vals[i] = v
 		}
-		return common.SporkVariantKey(vals[0], vals[1], vals[2], vals[3], vals[4]), nil
+		return common.SporkVariantKey64(
+			vals[0], vals[1], vals[2], vals[3], vals[4],
+			vals[5], vals[6], vals[7], vals[8], vals[9], vals[10],
+		), nil
 	}
-	return common.SporkVariantKey(actives[0], actives[1], actives[2], actives[3], actives[4]), nil
+	return common.SporkVariantKey64(
+		actives[0], actives[1], actives[2], actives[3], actives[4],
+		actives[5], actives[6], actives[7], actives[8], actives[9], actives[10],
+	), nil
 }
 
 // evalSporksAtHistoricalHeight evaluates whether each spork in ids was BOTH

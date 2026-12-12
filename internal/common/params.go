@@ -1096,6 +1096,49 @@ func SporkVariantKey(accelerator, bridgeAndLiquidity, htlc, dynamicPlasma, ptlc 
 	return mask
 }
 
+// SporkVariantKey64 computes the canonical 64-bit pow/VM spork variant mask
+// (bits 0..4 and 8..13) with full Phase 0 and Phase 1A–1E downward closure.
+func SporkVariantKey64(
+	accelerator, bridgeAndLiquidity, htlc, dynamicPlasma, ptlc bool,
+	stateRoot, pqAccounts, momentumMahiPQ, proofFirstZeno, bitcoinAndEdge, legacyCryptoSunset bool,
+) uint64 {
+	var raw uint64
+	if accelerator {
+		raw |= SporkBitAccelerator
+	}
+	if bridgeAndLiquidity {
+		raw |= SporkBitBridgeAndLiquidity
+	}
+	if htlc {
+		raw |= SporkBitHtlc
+	}
+	if dynamicPlasma {
+		raw |= SporkBitDynamicPlasma
+	}
+	if ptlc {
+		raw |= SporkBitPtlc
+	}
+	if stateRoot {
+		raw |= SporkBitStateRoot
+	}
+	if pqAccounts {
+		raw |= SporkBitPQAccounts
+	}
+	if momentumMahiPQ {
+		raw |= SporkBitMomentumMahiPQ
+	}
+	if proofFirstZeno {
+		raw |= SporkBitProofFirstZeno
+	}
+	if bitcoinAndEdge {
+		raw |= SporkBitBitcoinAndEdge
+	}
+	if legacyCryptoSunset {
+		raw |= SporkBitLegacyCryptoSunset
+	}
+	return NormalizeSporkMask64(raw)
+}
+
 // ZnnRewardForEpoch returns total network ZNN emission for epoch (spec/06 §1.1).
 func (p *ProtocolParams) ZnnRewardForEpoch(epoch uint64) Uint256 {
 	tick := epoch / p.cfg.RewardTickDurationInEpochs

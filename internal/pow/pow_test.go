@@ -139,6 +139,16 @@ func TestAll12ContractMethodSelectorsAgainstSHA3256(t *testing.T) {
 		{"UnlockLiquidityStakeEntries()", selLiquidityUnlockStakeEntries},
 		{"SetAdditionalReward(uint256,uint256)", selLiquiditySetAdditionalRew},
 		{"SetIsHalted(bool)", selLiquiditySetIsHalted},
+
+		// Phase 1A Spork #9 PillarContract methods & Spork #10 AuthRegistryContract (#14) methods
+		{"SetMaxProtocolVersion(uint16)", selPillarSetMaxProtocolVersion},
+		{"SetConsensusKeys(uint8,bytes,bytes,bytes,bytes,bytes,bytes)", selPillarSetConsensusKeys},
+		{"TransferStakeAddress(string,address)", selPillarTransferStakeAddress},
+		{"RotateKey(uint8,uint64,bytes,bytes)", selAuthRotateKey},
+		{"RescueWithPoKoS(address,uint8,bytes,bytes)", selAuthRescueWithPoKoS},
+		{"PrecommitKey(address,uint8,bytes,bytes)", selAuthPrecommitKey},
+		{"UpgradeHybridToPureMLDSA44(uint64,bytes)", selAuthUpgradeHybridToPureMLDSA44},
+		{"RecordExposedEd25519Key(bytes)", selAuthRecordExposedEd25519Key},
 	}
 
 	for _, tc := range cases {
@@ -306,8 +316,8 @@ func TestMinePoWNonceAndZeroAllocCheck(t *testing.T) {
 func TestSporkMaskDownwardClosureAndBasePlasmaAll12Contracts(t *testing.T) {
 	// Verify mandatory downward closure across all 32 5-bit masks + dirty high bits.
 	for raw := 0; raw < 32; raw++ {
-		got := NormalizeSporkMask(uint8(raw))
-		want := uint8(raw)
+		got := NormalizeSporkMask(uint64(raw))
+		want := uint64(raw)
 		if want&4 != 0 {
 			want |= 2
 		}
@@ -394,7 +404,7 @@ func TestSporkMaskDownwardClosureAndBasePlasmaAll12Contracts(t *testing.T) {
 	}
 
 	// Helper to assert embedded send base plasma.
-	checkEmb := func(name string, contract types.Address, sel [4]byte, extraBytes int, mask uint8, want uint64, wantErr error) {
+	checkEmb := func(name string, contract types.Address, sel [4]byte, extraBytes int, mask uint64, want uint64, wantErr error) {
 		t.Helper()
 		data := make([]byte, 4+extraBytes)
 		copy(data[:4], sel[:])
@@ -414,13 +424,13 @@ func TestSporkMaskDownwardClosureAndBasePlasmaAll12Contracts(t *testing.T) {
 	}
 
 	const (
-		mGen    uint8 = 0
-		mAccel  uint8 = uint8(SporkBitAccelerator)
-		mBridge uint8 = uint8(SporkBitBridgeAndLiquidity) // downward-closes to 3 (|1)
-		mHtlc   uint8 = uint8(SporkBitHtlc)               // downward-closes to 7 (|2|1)
-		mDP     uint8 = uint8(SporkBitDynamicPlasma)
-		mPtlc   uint8 = uint8(SporkBitPtlc)
-		mAll    uint8 = 0x1f
+		mGen    uint64 = 0
+		mAccel  uint64 = uint64(SporkBitAccelerator)
+		mBridge uint64 = uint64(SporkBitBridgeAndLiquidity) // downward-closes to 3 (|1)
+		mHtlc   uint64 = uint64(SporkBitHtlc)               // downward-closes to 7 (|2|1)
+		mDP     uint64 = uint64(SporkBitDynamicPlasma)
+		mPtlc   uint64 = uint64(SporkBitPtlc)
+		mAll    uint64 = 0x1f
 	)
 
 	// 1. Plasma

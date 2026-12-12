@@ -42,7 +42,7 @@ func TestFullRegistryAll12Contracts32Variants(t *testing.T) {
 
 	// Nil params must compile cleanly with Alphanet/Mainnet defaults.
 	nilReg := NewFullRegistry(nil)
-	if _, err := nilReg.GetMethod(uint8(pow.SporkBitPtlc), types.PtlcContract, ptlc.SelectorCreate[:]); err != nil {
+	if _, err := nilReg.GetMethod(uint64(pow.SporkBitPtlc), types.PtlcContract, ptlc.SelectorCreate[:]); err != nil {
 		t.Fatalf("NewFullRegistry(nil) Ptlc.Create: %v", err)
 	}
 
@@ -176,13 +176,13 @@ func TestFullRegistryAll12Contracts32Variants(t *testing.T) {
 		t.Fatalf("PackMethod Htlc.Unlock(256B): %v", err)
 	}
 
-	for raw := uint8(0); raw < NumSporkVariants; raw++ {
+	for raw := uint64(0); raw < NumSporkVariants; raw++ {
 		norm := pow.NormalizeSporkMask(raw)
-		hasAccel := norm&uint8(pow.SporkBitAccelerator) != 0
-		hasBridge := norm&uint8(pow.SporkBitBridgeAndLiquidity) != 0
-		hasHtlc := norm&uint8(pow.SporkBitHtlc) != 0
-		hasDP := norm&uint8(pow.SporkBitDynamicPlasma) != 0
-		hasPtlc := norm&uint8(pow.SporkBitPtlc) != 0
+		hasAccel := norm&uint64(pow.SporkBitAccelerator) != 0
+		hasBridge := norm&uint64(pow.SporkBitBridgeAndLiquidity) != 0
+		hasHtlc := norm&uint64(pow.SporkBitHtlc) != 0
+		hasDP := norm&uint64(pow.SporkBitDynamicPlasma) != 0
+		hasPtlc := norm&uint64(pow.SporkBitPtlc) != 0
 
 		// Verify downward closure invariant explicitly:
 		// Htlc (4) => BridgeAndLiquidity (2) => Accelerator (1).
@@ -319,7 +319,7 @@ func TestFullRegistryAll12Contracts32Variants(t *testing.T) {
 	}
 
 	// Cross-check plasma tiers against pow.GetBasePlasmaForAccountBlock on full-spork mask (0x1f).
-	fullMask := uint8(0x1f)
+	fullMask := uint64(0x1f)
 	plasmaChecks := []struct {
 		to   types.Address
 		sel  [4]byte

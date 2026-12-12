@@ -350,7 +350,7 @@ func TestPhase2_P202_ZeroEnforcementHeightSporkPredicate(t *testing.T) {
 	if !ms2.IsSporkActive(types.DynamicPlasmaSpork) {
 		t.Fatal("DynamicPlasma(EH=0) MUST be active at height 2")
 	}
-	if ms2.SporkMask()&uint8(pow.SporkBitDynamicPlasma) == 0 {
+	if ms2.SporkMask()&uint64(pow.SporkBitDynamicPlasma) == 0 {
 		t.Fatalf("SporkMask at height 2 = 0x%x, missing DynamicPlasma bit", ms2.SporkMask())
 	}
 	// Also verify direct store path without SporkIndex.
@@ -1084,7 +1084,7 @@ func BenchmarkPhase2_P214_FrontierSporkAndAccountPoolMiss(b *testing.B) {
 
 	b.Run("FrontierSporkMask", func(b *testing.B) {
 		b.ReportAllocs()
-		var mask uint8
+		var mask uint64
 		for i := 0; i < b.N; i++ {
 			mask = ms.SporkMask()
 		}
@@ -2242,8 +2242,8 @@ func TestPhase2_P201_P216_ChainCacheRollbackRaceZeroWrongAnswers(t *testing.T) {
 		firstFailure.CompareAndSwap(nil, &msg)
 	}
 
-	const wantMask30 = uint8(8) // DynamicPlasma only (bit 3)
-	const wantMask32 = uint8(9) // Accelerator (bit 0) | DynamicPlasma (bit 3)
+	const wantMask30 = uint64(8) // DynamicPlasma only (bit 3)
+	const wantMask32 = uint64(9) // Accelerator (bit 0) | DynamicPlasma (bit 3)
 
 	var wg sync.WaitGroup
 	for r := 0; r < 4; r++ {
@@ -2495,8 +2495,8 @@ func TestPhase2_P201_P216_IdenticalBranchABA_AccountPoolAndHandBuiltStores(t *te
 	handImplicitMS := NewMomentumStoreReader(vHandImplicit, nil, nil, mp.TimestampIndex())
 	handImplicitMS.SetChainCache(cc)
 
-	const wantMask30 = uint8(8)
-	const wantMask32 = uint8(9)
+	const wantMask30 = uint64(8)
+	const wantMask32 = uint64(9)
 
 	var stop atomic.Bool
 	var wrongAnswers atomic.Int64

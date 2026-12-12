@@ -121,10 +121,10 @@ func TestCoreRegistryAll6Contracts32Variants(t *testing.T) {
 	unknownSel := [4]byte{0xde, 0xad, 0xbe, 0xef}
 	userAddr := newKP(0x70).addr
 
-	for raw := uint8(0); raw < NumSporkVariants; raw++ {
+	for raw := uint64(0); raw < NumSporkVariants; raw++ {
 		norm := pow.NormalizeSporkMask(raw)
-		hasDP := norm&uint8(pow.SporkBitDynamicPlasma) != 0
-		hasAccel := norm&uint8(pow.SporkBitAccelerator) != 0
+		hasDP := norm&uint64(pow.SporkBitDynamicPlasma) != 0
+		hasAccel := norm&uint64(pow.SporkBitAccelerator) != 0
 
 		// All 6 core contracts and their origin methods must exist in every variant.
 		for _, chk := range alwaysPresent {

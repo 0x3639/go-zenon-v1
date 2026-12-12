@@ -68,6 +68,7 @@ var (
 	ErrAccountBlockGap               = errors.New("chain: uncommitted block does not link to account chain")
 	ErrAccountHeightAlreadyConfirmed = errors.New("chain: block height is already confirmed")
 	ErrBlockAlreadyInPool            = errors.New("chain: identical account block already in pool")
+	ErrStaleAuthGeneration           = errors.New("chain: account auth generation changed since verification")
 
 	// ErrAccountPoolReorgInProgress is the retryable admission verdict returned
 	// when an account-block admission overlaps a momentum reorg window
@@ -195,6 +196,10 @@ type enclosingAdmission struct {
 type AccountBlockTransaction struct {
 	Block   *nom.AccountBlock
 	Changes *storage.Patch
+	// VerifiedFrontierHeight optionally records the committed momentum height
+	// against which the caller verified account authentication (F-10.4). When 0,
+	// AccountPool attributes verification to the admission FrontierView height.
+	VerifiedFrontierHeight uint64
 }
 
 // AccountEventListener receives notifications whenever uncommitted blocks are
@@ -215,6 +220,7 @@ type uncommittedEntry struct {
 	block               *nom.AccountBlock
 	storedPatch         *storage.Patch // includes SetFrontier keys for descendants (in order) + block
 	admittedAtHeight    uint64         // committed momentum height when inserted into AccountPool
+	verifiedAtHeight    uint64         // committed momentum height against which auth was verified
 	rebroadcastLastSent uint64         // committed momentum height of most recent head re-broadcast
 	rebroadcastAttempts uint8          // lifetime head re-broadcast count while this entry stays uncommitted
 }
@@ -224,6 +230,7 @@ func (e uncommittedEntry) clone() uncommittedEntry {
 		block:               e.block.Copy(),
 		storedPatch:         e.storedPatch.Clone(),
 		admittedAtHeight:    e.admittedAtHeight,
+		verifiedAtHeight:    e.verifiedAtHeight,
 		rebroadcastLastSent: e.rebroadcastLastSent,
 		rebroadcastAttempts: e.rebroadcastAttempts,
 	}
@@ -371,7 +378,9 @@ type AccountPool struct {
 	mu                sync.RWMutex
 	reorgWindows      int // open reorg windows (nesting depth); guarded by mu
 	managers          map[types.Address]*accountManager
-	evictOrder        *list.List // front = oldest non-embedded manager, back = newest
+	authChangedAt     map[types.Address]uint64 // sliding-window AuthRecord mutation height per rotated user (<= authChangeRetentionWindow)
+	authPrunedThrough uint64                   // conservative height watermark below which authChangedAt entries were pruned
+	evictOrder        *list.List               // front = oldest non-embedded manager, back = newest
 	totalBlocks       int
 	userBlocks        int
 	oversizedReported *addrLRU
@@ -1281,6 +1290,9 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 	if tx == nil || tx.Block == nil {
 		return ErrNilAccountTransaction
 	}
+	if err := nom.ValidateAccountBlockWitnessCaps(tx.Block); err != nil {
+		return err
+	}
 	incoming := tx.Block.Copy()
 	prevHash, prevHeight, startHeight, err := blockLinkInfo(incoming)
 	if err != nil {
@@ -1307,6 +1319,29 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 	var admittedAt uint64
 	if view != nil {
 		admittedAt = view.Height
+	}
+	verifiedAt := admittedAt
+	if tx.VerifiedFrontierHeight > 0 && (verifiedAt == 0 || tx.VerifiedFrontierHeight < verifiedAt) {
+		verifiedAt = tx.VerifiedFrontierHeight
+	}
+	if !types.IsEmbeddedAddress(addr) {
+		if ap.authChangedAt != nil {
+			if authH := ap.authChangedAt[addr]; authH > 0 && (admittedAt == 0 || authH <= admittedAt) && verifiedAt < authH {
+				if view != nil {
+					view.Release()
+				}
+				ap.mu.Unlock()
+				return ErrStaleAuthGeneration
+			}
+		}
+		if ap.authPrunedThrough > 0 && tx.VerifiedFrontierHeight > 0 &&
+			(admittedAt == 0 || ap.authPrunedThrough <= admittedAt) && verifiedAt < ap.authPrunedThrough {
+			if view != nil {
+				view.Release()
+			}
+			ap.mu.Unlock()
+			return ErrStaleAuthGeneration
+		}
 	}
 	committedHH, err := readCommittedFrontier(addr, view)
 	if err != nil {
@@ -1440,6 +1475,7 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 			block:            incoming,
 			storedPatch:      storedPatch,
 			admittedAtHeight: admittedAt,
+			verifiedAtHeight: verifiedAt,
 		})
 		ap.addBlocksLocked(addr, 1)
 		inserted = append(inserted, incoming.Copy())
@@ -1521,6 +1557,7 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 		block:            incoming,
 		storedPatch:      storedPatch,
 		admittedAtHeight: admittedAt,
+		verifiedAtHeight: verifiedAt,
 	})
 	if replaceIdx == 0 {
 		// Only reset the stalled-head TTL clock when the replacement is
@@ -1558,6 +1595,9 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 	if tx == nil || tx.Block == nil {
 		return ErrNilAccountTransaction
 	}
+	if err := nom.ValidateAccountBlockWitnessCaps(tx.Block); err != nil {
+		return err
+	}
 	incoming := tx.Block.Copy()
 	prevHash, prevHeight, startHeight, err := blockLinkInfo(incoming)
 	if err != nil {
@@ -1583,6 +1623,10 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 	var admittedAt uint64
 	if view != nil {
 		admittedAt = view.Height
+	}
+	verifiedAt := admittedAt
+	if tx.VerifiedFrontierHeight > 0 && (verifiedAt == 0 || tx.VerifiedFrontierHeight < verifiedAt) {
+		verifiedAt = tx.VerifiedFrontierHeight
 	}
 	committedHH, err := readCommittedFrontier(addr, view)
 	if view != nil {
@@ -1626,6 +1670,7 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 			block:            incoming,
 			storedPatch:      storedPatch,
 			admittedAtHeight: admittedAt,
+			verifiedAtHeight: verifiedAt,
 		})
 		ap.addBlocksLocked(addr, 1)
 		ap.forceAddDirty.Store(true)
@@ -1687,6 +1732,7 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 			block:            incoming,
 			storedPatch:      storedPatch,
 			admittedAtHeight: keptAdmitted,
+			verifiedAtHeight: verifiedAt,
 		})
 		ap.addBlocksLocked(addr, 1-poppedCount)
 		ap.forceAddDirty.Store(true)
@@ -1722,6 +1768,7 @@ func (ap *AccountPool) ForceAddAccountBlockTransaction(tx *AccountBlockTransacti
 		block:            incoming,
 		storedPatch:      storedPatch,
 		admittedAtHeight: admittedAt,
+		verifiedAtHeight: verifiedAt,
 	})
 	if replaceIdx == 0 {
 		mgr.headSinceHeight = admittedAt
@@ -2527,6 +2574,182 @@ func (ap *AccountPool) pruneExpiredLocked(currentHeight uint64, rollbackSeq *ato
 		ap.removeManagerLocked(addr, mgr)
 	}
 	ap.earliestExpiryHeight.Store(nextEarliest)
+	return batches, totalEvicted
+}
+
+// nomKeyLenAuthRecord is [0x03] || AuthRegistryContract[20] || [0x04] || [0x01] || targetAddr[20] (43 bytes).
+const (
+	nomKeyLenAuthRecord     = 1 + types.AddressSize + 1 + 1 + types.AddressSize
+	authRecordStoragePrefix = byte(0x01)
+)
+
+const (
+	authChangeRetentionWindow uint64 = 1024
+	maxAuthChangedEntries     int    = 65_536
+)
+
+// ExtractSupersededAuthAddresses scans one or more committed MomentumStore patches
+// for AuthRegistryContract AuthRecord ([0x01] || targetAddr[20]) puts or deletes and
+// returns the deduplicated sorted list of user addresses whose active/pending
+// authentication generation changed (F-10.4). Uses Patch.ForEach so commits with no
+// AuthRecord mutations perform 0 heap allocations.
+func ExtractSupersededAuthAddresses(patches ...*storage.Patch) []types.Address {
+	var seen map[types.Address]struct{}
+	for _, p := range patches {
+		if p == nil || p.Len() == 0 {
+			continue
+		}
+		_ = p.ForEach(func(k, _ []byte, _ bool) error {
+			if len(k) != nomKeyLenAuthRecord {
+				return nil
+			}
+			if k[0] != PrefixMomentumAccountStore ||
+				k[21] != PrefixAccountContractStorage ||
+				k[22] != authRecordStoragePrefix ||
+				!bytes.Equal(k[1:21], types.AuthRegistryContract[:]) {
+				return nil
+			}
+			var target types.Address
+			copy(target[:], k[23:43])
+			if types.IsEmbeddedAddress(target) {
+				return nil
+			}
+			if seen == nil {
+				seen = make(map[types.Address]struct{}, 4)
+			}
+			seen[target] = struct{}{}
+			return nil
+		})
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]types.Address, 0, len(seen))
+	for addr := range seen {
+		out = append(out, addr)
+	}
+	slices.SortFunc(out, func(a, b types.Address) int {
+		return a.Cmp(b)
+	})
+	return out
+}
+
+// EvictSupersededAuthChains evicts uncommitted entries for addrs whose
+// verification frontier predates committedHeight (i.e. signed under an auth key
+// generation superseded at committedHeight / committedHeight+1 Step 0; F-10.4),
+// firing DeleteAccountBlock callbacks outside all locks.
+func (ap *AccountPool) EvictSupersededAuthChains(addrs []types.Address, committedHeight uint64) int {
+	batches, evicted := ap.evictSupersededAuthChainsDeferred(addrs, committedHeight)
+	ap.notifyDeletionBatches(batches)
+	return evicted
+}
+
+// UnwindAuthChangesTo clamps recorded AuthRecord mutation heights > targetHeight
+// down to targetHeight (deleting them only when unwinding to height 0) and clamps
+// surviving uncommitted entries' verifiedAtHeight / admittedAtHeight to
+// targetHeight after a chain rollback so neither earlier canonical rotations (R3-02)
+// nor cross-fork rotations (M-2) ever admit stale-auth blocks.
+func (ap *AccountPool) UnwindAuthChangesTo(targetHeight uint64) {
+	if ap == nil {
+		return
+	}
+	ap.mu.Lock()
+	for addr, h := range ap.authChangedAt {
+		if h > targetHeight {
+			if targetHeight == 0 {
+				delete(ap.authChangedAt, addr)
+			} else {
+				ap.authChangedAt[addr] = targetHeight
+			}
+		}
+	}
+	if ap.authPrunedThrough > targetHeight {
+		ap.authPrunedThrough = targetHeight
+	}
+	for _, mgr := range ap.managers {
+		if mgr == nil {
+			continue
+		}
+		if mgr.headSinceHeight > targetHeight {
+			mgr.headSinceHeight = targetHeight
+		}
+		for i := range mgr.entries {
+			if mgr.entries[i].verifiedAtHeight > targetHeight {
+				mgr.entries[i].verifiedAtHeight = targetHeight
+			}
+			if mgr.entries[i].admittedAtHeight > targetHeight {
+				mgr.entries[i].admittedAtHeight = targetHeight
+			}
+		}
+	}
+	ap.mu.Unlock()
+}
+
+func (ap *AccountPool) evictSupersededAuthChainsDeferred(addrs []types.Address, committedHeight uint64) ([]accountDeletionBatch, int) {
+	if ap == nil || len(addrs) == 0 || committedHeight == 0 {
+		return nil, 0
+	}
+	var batches []accountDeletionBatch
+	totalEvicted := 0
+
+	ap.mu.Lock()
+	if ap.authChangedAt == nil {
+		ap.authChangedAt = make(map[types.Address]uint64, len(addrs))
+	}
+	if len(ap.authChangedAt)+len(addrs) > maxAuthChangedEntries && committedHeight > authChangeRetentionWindow {
+		cutoff := committedHeight - authChangeRetentionWindow
+		if cutoff > ap.authPrunedThrough {
+			for a, h := range ap.authChangedAt {
+				if h <= cutoff {
+					delete(ap.authChangedAt, a)
+				}
+			}
+			ap.authPrunedThrough = cutoff
+		}
+	}
+	for _, addr := range addrs {
+		if types.IsEmbeddedAddress(addr) {
+			continue
+		}
+		if committedHeight > ap.authChangedAt[addr] {
+			ap.authChangedAt[addr] = committedHeight
+		}
+		mgr := ap.managers[addr]
+		if mgr == nil || len(mgr.entries) == 0 {
+			continue
+		}
+		firstStale := -1
+		for i := range mgr.entries {
+			if mgr.entries[i].verifiedAtHeight < committedHeight {
+				firstStale = i
+				break
+			}
+		}
+		if firstStale < 0 {
+			continue
+		}
+		del := make([]*nom.AccountBlock, 0, len(mgr.entries)-firstStale)
+		for i := len(mgr.entries) - 1; i >= firstStale; i-- {
+			del = append(del, mgr.entries[i].block.Copy())
+		}
+		batches = append(batches, accountDeletionBatch{
+			addr:    addr,
+			deleted: del,
+		})
+		totalEvicted += len(del)
+		if firstStale == 0 {
+			ap.removeManagerLocked(addr, mgr)
+		} else {
+			popped := len(mgr.entries) - firstStale
+			ap.addBlocksLocked(addr, -popped)
+			clear(mgr.entries[firstStale:])
+			mgr.entries = mgr.entries[:firstStale]
+		}
+	}
+	if totalEvicted > 0 {
+		ap.recomputeEarliestExpiryLocked()
+	}
+	ap.mu.Unlock()
 	return batches, totalEvicted
 }
 

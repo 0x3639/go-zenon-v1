@@ -50,7 +50,7 @@ func (c *liqVmCtx) GetBlock() *nom.AccountBlock                   { return nil }
 func (c *liqVmCtx) Params() *common.ProtocolParams                { return c.params }
 func (c *liqVmCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
 func (c *liqVmCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
-func (c *liqVmCtx) SporkMask() uint8                              { return 0 }
+func (c *liqVmCtx) SporkMask() uint64                             { return 0 }
 func (c *liqVmCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
 	if err != nil || !ok {

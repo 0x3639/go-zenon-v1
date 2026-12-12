@@ -99,7 +99,7 @@ func FuzzAll12EmbeddedContractsValidateSend(f *testing.F) {
 		}
 		target := contracts[int(contractIdx)%len(contracts)]
 		tok := tokens[int(tokIdx)%len(tokens)]
-		mask := sporkMask & 0x1F
+		mask := uint64(sporkMask & 0x1F)
 
 		m, err := reg.GetMethod(mask, target, data)
 		if err != nil || m == nil {

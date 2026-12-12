@@ -28,7 +28,7 @@ type mockVmContext struct {
 	block    *nom.AccountBlock
 	params   *common.ProtocolParams
 	sporks   map[types.Hash]bool
-	mask     uint8
+	mask     uint64
 }
 
 func newMockVmContext(addr types.Address, frontier *nom.Momentum, params *common.ProtocolParams) *mockVmContext {
@@ -50,7 +50,7 @@ func (m *mockVmContext) GetBlock() *nom.AccountBlock                   { return 
 func (m *mockVmContext) Params() *common.ProtocolParams                { return m.params }
 func (m *mockVmContext) EpochStatsProvider() engine.EpochStatsProvider { return nil }
 func (m *mockVmContext) IsSporkActive(id types.Hash) bool              { return m.sporks[id] }
-func (m *mockVmContext) SporkMask() uint8                              { return m.mask }
+func (m *mockVmContext) SporkMask() uint64                             { return m.mask }
 
 func (m *mockVmContext) GetStorage(key []byte) ([]byte, error) {
 	val, ok, err := m.as.GetStorage(key)

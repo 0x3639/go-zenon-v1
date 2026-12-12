@@ -2256,7 +2256,7 @@ func TestSporkMaskAtHeight_EnforcementHeightZeroAndParamsIDs(t *testing.T) {
 		}
 
 		// Height == 2 MUST treat Activated && EnforcementHeight==0 as active (P7-01)!
-		wantMask := common.SporkVariantKey(true, false, false, true, false)
+		wantMask := uint64(common.SporkVariantKey(true, false, false, true, false))
 		mask2, err := sporkMaskAtHeight(ms, 2, tl.params)
 		if err != nil {
 			t.Fatalf("sporkMaskAtHeight(2): %v", err)
@@ -2289,7 +2289,7 @@ func TestSporkMaskAtHeight_EnforcementHeightZeroAndParamsIDs(t *testing.T) {
 		ms, rel := tl.mp.GetFrontierMomentumStore()
 		defer rel()
 
-		wantMask := common.SporkVariantKey(true, false, false, true, false)
+		wantMask := uint64(common.SporkVariantKey(true, false, false, true, false))
 		gotMask, err := sporkMaskAtHeight(ms, 2, customParams)
 		if err != nil {
 			t.Fatalf("sporkMaskAtHeight(custom): %v", err)
@@ -2329,7 +2329,7 @@ func TestSporkMaskAtHeight_EnforcementHeightZeroAndParamsIDs(t *testing.T) {
 		ms, rel := tl.mp.GetFrontierMomentumStore()
 		defer rel()
 
-		wantAccel := common.SporkVariantKey(true, false, false, false, false)
+		wantAccel := uint64(common.SporkVariantKey(true, false, false, false, false))
 
 		// Heights 1..4 MUST return mask 0 because the spork had not yet landed at
 		// those heights (activatedAt == 5 > H), even for H in {3, 4} where

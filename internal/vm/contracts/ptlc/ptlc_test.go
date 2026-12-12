@@ -45,7 +45,7 @@ func (c *ptlcTestCtx) GetBlock() *nom.AccountBlock                   { return ni
 func (c *ptlcTestCtx) Params() *common.ProtocolParams                { return c.params }
 func (c *ptlcTestCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
 func (c *ptlcTestCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
-func (c *ptlcTestCtx) SporkMask() uint8                              { return 0 }
+func (c *ptlcTestCtx) SporkMask() uint64                             { return 0 }
 func (c *ptlcTestCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
 	if err != nil || !ok {

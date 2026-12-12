@@ -32,7 +32,7 @@ func isSporkActiveAtHeight(ms *chain.MomentumStore, height uint64, sporkID types
 // with downward closure at canonical momentum height h (spec/05 §1.2), routing
 // spork IDs through params and evaluating spork state as of height h (Phase 2
 // Finding 3). Always returns 0 when height <= 1.
-func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint8, error) {
+func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint64, error) {
 	if height <= 1 || ms == nil {
 		return 0, nil
 	}

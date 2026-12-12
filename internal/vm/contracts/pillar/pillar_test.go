@@ -72,7 +72,7 @@ func (c *pillarTestCtx) GetBlock() *nom.AccountBlock                   { return 
 func (c *pillarTestCtx) Params() *common.ProtocolParams                { return c.params }
 func (c *pillarTestCtx) EpochStatsProvider() engine.EpochStatsProvider { return c.provider }
 func (c *pillarTestCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
-func (c *pillarTestCtx) SporkMask() uint8                              { return 0 }
+func (c *pillarTestCtx) SporkMask() uint64                             { return 0 }
 func (c *pillarTestCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
 	if err != nil || !ok {

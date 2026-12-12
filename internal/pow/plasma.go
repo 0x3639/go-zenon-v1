@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
@@ -39,19 +40,41 @@ const (
 	PostDPMaxPoWPlasmaForAccountBlock  uint64 = 210_000_000_000
 	PostDPMaxPlasmaForAccountBlock     uint64 = 210_000_000_000
 	PostDPMaxDifficultyForAccountBlock uint64 = 315_000_000_000_000
+
+	// Post-Quantum WitnessPlasma constants (ZNN-SPEC-PHASE1-v4 / dynamic-plasma-and-dos §2).
+	WitnessBaselineFreeBytes    uint64 = 96
+	ABWitnessBytePlasma         uint64 = 17
+	SigVerifyPlasmaEd25519      uint64 = 0
+	SigVerifyPlasmaMLDSA44      uint64 = 2_100  // +1.0 QSR fusion unit
+	SigVerifyPlasmaFNDSA512     uint64 = 1_050  // +0.5 QSR fusion unit
+	SigVerifyPlasmaSLHDSA128s   uint64 = 42_000 // +20.0 QSR fusion units
+	SigVerifyPlasmaHybrid       uint64 = 3_150  // +1.5 QSR fusion units (pre-sunset)
+	StarkVerifyPlasmaWHIRSha3V1 uint64 = 52_500 // +25.0 QSR fusion units
 )
 
-// SporkMask is the 5-bit embedded variant key evaluated at MomentumAcknowledged (spec/05 §1.2).
-type SporkMask uint8
+// SporkMask is the 64-bit pow/VM embedded variant mask (ZNN-SPEC-PHASE1-v4, M07).
+// Bits 0..4 match the 5-bit Phase 0 mask (0x1f) byte-for-byte; bits 8..13 encode
+// Phase 1A–1E consensus/contract sporks (#9..#14).
+type SporkMask uint64
 
 const (
-	SporkBitAccelerator        SporkMask = 1 << 0 // 1
-	SporkBitBridgeAndLiquidity SporkMask = 1 << 1 // 2
-	SporkBitHtlc               SporkMask = 1 << 2 // 4
-	SporkBitDynamicPlasma      SporkMask = 1 << 3 // 8
-	SporkBitPtlc               SporkMask = 1 << 4 // 16
+	SporkBitAccelerator        SporkMask = SporkMask(common.SporkBitAccelerator)        // 1 << 0
+	SporkBitBridgeAndLiquidity SporkMask = SporkMask(common.SporkBitBridgeAndLiquidity) // 1 << 1 (implies bit 0)
+	SporkBitHtlc               SporkMask = SporkMask(common.SporkBitHtlc)               // 1 << 2 (implies bits 1, 0)
+	SporkBitDynamicPlasma      SporkMask = SporkMask(common.SporkBitDynamicPlasma)      // 1 << 3
+	SporkBitPtlc               SporkMask = SporkMask(common.SporkBitPtlc)               // 1 << 4
 
-	sporkMaskAll uint8 = 0x1f
+	SporkBitStateRoot          SporkMask = SporkMask(common.SporkBitStateRoot)          // 1 << 8  (Spork #9)
+	SporkBitPQAccounts         SporkMask = SporkMask(common.SporkBitPQAccounts)         // 1 << 9  (Spork #10; implies bit 8)
+	SporkBitMomentumMahiPQ     SporkMask = SporkMask(common.SporkBitMomentumMahiPQ)     // 1 << 10 (Spork #11; implies bits 9, 8)
+	SporkBitProofFirstZeno     SporkMask = SporkMask(common.SporkBitProofFirstZeno)     // 1 << 11 (Spork #12; implies bits 9, 8)
+	SporkBitBitcoinAndEdge     SporkMask = SporkMask(common.SporkBitBitcoinAndEdge)     // 1 << 12 (Spork #13; implies bit 11 -> 9, 8)
+	SporkBitLegacyCryptoSunset SporkMask = SporkMask(common.SporkBitLegacyCryptoSunset) // 1 << 13 (Spork #14; implies bits 9, 8)
+
+	// sporkMaskPowVMAll retains ONLY the plasma/VM-affecting bits (0..4 and 8..13 = 0x3f1f),
+	// stripping non-pow runtime flags (bits 5..7) and unknown high bits (>= 14) so
+	// NormalizeSporkMask(0xff) == 0x1f preserves 100% Phase-0 parity.
+	sporkMaskPowVMAll uint64 = 0x3f1f
 )
 
 // Exact VM/Verifier sentinel errors matching spec/05 §2.1 & §2.2.
@@ -62,19 +85,14 @@ var (
 	ErrABTypeUnsupported      = errors.New("account-block type is not supported")
 )
 
-// NormalizeSporkMask masks unused high bits and enforces the mandatory 5-bit
-// spork implication ladder downward closure (spec/05 §1.2):
-//   - HtlcSpork (4) implies BridgeAndLiquiditySpork (2)
-//   - BridgeAndLiquiditySpork (2) implies AcceleratorSpork (1)
-func NormalizeSporkMask(mask uint8) uint8 {
-	mask &= sporkMaskAll
-	if mask&uint8(SporkBitHtlc) != 0 {
-		mask |= uint8(SporkBitBridgeAndLiquidity)
-	}
-	if mask&uint8(SporkBitBridgeAndLiquidity) != 0 {
-		mask |= uint8(SporkBitAccelerator)
-	}
-	return mask
+// NormalizeSporkMask masks non-pow/unknown bits and enforces the mandatory Phase 0
+// and Phase 1A–1E spork implication ladder downward closure (spec/05 §1.2, ZNN-IMP-PQ-V1 §4.4):
+//   - Bit 12 (BitcoinAndEdge)     => Bit 11 (ProofFirstZeno)
+//   - Bits {10, 11, 13}           => Bit 9  (PQAccounts)
+//   - Bit 9  (PQAccounts)         => Bit 8  (StateRoot)
+//   - Bit 2  (Htlc)               => Bit 1  (BridgeAndLiquidity) => Bit 0 (Accelerator)
+func NormalizeSporkMask(mask uint64) uint64 {
+	return common.NormalizeSporkMask64(mask & sporkMaskPowVMAll)
 }
 
 // MaxFusionUnitsPerAccount returns the era-gated maximum QSR fusion units per account.
@@ -175,12 +193,15 @@ var (
 	selPlasmaSetVariables = [4]byte{0x15, 0xdb, 0x38, 0x94} // SetVariables(uint64,uint64,uint64,uint8,uint8)
 
 	// PillarContract
-	selPillarRegister       = [4]byte{0x64, 0x4d, 0xe9, 0x27} // Register(string,address,address,uint8,uint8)
-	selPillarRegisterLegacy = [4]byte{0xe4, 0x58, 0x82, 0x07} // RegisterLegacy(string,address,address,uint8,uint8,string,string)
-	selPillarUpdatePillar   = [4]byte{0xde, 0x0a, 0xe3, 0x4b} // UpdatePillar(string,address,address,uint8,uint8)
-	selPillarRevoke         = [4]byte{0x95, 0x63, 0x13, 0x06} // Revoke(string)
-	selPillarDelegate       = [4]byte{0x7c, 0x2d, 0x5d, 0x6e} // Delegate(string)
-	selPillarUndelegate     = [4]byte{0x7e, 0x89, 0x52, 0xc8} // Undelegate()
+	selPillarRegister              = [4]byte{0x64, 0x4d, 0xe9, 0x27} // Register(string,address,address,uint8,uint8)
+	selPillarRegisterLegacy        = [4]byte{0xe4, 0x58, 0x82, 0x07} // RegisterLegacy(string,address,address,uint8,uint8,string,string)
+	selPillarUpdatePillar          = [4]byte{0xde, 0x0a, 0xe3, 0x4b} // UpdatePillar(string,address,address,uint8,uint8)
+	selPillarRevoke                = [4]byte{0x95, 0x63, 0x13, 0x06} // Revoke(string)
+	selPillarDelegate              = [4]byte{0x7c, 0x2d, 0x5d, 0x6e} // Delegate(string)
+	selPillarUndelegate            = [4]byte{0x7e, 0x89, 0x52, 0xc8} // Undelegate()
+	selPillarSetMaxProtocolVersion = [4]byte{0xc8, 0x07, 0xdc, 0x32} // SetMaxProtocolVersion(uint16) (Spork #9)
+	selPillarSetConsensusKeys      = [4]byte{0xeb, 0xbc, 0xd5, 0x86} // SetConsensusKeys(uint8,bytes,bytes,bytes,bytes,bytes,bytes) (Spork #9)
+	selPillarTransferStakeAddress  = [4]byte{0x64, 0x1e, 0x59, 0x45} // TransferStakeAddress(string,address) (Spork #9)
 
 	// TokenContract
 	selTokenIssue  = [4]byte{0xbc, 0x41, 0x0b, 0x91} // IssueToken(string,string,string,uint256,uint256,uint8,bool,bool,bool)
@@ -254,59 +275,146 @@ var (
 	selLiquidityUnlockStakeEntries = [4]byte{0x61, 0x66, 0x43, 0xca} // UnlockLiquidityStakeEntries()
 	selLiquiditySetAdditionalRew   = [4]byte{0xa8, 0xfb, 0xfe, 0x56} // SetAdditionalReward(uint256,uint256)
 	selLiquiditySetIsHalted        = [4]byte{0x46, 0x49, 0xfe, 0x91} // SetIsHalted(bool)
+
+	// AuthRegistryContract (#14, gated on SporkBitPQAccounts / Spork #10)
+	selAuthRotateKey                  = [4]byte{0xeb, 0x35, 0xf1, 0x42} // RotateKey(uint8,uint64,bytes,bytes)
+	selAuthRescueWithPoKoS            = [4]byte{0x60, 0xc3, 0xb4, 0x70} // RescueWithPoKoS(address,uint8,bytes,bytes)
+	selAuthPrecommitKey               = [4]byte{0x3a, 0x1c, 0x6d, 0xf1} // PrecommitKey(address,uint8,bytes,bytes)
+	selAuthUpgradeHybridToPureMLDSA44 = [4]byte{0xe2, 0x04, 0x3a, 0x81} // UpgradeHybridToPureMLDSA44(uint64,bytes)
+	selAuthRecordExposedEd25519Key    = [4]byte{0x2b, 0xd7, 0x72, 0x73} // RecordExposedEd25519Key(bytes)
 )
 
-// GetBasePlasmaForAccountBlock computes the canonical base plasma required for block
-// under the given 5-bit sporkMask (normalized via NormalizeSporkMask per spec/05 §1.2).
+// SigVerifyPlasmaForAlg returns the per-algorithm signature verification compute
+// plasma surcharge for AccountBlock v2 (ZNN-SPEC-PHASE1-v4 / dynamic-plasma-and-dos §2).
+func SigVerifyPlasmaForAlg(algID uint8) (uint64, bool) {
+	switch algID {
+	case crypto.AlgEd25519:
+		return SigVerifyPlasmaEd25519, true
+	case crypto.AlgMLDSA44:
+		return SigVerifyPlasmaMLDSA44, true
+	case crypto.AlgFNDSA512:
+		return SigVerifyPlasmaFNDSA512, true
+	case crypto.AlgSLHDSA128s:
+		return SigVerifyPlasmaSLHDSA128s, true
+	case crypto.AlgHybridEdMLDSA44:
+		return SigVerifyPlasmaHybrid, true
+	default:
+		return 0, false
+	}
+}
+
+// WitnessPlasma computes the stateless post-quantum, Equi-X, and WHIR-SHA3-v1 STARK
+// witness plasma surcharge for an AccountBlock v2 (dynamic-plasma-and-dos §2, H14, M02, M07):
 //
-// Rules (spec/04 §1.2.1, spec/05 §1.2, spec/06, spec/07, P2-11):
+//	TotalWitnessBytes  = len(PublicKey) + len(Signature) + len(ProofWitness) + len(EquiXSolution)
+//	ExcessWitnessBytes = max(0, TotalWitnessBytes - 96)
+//	WitnessPlasma      = ExcessWitnessBytes * 17 + SigVerifyPlasma(algID) + StarkVerifyPlasma
+//
+// Returns (0, nil) when block.Version < 2 or types.IsEmbeddedAddress(block.Address),
+// and enforces Stage-1 witness length/destination caps via nom.ValidateAccountBlockWitnessCaps.
+func WitnessPlasma(block *nom.AccountBlock) (uint64, error) {
+	if block == nil {
+		return 0, nom.ErrNilAccountBlock
+	}
+	if block.Version < 2 || types.IsEmbeddedAddress(block.Address) {
+		return 0, nil
+	}
+	if err := nom.ValidateAccountBlockWitnessCaps(block); err != nil {
+		return 0, err
+	}
+
+	var sigPlasma uint64
+	if len(block.Signature) > 0 {
+		var ok bool
+		sigPlasma, ok = SigVerifyPlasmaForAlg(block.Signature[0])
+		if !ok {
+			return 0, crypto.ErrUnsupportedPQAlg
+		}
+	} else if len(block.PublicKey) > 0 {
+		var ok bool
+		sigPlasma, ok = SigVerifyPlasmaForAlg(block.PublicKey[0])
+		if !ok {
+			return 0, crypto.ErrUnsupportedPQAlg
+		}
+	}
+
+	var starkPlasma uint64
+	if len(block.ProofWitness) > 0 {
+		starkPlasma = StarkVerifyPlasmaWHIRSha3V1
+	}
+
+	totalBytes := uint64(len(block.PublicKey)) +
+		uint64(len(block.Signature)) +
+		uint64(len(block.ProofWitness)) +
+		uint64(len(block.EquiXSolution))
+	var excess uint64
+	if totalBytes > WitnessBaselineFreeBytes {
+		excess = totalBytes - WitnessBaselineFreeBytes
+	}
+	return excess*ABWitnessBytePlasma + sigPlasma + starkPlasma, nil
+}
+
+// GetBasePlasmaForAccountBlock computes the canonical base plasma required for block
+// under the given 64-bit sporkMask (normalized via NormalizeSporkMask per spec/05 §1.2,
+// ZNN-SPEC-PHASE1-v4 / dynamic-plasma-and-dos §2):
+//
 //   - Embedded sender (types.IsEmbeddedAddress(block.Address)): 0.
-//   - Receive blocks (block.IsReceiveBlock(), types 1, 3, 5): AccountBlockBasePlasma (21,000).
-//   - Non-receive to user address: 21,000 + len(Data)*68 (ErrABDataTooBig if len(Data) > 16,384).
+//   - Receive blocks (block.IsReceiveBlock(), types 1, 3, 5): AccountBlockBasePlasma (21,000)
+//   - WitnessPlasma(block) is added on every user block with block.Version >= 2.
+//   - Non-receive to user address: 21,000 + len(Data)*68 (+ WitnessPlasma on v2).
 //   - Non-receive to embedded contract: resolve contract & method tier FIRST under
-//     normalized sporkMask, then enforce len(Data) <= 16,384 and add (len(Data)-4)*68
-//     when DynamicPlasmaSpork (bit 8) is active and len(Data) > 4.
-func GetBasePlasmaForAccountBlock(block *nom.AccountBlock, sporkMask uint8) (uint64, error) {
+//     normalized sporkMask, enforce len(Data) <= 16,384 and add (len(Data)-4)*68 when
+//     DynamicPlasmaSpork is active and len(Data) > 4, then add WitnessPlasma on v2.
+func GetBasePlasmaForAccountBlock(block *nom.AccountBlock, sporkMask uint64) (uint64, error) {
 	if block == nil {
 		return 0, nom.ErrNilAccountBlock
 	}
 	if types.IsEmbeddedAddress(block.Address) {
 		return 0, nil
 	}
-	if block.IsReceiveBlock() {
-		return AccountBlockBasePlasma, nil
-	}
 
-	if !types.IsEmbeddedAddress(block.ToAddress) {
+	norm := NormalizeSporkMask(sporkMask)
+	var base uint64
+	if block.IsReceiveBlock() {
+		base = AccountBlockBasePlasma
+	} else if !types.IsEmbeddedAddress(block.ToAddress) {
 		if len(block.Data) > MaxDataLength {
 			return 0, ErrABDataTooBig
 		}
-		return AccountBlockBasePlasma + uint64(len(block.Data))*ABByteDataPlasma, nil
+		base = AccountBlockBasePlasma + uint64(len(block.Data))*ABByteDataPlasma
+	} else {
+		isDP := norm&uint64(SporkBitDynamicPlasma) != 0
+		var err error
+		base, err = embeddedMethodBasePlasma(block.ToAddress, block.Data, norm)
+		if err != nil {
+			return 0, err
+		}
+		if isDP && len(block.Data) > MaxDataLength {
+			return 0, ErrABDataTooBig
+		}
+		if isDP && len(block.Data) > 4 {
+			base += uint64(len(block.Data)-4) * ABByteDataPlasma
+		}
 	}
 
-	norm := NormalizeSporkMask(sporkMask)
-	isDP := norm&uint8(SporkBitDynamicPlasma) != 0
-
-	// Resolve contract deployment and method selector BEFORE checking post-DP MaxDataLength.
-	base, err := embeddedMethodBasePlasma(block.ToAddress, block.Data, norm)
-	if err != nil {
-		return 0, err
-	}
-	if isDP && len(block.Data) > MaxDataLength {
-		return 0, ErrABDataTooBig
-	}
-	if isDP && len(block.Data) > 4 {
-		base += uint64(len(block.Data)-4) * ABByteDataPlasma
+	if block.Version >= 2 {
+		wp, err := WitnessPlasma(block)
+		if err != nil {
+			return 0, err
+		}
+		base += wp
 	}
 	return base, nil
 }
 
-func embeddedMethodBasePlasma(contract types.Address, data []byte, normMask uint8) (uint64, error) {
-	hasAccel := normMask&uint8(SporkBitAccelerator) != 0
-	hasBridgeLiq := normMask&uint8(SporkBitBridgeAndLiquidity) != 0
-	hasHtlc := normMask&uint8(SporkBitHtlc) != 0
-	hasDP := normMask&uint8(SporkBitDynamicPlasma) != 0
-	hasPtlc := normMask&uint8(SporkBitPtlc) != 0
+func embeddedMethodBasePlasma(contract types.Address, data []byte, normMask uint64) (uint64, error) {
+	hasAccel := normMask&uint64(SporkBitAccelerator) != 0
+	hasBridgeLiq := normMask&uint64(SporkBitBridgeAndLiquidity) != 0
+	hasHtlc := normMask&uint64(SporkBitHtlc) != 0
+	hasDP := normMask&uint64(SporkBitDynamicPlasma) != 0
+	hasPtlc := normMask&uint64(SporkBitPtlc) != 0
+	hasStateRoot := normMask&uint64(SporkBitStateRoot) != 0
+	hasPQAccounts := normMask&uint64(SporkBitPQAccounts) != 0
 
 	// Validate contract deployment status before inspecting method selector so
 	// absent or unactivated contracts always return ErrContractDoesntExist.
@@ -331,6 +439,10 @@ func embeddedMethodBasePlasma(contract types.Address, data []byte, normMask uint
 		}
 	case types.BridgeContract:
 		if !hasBridgeLiq {
+			return 0, ErrContractDoesntExist
+		}
+	case types.AuthRegistryContract:
+		if !hasPQAccounts {
 			return 0, ErrContractDoesntExist
 		}
 	default:
@@ -369,6 +481,10 @@ func embeddedMethodBasePlasma(contract types.Address, data []byte, normMask uint
 			return PreSporkCollectRewardPlasma, nil
 		case selPillarUpdatePillar, selPillarDelegate, selPillarUndelegate, selDepositQsr, selUpdate:
 			return EmbeddedSimplePlasma, nil
+		case selPillarSetMaxProtocolVersion, selPillarSetConsensusKeys, selPillarTransferStakeAddress:
+			if hasStateRoot {
+				return EmbeddedSimplePlasma, nil
+			}
 		}
 
 	case types.TokenContract:
@@ -483,6 +599,16 @@ func embeddedMethodBasePlasma(contract types.Address, data []byte, normMask uint
 			if hasBridgeLiq {
 				return EmbeddedSimplePlasma, nil
 			}
+		}
+
+	case types.AuthRegistryContract:
+		switch sel {
+		case selAuthRotateKey,
+			selAuthRescueWithPoKoS,
+			selAuthPrecommitKey,
+			selAuthUpgradeHybridToPureMLDSA44,
+			selAuthRecordExposedEd25519Key:
+			return EmbeddedSimplePlasma, nil
 		}
 	}
 

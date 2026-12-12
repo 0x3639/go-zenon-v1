@@ -133,6 +133,24 @@ func (s *Supervisor) ApplyBlock(
 	work := block.Copy()
 	preExecHash := work.Hash
 
+	// Pin the frontier MomentumStore snapshot BEFORE verification so VerifyAccountBlock,
+	// VerifyAccountBlockTransaction, and VM execution all observe one consistent MVCC
+	// frontier, and stamp VerifiedFrontierHeight with the true verification frontier
+	// height (never work.MomentumAcknowledged.Height, R2-02).
+	var verifiedH uint64
+	if preStore, relPre, preErr := vctx.FrontierStore(); preErr == nil && preStore != nil {
+		defer relPre()
+		vctx = vctx.WithMomentumStore(preStore)
+		if hh, idErr := preStore.Identifier(); idErr == nil {
+			verifiedH = hh.Height
+		}
+	}
+	if opts.MomentumStore != nil {
+		if hh, idErr := opts.MomentumStore.Identifier(); idErr == nil && (verifiedH == 0 || hh.Height < verifiedH) {
+			verifiedH = hh.Height
+		}
+	}
+
 	if !opts.SkipVerify {
 		if err := verifier.VerifyAccountBlock(vctx, block, opts.StrictPoW); err != nil {
 			return nil, err
@@ -206,8 +224,9 @@ func (s *Supervisor) ApplyBlock(
 		work.ChangesHash = changes.PatchHash()
 	}
 	tx := &chain.AccountBlockTransaction{
-		Block:   work,
-		Changes: changes,
+		Block:                  work,
+		Changes:                changes,
+		VerifiedFrontierHeight: verifiedH,
 	}
 
 	if opts.External {

@@ -114,7 +114,7 @@ func newDelayedVoteScenario(t *testing.T) *delayedVoteScenario {
 
 	// h3: confirm two VoteByName sends (the second receive is chained on the
 	// first one's uncommitted state by the AutoReceiver).
-	accelMask := common.SporkVariantKey(true, false, false, false, false)
+	accelMask := uint64(common.SporkVariantKey(true, false, false, false, false))
 	for _, vote := range []uint8{accelerator.VoteYes, accelerator.VoteNo} {
 		data, err := accelerator.ABI().PackMethod("VoteByName", projectID, delayedVotePillarName, vote)
 		if err != nil {

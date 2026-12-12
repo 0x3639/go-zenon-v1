@@ -120,6 +120,22 @@ func Blake2b512(parts ...[]byte) [64]byte {
 	return out
 }
 
+// Blake2b512WithSalt computes an unkeyed 64-byte RFC 7693 Blake2b-512 digest
+// parameterized with a 16-byte salt (bytes 32..48 of the RFC 7693 parameter block,
+// used by HashX/Equi-X program key derivation; 0 heap allocs).
+func Blake2b512WithSalt(salt [16]byte, data []byte) [64]byte {
+	var d Blake2bDigest
+	d.outLen = 64
+	d.h = blake2bIV
+	d.h[0] ^= 0x01010000 ^ 64
+	d.h[4] ^= binary.LittleEndian.Uint64(salt[0:8])
+	d.h[5] ^= binary.LittleEndian.Uint64(salt[8:16])
+	_, _ = d.Write(data)
+	var out [64]byte
+	d.SumBytes(out[:0])
+	return out
+}
+
 // Blake2bSum computes an unkeyed RFC 7693 Blake2b digest of outLen bytes (1..64).
 func Blake2bSum(outLen int, parts ...[]byte) ([]byte, error) {
 	d, err := NewBlake2b(outLen)

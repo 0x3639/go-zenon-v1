@@ -1050,7 +1050,7 @@ func loadPlasmaVariables(ms *chain.MomentumStore, params *common.ProtocolParams)
 	return pow.DecodeABI(raw)
 }
 
-func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint8, error) {
+func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint64, error) {
 	if height <= 1 || ms == nil {
 		return 0, nil
 	}

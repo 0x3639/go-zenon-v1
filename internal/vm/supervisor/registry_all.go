@@ -34,32 +34,32 @@ func NewFullRegistryBuilder(params *common.ProtocolParams) *RegistryBuilder {
 	b.RegisterContract(swap.NewContract(p), 0)
 
 	// Origin (Donate) -> +AcceleratorSpork (all 7 methods).
-	b.RegisterContractFactory(types.AcceleratorContract, func(normMask uint8) abi_common.EmbeddedContract {
-		return accelerator.NewContract(p, normMask&uint8(pow.SporkBitAccelerator) != 0)
+	b.RegisterContractFactory(types.AcceleratorContract, func(normMask uint64) abi_common.EmbeddedContract {
+		return accelerator.NewContract(p, normMask&uint64(pow.SporkBitAccelerator) != 0)
 	})
 
 	// Origin (Donate + LegacyUpdate) -> +AcceleratorSpork (+Fund, +BurnZnn)
 	// -> +BridgeAndLiquiditySpork (all 15 active methods + post-spork Update).
-	b.RegisterContractFactory(types.LiquidityContract, func(normMask uint8) abi_common.EmbeddedContract {
-		accelActive := normMask&uint8(pow.SporkBitAccelerator) != 0
-		bridgeLiqActive := normMask&uint8(pow.SporkBitBridgeAndLiquidity) != 0
+	b.RegisterContractFactory(types.LiquidityContract, func(normMask uint64) abi_common.EmbeddedContract {
+		accelActive := normMask&uint64(pow.SporkBitAccelerator) != 0
+		bridgeLiqActive := normMask&uint64(pow.SporkBitBridgeAndLiquidity) != 0
 		return liquidity.NewContract(p, accelActive, bridgeLiqActive)
 	})
 
 	// +BridgeAndLiquiditySpork (including downward closure from HtlcSpork):
 	// BridgeContract (all 20 active methods; SetRedeemDelay intentionally unwired).
-	b.RegisterContract(bridge.NewContract(p), uint8(pow.SporkBitBridgeAndLiquidity))
+	b.RegisterContract(bridge.NewContract(p), uint64(pow.SporkBitBridgeAndLiquidity))
 
 	// +HtlcSpork: HtlcContract (all 5 methods; DP-gated Unlock send preimage length).
-	b.RegisterContractFactory(types.HtlcContract, func(normMask uint8) abi_common.EmbeddedContract {
-		if normMask&uint8(pow.SporkBitHtlc) == 0 {
+	b.RegisterContractFactory(types.HtlcContract, func(normMask uint64) abi_common.EmbeddedContract {
+		if normMask&uint64(pow.SporkBitHtlc) == 0 {
 			return nil
 		}
-		return htlc.NewContract(p, normMask&uint8(pow.SporkBitDynamicPlasma) != 0)
+		return htlc.NewContract(p, normMask&uint64(pow.SporkBitDynamicPlasma) != 0)
 	})
 
 	// +PtlcSpork: PtlcContract (all 6 methods).
-	b.RegisterContract(ptlc.NewContract(p), uint8(pow.SporkBitPtlc))
+	b.RegisterContract(ptlc.NewContract(p), uint64(pow.SporkBitPtlc))
 
 	return b
 }

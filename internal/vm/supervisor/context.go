@@ -222,11 +222,11 @@ func (c *AccountVmContext) IsSporkActive(id types.Hash) bool {
 	return active
 }
 
-// SporkMaskErr returns the canonical 5-bit embedded contract variant mask with
+// SporkMaskErr returns the canonical 64-bit pow/VM spork variant mask with
 // downward closure at c.sporkHeight (always 0 when sporkHeight <= 1; spec/05 §1.2),
 // routing spork IDs through c.params, evaluating spork state as of c.sporkHeight
 // (Phase 2 Finding 3), and propagating any storage or decode errors.
-func (c *AccountVmContext) SporkMaskErr() (uint8, error) {
+func (c *AccountVmContext) SporkMaskErr() (uint64, error) {
 	if c == nil || c.momentumStore == nil {
 		return 0, nil
 	}
@@ -251,10 +251,10 @@ func (c *AccountVmContext) SporkMaskErr() (uint8, error) {
 	return c.momentumStore.SporkMaskAtHeight(c.sporkHeight, c.params)
 }
 
-// SporkMask returns the canonical 5-bit embedded contract variant mask with
+// SporkMask returns the canonical 64-bit pow/VM spork variant mask with
 // downward closure at c.sporkHeight (always 0 when sporkHeight <= 1; spec/05 §1.2).
 // Any underlying storage I/O error is recorded on c.SporkErr().
-func (c *AccountVmContext) SporkMask() uint8 {
+func (c *AccountVmContext) SporkMask() uint64 {
 	mask, err := c.SporkMaskErr()
 	if err != nil {
 		if c.sporkErr == nil {
@@ -369,7 +369,13 @@ func hasDefaultSporkIDs(params *common.ProtocolParams) bool {
 		cfg.BridgeAndLiquiditySporkID == defaultSporkCfg.BridgeAndLiquiditySporkID &&
 		cfg.HtlcSporkID == defaultSporkCfg.HtlcSporkID &&
 		cfg.DynamicPlasmaSporkID == defaultSporkCfg.DynamicPlasmaSporkID &&
-		cfg.PtlcSporkID == defaultSporkCfg.PtlcSporkID
+		cfg.PtlcSporkID == defaultSporkCfg.PtlcSporkID &&
+		cfg.StateRootSporkID == defaultSporkCfg.StateRootSporkID &&
+		cfg.PQAccountsSporkID == defaultSporkCfg.PQAccountsSporkID &&
+		cfg.MomentumMahiPQSporkID == defaultSporkCfg.MomentumMahiPQSporkID &&
+		cfg.ProofFirstZenoSporkID == defaultSporkCfg.ProofFirstZenoSporkID &&
+		cfg.BitcoinAndEdgeSporkID == defaultSporkCfg.BitcoinAndEdgeSporkID &&
+		cfg.LegacyCryptoSunsetSporkID == defaultSporkCfg.LegacyCryptoSunsetSporkID
 }
 
 func isSporkActiveAtHeight(ms *chain.MomentumStore, height uint64, sporkID types.Hash) (bool, error) {
@@ -400,29 +406,33 @@ func isSporkActiveFromOverlay(ms *chain.MomentumStore, height uint64, sporkID ty
 	return chain.IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height), nil
 }
 
-func sporkMaskFromOverlay(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint8, error) {
+func sporkMaskFromOverlay(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint64, error) {
 	cfg := abi_common.ResolveParams(params).Config()
-	acc, err := isSporkActiveFromOverlay(ms, height, types.Hash(cfg.AcceleratorSporkID))
-	if err != nil {
-		return 0, err
+	ids := [11]types.Hash{
+		types.Hash(cfg.AcceleratorSporkID),
+		types.Hash(cfg.BridgeAndLiquiditySporkID),
+		types.Hash(cfg.HtlcSporkID),
+		types.Hash(cfg.DynamicPlasmaSporkID),
+		types.Hash(cfg.PtlcSporkID),
+		types.Hash(cfg.StateRootSporkID),
+		types.Hash(cfg.PQAccountsSporkID),
+		types.Hash(cfg.MomentumMahiPQSporkID),
+		types.Hash(cfg.ProofFirstZenoSporkID),
+		types.Hash(cfg.BitcoinAndEdgeSporkID),
+		types.Hash(cfg.LegacyCryptoSunsetSporkID),
 	}
-	bl, err := isSporkActiveFromOverlay(ms, height, types.Hash(cfg.BridgeAndLiquiditySporkID))
-	if err != nil {
-		return 0, err
+	var vals [11]bool
+	for i, id := range ids {
+		v, err := isSporkActiveFromOverlay(ms, height, id)
+		if err != nil {
+			return 0, err
+		}
+		vals[i] = v
 	}
-	htlc, err := isSporkActiveFromOverlay(ms, height, types.Hash(cfg.HtlcSporkID))
-	if err != nil {
-		return 0, err
-	}
-	dp, err := isSporkActiveFromOverlay(ms, height, types.Hash(cfg.DynamicPlasmaSporkID))
-	if err != nil {
-		return 0, err
-	}
-	ptlc, err := isSporkActiveFromOverlay(ms, height, types.Hash(cfg.PtlcSporkID))
-	if err != nil {
-		return 0, err
-	}
-	return common.SporkVariantKey(acc, bl, htlc, dp, ptlc), nil
+	return common.SporkVariantKey64(
+		vals[0], vals[1], vals[2], vals[3], vals[4],
+		vals[5], vals[6], vals[7], vals[8], vals[9], vals[10],
+	), nil
 }
 
 // -----------------------------------------------------------------------------
@@ -565,6 +575,32 @@ func (r *accountStoreKVReader) Get(key []byte) ([]byte, io.Closer, error) {
 		var val [8]byte
 		binary.BigEndian.PutUint64(val[:], cur)
 		return val[:], nopCloser{}, nil
+
+	case chain.KeyAccountCachedPublicKey:
+		if len(key) != 1 {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		pk, ok, err := r.as.GetCachedPublicKey()
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if !ok {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		return pk, nopCloser{}, nil
+
+	case chain.KeyAccountLegacyEd25519PK:
+		if len(key) != 1 {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		pk, ok, err := r.as.GetLegacyEd25519PK()
+		if err != nil {
+			return nil, nopCloser{}, err
+		}
+		if !ok {
+			return nil, nopCloser{}, storage.ErrNotFound
+		}
+		return pk[:], nopCloser{}, nil
 
 	default:
 		return nil, nopCloser{}, storage.ErrNotFound

@@ -60,17 +60,33 @@ func TestMinUserBlockBasePlasmaIsStrictLowerBound(t *testing.T) {
 				Data:      fuseData,
 			},
 		},
+		{
+			name: "v2_slhdsa_send_across_pre_spork10_ack_mask",
+			blk: &nom.AccountBlock{
+				Version:   2,
+				BlockType: nom.BlockTypeUserSend,
+				Address:   userA,
+				ToAddress: userB,
+				Signature: append([]byte{0x03}, make([]byte, 7856)...),
+			},
+		},
 	}
 
-	fullMask := uint8(pow.SporkBitAccelerator | pow.SporkBitBridgeAndLiquidity | pow.SporkBitHtlc | pow.SporkBitDynamicPlasma | pow.SporkBitPtlc)
-	for _, tc := range cases {
-		lower := minUserBlockBasePlasma(tc.blk)
-		canonical, err := pow.GetBasePlasmaForAccountBlock(tc.blk, fullMask)
-		if err != nil {
-			t.Fatalf("%s: GetBasePlasmaForAccountBlock: %v", tc.name, err)
-		}
-		if lower > canonical {
-			t.Fatalf("%s: minUserBlockBasePlasma=%d > canonical=%d", tc.name, lower, canonical)
+	fullMask := uint64(pow.SporkBitAccelerator | pow.SporkBitBridgeAndLiquidity | pow.SporkBitHtlc | pow.SporkBitDynamicPlasma | pow.SporkBitPtlc)
+	pqMask := fullMask | uint64(pow.SporkBitPQAccounts)
+	for _, mask := range []uint64{0, fullMask, pqMask} {
+		for _, tc := range cases {
+			lower := minUserBlockBasePlasma(tc.blk)
+			canonical, err := pow.GetBasePlasmaForAccountBlock(tc.blk, mask)
+			if err != nil {
+				t.Fatalf("%s (mask=%#x): GetBasePlasmaForAccountBlock: %v", tc.name, mask, err)
+			}
+			if lower > canonical {
+				t.Fatalf("%s (mask=%#x): minUserBlockBasePlasma=%d > canonical=%d", tc.name, mask, lower, canonical)
+			}
+			if tc.blk.Version >= 2 && lower != 194_937 {
+				t.Fatalf("%s: minUserBlockBasePlasma(v2 SLH-DSA) = %d, want 194937", tc.name, lower)
+			}
 		}
 	}
 }

@@ -43,7 +43,7 @@ func (c *stakeTestCtx) GetBlock() *nom.AccountBlock                   { return n
 func (c *stakeTestCtx) Params() *common.ProtocolParams                { return c.params }
 func (c *stakeTestCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
 func (c *stakeTestCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
-func (c *stakeTestCtx) SporkMask() uint8                              { return 0 }
+func (c *stakeTestCtx) SporkMask() uint64                             { return 0 }
 func (c *stakeTestCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
 	if err != nil || !ok {

@@ -28,7 +28,7 @@ type VmContext interface {
 	Params() *common.ProtocolParams
 	EpochStatsProvider() engine.EpochStatsProvider
 	IsSporkActive(id types.Hash) bool
-	SporkMask() uint8
+	SporkMask() uint64
 
 	// GetStorage reads the embedded contract's [0x04] || key storage value.
 	// Returns (nil, nil) (or storage.ErrNotFound) when the key is absent.

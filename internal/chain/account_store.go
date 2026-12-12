@@ -2,12 +2,14 @@ package chain
 
 import (
 	"bytes"
+	"crypto/sha3"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -27,6 +29,8 @@ const (
 	KeyAccountChainPlasma        byte = 0x05 // [0x05] -> 32B BE BigIntToBytes
 	PrefixAccountReceivedBlock   byte = 0x06 // [0x06] || sendHash[32] -> be_u64(1) (8B)
 	KeyAccountSequencerCursor    byte = 0x07 // [0x07] -> be_u64(seqCursor) (8B)
+	KeyAccountCachedPublicKey    byte = 0x09 // [0x09] -> pubWire ([algID] || rawPub; post-Spork #10 v2 only)
+	KeyAccountLegacyEd25519PK    byte = 0x0a // [0x0a] -> edPub32[32] (post-Spork #10 v2 0x00 first reveal)
 )
 
 // beOne is the canonical 8-byte big-endian encoding of uint64(1) used for
@@ -646,6 +650,83 @@ func (s *AccountStore) SetSequencerCursor(cursor uint64) error {
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], cursor)
 	return s.put([]byte{KeyAccountSequencerCursor}, buf[:])
+}
+
+// GetCachedPublicKey reads the account's cached wire public key ([algID] || rawPub)
+// from [0x09] (ZNN-IMP-PQ-V1 §4.4). Returns (nil, false, nil) when absent.
+func (s *AccountStore) GetCachedPublicKey() ([]byte, bool, error) {
+	raw, ok, err := s.get([]byte{KeyAccountCachedPublicKey})
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	if _, vErr := crypto.ValidatePublicKeyWire(raw); vErr != nil {
+		return nil, false, fmt.Errorf("%w: cached public key: %v", ErrCorruptEncoding, vErr)
+	}
+	return raw, true, nil
+}
+
+// GetCachedPublicKeyHash reads [0x09] and returns (SHA3-256(pubWire), algID, true, nil)
+// without copying pubWire onto the heap when backed by FrontierView / FlatOverlay.
+func (s *AccountStore) GetCachedPublicKeyHash() ([32]byte, uint8, bool, error) {
+	var (
+		hash  [32]byte
+		algID uint8
+	)
+	ok, err := s.viewValue([]byte{KeyAccountCachedPublicKey}, func(raw []byte) error {
+		var vErr error
+		algID, vErr = crypto.ValidatePublicKeyWire(raw)
+		if vErr != nil {
+			return fmt.Errorf("%w: cached public key: %v", ErrCorruptEncoding, vErr)
+		}
+		hash = sha3.Sum256(raw)
+		return nil
+	})
+	if err != nil || !ok {
+		return [32]byte{}, 0, false, err
+	}
+	return hash, algID, true, nil
+}
+
+// SetCachedPublicKey validates pubWire ([algID] || rawPub) and writes it to [0x09].
+// Callers MUST only invoke this when SporkBitPQAccounts is active at H_inc and
+// block.Version >= 2 so Phase 0 / v1 AccountBlock.ChangesHash parity is preserved (F-04.1).
+func (s *AccountStore) SetCachedPublicKey(pubWire []byte) error {
+	if _, err := crypto.ValidatePublicKeyWire(pubWire); err != nil {
+		return err
+	}
+	return s.put([]byte{KeyAccountCachedPublicKey}, pubWire)
+}
+
+// DeleteCachedPublicKey deletes [0x09].
+func (s *AccountStore) DeleteCachedPublicKey() error {
+	return s.del([]byte{KeyAccountCachedPublicKey})
+}
+
+// GetLegacyEd25519PK reads the account's exposed 32-byte raw Ed25519 public key
+// from [0x0a] (ZNN-IMP-PQ-V1 §4.4, §4.5.2). Returns ([32]byte{}, false, nil) when absent.
+func (s *AccountStore) GetLegacyEd25519PK() ([32]byte, bool, error) {
+	var pk [crypto.Ed25519PubKeySize]byte
+	ok, err := s.viewValue([]byte{KeyAccountLegacyEd25519PK}, func(raw []byte) error {
+		if len(raw) != crypto.Ed25519PubKeySize {
+			return fmt.Errorf("%w: legacy ed25519 pk len=%d, want %d", ErrCorruptEncoding, len(raw), crypto.Ed25519PubKeySize)
+		}
+		copy(pk[:], raw)
+		return nil
+	})
+	if err != nil || !ok {
+		return [crypto.Ed25519PubKeySize]byte{}, false, err
+	}
+	return pk, true, nil
+}
+
+// SetLegacyEd25519PK writes a 32-byte raw Ed25519 public key to [0x0a].
+// Callers MUST only invoke this when SporkBitPQAccounts is active at H_inc and
+// block.Version >= 2 (F-04.1).
+func (s *AccountStore) SetLegacyEd25519PK(edPub []byte) error {
+	if len(edPub) != crypto.Ed25519PubKeySize {
+		return crypto.ErrInvalidWirePublicKey
+	}
+	return s.put([]byte{KeyAccountLegacyEd25519PK}, edPub)
 }
 
 // SequencerPopFront reads the next FIFO send header at SequencerCursor() from

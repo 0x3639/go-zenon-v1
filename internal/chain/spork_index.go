@@ -192,6 +192,12 @@ type sporkSnapshot struct {
 	htlc                  sporkEntryFast
 	dynPlasma             sporkEntryFast
 	ptlc                  sporkEntryFast
+	stateRoot             sporkEntryFast
+	pqAccounts            sporkEntryFast
+	momentumMahiPQ        sporkEntryFast
+	proofFirstZeno        sporkEntryFast
+	bitcoinAndEdge        sporkEntryFast
+	legacyCryptoSunset    sporkEntryFast
 }
 
 func newSporkSnapshot(
@@ -213,6 +219,7 @@ func newSporkSnapshot(
 		}
 	}
 	var accel, bridgeLiq, htlc, dynPlasma, ptlc sporkEntryFast
+	var stateRoot, pqAccounts, momentumMahiPQ, proofFirstZeno, bitcoinAndEdge, legacyCryptoSunset sporkEntryFast
 	useLandingFast := !hasPostActivationEdit && !hasSporkDelete
 	for id, rec := range byID {
 		clonedMap[id] = rec
@@ -233,6 +240,18 @@ func newSporkSnapshot(
 			dynPlasma = fe
 		case types.PtlcSpork:
 			ptlc = fe
+		case types.StateRootSpork:
+			stateRoot = fe
+		case types.PQAccountsSpork:
+			pqAccounts = fe
+		case types.MomentumMahiPQSpork:
+			momentumMahiPQ = fe
+		case types.ProofFirstZenoSpork:
+			proofFirstZeno = fe
+		case types.BitcoinAndEdgeSpork:
+			bitcoinAndEdge = fe
+		case types.LegacyCryptoSunsetSpork:
+			legacyCryptoSunset = fe
 		}
 	}
 	slices.SortFunc(recs, func(a, b SporkRecord) int {
@@ -252,6 +271,12 @@ func newSporkSnapshot(
 		htlc:                  htlc,
 		dynPlasma:             dynPlasma,
 		ptlc:                  ptlc,
+		stateRoot:             stateRoot,
+		pqAccounts:            pqAccounts,
+		momentumMahiPQ:        momentumMahiPQ,
+		proofFirstZeno:        proofFirstZeno,
+		bitcoinAndEdge:        bitcoinAndEdge,
+		legacyCryptoSunset:    legacyCryptoSunset,
 	}
 }
 
@@ -284,6 +309,18 @@ func (s *sporkSnapshot) isActiveAt(height uint64, id types.Hash) bool {
 		return s.dynPlasma.activeAt(height)
 	case types.PtlcSpork:
 		return s.ptlc.activeAt(height)
+	case types.StateRootSpork:
+		return s.stateRoot.activeAt(height)
+	case types.PQAccountsSpork:
+		return s.pqAccounts.activeAt(height)
+	case types.MomentumMahiPQSpork:
+		return s.momentumMahiPQ.activeAt(height)
+	case types.ProofFirstZenoSpork:
+		return s.proofFirstZeno.activeAt(height)
+	case types.BitcoinAndEdgeSpork:
+		return s.bitcoinAndEdge.activeAt(height)
+	case types.LegacyCryptoSunsetSpork:
+		return s.legacyCryptoSunset.activeAt(height)
 	}
 	rec, ok := s.byID[id]
 	if !ok || !IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height) {
@@ -297,16 +334,22 @@ func (s *sporkSnapshot) isActiveAt(height uint64, id types.Hash) bool {
 	return true
 }
 
-func (s *sporkSnapshot) maskAt(height uint64) uint8 {
+func (s *sporkSnapshot) maskAt(height uint64) uint64 {
 	if height <= 1 {
 		return 0
 	}
-	return common.SporkVariantKey(
+	return common.SporkVariantKey64(
 		s.accel.activeAt(height),
 		s.bridgeLiq.activeAt(height),
 		s.htlc.activeAt(height),
 		s.dynPlasma.activeAt(height),
 		s.ptlc.activeAt(height),
+		s.stateRoot.activeAt(height),
+		s.pqAccounts.activeAt(height),
+		s.momentumMahiPQ.activeAt(height),
+		s.proofFirstZeno.activeAt(height),
+		s.bitcoinAndEdge.activeAt(height),
+		s.legacyCryptoSunset.activeAt(height),
 	)
 }
 
@@ -747,23 +790,29 @@ func (idx *SporkIndex) IsSporkActiveForFrontierAtHeight(frontier types.HashHeigh
 	return s.isActiveAt(evalHeight, id), true
 }
 
-// SporkMaskAt returns the canonical 5-bit embedded contract variant mask at height
-// with mandatory downward closure (spec/05 §1.2):
+// SporkMaskAt returns the canonical 64-bit pow/VM spork variant mask at height
+// with mandatory Phase 0 and Phase 1A–1E downward closure (spec/05 §1.2, ZNN-IMP-PQ-V1 §4.4):
 //
-//	bit 0 (1):  AcceleratorSpork
-//	bit 1 (2):  BridgeAndLiquiditySpork (implies bit 0)
-//	bit 2 (4):  HtlcSpork (implies bits 1 and 0)
-//	bit 3 (8):  DynamicPlasmaSpork
-//	bit 4 (16): PtlcSpork
+//	bit  0: AcceleratorSpork
+//	bit  1: BridgeAndLiquiditySpork (implies bit 0)
+//	bit  2: HtlcSpork (implies bits 1 and 0)
+//	bit  3: DynamicPlasmaSpork
+//	bit  4: PtlcSpork
+//	bit  8: StateRootSpork (#9)
+//	bit  9: PQAccountsSpork (#10; implies bit 8)
+//	bit 10: MomentumMahiPQSpork (#11; implies bits 9, 8)
+//	bit 11: ProofFirstZenoSpork (#12; implies bits 9, 8)
+//	bit 12: BitcoinAndEdgeSpork (#13; implies bits 11, 9, 8)
+//	bit 13: LegacyCryptoSunsetSpork (#14; implies bits 9, 8)
 //
 // Always returns 0 when height <= 1.
-func (idx *SporkIndex) SporkMaskAt(height uint64) uint8 {
+func (idx *SporkIndex) SporkMaskAt(height uint64) uint64 {
 	return idx.snap.Load().maskAt(height)
 }
 
 // SporkMaskForFrontier atomically verifies that idx's current snapshot matches
-// frontier (Height, Hash) and computes the 5-bit variant mask on that exact snapshot.
-func (idx *SporkIndex) SporkMaskForFrontier(frontier types.HashHeight) (mask uint8, matched bool) {
+// frontier (Height, Hash) and computes the 64-bit variant mask on that exact snapshot.
+func (idx *SporkIndex) SporkMaskForFrontier(frontier types.HashHeight) (mask uint64, matched bool) {
 	s := idx.snap.Load()
 	if !s.matchesFrontier(frontier) {
 		return 0, false
@@ -772,10 +821,10 @@ func (idx *SporkIndex) SporkMaskForFrontier(frontier types.HashHeight) (mask uin
 }
 
 // SporkMaskForFrontierAtHeight atomically verifies that idx's state matches
-// frontier (Height, Hash) and computes the canonical 5-bit variant mask as of
+// frontier (Height, Hash) and computes the canonical 64-bit variant mask as of
 // evalHeight (requiring each spork to have both landed and reached enforcement
 // by evalHeight when evalHeight < frontier.Height).
-func (idx *SporkIndex) SporkMaskForFrontierAtHeight(frontier types.HashHeight, evalHeight uint64) (mask uint8, matched bool) {
+func (idx *SporkIndex) SporkMaskForFrontierAtHeight(frontier types.HashHeight, evalHeight uint64) (mask uint64, matched bool) {
 	if idx == nil || frontier.Height == 0 || frontier.Hash == types.ZeroHash {
 		return 0, false
 	}
@@ -792,27 +841,31 @@ func (idx *SporkIndex) SporkMaskForFrontierAtHeight(frontier types.HashHeight, e
 		}
 	}
 	if evalHeight < frontier.Height {
-		accel, ok0 := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, types.AcceleratorSpork)
-		if !ok0 {
-			return 0, false
+		ids := [11]types.Hash{
+			types.AcceleratorSpork,
+			types.BridgeAndLiquiditySpork,
+			types.HtlcSpork,
+			types.DynamicPlasmaSpork,
+			types.PtlcSpork,
+			types.StateRootSpork,
+			types.PQAccountsSpork,
+			types.MomentumMahiPQSpork,
+			types.ProofFirstZenoSpork,
+			types.BitcoinAndEdgeSpork,
+			types.LegacyCryptoSunsetSpork,
 		}
-		bridgeLiq, ok1 := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, types.BridgeAndLiquiditySpork)
-		if !ok1 {
-			return 0, false
+		var vals [11]bool
+		for i, id := range ids {
+			act, ok := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, id)
+			if !ok {
+				return 0, false
+			}
+			vals[i] = act
 		}
-		htlc, ok2 := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, types.HtlcSpork)
-		if !ok2 {
-			return 0, false
-		}
-		dp, ok3 := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, types.DynamicPlasmaSpork)
-		if !ok3 {
-			return 0, false
-		}
-		ptlc, ok4 := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, types.PtlcSpork)
-		if !ok4 {
-			return 0, false
-		}
-		return common.SporkVariantKey(accel, bridgeLiq, htlc, dp, ptlc), true
+		return common.SporkVariantKey64(
+			vals[0], vals[1], vals[2], vals[3], vals[4],
+			vals[5], vals[6], vals[7], vals[8], vals[9], vals[10],
+		), true
 	}
 	return 0, false
 }

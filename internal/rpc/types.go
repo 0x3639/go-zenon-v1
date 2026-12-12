@@ -439,7 +439,7 @@ func (c *rpcVmContext) GetBlock() *nom.AccountBlock                   { return n
 func (c *rpcVmContext) Params() *common.ProtocolParams                { return c.params }
 func (c *rpcVmContext) EpochStatsProvider() engine.EpochStatsProvider { return c.cons }
 func (c *rpcVmContext) IsSporkActive(id types.Hash) bool              { return c.ms.IsSporkActive(id) }
-func (c *rpcVmContext) SporkMask() uint8                              { return c.ms.SporkMask() }
+func (c *rpcVmContext) SporkMask() uint64                             { return c.ms.SporkMask() }
 func (c *rpcVmContext) SetStorage(_, _ []byte) error                  { return errReadOnlyContext }
 func (c *rpcVmContext) DeleteStorage(_ []byte) error                  { return errReadOnlyContext }
 func (c *rpcVmContext) AddBalance(_ types.ZenonTokenStandard, _ common.Uint256) error {

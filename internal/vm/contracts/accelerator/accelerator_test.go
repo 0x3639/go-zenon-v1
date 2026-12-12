@@ -50,7 +50,7 @@ func (c *accelTestCtx) GetBlock() *nom.AccountBlock                   { return n
 func (c *accelTestCtx) Params() *common.ProtocolParams                { return c.params }
 func (c *accelTestCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
 func (c *accelTestCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
-func (c *accelTestCtx) SporkMask() uint8                              { return 0 }
+func (c *accelTestCtx) SporkMask() uint64                             { return 0 }
 func (c *accelTestCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
 	if err != nil || !ok {

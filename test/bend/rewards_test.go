@@ -146,7 +146,7 @@ func (c *rwVmCtx) GetBlock() *nom.AccountBlock                   { return nil }
 func (c *rwVmCtx) Params() *common.ProtocolParams                { return c.params }
 func (c *rwVmCtx) EpochStatsProvider() engine.EpochStatsProvider { return c.provider }
 func (c *rwVmCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
-func (c *rwVmCtx) SporkMask() uint8                              { return 0 }
+func (c *rwVmCtx) SporkMask() uint64                             { return 0 }
 
 func (c *rwVmCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)

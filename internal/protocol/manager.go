@@ -1680,16 +1680,25 @@ func (pm *ProtocolManager) admitAccountBlockWithPreverified(ctx context.Context,
 // canonical BasePlasma for a non-embedded user AccountBlock so underpriced
 // gossip spam can be rejected before running Ed25519/PoW/VM verification.
 func minUserBlockBasePlasma(blk *nom.AccountBlock) uint64 {
-	if blk == nil || blk.IsReceiveBlock() {
+	if blk == nil {
 		return pow.AccountBlockBasePlasma
 	}
-	if types.IsEmbeddedAddress(blk.ToAddress) {
-		return pow.EmbeddedSimplePlasma
+	var minBase uint64
+	if blk.IsReceiveBlock() {
+		minBase = pow.AccountBlockBasePlasma
+	} else if types.IsEmbeddedAddress(blk.ToAddress) {
+		minBase = pow.EmbeddedSimplePlasma
+	} else if len(blk.Data) > pow.MaxDataLength {
+		minBase = pow.AccountBlockBasePlasma
+	} else {
+		minBase = pow.AccountBlockBasePlasma + uint64(len(blk.Data))*pow.ABByteDataPlasma
 	}
-	if len(blk.Data) > pow.MaxDataLength {
-		return pow.AccountBlockBasePlasma
+	if blk.Version >= 2 {
+		if wp, err := pow.WitnessPlasma(blk); err == nil {
+			minBase += wp
+		}
 	}
-	return pow.AccountBlockBasePlasma + uint64(len(blk.Data))*pow.ABByteDataPlasma
+	return minBase
 }
 
 // BroadcastMomentum propagates dm across connected peers that do not yet know

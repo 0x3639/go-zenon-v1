@@ -292,11 +292,11 @@ func TestContractRegistry32VariantsDownwardClosure(t *testing.T) {
 
 	// Register override BEFORE origin to verify deterministic precedence by spork popcount.
 	b := NewDefaultRegistryBuilder(params)
-	b.RegisterOverride(types.LiquidityContract, uint8(pow.SporkBitBridgeAndLiquidity), sporkUpdate)
+	b.RegisterOverride(types.LiquidityContract, uint64(pow.SporkBitBridgeAndLiquidity), sporkUpdate)
 	b.RegisterMethod(types.LiquidityContract, 0, legacyUpdate)
-	b.RegisterMethod(types.AcceleratorContract, uint8(pow.SporkBitAccelerator), accelMethod)
-	b.RegisterMethod(types.BridgeContract, uint8(pow.SporkBitBridgeAndLiquidity), bridgeMethod)
-	b.RegisterMethod(types.HtlcContract, uint8(pow.SporkBitHtlc), htlcMethod)
+	b.RegisterMethod(types.AcceleratorContract, uint64(pow.SporkBitAccelerator), accelMethod)
+	b.RegisterMethod(types.BridgeContract, uint64(pow.SporkBitBridgeAndLiquidity), bridgeMethod)
+	b.RegisterMethod(types.HtlcContract, uint64(pow.SporkBitHtlc), htlcMethod)
 	reg := b.Build()
 
 	// Non-contract address -> ErrNotContractAddress.
@@ -312,12 +312,12 @@ func TestContractRegistry32VariantsDownwardClosure(t *testing.T) {
 
 	// Verify downward closure across ALL 32 raw variant slots:
 	// Bit 4 (Htlc) -> implies Bit 2 (BridgeAndLiquidity) -> implies Bit 1 (Accelerator).
-	for raw := uint8(0); raw < NumSporkVariants; raw++ {
+	for raw := uint64(0); raw < NumSporkVariants; raw++ {
 		norm := pow.NormalizeSporkMask(raw)
-		hasAccel := norm&uint8(pow.SporkBitAccelerator) != 0
-		hasBridge := norm&uint8(pow.SporkBitBridgeAndLiquidity) != 0
-		hasHtlc := norm&uint8(pow.SporkBitHtlc) != 0
-		hasDP := norm&uint8(pow.SporkBitDynamicPlasma) != 0
+		hasAccel := norm&uint64(pow.SporkBitAccelerator) != 0
+		hasBridge := norm&uint64(pow.SporkBitBridgeAndLiquidity) != 0
+		hasHtlc := norm&uint64(pow.SporkBitHtlc) != 0
+		hasDP := norm&uint64(pow.SporkBitDynamicPlasma) != 0
 
 		// Plasma.SetVariables exists ONLY when DynamicPlasmaSpork bit is active.
 		_, err := reg.GetMethod(raw, types.PlasmaContract, plasma.SelectorSetVariables[:])
@@ -540,25 +540,25 @@ func TestApplySendTrailingBytesDirtyPaddingAndAll5SporkGatedRules(t *testing.T) 
 		return &m
 	}
 	rb := NewDefaultRegistryBuilder(h.params)
-	rb.RegisterMethod(types.LiquidityContract, uint8(pow.SporkBitBridgeAndLiquidity), &mockMethod{
+	rb.RegisterMethod(types.LiquidityContract, uint64(pow.SporkBitBridgeAndLiquidity), &mockMethod{
 		name: "SetTokenTuple", selector: selLiquiditySetTokenTuple, abiMeth: mkABI("SetTokenTuple"),
 	})
-	rb.RegisterMethod(types.HtlcContract, uint8(pow.SporkBitHtlc), &mockMethod{
+	rb.RegisterMethod(types.HtlcContract, uint64(pow.SporkBitHtlc), &mockMethod{
 		name: "Unlock", selector: selHtlcUnlock, abiMeth: mkABI("Unlock"),
 	})
-	rb.RegisterMethod(types.BridgeContract, uint8(pow.SporkBitBridgeAndLiquidity), &mockMethod{
+	rb.RegisterMethod(types.BridgeContract, uint64(pow.SporkBitBridgeAndLiquidity), &mockMethod{
 		name: "UpdateWrapRequest", selector: selBridgeUpdateWrapRequest, abiMeth: mkABI("UpdateWrapRequest"),
 	})
-	rb.RegisterMethod(types.BridgeContract, uint8(pow.SporkBitBridgeAndLiquidity), &mockMethod{
+	rb.RegisterMethod(types.BridgeContract, uint64(pow.SporkBitBridgeAndLiquidity), &mockMethod{
 		name: "UnwrapToken", selector: selBridgeUnwrapToken, abiMeth: mkABI("UnwrapToken"),
 	})
-	rb.RegisterMethod(types.BridgeContract, uint8(pow.SporkBitBridgeAndLiquidity), &mockMethod{
+	rb.RegisterMethod(types.BridgeContract, uint64(pow.SporkBitBridgeAndLiquidity), &mockMethod{
 		name: "NominateGuardians", selector: selNominateGuardians, abiMeth: mkABI("NominateGuardians"),
 	})
-	rb.RegisterMethod(types.LiquidityContract, uint8(pow.SporkBitBridgeAndLiquidity), &mockMethod{
+	rb.RegisterMethod(types.LiquidityContract, uint64(pow.SporkBitBridgeAndLiquidity), &mockMethod{
 		name: "NominateGuardians", selector: selNominateGuardians, abiMeth: mkABI("NominateGuardians"),
 	})
-	rb.RegisterMethod(types.BridgeContract, uint8(pow.SporkBitBridgeAndLiquidity), &mockMethod{
+	rb.RegisterMethod(types.BridgeContract, uint64(pow.SporkBitBridgeAndLiquidity), &mockMethod{
 		name: "ChangeTssECDSAPubKey", selector: selBridgeChangeTssECDSAPubKey, abiMeth: mkABI("ChangeTssECDSAPubKey"),
 	})
 	sup := NewSupervisor(SupervisorConfig{
