@@ -368,7 +368,7 @@ func AlphanetParams() *ProtocolParams {
 			{Name: "PQAccountsSpork", ID: pqAccountsID},
 			{Name: "LegacyCryptoSunsetSpork", ID: legacySunsetID},
 		},
-		Phase1ASporksEnabled:      false,
+		Phase1ASporksEnabled:      true,
 		AcceleratorSporkID:        accelID,
 		HtlcSporkID:               htlcID,
 		PtlcSporkID:               ptlcID,

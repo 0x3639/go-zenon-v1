@@ -166,6 +166,121 @@ func EffectiveInclusionMomentumStore(ctx VmContext) *chain.MomentumStore {
 	return ctx.GetMomentumStore()
 }
 
+type inclusionSporkMaskProvider interface {
+	InclusionSporkMaskErr() (uint64, error)
+}
+
+func isSporkEnforcedInOverlayOrStore(ms *chain.MomentumStore, id types.Hash, height uint64) (bool, error) {
+	if ms == nil || height <= 1 {
+		return false, nil
+	}
+	if !ms.ReadOnly() {
+		if hh, err := ms.Identifier(); err == nil && hh.Height == 0 {
+			var key [1 + types.HashSize]byte
+			key[0] = 0x01
+			copy(key[1:], id[:])
+			raw, ok, err := ms.GetAccountStore(types.SporkContract).GetStorage(key[:])
+			if err != nil || !ok {
+				return false, err
+			}
+			rec, err := chain.DecodeSporkRecord(raw)
+			if err != nil {
+				return false, err
+			}
+			return chain.IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height), nil
+		}
+	}
+	return ms.IsSporkActiveAtHeight(id, height)
+}
+
+// InclusionSporkMaskErr resolves the canonical 64-bit spork mask (with downward
+// closure) at EffectiveInclusionHeight(ctx) over EffectiveInclusionMomentumStore(ctx),
+// handling uncommitted MomentumVM overlays and falling back cleanly to ctx.SporkMask()
+// / ctx.IsSporkActive() in lightweight unit-test VmContext mocks (R4-03).
+func InclusionSporkMaskErr(ctx VmContext, fallback *common.ProtocolParams) (uint64, error) {
+	if ctx == nil {
+		return 0, nil
+	}
+	incMS := EffectiveInclusionMomentumStore(ctx)
+	if prov, ok := ctx.(inclusionSporkMaskProvider); ok && incMS != nil {
+		return prov.InclusionSporkMaskErr()
+	}
+	p := resolveContextParams(ctx, fallback)
+	if incMS != nil {
+		incH := EffectiveInclusionHeight(ctx)
+		if incH <= 1 {
+			return 0, nil
+		}
+		if !incMS.ReadOnly() {
+			if hh, err := incMS.Identifier(); err == nil && hh.Height == 0 {
+				cfg := p.Config()
+				type bitEntry struct {
+					id  types.Hash
+					bit uint64
+				}
+				entries := [...]bitEntry{
+					{types.Hash(cfg.AcceleratorSporkID), common.SporkBitAccelerator},
+					{types.Hash(cfg.BridgeAndLiquiditySporkID), common.SporkBitBridgeAndLiquidity},
+					{types.Hash(cfg.HtlcSporkID), common.SporkBitHtlc},
+					{types.Hash(cfg.DynamicPlasmaSporkID), common.SporkBitDynamicPlasma},
+					{types.Hash(cfg.PtlcSporkID), common.SporkBitPtlc},
+					{types.Hash(cfg.StateRootSporkID), common.SporkBitStateRoot},
+					{types.Hash(cfg.PQAccountsSporkID), common.SporkBitPQAccounts},
+					{types.Hash(cfg.MomentumMahiPQSporkID), common.SporkBitMomentumMahiPQ},
+					{types.Hash(cfg.ProofFirstZenoSporkID), common.SporkBitProofFirstZeno},
+					{types.Hash(cfg.BitcoinAndEdgeSporkID), common.SporkBitBitcoinAndEdge},
+					{types.Hash(cfg.LegacyCryptoSunsetSporkID), common.SporkBitLegacyCryptoSunset},
+				}
+				var raw uint64
+				for _, e := range entries {
+					active, sErr := isSporkEnforcedInOverlayOrStore(incMS, e.id, incH)
+					if sErr != nil {
+						return 0, sErr
+					}
+					if active {
+						raw |= e.bit
+					}
+				}
+				return common.NormalizeSporkMask64(raw), nil
+			}
+		}
+		return incMS.SporkMaskAtHeight(incH, p)
+	}
+
+	// Unit-test mock VmContext fallback (when MomentumStore is nil).
+	cfg := p.Config()
+	mask := ctx.SporkMask()
+	if ctx.IsSporkActive(types.Hash(cfg.StateRootSporkID)) {
+		mask |= common.SporkBitStateRoot
+	}
+	if ctx.IsSporkActive(types.Hash(cfg.PQAccountsSporkID)) {
+		mask |= common.SporkBitPQAccounts
+	}
+	if ctx.IsSporkActive(types.Hash(cfg.LegacyCryptoSunsetSporkID)) {
+		mask |= common.SporkBitLegacyCryptoSunset
+	}
+	return common.NormalizeSporkMask64(mask), nil
+}
+
+// IsSporkBitActiveAtInclusion reports whether sporkBit (in common.SporkBit*) is
+// active and enforced at EffectiveInclusionHeight(ctx) (R4-03). Any underlying
+// storage/decode error is wrapped in vmerr.InternalError so contract ReceiveBlock
+// callers treat local state faults as internal errors rather than deterministic
+// ContractReceive rollbacks.
+func IsSporkBitActiveAtInclusion(ctx VmContext, fallback *common.ProtocolParams, sporkBit uint64) (bool, error) {
+	mask, err := InclusionSporkMaskErr(ctx, fallback)
+	if err != nil {
+		return false, vmerr.InternalError(err)
+	}
+	return (mask & sporkBit) != 0, nil
+}
+
+// IsLegacyCryptoSunsetAtInclusion reports whether Spork #14 (LegacyCryptoSunsetSpork)
+// is active and enforced at EffectiveInclusionHeight(ctx) (R4-03).
+func IsLegacyCryptoSunsetAtInclusion(ctx VmContext, fallback *common.ProtocolParams) (bool, error) {
+	return IsSporkBitActiveAtInclusion(ctx, fallback, common.SporkBitLegacyCryptoSunset)
+}
+
 // ResolveSporkAddress returns the genesis spork authority address from params,
 // falling back to types.DefaultSporkAddress when params is nil or unbound.
 func ResolveSporkAddress(params *common.ProtocolParams) types.Address {

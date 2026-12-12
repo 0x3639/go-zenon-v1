@@ -39,6 +39,12 @@ const (
 	StallTimeout            = 36 * time.Second // abort stalled sync session
 	UnproductivePeerBackoff = time.Minute      // backoff duration for unproductive peer
 	ProducerStallWindow     = 60 * time.Second // ReadyToProduce() fallback window
+	// MaxPreAnchorHoldSpan is the near-anchor window (65,536 momentums) within
+	// which forward pre-anchor sync stages blocks to disk before committing.
+	// Syncs further below a mainnet-scale SunsetAnchorCheckpoint commit normal
+	// 256-block chunks incrementally so disconnects/restarts retain progress,
+	// switching to full SHA3-chain recovery automatically on any fork mismatch.
+	MaxPreAnchorHoldSpan = 65_536
 )
 
 // SyncState values matching stats.syncInfo (spec/08 §3.2).
@@ -96,6 +102,11 @@ type DownloaderConfig struct {
 	PreverifyBatch func(ctx context.Context, batch []*nom.DetailedMomentum) ([]*pipeline.PreverifiedDetailed, error)
 	// ImportPreverified optionally imports a Stage-2 pre-verified batch (ReorgManager.ApplyAttributedBatchPreverified).
 	ImportPreverified func(ctx context.Context, attr BatchAttribution, pre []*pipeline.PreverifiedDetailed) (ReorgOutcome, error)
+	// RecoverPreAnchor optionally rolls back an unanchored pre-SunsetAnchor local
+	// branch to forkHH and streams a SHA3-verified pre-anchor chain in bounded
+	// chunks (ReorgManager.RecoverPreAnchorChain). When nil, Downloader falls back
+	// to chunked ImportBatch on forward sync or full-batch ImportBatch on rollback.
+	RecoverPreAnchor func(ctx context.Context, session p2p.NodeID, forkHH types.HashHeight, anchorMom *nom.Momentum, nextChunk func() ([]AttributedMomentum, error)) (ReorgOutcome, error)
 	// Quarantine optionally filters quarantined peers from sync selection and
 	// quarantines peers caught delivering forged momentums.
 	Quarantine *PeerQuarantine
@@ -109,6 +120,9 @@ type DownloaderConfig struct {
 	OnDropPeer func(peerID p2p.NodeID, reason p2p.DiscReason)
 	// OnFatalError is invoked when canonical state becomes uncertain or an unknown active spork halts sync.
 	OnFatalError func(error)
+	// Params optionally supplies ProtocolParams (used to enforce SunsetAnchorCheckpoint
+	// during header-chain sync, DEEZ-B11 / R4-09).
+	Params *common.ProtocolParams
 	// Clock supplies deterministic or wall-clock time.
 	Clock common.Clock
 	// Logger optionally logs sync rejections and session failures.
@@ -142,6 +156,7 @@ type headerSlot struct {
 	peerID     p2p.NodeID
 	sentAt     time.Time
 	expired    bool
+	probeOnly  bool
 }
 
 type blockReq struct {
@@ -193,6 +208,10 @@ type Downloader struct {
 	originRejected           bool
 	originDisconnected       bool
 	originVerified           bool
+	sunsetAnchorVerified     bool
+	preAnchorRewound         bool
+	stagedFromH              uint64
+	stagedThroughH           uint64
 	originEmptyRetryAt       time.Time
 	originHeaderTimeouts     int
 	nextHeaderH              uint64
@@ -364,6 +383,11 @@ func (d *Downloader) SyncInfo() SyncInfo {
 	if d.targetHeight > bestH && d.syncing {
 		bestH = d.targetHeight
 	}
+	if d.cfg.Params != nil {
+		if anchor := d.cfg.Params.SunsetAnchor(); anchor.Enabled && curH < anchor.Height && anchor.Height > bestH {
+			bestH = anchor.Height
+		}
+	}
 
 	if d.cfg.MinPeers > 0 && len(d.peers) < d.cfg.MinPeers {
 		return SyncInfo{
@@ -389,8 +413,15 @@ func (d *Downloader) SyncInfo() SyncInfo {
 // ReadyToProduce reports whether the local Pillar producer may build momentums
 // (spec/08 §2.2): true when synced OR when zero canonical import progress has
 // occurred for >= ProducerStallWindow (60s) even if peers advertise higher TD.
+// When SunsetAnchorCheckpoint is enabled, production is withheld while local
+// height remains strictly below SunsetAnchorCheckpoint.Height (DEEZ-B11).
 func (d *Downloader) ReadyToProduce() bool {
 	info := d.SyncInfo()
+	if d.cfg.Params != nil {
+		if anchor := d.cfg.Params.SunsetAnchor(); anchor.Enabled && info.CurrentHeight < anchor.Height {
+			return false
+		}
+	}
 	if info.State == SyncStateSyncDone {
 		return true
 	}
@@ -549,6 +580,13 @@ func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
 		return 0
 	}
 	slot := d.headerQueue[slotIdx]
+	if slot.probeOnly && len(hashes) > 1 {
+		// Ignore a late multi-hash reply from an earlier session's range request
+		// without consuming the 1-hash SunsetAnchor probe slot or falsely
+		// quarantining an honest peer.
+		d.mu.Unlock()
+		return 0
+	}
 	d.headerQueue = slices.Delete(d.headerQueue, slotIdx, slotIdx+1)
 	matchedFrom := slot.fromHeight
 	matchedCount := slot.count
@@ -561,6 +599,81 @@ func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
 	// requested heights are the tail of the reply.
 	if uint64(len(hashes)) > matchedCount {
 		hashes = hashes[len(hashes)-int(matchedCount):]
+	}
+
+	if d.cfg.Params != nil {
+		if anchor := d.cfg.Params.SunsetAnchor(); anchor.Enabled {
+			for ascIdx := 0; ascIdx < len(hashes); ascIdx++ {
+				h := hashes[len(hashes)-1-ascIdx]
+				if h == types.ZeroHash {
+					continue
+				}
+				height := matchedFrom + uint64(ascIdx)
+				if height == anchor.Height && h != types.Hash(anchor.MomentumHash) {
+					if peerID == d.sessionOrigin {
+						d.originRejected = true
+					}
+					d.mu.Unlock()
+					if d.cfg.Logger != nil {
+						d.cfg.Logger.Warn("sync peer violated SunsetAnchorCheckpoint in header reply",
+							"peer", peerID.ShortHex(),
+							"anchorHeight", anchor.Height,
+							"gotHash", h.String(),
+						)
+					}
+					d.rejectPeer(peerID, ErrSunsetAnchorMismatch)
+					d.signalDeliver()
+					return 0
+				}
+			}
+			// If a range header request spanned anchor.Height (on an origin that
+			// advertised targetH >= anchor.Height), a truncated reply omitting or
+			// zeroing anchor.Height cannot come from an honest anchored peer.
+			if !slot.probeOnly && matchedFrom <= anchor.Height && matchedFrom+matchedCount-1 >= anchor.Height {
+				anchorOff := anchor.Height - matchedFrom
+				if uint64(len(hashes)) <= anchorOff || hashes[len(hashes)-1-int(anchorOff)] == types.ZeroHash {
+					if peerID == d.sessionOrigin {
+						d.originRejected = true
+					}
+					var dropPeer SyncPeer
+					if peerID == d.sessionOrigin {
+						dropPeer = d.sessionOriginPeer
+					}
+					if dropPeer == nil {
+						if rec, ok := d.peers[peerID]; ok {
+							dropPeer = rec.peer
+						}
+					}
+					d.mu.Unlock()
+					if d.cfg.Logger != nil {
+						d.cfg.Logger.Warn("sync peer truncated header reply below SunsetAnchorCheckpoint",
+							"peer", peerID.ShortHex(),
+							"from", matchedFrom,
+							"count", matchedCount,
+							"received", len(hashes),
+							"anchorHeight", anchor.Height,
+						)
+					}
+					if peerID == d.sessionOrigin && dropPeer != nil {
+						d.dropSessionOrigin(dropPeer, p2p.DiscUselessPeer)
+					} else {
+						d.dropPeer(peerID, p2p.DiscUselessPeer)
+					}
+					d.signalDeliver()
+					return 0
+				}
+			}
+		}
+	}
+
+	if slot.probeOnly {
+		if len(hashes) > 0 && hashes[len(hashes)-1] != types.ZeroHash {
+			d.sunsetAnchorVerified = true
+			d.sessionProgress = d.clock.Now()
+			d.mu.Unlock()
+			d.signalDeliver()
+			return 1
+		}
 	}
 
 	added := 0
@@ -582,11 +695,15 @@ func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
 			dupQueued++
 			continue
 		}
+		height := matchedFrom + uint64(ascIdx)
+		if d.stagedFromH > 0 && height >= d.stagedFromH && height <= d.stagedThroughH {
+			dupQueued++
+			continue
+		}
 		if d.cfg.HasMomentum != nil && d.cfg.HasMomentum(h) {
 			skippedKnown++
 			continue
 		}
-		height := matchedFrom + uint64(ascIdx)
 		if height <= 1 {
 			// Genesis is trusted local state and never fetched: a BlocksMsg
 			// carries it stripped of its content (P6-13), so it could never
@@ -638,9 +755,10 @@ func (d *Downloader) DeliverHashes(peerID p2p.NodeID, hashes []types.Hash) int {
 				"localHeight", localHeight,
 			)
 		}
-	} else if skippedKnown > 0 && !d.ancestorOverlapRefreshed {
+	} else if skippedKnown > 0 && (!d.ancestorOverlapRefreshed || d.preAnchorRewound) {
 		// Allow initial ancestor-overlap header lookback (matchedFrom <= localHeight)
-		// to refresh sessionProgress at most once per sync session.
+		// to refresh sessionProgress once, and keep refreshing while preAnchorRewound
+		// scans past a shared canonical prefix from height 2.
 		d.ancestorOverlapRefreshed = true
 		d.sessionProgress = d.clock.Now()
 	}
@@ -1291,7 +1409,9 @@ func (d *Downloader) claimLocked(blocks []*nom.DetailedMomentum) map[types.Hash]
 		h := dm.Momentum.Hash
 		if _, queued := d.hashQueueSet[h]; !queued {
 			if _, importing := d.inFlightImportSet[h]; !importing {
-				continue
+				if !(d.stagedFromH > 0 && dm.Momentum.Height >= d.stagedFromH && dm.Momentum.Height <= d.stagedThroughH) {
+					continue
+				}
 			}
 		}
 		if claimed == nil {
@@ -1337,6 +1457,11 @@ func (d *Downloader) SelectSyncPeer() (SyncPeer, uint64, bool) {
 			continue
 		}
 		_, h := rec.peer.Head()
+		if d.cfg.Params != nil {
+			if anchor := d.cfg.Params.SunsetAnchor(); anchor.Enabled && curH < anchor.Height && h < anchor.Height {
+				continue
+			}
+		}
 		if h > curH && (best == nil || h > bestH) {
 			best = rec.peer
 			bestH = h
@@ -1667,6 +1792,10 @@ func (d *Downloader) resetSessionLocked() {
 	d.originRejected = false
 	d.originDisconnected = false
 	d.originVerified = false
+	d.sunsetAnchorVerified = false
+	d.preAnchorRewound = false
+	d.stagedFromH = 0
+	d.stagedThroughH = 0
 	d.originEmptyRetryAt = time.Time{}
 	d.originHeaderTimeouts = 0
 	d.targetHeight = 0
@@ -1857,13 +1986,24 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 		ctx = context.Background()
 	}
 
-	var curH uint64
+	var (
+		curHash types.Hash
+		curH    uint64
+	)
 	if d.cfg.CurrentHead != nil {
-		_, curH = d.cfg.CurrentHead()
+		curHash, curH = d.cfg.CurrentHead()
 	}
 	_, targetH := origin.Head()
 	if targetH <= curH {
 		return nil
+	}
+	var sunsetAnchor common.SunsetAnchorCheckpoint
+	if d.cfg.Params != nil {
+		sunsetAnchor = d.cfg.Params.SunsetAnchor()
+	}
+	if sunsetAnchor.Enabled && curH < sunsetAnchor.Height && targetH < sunsetAnchor.Height {
+		d.MarkUnproductive(origin.ID())
+		return ErrSyncNoPeers
 	}
 
 	d.mu.Lock()
@@ -1881,8 +2021,17 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 	d.originRejected = false
 	d.originDisconnected = false
 	d.originVerified = false
+	d.preAnchorRewound = false
+	d.stagedFromH = 0
+	d.stagedThroughH = 0
 	d.originEmptyRetryAt = time.Time{}
 	d.originHeaderTimeouts = 0
+	d.sunsetAnchorVerified = true
+	if d.cfg.Params != nil {
+		if anchor := d.cfg.Params.SunsetAnchor(); anchor.Enabled && curH < anchor.Height && targetH >= anchor.Height {
+			d.sunsetAnchorVerified = false
+		}
+	}
 	d.targetHeight = targetH
 	d.nextHeaderH = curH + 1
 	if d.nextHeaderH == 0 {
@@ -1909,6 +2058,94 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 	}()
 
 	backedUpForReorg := false
+	var (
+		preAnchorRewound  bool
+		recoveryForkHH    types.HashHeight
+		recoveryPrevHash  types.Hash
+		recoveryExpectedH uint64
+		recoveryAnchorMom *nom.Momentum
+	)
+	clearStagedRange := func(releaseReady []readyBlock) {
+		d.mu.Lock()
+		for _, rb := range releaseReady {
+			delete(d.inFlightImportSet, rb.hash)
+		}
+		d.stagedFromH = 0
+		d.stagedThroughH = 0
+		d.mu.Unlock()
+	}
+	importReadyChunkSync := func(rbs []readyBlock) (ReorgOutcome, error) {
+		chunkBatch := make([]*nom.DetailedMomentum, len(rbs))
+		chunkAttr := BatchAttribution{
+			Session:    origin.ID(),
+			Deliverers: make([]p2p.NodeID, len(rbs)),
+		}
+		for i, rb := range rbs {
+			chunkBatch[i] = rb.dm
+			chunkAttr.Deliverers[i] = rb.deliverer
+		}
+		if d.cfg.PreverifyBatch != nil && d.cfg.ImportPreverified != nil {
+			pre, preErr := d.cfg.PreverifyBatch(ctx, chunkBatch)
+			if preErr != nil {
+				return ReorgOutcome{}, preErr
+			}
+			return settleImport(d.cfg.ImportPreverified(ctx, chunkAttr, pre))
+		}
+		return settleImport(d.cfg.ImportBatch(ctx, chunkAttr, chunkBatch))
+	}
+	commitPreAnchorStage := func() (ReorgOutcome, error) {
+		if d.cfg.CurrentHead != nil {
+			curHash, curH = d.cfg.CurrentHead()
+		}
+		if d.cfg.RecoverPreAnchor != nil {
+			return d.cfg.RecoverPreAnchor(ctx, origin.ID(), recoveryForkHH, recoveryAnchorMom, func() ([]AttributedMomentum, error) {
+				rbs, readErr := stage.takeChunk(MaxBlockProcess)
+				if readErr != nil || len(rbs) == 0 {
+					return nil, readErr
+				}
+				items := make([]AttributedMomentum, len(rbs))
+				for i, rb := range rbs {
+					items[i] = AttributedMomentum{Detailed: rb.dm, Deliverer: rb.deliverer}
+				}
+				d.mu.Lock()
+				d.sessionProgress = d.clock.Now()
+				d.mu.Unlock()
+				return items, nil
+			})
+		}
+		// Fallback when RecoverPreAnchor is not wired: stream 256-block chunks
+		// directly whenever forkHH matches the live frontier (forward sync), or
+		// submit the full staged candidate for a rollback reorg.
+		if recoveryForkHH.Height == curH && recoveryForkHH.Hash == curHash {
+			var total ReorgOutcome
+			for {
+				rbs, readErr := stage.takeChunk(MaxBlockProcess)
+				if readErr != nil {
+					return total, readErr
+				}
+				if len(rbs) == 0 {
+					return total, nil
+				}
+				out, impErr := importReadyChunkSync(rbs)
+				total.Imported += out.Imported
+				if out.NewHeight > 0 {
+					total.NewHeight = out.NewHeight
+					total.NewHash = out.NewHash
+				}
+				d.mu.Lock()
+				d.sessionProgress = d.clock.Now()
+				d.mu.Unlock()
+				if impErr != nil {
+					return total, impErr
+				}
+			}
+		}
+		all, readErr := stage.take()
+		if readErr != nil {
+			return ReorgOutcome{}, readErr
+		}
+		return importReadyChunkSync(all)
+	}
 	inFlightChunks := 0
 	sessionImported := 0
 	ticker := time.NewTicker(50 * time.Millisecond)
@@ -2111,7 +2348,28 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 						return false, res.err
 					}
 					if d.cfg.CurrentHead != nil {
-						_, curH = d.cfg.CurrentHead()
+						curHash, curH = d.cfg.CurrentHead()
+					}
+					if errors.Is(res.err, ErrBatchMisplaced) && sunsetAnchor.Enabled && curH < sunsetAnchor.Height && !preAnchorRewound && curH > 1 {
+						preAnchorRewound = true
+						imp.stop()
+						inFlightChunks = 0
+						submitted = nil
+						deferredUntil = time.Time{}
+						d.closeStage(stage)
+						d.mu.Lock()
+						d.clearSessionQueuesLocked()
+						d.preAnchorRewound = true
+						d.stagedFromH = 0
+						d.stagedThroughH = 0
+						d.originVerified = false
+						d.originHeaderTimeouts = 0
+						d.originEmptyRetryAt = time.Time{}
+						d.nextHeaderH = 2
+						d.sessionProgress = d.clock.Now()
+						d.mu.Unlock()
+						imp = d.startSessionImporter(ctx)
+						return true, nil
 					}
 					if errors.Is(res.err, ErrBatchMisplaced) && !backedUpForReorg && curH > 1 {
 						backedUpForReorg = true
@@ -2172,7 +2430,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 
 		// 1. Check current frontier against session targetHeight.
 		if d.cfg.CurrentHead != nil {
-			_, curH = d.cfg.CurrentHead()
+			curHash, curH = d.cfg.CurrentHead()
 		}
 		if curH >= targetH && inFlightChunks == 0 {
 			d.mu.Lock()
@@ -2283,9 +2541,10 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 		//    - While !originVerified: at most 1 slot (512 hashes) so bad origins don't race ahead.
 		//    - Once verified: up to HeaderWindowPipelines (4) x 512, capped at HeaderLookaheadCap (8,192).
 		type hdrDispatch struct {
-			peer  SyncPeer
-			fromH uint64
-			count uint64
+			peer      SyncPeer
+			fromH     uint64
+			count     uint64
+			probeOnly bool
 		}
 		var hdrJobs []hdrDispatch
 		maxHdrSlots := HeaderWindowPipelines
@@ -2302,7 +2561,20 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 				hasExpiredHdr = true
 			}
 		}
-		for !d.originDisconnected &&
+		if !d.sunsetAnchorVerified && d.cfg.Params != nil {
+			if anchor := d.cfg.Params.SunsetAnchor(); anchor.Enabled && !d.originDisconnected && !hasExpiredHdr && len(d.headerQueue) == 0 {
+				d.headerQueue = append(d.headerQueue, &headerSlot{
+					fromHeight: anchor.Height,
+					count:      1,
+					peerID:     origin.ID(),
+					sentAt:     now,
+					probeOnly:  true,
+				})
+				hdrJobs = append(hdrJobs, hdrDispatch{peer: origin, fromH: anchor.Height, count: 1, probeOnly: true})
+			}
+		}
+		for d.sunsetAnchorVerified &&
+			!d.originDisconnected &&
 			!hasExpiredHdr &&
 			len(d.headerQueue) < maxHdrSlots &&
 			d.nextHeaderH <= targetH &&
@@ -2343,9 +2615,17 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 			ready        []readyBlock
 			moreExpected bool
 		)
+		preAnchorActive := sunsetAnchor.Enabled && curH < sunsetAnchor.Height &&
+			(preAnchorRewound || stage.len() > 0 || sunsetAnchor.Height-curH <= MaxPreAnchorHoldSpan)
 		canSubmit := imp != nil && !importDeferred && len(imp.readyCh) < cap(imp.readyCh) && (d.originVerified || inFlightChunks == 0)
 		if canSubmit {
-			ready = d.takeReadyPrefixLocked(MaxBlockProcess - stage.len())
+			takeLimit := MaxBlockProcess - stage.len()
+			if preAnchorActive {
+				takeLimit = MaxBlockProcess
+			}
+			if takeLimit > 0 {
+				ready = d.takeReadyPrefixLocked(takeLimit)
+			}
 			moreExpected = len(d.blockOrder) > 0 || len(d.headerQueue) > 0 || d.nextHeaderH <= targetH
 		}
 		d.mu.Unlock()
@@ -2360,7 +2640,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 						break
 					}
 				}
-				if job.fromH < d.nextHeaderH {
+				if !job.probeOnly && job.fromH < d.nextHeaderH {
 					d.nextHeaderH = job.fromH
 				}
 				peerCount := len(d.peers)
@@ -2404,6 +2684,193 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 				if peerCount > 1 {
 					d.MarkUnproductive(job.peer.ID())
 				}
+			}
+		}
+
+		// Pre-SunsetAnchor streaming disk-spilled SHA3-chain staging (DEEZ-B11, M-1):
+		// While local height is strictly below an enabled SunsetAnchorCheckpoint,
+		// drain 256-block chunks into disk-spilled reorgStage (<= 8 MiB RAM),
+		// verify contiguous PreviousHash links from a canonical fork ancestor all
+		// the way to SunsetAnchorCheckpoint.Height BEFORE mutating canonical DB,
+		// and stream 256-block chunks into canonical storage once anchored.
+		if preAnchorActive && canSubmit {
+			if len(ready) == 0 {
+				if !moreExpected && inFlightChunks == 0 && d.sunsetAnchorVerified {
+					// Origin finished delivering headers/blocks without reaching
+					// SunsetAnchorCheckpoint.Height despite advertising targetH >= anchor.Height.
+					clearStagedRange(nil)
+					d.closeStage(stage)
+					d.dropSessionOrigin(origin, p2p.DiscUselessPeer)
+					return ErrSyncOriginRejected
+				}
+			} else {
+				var (
+					postAnchorTail []readyBlock
+					rewindToHeight bool
+					stagedCount    int
+				)
+				for idx, rb := range ready {
+					if rb.height > sunsetAnchor.Height {
+						postAnchorTail = ready[idx:]
+						break
+					}
+					if rb.dm == nil || rb.dm.Momentum == nil || rb.dm.Momentum.Height != rb.height {
+						clearStagedRange(ready)
+						d.closeStage(stage)
+						d.rejectPeer(origin.ID(), ErrBatchNonContiguous)
+						return errors.Join(ErrSyncOriginRejected, ErrBatchNonContiguous)
+					}
+					if recoveryExpectedH == 0 {
+						forkHH := rb.dm.Momentum.Previous()
+						forkCanonical := (forkHH.Height == curH && forkHH.Hash == curHash) ||
+							(forkHH.Height >= 1 && d.cfg.HasMomentum != nil && d.cfg.HasMomentum(forkHH.Hash))
+						if !forkCanonical {
+							if !preAnchorRewound && curH > 1 {
+								// Local chain above genesis is on an unanchored pre-sunset
+								// branch that disagrees with origin: rewind to height 2 so
+								// DeliverHashes skips any shared canonical prefix via
+								// HasMomentum and stages the true anchored chain from forkHH.
+								rewindToHeight = true
+								break
+							}
+							clearStagedRange(ready)
+							d.closeStage(stage)
+							d.rejectPeer(origin.ID(), ErrBatchMisplaced)
+							return errors.Join(ErrSyncOriginRejected, ErrBatchMisplaced)
+						}
+						recoveryForkHH = forkHH
+						recoveryPrevHash = rb.hash
+						recoveryExpectedH = rb.height + 1
+					} else {
+						if rb.height != recoveryExpectedH || rb.dm.Momentum.PreviousHash != recoveryPrevHash {
+							clearStagedRange(ready)
+							d.closeStage(stage)
+							d.rejectPeer(origin.ID(), ErrBatchNonContiguous)
+							return errors.Join(ErrSyncOriginRejected, ErrBatchNonContiguous)
+						}
+						recoveryPrevHash = rb.hash
+						recoveryExpectedH = rb.height + 1
+					}
+					if rb.height == sunsetAnchor.Height {
+						if rb.hash != types.Hash(sunsetAnchor.MomentumHash) {
+							clearStagedRange(ready)
+							d.closeStage(stage)
+							d.rejectPeer(origin.ID(), ErrSunsetAnchorMismatch)
+							return errors.Join(ErrSyncOriginRejected, ErrSunsetAnchorMismatch)
+						}
+						if rb.dm.Momentum.StateRoot != types.Hash(sunsetAnchor.StateRoot) {
+							clearStagedRange(ready)
+							d.closeStage(stage)
+							return fmt.Errorf("%w: authentic anchor momentum %s has StateRoot %s != configured %s",
+								ErrInvalidSunsetAnchorConfig, rb.hash, rb.dm.Momentum.StateRoot, types.Hash(sunsetAnchor.StateRoot))
+						}
+						recoveryAnchorMom = rb.dm.Momentum.Copy()
+					}
+					if err := stage.add(rb); err != nil {
+						clearStagedRange(ready)
+						d.closeStage(stage)
+						return fmt.Errorf("protocol: stage pre-anchor candidate: %w", err)
+					}
+					stagedCount++
+				}
+
+				if rewindToHeight {
+					preAnchorRewound = true
+					recoveryForkHH = types.HashHeight{}
+					recoveryPrevHash = types.ZeroHash
+					recoveryExpectedH = 0
+					recoveryAnchorMom = nil
+					clearStagedRange(ready)
+					d.closeStage(stage)
+					d.mu.Lock()
+					d.clearSessionQueuesLocked()
+					d.preAnchorRewound = true
+					d.originVerified = false
+					d.originHeaderTimeouts = 0
+					d.originEmptyRetryAt = time.Time{}
+					d.nextHeaderH = 2
+					d.sessionProgress = d.clock.Now()
+					d.mu.Unlock()
+					continue
+				}
+
+				if stagedCount > 0 {
+					firstStagedH := ready[0].height
+					lastStagedH := ready[stagedCount-1].height
+					d.mu.Lock()
+					for _, rb := range ready[:stagedCount] {
+						delete(d.inFlightImportSet, rb.hash)
+					}
+					if d.stagedFromH == 0 {
+						d.stagedFromH = firstStagedH
+					}
+					d.stagedThroughH = lastStagedH
+					d.mu.Unlock()
+				}
+
+				if recoveryAnchorMom == nil {
+					if !moreExpected {
+						clearStagedRange(nil)
+						d.closeStage(stage)
+						d.dropSessionOrigin(origin, p2p.DiscUselessPeer)
+						return ErrSyncOriginRejected
+					}
+					d.mu.Lock()
+					d.sessionProgress = d.clock.Now()
+					d.mu.Unlock()
+					continue
+				}
+
+				outcome, recErr := commitPreAnchorStage()
+				clearStagedRange(nil)
+				d.closeStage(stage)
+				recoveryForkHH = types.HashHeight{}
+				recoveryPrevHash = types.ZeroHash
+				recoveryExpectedH = 0
+				recoveryAnchorMom = nil
+				if outcome.Imported > 0 {
+					sessionImported += outcome.Imported
+					d.mu.Lock()
+					d.originVerified = true
+					d.sessionProgress = d.clock.Now()
+					d.mu.Unlock()
+					d.MarkCanonicalProgress(outcome.NewHeight)
+				}
+				if recErr != nil {
+					if errors.Is(recErr, chain.ErrCanonicalStateUncertain) || errors.Is(recErr, chain.ErrUnknownActiveSpork) {
+						if d.cfg.OnFatalError != nil {
+							d.cfg.OnFatalError(recErr)
+						}
+						return recErr
+					}
+					if IsImportDeferred(recErr) || errors.Is(recErr, vmerr.ErrVerifierInternal) ||
+						errors.Is(recErr, context.Canceled) || errors.Is(recErr, context.DeadlineExceeded) ||
+						errors.Is(recErr, chain.ErrHistoricalSporkStateUnavailable) ||
+						errors.Is(recErr, ErrInvalidSunsetAnchorConfig) {
+						return recErr
+					}
+					if errors.Is(recErr, chain.ErrLocalStateFailure) {
+						return errors.Join(ErrSyncLocalImportFailure, recErr)
+					}
+					switch culprit := importFailureCulprit(origin.ID(), recErr); {
+					case culprit == origin.ID():
+						d.dropSessionOrigin(origin, p2p.DiscUselessPeer)
+						return errors.Join(ErrSyncOriginRejected, recErr)
+					case !culprit.IsZero():
+						d.dropPeer(culprit, p2p.DiscUselessPeer)
+						return errors.Join(ErrSyncPeerRejected, recErr)
+					default:
+						return recErr
+					}
+				}
+				if d.cfg.CurrentHead != nil {
+					curHash, curH = d.cfg.CurrentHead()
+				}
+				if len(postAnchorTail) == 0 {
+					continue
+				}
+				ready = postAnchorTail
+				preAnchorActive = false
 			}
 		}
 

@@ -36,6 +36,8 @@ type AccountVmContextConfig struct {
 	SporkHeight            uint64               // optional; defaults to Block.MomentumAcknowledged.Height or FrontierMomentum.Height
 	InclusionHeight        uint64               // optional; defaults to FrontierMomentum.Height + 1 when 0
 	InclusionMomentumStore *chain.MomentumStore // optional; live inclusion MomentumStore (falls back to MomentumStore)
+	InclusionSporkMask     uint64               // optional precomputed inclusion spork mask when HasInclusionSporkMask is true
+	HasInclusionSporkMask  bool                 // avoids repeated overlay spork scans across multi-block momentums
 	Params                 *common.ProtocolParams
 	EpochStats             engine.EpochStatsProvider
 	ChainCache             *cache.ChainCache
@@ -57,6 +59,8 @@ type AccountVmContext struct {
 	sporkHeight            uint64
 	inclusionHeight        uint64
 	inclusionMomentumStore *chain.MomentumStore
+	incMaskCached          bool
+	incMask                uint64
 	sporkErr               error
 	params                 *common.ProtocolParams
 	epochStats             engine.EpochStatsProvider
@@ -121,6 +125,8 @@ func NewAccountVmContext(cfg AccountVmContextConfig) *AccountVmContext {
 		sporkHeight:            sporkHeight,
 		inclusionHeight:        cfg.InclusionHeight,
 		inclusionMomentumStore: cfg.InclusionMomentumStore,
+		incMaskCached:          cfg.HasInclusionSporkMask,
+		incMask:                cfg.InclusionSporkMask,
 		params:                 params,
 		epochStats:             cfg.EpochStats,
 		chainCache:             cfg.ChainCache,
@@ -215,6 +221,9 @@ func (c *AccountVmContext) InclusionSporkMaskErr() (uint64, error) {
 	if c == nil {
 		return 0, nil
 	}
+	if c.incMaskCached {
+		return c.incMask, nil
+	}
 	incH := abi_common.EffectiveInclusionHeight(c)
 	ms := c.InclusionMomentumStore()
 	if incH == 0 || ms == nil {
@@ -223,12 +232,26 @@ func (c *AccountVmContext) InclusionSporkMaskErr() (uint64, error) {
 	if incH <= 1 {
 		return 0, nil
 	}
+	var (
+		mask uint64
+		err  error
+	)
 	if !ms.ReadOnly() {
-		if hh, err := ms.Identifier(); err == nil && hh.Height == 0 {
-			return sporkMaskFromOverlay(ms, incH, c.params)
+		if hh, idErr := ms.Identifier(); idErr == nil && hh.Height == 0 {
+			mask, err = sporkMaskFromOverlay(ms, incH, c.params)
+			if err == nil {
+				c.incMask = mask
+				c.incMaskCached = true
+			}
+			return mask, err
 		}
 	}
-	return ms.SporkMaskAtHeight(incH, c.params)
+	mask, err = ms.SporkMaskAtHeight(incH, c.params)
+	if err == nil {
+		c.incMask = mask
+		c.incMaskCached = true
+	}
+	return mask, err
 }
 
 // SporkErr returns the first storage/decode error observed during an

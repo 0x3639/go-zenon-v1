@@ -124,8 +124,19 @@ func TestSporkIndexImplementedRegistryAndABI(t *testing.T) {
 
 	params := common.AlphanetParams()
 	pm := ImplementedSporksMapFromParams(params)
-	if len(pm) != 8 || !pm[types.EpochRewardTermsSpork] {
-		t.Fatalf("ImplementedSporksMapFromParams incomplete: len=%d", len(pm))
+	if len(pm) != 11 || !pm[types.EpochRewardTermsSpork] ||
+		!pm[types.StateRootSpork] || !pm[types.PQAccountsSpork] || !pm[types.LegacyCryptoSunsetSpork] ||
+		pm[types.MomentumMahiPQSpork] {
+		t.Fatalf("ImplementedSporksMapFromParams unexpected: len=%d map=%v", len(pm), pm)
+	}
+	phase0Only, err := params.With(func(c *common.ProtocolParamsConfig) {
+		c.Phase1ASporksEnabled = false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pm0 := ImplementedSporksMapFromParams(phase0Only); len(pm0) != 8 {
+		t.Fatalf("ImplementedSporksMapFromParams(Phase1ASporksEnabled=false) len = %d, want 8", len(pm0))
 	}
 
 	// ABI encode/decode round-trip (including raw non-UTF8 bytes per Quirk 4).

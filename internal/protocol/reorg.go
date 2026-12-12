@@ -28,6 +28,15 @@ var (
 	ErrBatchInconclusive      = errors.New("protocol: candidate side-chain does not strictly surpass canonical frontier height")
 	ErrBatchNonContiguous     = errors.New("protocol: candidate momentum batch is not contiguous")
 	ErrBatchRejectedCandidate = errors.New("protocol: candidate momentum batch contains previously rejected momentum")
+	// ErrSunsetAnchorMismatch reports a candidate momentum at SunsetAnchorCheckpoint.Height
+	// whose MomentumHash or StateRoot disagrees with the pinned pre-CRQC checkpoint (DEEZ-B11, R4-09).
+	ErrSunsetAnchorMismatch = errors.New("protocol: candidate momentum disagrees with pinned SunsetAnchorCheckpoint")
+	// ErrSunsetAnchorRollback reports a side-chain attempting to fork or roll back
+	// strictly below SunsetAnchorCheckpoint.Height once canonical state has reached it (DEEZ-B11).
+	ErrSunsetAnchorRollback = errors.New("protocol: side-chain attempts rollback below pinned SunsetAnchorCheckpoint")
+	// ErrInvalidSunsetAnchorConfig reports a local SunsetAnchorCheckpoint configuration
+	// whose StateRoot disagrees with the authentic Momentum v3 header matching MomentumHash.
+	ErrInvalidSunsetAnchorConfig = errors.New("protocol: local SunsetAnchorCheckpoint StateRoot disagrees with pinned MomentumHash")
 	// ErrBatchAlreadyCanonical reports a batch every momentum of which is
 	// already canonical (imported meanwhile, e.g. from gossip): there is
 	// nothing to import and nothing to hold against any peer. It wraps
@@ -87,6 +96,13 @@ func IsSideChainRejected(err error) (*SideChainRejected, bool) {
 		return target, true
 	}
 	return nil, false
+}
+
+// AttributedMomentum pairs a DetailedMomentum with the peer that delivered its
+// body (zero NodeID falls back to the sync session origin, LUP-184).
+type AttributedMomentum struct {
+	Detailed  *nom.DetailedMomentum
+	Deliverer p2p.NodeID
 }
 
 // BatchAttribution names the peers an import batch is held against (spec/08
@@ -261,6 +277,9 @@ func NewReorgManager(cfg ReorgConfig) (*ReorgManager, error) {
 	if params == nil {
 		params = common.AlphanetParams()
 	}
+	if err := verifyLocalChainSunsetAnchor(cfg.MomentumPool, params); err != nil {
+		return nil, err
+	}
 	clk := cfg.Clock
 	if clk == nil {
 		clk = common.RealClock{}
@@ -320,9 +339,86 @@ func (rm *ReorgManager) Rejected() *RejectedCandidates { return rm.rejected }
 // EmbeddedReceiveCache returns the ReorgManager's EmbeddedReceiveCache.
 func (rm *ReorgManager) EmbeddedReceiveCache() *EmbeddedReceiveCache { return rm.embCache }
 
+// verifyLocalChainSunsetAnchor fails closed at startup whenever SunsetAnchorCheckpoint
+// is enabled and the local canonical chain has already reached or passed anchor.Height
+// on a different MomentumHash or StateRoot (M-1).
+func verifyLocalChainSunsetAnchor(mp *chain.MomentumPool, params *common.ProtocolParams) error {
+	if mp == nil || params == nil {
+		return nil
+	}
+	anchor := params.SunsetAnchor()
+	if !anchor.Enabled {
+		return nil
+	}
+	ms, rel := mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return nil
+	}
+	defer rel()
+	hh, err := ms.Identifier()
+	if err != nil {
+		return fmt.Errorf("protocol: ReorgManager: read local frontier for SunsetAnchor: %w", err)
+	}
+	if hh.Height < anchor.Height {
+		return nil
+	}
+	localMom, err := ms.ByHeight(anchor.Height)
+	if err != nil {
+		return fmt.Errorf("protocol: ReorgManager: read local canonical momentum at SunsetAnchor height %d: %w", anchor.Height, err)
+	}
+	if localMom == nil || localMom.Hash != types.Hash(anchor.MomentumHash) || localMom.StateRoot != types.Hash(anchor.StateRoot) {
+		var gotHash, gotRoot types.Hash
+		if localMom != nil {
+			gotHash = localMom.Hash
+			gotRoot = localMom.StateRoot
+		}
+		return fmt.Errorf("%w: local canonical chain at height %d (hash=%s stateRoot=%s) disagrees with pinned SunsetAnchorCheckpoint (hash=%s stateRoot=%s); roll back or resync below height %d",
+			ErrSunsetAnchorMismatch, anchor.Height, gotHash, gotRoot, types.Hash(anchor.MomentumHash), types.Hash(anchor.StateRoot), anchor.Height)
+	}
+	return nil
+}
+
+// localChainMatchesSunsetAnchor reports whether SunsetAnchorCheckpoint is enabled
+// and the local canonical chain holds the exact pinned momentum at anchor.Height.
+// Any underlying local storage read error is returned so callers fail closed
+// rather than switching off checkpoint rollback protection.
+func (rm *ReorgManager) localChainMatchesSunsetAnchor() (common.SunsetAnchorCheckpoint, bool, error) {
+	if rm == nil || rm.params == nil || rm.mp == nil {
+		return common.SunsetAnchorCheckpoint{}, false, nil
+	}
+	anchor := rm.params.SunsetAnchor()
+	if !anchor.Enabled {
+		return anchor, false, nil
+	}
+	ms, rel := rm.mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return anchor, false, chain.ErrMomentumPoolClosed
+	}
+	defer rel()
+	hh, err := ms.Identifier()
+	if err != nil {
+		return anchor, false, fmt.Errorf("%w: read frontier for SunsetAnchor: %w", chain.ErrLocalStateFailure, err)
+	}
+	if hh.Height < anchor.Height {
+		return anchor, false, nil
+	}
+	localMom, err := ms.ByHeight(anchor.Height)
+	if err != nil {
+		return anchor, false, fmt.Errorf("%w: read momentum at SunsetAnchor height %d: %w", chain.ErrLocalStateFailure, anchor.Height, err)
+	}
+	if localMom == nil {
+		return anchor, false, fmt.Errorf("%w: missing canonical momentum at SunsetAnchor height %d", chain.ErrLocalStateFailure, anchor.Height)
+	}
+	return anchor, localMom.Hash == types.Hash(anchor.MomentumHash) && localMom.StateRoot == types.Hash(anchor.StateRoot), nil
+}
+
 // EffectiveMaxReorgDepth returns the current FinalityWatermark-clamped max
 // rollback depth at (frontierHeight, finalizedHeight).
 func (rm *ReorgManager) EffectiveMaxReorgDepth(frontierHeight, finalizedHeight uint64) uint64 {
+	anchor, pinned, err := rm.localChainMatchesSunsetAnchor()
+	if (pinned || (err != nil && anchor.Enabled)) && frontierHeight >= anchor.Height && finalizedHeight < anchor.Height {
+		finalizedHeight = anchor.Height
+	}
 	if rm.seal != nil {
 		return rm.seal.MaxReorgDepth(frontierHeight, finalizedHeight)
 	}
@@ -348,7 +444,9 @@ func isValidationRejection(err error) bool {
 		vmerr.IsBodyDeliveryError(err) ||
 		errors.Is(err, engine.ErrMProducerInvalid) ||
 		errors.Is(err, ErrBatchNonContiguous) ||
-		errors.Is(err, ErrBatchRejectedCandidate) {
+		errors.Is(err, ErrBatchRejectedCandidate) ||
+		errors.Is(err, ErrSunsetAnchorMismatch) ||
+		errors.Is(err, ErrSunsetAnchorRollback) {
 		return true
 	}
 	return false
@@ -381,7 +479,8 @@ func isPureHashCommittedHeaderVerdict(err error) bool {
 		errors.Is(err, vmerr.ErrMWorkPriceMismatch) ||
 		errors.Is(err, vmerr.ErrMChangesHashInvalid) ||
 		errors.Is(err, vmerr.ErrMStateRootMismatch) ||
-		errors.Is(err, vmerr.ErrMStaleAcknowledgement)
+		errors.Is(err, vmerr.ErrMStaleAcknowledgement) ||
+		errors.Is(err, ErrSunsetAnchorMismatch)
 }
 
 // shouldBlacklistMomentumHash enforces the strict three-part invariant before
@@ -531,10 +630,26 @@ func (rm *ReorgManager) applyBatchInternal(
 		return ReorgOutcome{}, rm.rejectOrigin(attr.culprit(batch, badIdx, err), badMom, err)
 	}
 
-	// Fast O(1) check against previously rejected candidate hashes.
+	// Fast O(1) check against previously rejected candidate hashes and pinned SunsetAnchorCheckpoint.
+	var sunsetAnchor common.SunsetAnchorCheckpoint
+	if rm.params != nil {
+		sunsetAnchor = rm.params.SunsetAnchor()
+	}
 	for i, dm := range batch {
 		if rm.rejected.Contains(dm.Momentum.Hash) {
 			return ReorgOutcome{}, rm.rejectOrigin(attr.culprit(batch, i, ErrBatchRejectedCandidate), dm.Momentum, ErrBatchRejectedCandidate)
+		}
+		if sunsetAnchor.Enabled && dm.Momentum.Height == sunsetAnchor.Height {
+			if dm.Momentum.Hash != types.Hash(sunsetAnchor.MomentumHash) {
+				return ReorgOutcome{}, rm.rejectOrigin(attr.culprit(batch, i, ErrSunsetAnchorMismatch), dm.Momentum, ErrSunsetAnchorMismatch)
+			}
+			if dm.Momentum.StateRoot != types.Hash(sunsetAnchor.StateRoot) {
+				if dm.Momentum.ComputeHash() != dm.Momentum.Hash {
+					return ReorgOutcome{}, rm.rejectOrigin(attr.culprit(batch, i, vmerr.ErrMHashInvalid), dm.Momentum, vmerr.ErrMHashInvalid)
+				}
+				return ReorgOutcome{}, fmt.Errorf("%w: authentic anchor momentum %s has StateRoot %s != configured %s",
+					ErrInvalidSunsetAnchorConfig, dm.Momentum.Hash, dm.Momentum.StateRoot, types.Hash(sunsetAnchor.StateRoot))
+			}
 		}
 	}
 
@@ -630,10 +745,35 @@ func (rm *ReorgManager) applyBatchInternal(
 		if forkHH.Height > ourHeight {
 			return ReorgOutcome{}, nil, ErrBatchMisplaced
 		}
+		anchor, pinned, anchorReadErr := rm.localChainMatchesSunsetAnchor()
+		if anchorReadErr != nil {
+			return ReorgOutcome{}, nil, anchorReadErr
+		}
+		if pinned && ourHeight >= anchor.Height && forkHH.Height < anchor.Height {
+			return ReorgOutcome{}, nil, rm.rejectOrigin(
+				attr.from(divIdx).culprit(sideChain, 0, ErrSunsetAnchorRollback),
+				sideHead.Momentum,
+				fmt.Errorf("%w: forkHeight=%d < anchorHeight=%d", ErrSunsetAnchorRollback, forkHH.Height, anchor.Height),
+			)
+		}
 
 		// Enforce 30-block reorg bound clamped dynamically by FinalityWatermark!
+		// DEEZ-B11 / M-1 recovery rule: while local canonical height is still
+		// strictly below an enabled SunsetAnchorCheckpoint (unanchored pre-sunset
+		// sync state), permit rolling back a deeper forged pre-anchor prefix back
+		// to genesis (height 1) ONLY when the candidate sideChain reaches and
+		// matches the pinned SunsetAnchorCheckpoint at anchor.Height.
 		rollbackDepth := ourHeight - forkHH.Height
 		effectiveMax := rm.EffectiveMaxReorgDepth(ourHeight, finalizedHeight)
+		if anchor.Enabled && ourHeight < anchor.Height &&
+			sideChain[len(sideChain)-1].Momentum.Height >= anchor.Height {
+			const minFloor = uint64(1)
+			if ourHeight > minFloor {
+				if anchorMax := ourHeight - minFloor; anchorMax > effectiveMax {
+					effectiveMax = anchorMax
+				}
+			}
+		}
 		if rollbackDepth > effectiveMax {
 			return ReorgOutcome{}, nil, fmt.Errorf("%w: depth=%d > max=%d (frontier=%d finalized=%d)",
 				ErrBatchMisplaced, rollbackDepth, effectiveMax, ourHeight, finalizedHeight)
@@ -779,6 +919,310 @@ func (rm *ReorgManager) applyBatchInternal(
 		notifyFn()
 	}
 	return outcome, err
+}
+
+// RecoverPreAnchorChain rolls back an unanchored pre-SunsetAnchor local branch
+// to canonical forkHH (in bounded 256-block rollback steps) and imports a
+// SHA3-verified pre-anchor chain (ending at SunsetAnchorCheckpoint.Height) in
+// bounded per-chunk L1 critical sections, flushing notifications after every
+// chunk so memory stays strictly O(1) at arbitrary mainnet heights (DEEZ-B11, M-1).
+//
+// Preconditions verified before mutating canonical state:
+//  1. SunsetAnchorCheckpoint is enabled and current local height is strictly
+//     below anchor.Height (once anchor.Height is pinned, rollbacks below it
+//     fail closed with ErrSunsetAnchorRollback).
+//  2. anchorMom authentically hashes to anchor.MomentumHash at anchor.Height
+//     and matches anchor.StateRoot.
+//  3. forkHH (Height >= 1) is canonical on the current local chain.
+func (rm *ReorgManager) RecoverPreAnchorChain(
+	ctx context.Context,
+	session p2p.NodeID,
+	forkHH types.HashHeight,
+	anchorMom *nom.Momentum,
+	nextChunk func() ([]AttributedMomentum, error),
+) (ReorgOutcome, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if rm.params == nil || !rm.params.SunsetAnchor().Enabled {
+		return ReorgOutcome{}, ErrBatchMisplaced
+	}
+	anchor := rm.params.SunsetAnchor()
+	if anchorMom == nil || anchorMom.Height != anchor.Height || anchorMom.Hash != types.Hash(anchor.MomentumHash) {
+		return ReorgOutcome{}, rm.rejectOrigin(session, anchorMom, ErrSunsetAnchorMismatch)
+	}
+	if anchorMom.ComputeHash() != anchorMom.Hash {
+		return ReorgOutcome{}, rm.rejectOrigin(session, anchorMom, vmerr.ErrMHashInvalid)
+	}
+	if anchorMom.StateRoot != types.Hash(anchor.StateRoot) {
+		return ReorgOutcome{}, fmt.Errorf("%w: authentic anchor momentum %s has StateRoot %s != configured %s",
+			ErrInvalidSunsetAnchorConfig, anchorMom.Hash, anchorMom.StateRoot, types.Hash(anchor.StateRoot))
+	}
+
+	// Phase 1: Verify forkHH and (when forkHH.Height < ourHeight) roll back
+	// canonical state to forkHH in bounded 256-block steps under one L1 +
+	// AccountPool reorg window, firing all rollback/prune notifications
+	// immediately after releasing L1 so zero rollback events accumulate in RAM.
+	rollbackPhase := func() (common.SunsetAnchorCheckpoint, uint64, func(), error) {
+		if rm.testHookBeforeInsertLock != nil {
+			rm.testHookBeforeInsertLock()
+		}
+		rm.mp.AcquireInsert()
+		defer rm.mp.ReleaseInsert()
+
+		ourHeight := rm.mp.Height()
+		liveAnchor, pinned, anchorReadErr := rm.localChainMatchesSunsetAnchor()
+		if anchorReadErr != nil {
+			return liveAnchor, 0, nil, anchorReadErr
+		}
+		if pinned && ourHeight >= liveAnchor.Height && forkHH.Height < liveAnchor.Height {
+			return liveAnchor, 0, nil, rm.rejectOrigin(
+				session,
+				anchorMom,
+				fmt.Errorf("%w: forkHeight=%d < anchorHeight=%d", ErrSunsetAnchorRollback, forkHH.Height, liveAnchor.Height),
+			)
+		}
+		if ourHeight >= liveAnchor.Height {
+			return liveAnchor, 0, nil, ErrBatchMisplaced
+		}
+		if forkHH.Height < 1 || forkHH.Height > ourHeight {
+			return liveAnchor, 0, nil, fmt.Errorf("%w: invalid pre-anchor fork height %d (frontier=%d)",
+				ErrBatchMisplaced, forkHH.Height, ourHeight)
+		}
+		liveMS, releaseLive := rm.mp.GetFrontierMomentumStore()
+		if liveMS == nil {
+			return liveAnchor, 0, nil, chain.ErrMomentumPoolClosed
+		}
+		isCanon, canonErr := liveMS.IsCanonical(forkHH)
+		releaseLive()
+		if canonErr != nil {
+			return liveAnchor, 0, nil, canonErr
+		}
+		if !isCanon {
+			return liveAnchor, 0, nil, fmt.Errorf("%w: fork ancestor %s@%d not canonical",
+				ErrBatchMisplaced, forkHH.Hash, forkHH.Height)
+		}
+		if forkHH.Height == ourHeight {
+			return liveAnchor, 0, nil, nil
+		}
+
+		windowOpen := false
+		endWindow := func() {
+			if windowOpen {
+				rm.ap.EndReorgWindow(nil)
+				windowOpen = false
+			}
+		}
+		failWindow := func(fatalErr error) {
+			if windowOpen {
+				windowOpen = false
+				rm.ap.FailReorgWindow(fatalErr)
+			}
+		}
+		if rm.ap != nil {
+			_ = rm.ap.BeginReorgWindow()
+			windowOpen = true
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				failWindow(fmt.Errorf("%w: panic inside pre-anchor recovery window: %v", chain.ErrCanonicalStateUncertain, r))
+				panic(r)
+			}
+			endWindow()
+		}()
+
+		var delEvents []*chain.DeferredChainEvents
+		buildRollbackNotify := func(pruneNotify func()) func() {
+			if len(delEvents) == 0 && pruneNotify == nil {
+				return nil
+			}
+			return func() {
+				for _, ev := range delEvents {
+					ev.Notify()
+				}
+				if pruneNotify != nil {
+					pruneNotify()
+				}
+			}
+		}
+		for cur := ourHeight; cur > forkHH.Height; {
+			stepTarget := forkHH.Height
+			if cur-forkHH.Height > MaxBlockProcess {
+				stepTarget = cur - MaxBlockProcess
+			}
+			ev, rbErr := rm.mp.RollbackToDeferred(stepTarget)
+			if rbErr != nil {
+				if errors.Is(rbErr, chain.ErrCanonicalStateUncertain) {
+					failWindow(rbErr)
+					return liveAnchor, ourHeight - cur, nil, rbErr
+				}
+				endWindow()
+				var pruneNotify func()
+				if cur < ourHeight {
+					pruneNotify = rm.pruneStaleAccountPoolLocked()
+				}
+				return liveAnchor, ourHeight - cur, buildRollbackNotify(pruneNotify), rbErr
+			}
+			if ev != nil {
+				delEvents = append(delEvents, ev)
+			}
+			cur = stepTarget
+		}
+		endWindow()
+		pruneNotify := rm.pruneStaleAccountPoolLocked()
+		return liveAnchor, ourHeight - forkHH.Height, buildRollbackNotify(pruneNotify), nil
+	}
+
+	liveAnchor, rollbackDepth, rbNotify, rbErr := rollbackPhase()
+	if rbNotify != nil {
+		rbNotify()
+	}
+	if rbErr != nil {
+		return ReorgOutcome{
+			Reorged:    rollbackDepth > 0,
+			RolledBack: rollbackDepth,
+			NewHeight:  rm.mp.Height(),
+			NewHash:    rm.mp.Hash(),
+		}, rbErr
+	}
+
+	// Phase 2: Stream <= 256-block chunks, committing each chunk in its own L1
+	// critical section and flushing its ChainEventListener notifications
+	// immediately after releasing L1 so RAM stays strictly O(1) (<= 256 blocks).
+	var (
+		totalImported int
+		prevHash      = forkHH.Hash
+		prevHeight    = forkHH.Height
+		seenAnchor    bool
+	)
+	importOneChunk := func(chunkBatch []*nom.DetailedMomentum, chunkAttr BatchAttribution, expectedParentHash types.Hash, expectedParentHeight uint64) (int, func(), error) {
+		if rm.testHookBeforeInsertLock != nil {
+			rm.testHookBeforeInsertLock()
+		}
+		rm.mp.AcquireInsert()
+		defer rm.mp.ReleaseInsert()
+
+		if rm.mp.Height() != expectedParentHeight || rm.mp.Hash() != expectedParentHash {
+			return 0, nil, fmt.Errorf("%w: frontier moved to %s@%d during pre-anchor stream (want %s@%d)",
+				ErrBatchMisplaced, rm.mp.Hash(), rm.mp.Height(), expectedParentHash, expectedParentHeight)
+		}
+		nowUnix := uint64(rm.clock.Now().Unix())
+		n, failedIdx, insNotify, impErr := rm.importContiguousLocked(ctx, chunkBatch, nowUnix, false)
+		if impErr != nil {
+			if errors.Is(impErr, chain.ErrCanonicalStateUncertain) {
+				return n, nil, impErr
+			}
+			return n, insNotify, rm.classifyImportError(chunkAttr, chunkBatch, failedIdx, rm.mp.Height(), impErr)
+		}
+		return n, insNotify, nil
+	}
+
+	for {
+		items, readErr := nextChunk()
+		if readErr != nil {
+			return ReorgOutcome{
+				Imported:   totalImported,
+				Reorged:    rollbackDepth > 0,
+				RolledBack: rollbackDepth,
+				NewHeight:  rm.mp.Height(),
+				NewHash:    rm.mp.Hash(),
+			}, readErr
+		}
+		if len(items) == 0 {
+			break
+		}
+		chunkParentHash := prevHash
+		chunkParentHeight := prevHeight
+		chunkBatch := make([]*nom.DetailedMomentum, len(items))
+		chunkAttr := BatchAttribution{
+			Session:    session,
+			Deliverers: make([]p2p.NodeID, len(items)),
+		}
+		for i, it := range items {
+			dm := it.Detailed
+			if dm == nil || dm.Momentum == nil ||
+				dm.Momentum.Height != prevHeight+1 ||
+				dm.Momentum.PreviousHash != prevHash {
+				var badMom *nom.Momentum
+				if dm != nil {
+					badMom = dm.Momentum
+				}
+				badErr := fmt.Errorf("%w: pre-anchor chunk index %d does not extend %s@%d",
+					ErrBatchNonContiguous, i, prevHash, prevHeight)
+				culprit := session
+				if dm == nil || dm.Momentum == nil || dm.Momentum.ComputeHash() != dm.Momentum.Hash {
+					if !it.Deliverer.IsZero() {
+						culprit = it.Deliverer
+					}
+				}
+				return ReorgOutcome{
+					Imported:   totalImported,
+					Reorged:    rollbackDepth > 0,
+					RolledBack: rollbackDepth,
+					NewHeight:  rm.mp.Height(),
+					NewHash:    rm.mp.Hash(),
+				}, rm.rejectOrigin(culprit, badMom, badErr)
+			}
+			if rm.rejected.Contains(dm.Momentum.Hash) {
+				return ReorgOutcome{
+					Imported:   totalImported,
+					Reorged:    rollbackDepth > 0,
+					RolledBack: rollbackDepth,
+					NewHeight:  rm.mp.Height(),
+					NewHash:    rm.mp.Hash(),
+				}, rm.rejectOrigin(session, dm.Momentum, ErrBatchRejectedCandidate)
+			}
+			if dm.Momentum.Height == liveAnchor.Height {
+				if dm.Momentum.Hash != types.Hash(liveAnchor.MomentumHash) {
+					return ReorgOutcome{
+						Imported:   totalImported,
+						Reorged:    rollbackDepth > 0,
+						RolledBack: rollbackDepth,
+						NewHeight:  rm.mp.Height(),
+						NewHash:    rm.mp.Hash(),
+					}, rm.rejectOrigin(session, dm.Momentum, ErrSunsetAnchorMismatch)
+				}
+				seenAnchor = true
+			}
+			chunkBatch[i] = dm
+			chunkAttr.Deliverers[i] = it.Deliverer
+			prevHash = dm.Momentum.Hash
+			prevHeight = dm.Momentum.Height
+		}
+
+		n, chunkNotify, impErr := importOneChunk(chunkBatch, chunkAttr, chunkParentHash, chunkParentHeight)
+		totalImported += n
+		if chunkNotify != nil {
+			chunkNotify()
+		}
+		if impErr != nil {
+			return ReorgOutcome{
+				Imported:   totalImported,
+				Reorged:    rollbackDepth > 0,
+				RolledBack: rollbackDepth,
+				NewHeight:  rm.mp.Height(),
+				NewHash:    rm.mp.Hash(),
+			}, impErr
+		}
+	}
+
+	if !seenAnchor {
+		return ReorgOutcome{
+			Imported:   totalImported,
+			Reorged:    rollbackDepth > 0,
+			RolledBack: rollbackDepth,
+			NewHeight:  rm.mp.Height(),
+			NewHash:    rm.mp.Hash(),
+		}, rm.rejectOrigin(session, anchorMom, ErrSunsetAnchorMismatch)
+	}
+
+	return ReorgOutcome{
+		Imported:   totalImported,
+		Reorged:    rollbackDepth > 0,
+		RolledBack: rollbackDepth,
+		NewHeight:  rm.mp.Height(),
+		NewHash:    rm.mp.Hash(),
+	}, nil
 }
 
 // firstDeferredCandidate returns the index of the first candidate in batch

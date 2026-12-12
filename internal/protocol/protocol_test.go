@@ -115,6 +115,8 @@ type protoTestEnvOptions struct {
 	cacheEngine storage.KVEngine
 	// extraGenesis adds entries (for example spork records) to the genesis patch.
 	extraGenesis func(*storage.Patch)
+	// params optionally overrides ProtocolParams on MomentumPool / Supervisor.
+	params *common.ProtocolParams
 }
 
 func newProtoTestEnvWith(t *testing.T, funded []pKey, envOpts protoTestEnvOptions) *protoTestEnv {
@@ -122,6 +124,9 @@ func newProtoTestEnvWith(t *testing.T, funded []pKey, envOpts protoTestEnvOption
 	prod := makePKey(1)
 	sporkK := makePKey(2)
 	params := common.AlphanetParams().WithGenesis(int64(protoTestGenesisTs), sporkK.addr)
+	if envOpts.params != nil {
+		params = envOpts.params
+	}
 
 	nomEng := envOpts.nomEngine
 	if nomEng == nil {
@@ -998,12 +1003,13 @@ func (l *countDeleteListener) DeleteMomentum(*nom.Momentum) {
 // -----------------------------------------------------------------------------
 
 type mockSyncPeer struct {
-	id           p2p.NodeID
-	headHash     types.Hash
-	headHeight   uint64
-	hashesByNum  map[uint64]types.Hash
-	blocksByHash map[types.Hash]*nom.DetailedMomentum
-	dl           *protocol.Downloader
+	id             p2p.NodeID
+	headHash       types.Hash
+	headHeight     uint64
+	hashesByNum    map[uint64]types.Hash
+	blocksByHash   map[types.Hash]*nom.DetailedMomentum
+	onReqHashesNum func(from, count uint64)
+	dl             *protocol.Downloader
 
 	mu           sync.Mutex
 	disconnected bool
@@ -1015,6 +1021,10 @@ func (p *mockSyncPeer) Head() (types.Hash, uint64) {
 	return p.headHash, p.headHeight
 }
 func (p *mockSyncPeer) RequestHashesFromNumber(from uint64, count uint64) error {
+	if p.onReqHashesNum != nil {
+		p.onReqHashesNum(from, count)
+		return nil
+	}
 	var out []types.Hash
 	for i := uint64(0); i < count; i++ {
 		h, ok := p.hashesByNum[from+i]

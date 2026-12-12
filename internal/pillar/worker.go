@@ -97,6 +97,7 @@ type WorkerConfig struct {
 	MomentumVM     *supervisor.MomentumVM
 	Supervisor     *supervisor.Supervisor // optional; defaults to MomentumVM.Supervisor()
 	ProducerKey    *wallet.KeyPair
+	ProducerSigner wallet.BlockSigner // optional PQ / polymorphic signer; defaults to ProducerKey when nil
 	Params         *common.ProtocolParams
 	EpochStats     engine.EpochStatsProvider
 	StoreLoader    verifier.MomentumStoreLoader // optional; defaults to MomentumPool.GetMomentumStoreAt (#74)
@@ -144,9 +145,11 @@ type PillarWorker struct {
 	mp             *chain.MomentumPool
 	ap             *chain.AccountPool
 	producerKey    *wallet.KeyPair
+	producerSigner wallet.BlockSigner
 	builder        MomentumBuilder
 	autoReceiver   *AutoReceiver
 	updater        *ContractUpdater
+	ownsUpdater    bool
 	broadcaster    MomentumBroadcaster
 	readyToProduce func() bool
 	clock          common.Clock
@@ -194,7 +197,11 @@ func NewPillarWorker(cfg WorkerConfig) (*PillarWorker, error) {
 	if ap == nil {
 		return nil, ErrNilAccountPool
 	}
-	if cfg.ProducerKey == nil || len(cfg.ProducerKey.Public) != 32 || len(cfg.ProducerKey.Private) != 64 {
+	signer := cfg.ProducerSigner
+	if signer == nil && cfg.ProducerKey != nil {
+		signer = cfg.ProducerKey
+	}
+	if signer == nil || !signer.Valid() {
 		return nil, ErrNilProducerKey
 	}
 
@@ -259,20 +266,23 @@ func NewPillarWorker(cfg WorkerConfig) (*PillarWorker, error) {
 	}
 
 	updater := cfg.ContractUpdater
+	ownsUpdater := false
 	if updater == nil && sup != nil {
 		var err error
 		updater, err = NewContractUpdater(ContractUpdaterConfig{
-			MomentumPool: cfg.MomentumPool,
-			AccountPool:  ap,
-			Supervisor:   sup,
-			CoinbaseKey:  cfg.ProducerKey,
-			Params:       params,
-			StoreLoader:  cfg.StoreLoader,
-			OnGenerated:  txBroadcasterFn,
+			MomentumPool:   cfg.MomentumPool,
+			AccountPool:    ap,
+			Supervisor:     sup,
+			CoinbaseKey:    cfg.ProducerKey,
+			CoinbaseSigner: signer,
+			Params:         params,
+			StoreLoader:    cfg.StoreLoader,
+			OnGenerated:    txBroadcasterFn,
 		})
 		if err != nil {
 			return nil, err
 		}
+		ownsUpdater = true
 	}
 
 	clk := cfg.Clock
@@ -300,9 +310,11 @@ func NewPillarWorker(cfg WorkerConfig) (*PillarWorker, error) {
 		mp:                     cfg.MomentumPool,
 		ap:                     ap,
 		producerKey:            cfg.ProducerKey,
+		producerSigner:         signer,
 		builder:                builder,
 		autoReceiver:           autoRev,
 		updater:                updater,
+		ownsUpdater:            ownsUpdater,
 		broadcaster:            cfg.Broadcaster,
 		readyToProduce:         cfg.ReadyToProduce,
 		clock:                  clk,
@@ -316,9 +328,15 @@ func NewPillarWorker(cfg WorkerConfig) (*PillarWorker, error) {
 	}, nil
 }
 
-// ProducerAddress returns the Zenon address of this worker's producer keypair.
+// ProducerAddress returns the Zenon address of this worker's producer signer.
 func (w *PillarWorker) ProducerAddress() types.Address {
-	return w.producerKey.Address
+	if w.producerSigner != nil {
+		return w.producerSigner.SignerAddress()
+	}
+	if w.producerKey != nil {
+		return w.producerKey.Address
+	}
+	return types.ZeroAddress
 }
 
 // Start launches the worker's structured TaskGroup slot loop consuming events
@@ -364,8 +382,8 @@ func (w *PillarWorker) Start(ctx context.Context, externalSlots <-chan SlotEvent
 	return nil
 }
 
-// Stop cancels the worker's TaskGroup and blocks until all managed goroutines
-// (including any active slot deadline supervisor) exit cleanly. Idempotent.
+// Stop cancels the worker's TaskGroup and any background updater PoW tasks,
+// blocking until all managed goroutines exit cleanly. Idempotent.
 func (w *PillarWorker) Stop() {
 	w.tgMu.Lock()
 	tg := w.tg
@@ -375,6 +393,18 @@ func (w *PillarWorker) Stop() {
 	if tg != nil {
 		tg.Stop()
 	}
+	if w.ownsUpdater && w.updater != nil {
+		w.updater.StopBackgroundPoW()
+	}
+}
+
+// WaitBackgroundTasks blocks until any active off-slot background task (such as
+// unfused SetMaxProtocolVersion PoW search) finishes or ctx is cancelled.
+func (w *PillarWorker) WaitBackgroundTasks(ctx context.Context) error {
+	if w == nil || w.updater == nil {
+		return nil
+	}
+	return w.updater.WaitBackgroundPoW(ctx)
 }
 
 // SubmitSlot enqueues slot for asynchronous execution by the started slot loop.
@@ -442,7 +472,7 @@ func (w *PillarWorker) ProduceSlot(parentCtx context.Context, slot SlotEvent) (r
 	}
 
 	// Fast-path checks before acquiring working mutex.
-	if slot.Producer != types.ZeroAddress && slot.Producer != w.producerKey.Address {
+	if slot.Producer != types.ZeroAddress && slot.Producer != w.ProducerAddress() {
 		return &ProduceResult{SkippedReason: "not_producer"}, nil
 	}
 	if w.readyToProduce != nil && !w.readyToProduce() {
@@ -618,9 +648,10 @@ func (w *PillarWorker) buildAndCommitUnderL1(
 	}
 
 	buildRes, err := w.builder.SelectAndBuildMomentum(slotCtx, BuildRequest{
-		SlotStartTime: slot.StartTime,
-		ProducerKey:   w.producerKey,
-		NowUnix:       uint64(w.clock.Now().Unix()),
+		SlotStartTime:  slot.StartTime,
+		ProducerKey:    w.producerKey,
+		ProducerSigner: w.producerSigner,
+		NowUnix:        uint64(w.clock.Now().Unix()),
 	})
 	if err != nil {
 		if slotCtx.Err() != nil {

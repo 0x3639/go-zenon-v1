@@ -25,6 +25,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/auth_registry"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
 	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
@@ -440,6 +441,14 @@ func SelectCandidates(ctx context.Context, req SelectionRequest) *SelectionResul
 		pF:    req.FusionPrice,
 		pW:    req.WorkPrice,
 	}
+	// pokosPQ holds head-of-queue AuthRegistry.RescueWithPoKoS candidates so at
+	// most 1 valid PoKoS seed-rescue transaction per Momentum receives Slot-0
+	// priority ahead of ordinary user traffic during fee/plasma spikes (ZP-Q17).
+	pokosPQ := &userPriorityHeap{
+		isDP: req.IsDP,
+		pF:   req.FusionPrice,
+		pW:   req.WorkPrice,
+	}
 
 	resolveBase := func(blk *nom.AccountBlock) (uint64, error) {
 		if req.ResolveBasePlasma != nil {
@@ -451,7 +460,7 @@ func SelectCandidates(ctx context.Context, req SelectionRequest) *SelectionResul
 		return pow.GetBasePlasmaForAccountBlock(blk, 0)
 	}
 
-	pushNext := func(groupIdx, blockIdx int) {
+	pushToHeap := func(targetHeap *userPriorityHeap, groupIdx, blockIdx int) {
 		uq := userQueues[groupIdx]
 		if blockIdx >= len(uq.Blocks) {
 			return
@@ -469,7 +478,7 @@ func SelectCandidates(ctx context.Context, req SelectionRequest) *SelectionResul
 			res.SkippedAddresses[uq.Address] = SkipBasePlasma
 			return
 		}
-		heap.Push(pq, userHeapItem{
+		heap.Push(targetHeap, userHeapItem{
 			block:      blk,
 			basePlasma: base,
 			groupIdx:   groupIdx,
@@ -482,9 +491,132 @@ func SelectCandidates(ctx context.Context, req SelectionRequest) *SelectionResul
 			continue
 		}
 		frontiers[uq.Address] = uq.Frontier
-		pushNext(gIdx, 0)
+		if isPoKoSRescueBlock(uq.Blocks[0]) {
+			pushToHeap(pokosPQ, gIdx, 0)
+		} else {
+			pushToHeap(pq, gIdx, 0)
+		}
 	}
 
+	tryAdmitUserItem := func(item userHeapItem) bool {
+		blk := item.block
+		addr := blk.Address
+
+		if _, alreadySkipped := res.SkippedAddresses[addr]; alreadySkipped {
+			return false
+		}
+
+		// 1. Contiguity check against addr's current frontier (committed + earlier selected).
+		expectedPrev := frontiers[addr]
+		if blk.Height == 0 || len(blk.DescendantBlocks) > 0 || blk.Previous() != expectedPrev {
+			res.SkippedAddresses[addr] = SkipContiguity
+			return false
+		}
+
+		// 2. Acknowledgement recency check (Issue #227).
+		if req.CheckRecency != nil {
+			if err := req.CheckRecency(blk); err != nil {
+				res.SkippedAddresses[addr] = SkipRecency
+				return false
+			}
+		}
+
+		// 3. Dynamic Plasma minimum unit price check.
+		if req.IsDP {
+			if !pow.ValidPrice(blk.FusedPlasma, blk.Difficulty, item.basePlasma, req.FusionPrice, req.WorkPrice, true) {
+				res.SkippedAddresses[addr] = SkipPrice
+				return false
+			}
+		}
+
+		// 4. All 6 budgets check (overflow-safe).
+		rlpBytes, err := blk.EncodeRLP()
+		if err != nil {
+			res.SkippedAddresses[addr] = SkipEncoding
+			return false
+		}
+		wireDelta := uint64(len(rlpBytes)) + AccountBlockWireOverhead
+		if wireDelta > budgets.MaxWireBytes-res.UsedWireBytes {
+			res.SkippedAddresses[addr] = SkipWireBudget
+			return false
+		}
+
+		protoBytes, err := blk.SerializeProto()
+		if err != nil {
+			res.SkippedAddresses[addr] = SkipEncoding
+			return false
+		}
+		protoDelta := uint64(len(protoBytes))
+		if protoDelta > budgets.MaxProtoBytes-res.UsedProtoBytes {
+			res.SkippedAddresses[addr] = SkipProtoBudget
+			return false
+		}
+
+		if item.basePlasma > budgets.MaxUserPlasma-res.UsedUserPlasma {
+			res.SkippedAddresses[addr] = SkipUserPlasma
+			return false
+		}
+
+		if res.UsedAccountBlocks >= budgets.MaxAccountBlocks {
+			res.SkippedAddresses[addr] = SkipAccountBlocks
+			return false
+		}
+
+		proofWitnessDelta := uint64(len(blk.ProofWitness))
+		if proofWitnessDelta > 0 && budgets.MaxProofWitnessBytes > 0 &&
+			proofWitnessDelta > budgets.MaxProofWitnessBytes-res.UsedProofWitnessBytes {
+			res.SkippedAddresses[addr] = SkipProofWitness
+			return false
+		}
+
+		// 5. Optional stateful / VM block verification callback.
+		if req.ValidateBlock != nil {
+			if err := req.ValidateBlock(blk); err != nil {
+				res.SkippedAddresses[addr] = SkipValidation
+				return false
+			}
+		}
+
+		// Accepted! Advance counters, attribute fused/work plasma, update frontier,
+		// and enqueue the next height for this address into the regular user heap.
+		res.Selected = append(res.Selected, blk)
+		res.UsedWireBytes += wireDelta
+		res.UsedProtoBytes += protoDelta
+		res.UsedUserPlasma += item.basePlasma
+		res.UsedAccountBlocks++
+		res.UsedProofWitnessBytes += proofWitnessDelta
+
+		if req.IsDP {
+			bf, bw := pow.ComputeBasePlasma(false, blk.FusedPlasma, blk.Difficulty, item.basePlasma, req.FusionPrice, req.WorkPrice, true)
+			res.UsedFusedPlasma += bf
+			res.UsedWorkPlasma += bw
+		}
+
+		frontiers[addr] = blk.Identifier()
+		pushToHeap(pq, item.groupIdx, item.blockIdx+1)
+		return true
+	}
+
+	// Phase 2a: Reserve at most 1 priority RescueWithPoKoS slot ahead of ordinary
+	// user blocks (ZP-Q17). Any non-winning PoKoS candidates fold into pq below.
+	for pokosPQ.Len() > 0 {
+		if ctx.Err() != nil {
+			res.Cancelled = true
+			return res
+		}
+		if res.UsedAccountBlocks >= budgets.MaxAccountBlocks {
+			break
+		}
+		item := heap.Pop(pokosPQ).(userHeapItem)
+		if tryAdmitUserItem(item) {
+			break
+		}
+	}
+	for pokosPQ.Len() > 0 {
+		heap.Push(pq, heap.Pop(pokosPQ).(userHeapItem))
+	}
+
+	// Phase 2b: Regular max-heap K-way merge across all user addresses.
 	for pq.Len() > 0 {
 		if ctx.Err() != nil {
 			res.Cancelled = true
@@ -500,104 +632,19 @@ func SelectCandidates(ctx context.Context, req SelectionRequest) *SelectionResul
 		}
 
 		item := heap.Pop(pq).(userHeapItem)
-		blk := item.block
-		addr := blk.Address
-
-		if _, alreadySkipped := res.SkippedAddresses[addr]; alreadySkipped {
-			continue
-		}
-
-		// 1. Contiguity check against addr's current frontier (committed + earlier selected).
-		expectedPrev := frontiers[addr]
-		if blk.Height == 0 || len(blk.DescendantBlocks) > 0 || blk.Previous() != expectedPrev {
-			res.SkippedAddresses[addr] = SkipContiguity
-			continue
-		}
-
-		// 2. Acknowledgement recency check (Issue #227).
-		if req.CheckRecency != nil {
-			if err := req.CheckRecency(blk); err != nil {
-				res.SkippedAddresses[addr] = SkipRecency
-				continue
-			}
-		}
-
-		// 3. Dynamic Plasma minimum unit price check.
-		if req.IsDP {
-			if !pow.ValidPrice(blk.FusedPlasma, blk.Difficulty, item.basePlasma, req.FusionPrice, req.WorkPrice, true) {
-				res.SkippedAddresses[addr] = SkipPrice
-				continue
-			}
-		}
-
-		// 4. All 5 budgets check (overflow-safe).
-		rlpBytes, err := blk.EncodeRLP()
-		if err != nil {
-			res.SkippedAddresses[addr] = SkipEncoding
-			continue
-		}
-		wireDelta := uint64(len(rlpBytes)) + AccountBlockWireOverhead
-		if wireDelta > budgets.MaxWireBytes-res.UsedWireBytes {
-			res.SkippedAddresses[addr] = SkipWireBudget
-			continue
-		}
-
-		protoBytes, err := blk.SerializeProto()
-		if err != nil {
-			res.SkippedAddresses[addr] = SkipEncoding
-			continue
-		}
-		protoDelta := uint64(len(protoBytes))
-		if protoDelta > budgets.MaxProtoBytes-res.UsedProtoBytes {
-			res.SkippedAddresses[addr] = SkipProtoBudget
-			continue
-		}
-
-		if item.basePlasma > budgets.MaxUserPlasma-res.UsedUserPlasma {
-			res.SkippedAddresses[addr] = SkipUserPlasma
-			continue
-		}
-
-		if res.UsedAccountBlocks >= budgets.MaxAccountBlocks {
-			res.SkippedAddresses[addr] = SkipAccountBlocks
-			continue
-		}
-
-		proofWitnessDelta := uint64(len(blk.ProofWitness))
-		if proofWitnessDelta > 0 && budgets.MaxProofWitnessBytes > 0 &&
-			proofWitnessDelta > budgets.MaxProofWitnessBytes-res.UsedProofWitnessBytes {
-			res.SkippedAddresses[addr] = SkipProofWitness
-			continue
-		}
-
-		// 5. Optional stateful / VM block verification callback.
-		if req.ValidateBlock != nil {
-			if err := req.ValidateBlock(blk); err != nil {
-				res.SkippedAddresses[addr] = SkipValidation
-				continue
-			}
-		}
-
-		// Accepted! Advance counters, attribute fused/work plasma, update frontier,
-		// and enqueue the next height for this address.
-		res.Selected = append(res.Selected, blk)
-		res.UsedWireBytes += wireDelta
-		res.UsedProtoBytes += protoDelta
-		res.UsedUserPlasma += item.basePlasma
-		res.UsedAccountBlocks++
-		res.UsedProofWitnessBytes += proofWitnessDelta
-
-		if req.IsDP {
-			bf, bw := pow.ComputeBasePlasma(false, blk.FusedPlasma, blk.Difficulty, item.basePlasma, req.FusionPrice, req.WorkPrice, true)
-			res.UsedFusedPlasma += bf
-			res.UsedWorkPlasma += bw
-		}
-
-		frontiers[addr] = blk.Identifier()
-		pushNext(item.groupIdx, item.blockIdx+1)
+		_ = tryAdmitUserItem(item)
 	}
 
 	return res
+}
+
+func isPoKoSRescueBlock(blk *nom.AccountBlock) bool {
+	return blk != nil &&
+		blk.BlockType == nom.BlockTypeUserSend &&
+		blk.ToAddress == types.AuthRegistryContract &&
+		len(blk.ProofWitness) > 0 &&
+		len(blk.Data) >= 4 &&
+		bytes.Equal(blk.Data[:4], auth_registry.SelectorRescueWithPoKoS[:])
 }
 
 func skipCapReason(res *SelectionResult, budgets Budgets) SkipReason {
@@ -730,9 +777,10 @@ func evaluateContractBatch(
 // BuildRequest configures a full SelectAndBuildMomentum call against live
 // MomentumPool, AccountPool, and MomentumVM.
 type BuildRequest struct {
-	SlotStartTime time.Time
-	ProducerKey   *wallet.KeyPair
-	NowUnix       uint64 // defaults to SlotStartTime.Unix() if 0
+	SlotStartTime  time.Time
+	ProducerKey    *wallet.KeyPair
+	ProducerSigner wallet.BlockSigner // optional PQ / polymorphic signer; defaults to ProducerKey when nil
+	NowUnix        uint64             // defaults to SlotStartTime.Unix() if 0
 }
 
 // BuildResult holds the signed, executed MomentumTransaction and its selection summary.
@@ -762,7 +810,11 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 	if cs.mvm == nil {
 		return nil, ErrNilMomentumVM
 	}
-	if req.ProducerKey == nil || len(req.ProducerKey.Public) != 32 || len(req.ProducerKey.Private) != 64 {
+	signer := req.ProducerSigner
+	if signer == nil && req.ProducerKey != nil {
+		signer = req.ProducerKey
+	}
+	if signer == nil || !signer.Valid() {
 		return nil, ErrNilProducerKey
 	}
 	if req.SlotStartTime.IsZero() || req.SlotStartTime.Unix() <= 0 {
@@ -1172,15 +1224,31 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		}
 	}
 
-	// Populate canonical PublicKey, Hash (over final ChangesHash), and Ed25519 Signature.
+	// Populate canonical PublicKey, Hash (over final ChangesHash & StateRoot),
+	// and producer Signature (raw 64B Ed25519 for classical producers, or
+	// BoundSigningDigest(DomainMomentumV3, pubWire, Hash) for PQ producers on Momentum v3).
 	outMom := tx.Detailed.Momentum
-	outMom.PublicKey = append([]byte(nil), req.ProducerKey.Public...)
-	outMom.Hash = outMom.ComputeHash()
-	sig, err := req.ProducerKey.Sign(outMom.Hash[:])
-	if err != nil {
-		return nil, err
+	if outMom.Version >= 3 && signer.AlgID() != crypto.AlgEd25519 {
+		outMom.PublicKey = signer.PublicKeyWire()
+		outMom.Hash = outMom.ComputeHash()
+		sig, err := signer.SignBound(crypto.DomainMomentumV3, outMom.Hash[:])
+		if err != nil {
+			return nil, err
+		}
+		outMom.Signature = sig
+	} else {
+		pkV1 := signer.PublicKeyV1()
+		if len(pkV1) != crypto.Ed25519PubKeySize {
+			return nil, ErrNilProducerKey
+		}
+		outMom.PublicKey = pkV1
+		outMom.Hash = outMom.ComputeHash()
+		sig, err := signer.SignV1(outMom.Hash[:])
+		if err != nil {
+			return nil, err
+		}
+		outMom.Signature = sig
 	}
-	outMom.Signature = sig[:]
 
 	if cs.sealVerifier != nil {
 		verifyCtx := verifier.NewStoreContext(parentStore, cs.mp, nil, params)

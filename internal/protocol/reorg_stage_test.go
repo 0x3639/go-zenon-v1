@@ -301,3 +301,96 @@ func TestReorgStageSpillsSaturatedSizeBlock(t *testing.T) {
 		t.Fatalf("reset: %v", err)
 	}
 }
+
+func TestReorgStageTakeChunkStreamsFIFOAndFreesRAM(t *testing.T) {
+	s := newReorgStage(t.TempDir())
+	blocks := stageTestBlocks(t, 7, 2, 3*mib) // 2 in RAM (6 MiB <= 8 MiB), 5 spilled to disk
+	for i, rb := range blocks {
+		rb.deliverer = cacheTestNodeID(byte(10 + i))
+		blocks[i].deliverer = rb.deliverer
+		if err := s.add(rb); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+	if s.memBytes != 6*mib || s.len() != 7 {
+		t.Fatalf("initial stage memBytes=%d len=%d, want %d and 7", s.memBytes, s.len(), 6*mib)
+	}
+
+	var streamed []readyBlock
+	for {
+		chunk, err := s.takeChunk(3)
+		if err != nil {
+			t.Fatalf("takeChunk: %v", err)
+		}
+		if len(chunk) == 0 {
+			break
+		}
+		if len(chunk) > 3 {
+			t.Fatalf("chunk len = %d > 3", len(chunk))
+		}
+		streamed = append(streamed, chunk...)
+	}
+	if s.len() != 0 || s.memBytes != 0 {
+		t.Fatalf("after full drain: len=%d memBytes=%d, want 0 and 0", s.len(), s.memBytes)
+	}
+	if len(streamed) != len(blocks) {
+		t.Fatalf("streamed %d blocks, want %d", len(streamed), len(blocks))
+	}
+	for i, got := range streamed {
+		if got.hash != blocks[i].hash || got.height != blocks[i].height || got.deliverer != blocks[i].deliverer {
+			t.Fatalf("streamed[%d] = (%s, %d, %s), want (%s, %d, %s)",
+				i, got.hash, got.height, got.deliverer.ShortHex(),
+				blocks[i].hash, blocks[i].height, blocks[i].deliverer.ShortHex())
+		}
+	}
+	if err := s.reset(); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+}
+
+func TestReorgStageSequentialOverflowAndFileCap(t *testing.T) {
+	s := newReorgStage(t.TempDir())
+	total := maxInMemStageMeta + 300
+	blocks := stageTestBlocks(t, total, 2, 1024)
+	for i, rb := range blocks {
+		rb.deliverer = cacheTestNodeID(byte(1 + (i % 7)))
+		blocks[i].deliverer = rb.deliverer
+		if err := s.add(rb); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+	if len(s.blocks) != maxInMemStageMeta || s.seqCount != 300 || s.len() != total {
+		t.Fatalf("overflow descriptors: len(blocks)=%d seqCount=%d total=%d", len(s.blocks), s.seqCount, s.len())
+	}
+
+	var got []readyBlock
+	for {
+		c, err := s.takeChunk(256)
+		if err != nil {
+			t.Fatalf("takeChunk: %v", err)
+		}
+		if len(c) == 0 {
+			break
+		}
+		got = append(got, c...)
+	}
+	if len(got) != total || s.len() != 0 {
+		t.Fatalf("drained=%d rem=%d, want %d and 0", len(got), s.len(), total)
+	}
+	for i, rb := range got {
+		if rb.hash != blocks[i].hash || rb.height != blocks[i].height || rb.deliverer != blocks[i].deliverer {
+			t.Fatalf("mismatch at %d", i)
+		}
+	}
+	_ = s.reset()
+
+	// Verify fileCap bounds disk spill size.
+	capped := newReorgStage(t.TempDir())
+	capped.memCap = 0
+	capped.fileCap = 1024
+	big := stageTestBlocks(t, 1, 2, 4096)
+	if err := capped.add(big[0]); !errors.Is(err, ErrReorgStageSpillCapExceeded) {
+		t.Fatalf("capped.add = %v, want ErrReorgStageSpillCapExceeded", err)
+	}
+	_ = capped.reset()
+}

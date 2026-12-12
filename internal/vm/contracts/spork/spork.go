@@ -5,14 +5,19 @@ package spork
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"sync"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/codec/abi"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/bridge"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/pillar"
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
@@ -312,11 +317,394 @@ func (m *ActivateSporkMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *
 	if info.Activated {
 		return nil, vmerr.ErrAlreadyActivated
 	}
-	delay := abi_common.ResolveParams(params).Config().SporkEnforcementDelay
+	resolved := abi_common.ResolveParams(params)
+	cfg := resolved.Config()
+	delay := cfg.SporkEnforcementDelay
+	baseHeight := frontier.Height
+
+	rawID := [32]byte(id)
+	if resolved.RequiresHardForkDelay(rawID) {
+		if !resolved.IsSporkImplemented(rawID) {
+			return nil, vmerr.ErrSporkReadinessNotMet
+		}
+		delay = cfg.HardForkEnforcementDelay
+		if incH := abi_common.EffectiveInclusionHeight(ctx); incH > 0 && incH-1 > baseHeight {
+			baseHeight = incH - 1
+		}
+		incMask, err := abi_common.InclusionSporkMaskErr(ctx, resolved)
+		if err != nil {
+			return nil, vmerr.InternalError(err)
+		}
+		if err := checkHardForkPrerequisites(rawID, cfg, incMask); err != nil {
+			return nil, err
+		}
+		if reqVer, hasGate := resolved.RequiredProtocolVersionForSpork(rawID); hasGate {
+			if reqVer > resolved.EffectiveMaxProtocolVersion() {
+				return nil, vmerr.ErrSporkReadinessNotMet
+			}
+			if err := checkHardForkVersionReadiness(ctx, resolved, reqVer); err != nil {
+				return nil, err
+			}
+		}
+		if rawID == cfg.LegacyCryptoSunsetSporkID {
+			if err := checkSunsetGovernancePQReadiness(ctx, resolved, incMask); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	info.Activated = true
-	info.EnforcementHeight = frontier.Height + delay
+	info.EnforcementHeight = baseHeight + delay
 	if err := SaveSporkInfo(ctx, info); err != nil {
 		return nil, err
 	}
 	return nil, nil
+}
+
+func checkHardForkPrerequisites(rawID [32]byte, cfg common.ProtocolParamsConfig, incMask uint64) error {
+	switch rawID {
+	case cfg.PQAccountsSporkID:
+		if (incMask & common.SporkBitStateRoot) == 0 {
+			return vmerr.ErrSporkReadinessNotMet
+		}
+	case cfg.MomentumMahiPQSporkID, cfg.ProofFirstZenoSporkID:
+		if (incMask & common.SporkBitPQAccounts) == 0 {
+			return vmerr.ErrSporkReadinessNotMet
+		}
+	case cfg.BitcoinAndEdgeSporkID:
+		if (incMask & common.SporkBitProofFirstZeno) == 0 {
+			return vmerr.ErrSporkReadinessNotMet
+		}
+	case cfg.LegacyCryptoSunsetSporkID:
+		if (incMask&common.SporkBitStateRoot) == 0 || (incMask&common.SporkBitPQAccounts) == 0 {
+			return vmerr.ErrSporkReadinessNotMet
+		}
+	}
+	return nil
+}
+
+func satisfiesStakeBpsThreshold(readyWeight, totalWeight *big.Int, reqBps uint64) bool {
+	if totalWeight == nil || totalWeight.Sign() <= 0 || readyWeight == nil || readyWeight.Sign() <= 0 {
+		return false
+	}
+	// Exact integer comparison: readyWeight * 10,000 >= totalWeight * reqBps (0 floats!).
+	lhs := new(big.Int).Mul(readyWeight, new(big.Int).SetUint64(common.ReadinessStakeBpsDenominator))
+	rhs := new(big.Int).Mul(totalWeight, new(big.Int).SetUint64(reqBps))
+	return lhs.Cmp(rhs) >= 0
+}
+
+func resolveCurrentInclusionEpoch(ctx abi_common.VmContext, incMS *chain.MomentumStore) (uint64, error) {
+	ticker, err := abi_common.EpochTickerFromContext(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if incMS != nil {
+		fm, fErr := incMS.FrontierHeader()
+		if fErr != nil {
+			return 0, vmerr.InternalError(fErr)
+		}
+		if fm != nil && fm.TimestampUnix > 0 {
+			return ticker.ToTickUnix(int64(fm.TimestampUnix)), nil
+		}
+	}
+	if fm := ctx.FrontierMomentum(); fm != nil && fm.TimestampUnix > 0 {
+		return ticker.ToTickUnix(int64(fm.TimestampUnix)), nil
+	}
+	return 0, nil
+}
+
+func computeLivePillarWeights(
+	ctx abi_common.VmContext,
+	incMS *chain.MomentumStore,
+	active []*pillar.PillarInfo,
+) (map[string]common.Uint256, *big.Int, error) {
+	weights := make(map[string]common.Uint256, len(active))
+	provider := ctx.EpochStatsProvider()
+	if provider != nil {
+		wMap, err := provider.GetPillarWeights(incMS)
+		if err != nil {
+			return nil, nil, vmerr.InternalError(err)
+		}
+		for _, p := range active {
+			if w, ok := wMap[p.Name]; ok {
+				weights[p.Name] = w
+			}
+		}
+	} else if incMS != nil {
+		for _, p := range active {
+			backers, err := incMS.ComputePillarBackers(p.Name)
+			if err != nil {
+				return nil, nil, vmerr.InternalError(err)
+			}
+			sum := common.ZeroUint256()
+			for _, bw := range backers {
+				sum, _ = sum.Add(bw)
+			}
+			weights[p.Name] = sum
+		}
+	}
+
+	total := new(big.Int)
+	for _, p := range active {
+		if w := weights[p.Name]; !w.IsZero() {
+			total.Add(total, w.ToBigInt())
+		}
+	}
+	if total.Sign() == 0 {
+		// Zero external delegation across all active Pillars (e.g. Genesis / fresh local
+		// testnet): fall back to each active Pillar's locked ZNN collateral (Amount).
+		for _, p := range active {
+			weights[p.Name] = p.Amount
+			if !p.Amount.IsZero() {
+				total.Add(total, p.Amount.ToBigInt())
+			}
+		}
+	}
+	return weights, total, nil
+}
+
+func computeEpochPillarWeights(
+	ctx abi_common.VmContext,
+	incMS *chain.MomentumStore,
+	active []*pillar.PillarInfo,
+	epoch uint64,
+	liveFallback map[string]common.Uint256,
+) (map[string]common.Uint256, *big.Int, error) {
+	weights := make(map[string]common.Uint256, len(active))
+	provider := ctx.EpochStatsProvider()
+	if provider != nil {
+		st, err := provider.EpochStats(incMS, epoch)
+		if err != nil {
+			return nil, nil, vmerr.InternalError(err)
+		}
+		if st == nil {
+			return nil, nil, vmerr.ErrSporkReadinessNotMet
+		}
+		for _, p := range active {
+			if pst, ok := st.Pillars[p.Name]; ok && pst != nil {
+				weights[p.Name] = pst.Weight
+			}
+		}
+	} else {
+		for _, p := range active {
+			weights[p.Name] = liveFallback[p.Name]
+		}
+	}
+
+	total := new(big.Int)
+	for _, p := range active {
+		if w := weights[p.Name]; !w.IsZero() {
+			total.Add(total, w.ToBigInt())
+		}
+	}
+	if total.Sign() == 0 {
+		for _, p := range active {
+			weights[p.Name] = p.Amount
+			if !p.Amount.IsZero() {
+				total.Add(total, p.Amount.ToBigInt())
+			}
+		}
+	}
+	return weights, total, nil
+}
+
+// checkHardForkVersionReadiness enforces D-2: >= HardForkReadinessStakeBps (8,500 = 85%)
+// of active Pillar stake weight MUST have continuously advertised MaxVersion >= reqVer
+// across the entire preceding HardForkReadinessEpochs (2) FULL completed epochs AND at
+// the live inclusion frontier.
+func checkHardForkVersionReadiness(
+	ctx abi_common.VmContext,
+	params *common.ProtocolParams,
+	reqVer uint16,
+) error {
+	incMS := abi_common.EffectiveInclusionMomentumStore(ctx)
+	if incMS == nil {
+		return vmerr.ErrSporkReadinessNotMet
+	}
+	active, err := pillar.ListActivePillarsFromStore(incMS)
+	if err != nil {
+		return vmerr.InternalError(err)
+	}
+	if len(active) == 0 {
+		return vmerr.ErrSporkReadinessNotMet
+	}
+
+	reqEpochs := params.HardForkReadinessEpochs()
+	reqBps := params.HardForkReadinessStakeBps()
+	curEpoch, err := resolveCurrentInclusionEpoch(ctx, incMS)
+	if err != nil {
+		return err
+	}
+	if reqEpochs > 0 && curEpoch <= reqEpochs {
+		return vmerr.ErrSporkReadinessNotMet
+	}
+
+	readySet := make(map[string]bool, len(active))
+	for _, p := range active {
+		pv, ok, err := pillar.GetPillarProtocolVersionFromStore(incMS, p.Name)
+		if err != nil {
+			return vmerr.InternalError(err)
+		}
+		if ok && pv.IsReadyForVersion(reqVer, curEpoch, reqEpochs) {
+			readySet[p.Name] = true
+		}
+	}
+
+	liveWeights, liveTotal, err := computeLivePillarWeights(ctx, incMS, active)
+	if err != nil {
+		return err
+	}
+	if liveTotal.Sign() <= 0 {
+		return vmerr.ErrSporkReadinessNotMet
+	}
+	liveReady := new(big.Int)
+	for _, p := range active {
+		if readySet[p.Name] {
+			if w := liveWeights[p.Name]; !w.IsZero() {
+				liveReady.Add(liveReady, w.ToBigInt())
+			}
+		}
+	}
+	if !satisfiesStakeBpsThreshold(liveReady, liveTotal, reqBps) {
+		return vmerr.ErrSporkReadinessNotMet
+	}
+
+	for e := curEpoch - reqEpochs; e < curEpoch; e++ {
+		epWeights, epTotal, err := computeEpochPillarWeights(ctx, incMS, active, e, liveWeights)
+		if err != nil {
+			return err
+		}
+		if epTotal.Sign() <= 0 {
+			return vmerr.ErrSporkReadinessNotMet
+		}
+		epReady := new(big.Int)
+		for _, p := range active {
+			if readySet[p.Name] {
+				if w := epWeights[p.Name]; !w.IsZero() {
+					epReady.Add(epReady, w.ToBigInt())
+				}
+			}
+		}
+		if !satisfiesStakeBpsThreshold(epReady, epTotal, reqBps) {
+			return vmerr.ErrSporkReadinessNotMet
+		}
+	}
+
+	return nil
+}
+
+func hasActivePurePQAuth(ms *chain.MomentumStore, incHeight uint64, addr types.Address) (bool, error) {
+	if ms == nil || addr == types.ZeroAddress {
+		return false, nil
+	}
+	rec, hasRec, err := ms.EffectiveAuthRecordAt(addr, incHeight)
+	if err != nil {
+		return false, vmerr.InternalError(err)
+	}
+	if hasRec && rec.HasActiveKey() {
+		return crypto.IsPurePQAlg(rec.ActiveAlgId), nil
+	}
+	if addr[0] == types.PQUserAddrByte {
+		cachedWire, hasCached, err := ms.GetAccountStore(addr).GetCachedPublicKey()
+		if err != nil {
+			return false, vmerr.InternalError(err)
+		}
+		if hasCached && len(cachedWire) > 0 {
+			return crypto.IsPurePQAlg(cachedWire[0]), nil
+		}
+	}
+	return false, nil
+}
+
+func resolveBridgeAdminFromStore(ms *chain.MomentumStore, params *common.ProtocolParams) (types.Address, error) {
+	k := bridge.BridgeInfoKey()
+	raw, ok, err := ms.GetAccountStore(types.BridgeContract).GetStorage(k[:])
+	if err != nil {
+		return types.ZeroAddress, vmerr.InternalError(err)
+	}
+	if !ok || len(raw) == 0 {
+		return bridge.DefaultBridgeInfo(params).Administrator, nil
+	}
+	bi := &bridge.BridgeInfo{}
+	if err := bridge.ABI().UnpackVariable(bi, "bridgeInfo", raw); err != nil {
+		return types.ZeroAddress, vmerr.InternalError(err)
+	}
+	return bi.Administrator, nil
+}
+
+// checkSunsetGovernancePQReadiness enforces ed25519-pokos-seed-rescue §4 #1:
+// ActivateSpork(#14) reverts with ErrSporkReadinessNotMet unless SporkAddress,
+// BridgeAdministrator (when BridgeAndLiquiditySpork is active and Administrator != 0),
+// and >= HardForkReadinessStakeBps (85%) of active Pillar stake (both BlockProducingAddress
+// and StakeAddress) already hold active pure-PQ ({0x01, 0x02, 0x03}) authorization at H_inc.
+func checkSunsetGovernancePQReadiness(
+	ctx abi_common.VmContext,
+	params *common.ProtocolParams,
+	incMask uint64,
+) error {
+	incMS := abi_common.EffectiveInclusionMomentumStore(ctx)
+	if incMS == nil {
+		return vmerr.ErrSporkReadinessNotMet
+	}
+	incH := abi_common.EffectiveInclusionHeight(ctx)
+
+	sporkAddr := abi_common.ResolveSporkAddress(params)
+	if ok, err := hasActivePurePQAuth(incMS, incH, sporkAddr); err != nil {
+		return err
+	} else if !ok {
+		return vmerr.ErrSporkReadinessNotMet
+	}
+
+	if (incMask & common.SporkBitBridgeAndLiquidity) != 0 {
+		bridgeAdmin, err := resolveBridgeAdminFromStore(incMS, params)
+		if err != nil {
+			return err
+		}
+		if bridgeAdmin != types.ZeroAddress {
+			if ok, err := hasActivePurePQAuth(incMS, incH, bridgeAdmin); err != nil {
+				return err
+			} else if !ok {
+				return vmerr.ErrSporkReadinessNotMet
+			}
+		}
+	}
+
+	active, err := pillar.ListActivePillarsFromStore(incMS)
+	if err != nil {
+		return vmerr.InternalError(err)
+	}
+	if len(active) == 0 {
+		return vmerr.ErrSporkReadinessNotMet
+	}
+	liveWeights, liveTotal, err := computeLivePillarWeights(ctx, incMS, active)
+	if err != nil {
+		return err
+	}
+	if liveTotal.Sign() <= 0 {
+		return vmerr.ErrSporkReadinessNotMet
+	}
+	pqReady := new(big.Int)
+	for _, p := range active {
+		prodOK, err := hasActivePurePQAuth(incMS, incH, p.BlockProducingAddress)
+		if err != nil {
+			return err
+		}
+		if !prodOK {
+			continue
+		}
+		stakeOK, err := hasActivePurePQAuth(incMS, incH, p.StakeAddress)
+		if err != nil {
+			return err
+		}
+		if !stakeOK {
+			continue
+		}
+		if w := liveWeights[p.Name]; !w.IsZero() {
+			pqReady.Add(pqReady, w.ToBigInt())
+		}
+	}
+	if !satisfiesStakeBpsThreshold(pqReady, liveTotal, params.HardForkReadinessStakeBps()) {
+		return vmerr.ErrSporkReadinessNotMet
+	}
+	return nil
 }

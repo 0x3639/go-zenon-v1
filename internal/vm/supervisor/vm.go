@@ -18,7 +18,11 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/auth_registry"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/bridge"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/pillar"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/ptlc"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/swap"
 	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
@@ -377,6 +381,15 @@ func (vm *VM) ApplySend(ctx *AccountVmContext, block *nom.AccountBlock) error {
 				}
 			}
 		}
+		incMask, err := ctx.InclusionSporkMaskErr()
+		if err != nil {
+			return vmerr.InternalError(err)
+		}
+		if (incMask & common.SporkBitLegacyCryptoSunset) != 0 {
+			if err := checkInclusionSunsetSendRules(ctx, block, incMask); err != nil {
+				return err
+			}
+		}
 		if err := method.ValidateSendBlock(block); err != nil {
 			return err
 		}
@@ -541,6 +554,86 @@ func checkSporkGatedSendRules(block *nom.AccountBlock) error {
 		}
 		if _, err := crypto.DecompressPubkey(raw); err != nil {
 			return vmerr.ErrInvalidCompressedECDSAPubKey
+		}
+	}
+
+	return nil
+}
+
+// checkInclusionSunsetSendRules enforces Spork #14 (LegacyCryptoSunsetSpork)
+// send-block disablement strictly at InclusionMomentumHeight (H_inc >= H_sunset,
+// never block.MomentumAcknowledged.Height, R4-03 / DEEZ-B02 / B12) across
+// BridgeContract, SwapContract, PillarContract.RegisterLegacy, and PtlcContract.
+func checkInclusionSunsetSendRules(ctx *AccountVmContext, block *nom.AccountBlock, incMask uint64) error {
+	if block == nil || len(block.Data) < 4 {
+		return nil
+	}
+	var sel [4]byte
+	copy(sel[:], block.Data[:4])
+
+	switch block.ToAddress {
+	case types.BridgeContract:
+		switch sel {
+		case bridge.SelectorWrapToken,
+			bridge.SelectorUpdateWrapRequest,
+			bridge.SelectorUnwrapToken,
+			bridge.SelectorRedeem,
+			bridge.SelectorChangeTssECDSAPubKey:
+			return vmerr.ErrABLegacyCryptoDisabled
+		case bridge.SelectorHalt:
+			if incMS := ctx.InclusionMomentumStore(); incMS != nil {
+				k := bridge.BridgeInfoKey()
+				raw, ok, err := incMS.GetAccountStore(types.BridgeContract).GetStorage(k[:])
+				if err != nil {
+					return vmerr.InternalError(err)
+				}
+				admin := bridge.DefaultBridgeInfo(ctx.Params()).Administrator
+				if ok && len(raw) > 0 {
+					bi := &bridge.BridgeInfo{}
+					if uErr := bridge.ABI().UnpackVariable(bi, "bridgeInfo", raw); uErr == nil {
+						admin = bi.Administrator
+					}
+				}
+				if block.Address != admin {
+					return vmerr.ErrABLegacyCryptoDisabled
+				}
+			}
+		}
+
+	case types.SwapContract:
+		if sel == swap.SelectorRetrieveAssets {
+			return vmerr.ErrABLegacyCryptoDisabled
+		}
+
+	case types.PillarContract:
+		if sel == pillar.SelectorRegisterLegacy {
+			return vmerr.ErrABLegacyCryptoDisabled
+		}
+
+	case types.PtlcContract:
+		switch sel {
+		case ptlc.SelectorCreate:
+			var p ptlc.CreateParam
+			if err := ptlc.ABI().UnpackMethod(&p, "Create", block.Data); err != nil {
+				return vmerr.ErrUnpackError
+			}
+			if p.PointType <= ptlc.PointTypeSecp256k1Point {
+				return vmerr.ErrABLegacyCryptoDisabled
+			}
+		case ptlc.SelectorCreateWithReclaimLock:
+			var p ptlc.CreateWithReclaimLockParam
+			if err := ptlc.ABI().UnpackMethod(&p, "CreateWithReclaimLock", block.Data); err != nil {
+				return vmerr.ErrUnpackError
+			}
+			if p.PointType <= ptlc.PointTypeSecp256k1Point || p.ReclaimPointType <= ptlc.PointTypeSecp256k1Point {
+				return vmerr.ErrABLegacyCryptoDisabled
+			}
+		case ptlc.SelectorUnlock, ptlc.SelectorProxyUnlock, ptlc.SelectorReclaimWithSignature:
+			// Classical PTLC {0, 1, 2} witnesses are 32B or 64B (and until Spork #13
+			// BitcoinAndEdgeSpork activates PQ SigLock types 3..4, all PTLC unlocks are classical).
+			if (incMask & common.SporkBitBitcoinAndEdge) == 0 {
+				return vmerr.ErrABLegacyCryptoDisabled
+			}
 		}
 	}
 

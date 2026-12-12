@@ -517,6 +517,14 @@ func (mp *MomentumPool) Hash() types.Hash {
 	return mp.nomStore.Frontier().Hash
 }
 
+func (mp *MomentumPool) isPreSunsetAnchor(height uint64) bool {
+	if mp == nil || mp.params == nil {
+		return false
+	}
+	anchor := mp.params.SunsetAnchor()
+	return anchor.Enabled && height < anchor.Height
+}
+
 // SetFinalityHook installs (or clears when fn == nil) an engine-owned finality
 // calculator invoked on every committed momentum height to advance NomStore's
 // monotonic FinalityWatermark (spec/02 §7, P3-04). When fn != nil and mp already
@@ -530,7 +538,7 @@ func (mp *MomentumPool) SetFinalityHook(fn func(frontierHeight uint64) uint64) {
 		return
 	}
 	mp.finalityHook.Store(&fn)
-	if h := mp.nomStore.Height(); h > 0 {
+	if h := mp.nomStore.Height(); h > 0 && !mp.isPreSunsetAnchor(h) {
 		if fin := fn(h); fin > 0 {
 			mp.nomStore.SetFinalizedHeight(fin)
 		}
@@ -538,7 +546,7 @@ func (mp *MomentumPool) SetFinalityHook(fn func(frontierHeight uint64) uint64) {
 }
 
 func (mp *MomentumPool) advanceFinalityLocked(frontierHeight uint64) {
-	if frontierHeight == 0 {
+	if frontierHeight == 0 || mp.isPreSunsetAnchor(frontierHeight) {
 		return
 	}
 	if p := mp.finalityHook.Load(); p != nil && *p != nil {
@@ -550,8 +558,14 @@ func (mp *MomentumPool) advanceFinalityLocked(frontierHeight uint64) {
 
 // SetFinalizedHeight advances the monotonic FinalityWatermark on NomStore. A
 // height at or below the current watermark, or above the committed frontier
-// (for example one a concurrent rollback has just removed), is ignored.
+// (for example one a concurrent rollback has just removed), is ignored. While
+// an enabled SunsetAnchorCheckpoint has not yet been reached by the local
+// frontier, pre-anchor classical state remains unanchored and does not advance
+// FinalityWatermark (DEEZ-B11).
 func (mp *MomentumPool) SetFinalizedHeight(height uint64) {
+	if mp.isPreSunsetAnchor(mp.nomStore.Height()) {
+		return
+	}
 	mp.nomStore.SetFinalizedHeight(height)
 }
 

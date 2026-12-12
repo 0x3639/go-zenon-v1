@@ -59,6 +59,10 @@ type ApplyOptions struct {
 	// AuthRegistryContract overlay for InclusionHeight (avoiding redundant Step-0
 	// recomputation across multi-block slot selection and MomentumVM execution).
 	Step0Prepared bool
+	// InclusionSporkMask optionally supplies a precomputed inclusion-height spork
+	// mask when HasInclusionSporkMask is true, avoiding per-block spork overlay reads.
+	InclusionSporkMask    uint64
+	HasInclusionSporkMask bool
 }
 
 // DefaultApplyOptions returns the strict standalone admission options for an
@@ -289,6 +293,8 @@ func (s *Supervisor) ApplyBlock(
 		SporkHeight:            work.MomentumAcknowledged.Height,
 		InclusionHeight:        incH,
 		InclusionMomentumStore: opts.InclusionMomentumStore,
+		InclusionSporkMask:     opts.InclusionSporkMask,
+		HasInclusionSporkMask:  opts.HasInclusionSporkMask,
 		Params:                 params,
 		EpochStats:             s.epochStats,
 		ChainCache:             s.chainCache,
@@ -604,6 +610,8 @@ func (s *Supervisor) VerifyAndApplyContractReceive(
 		SporkHeight:            external.MomentumAcknowledged.Height,
 		InclusionHeight:        incH,
 		InclusionMomentumStore: incMomStore,
+		InclusionSporkMask:     opts.InclusionSporkMask,
+		HasInclusionSporkMask:  opts.HasInclusionSporkMask,
 		Params:                 params,
 		EpochStats:             s.epochStats,
 		ChainCache:             s.chainCache,

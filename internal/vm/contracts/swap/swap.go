@@ -316,6 +316,15 @@ func (m *RetrieveAssetsMethod) ValidateSendBlock(block *nom.AccountBlock) error 
 }
 
 func (m *RetrieveAssetsMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+	params := m.params
+	if ctx.Params() != nil {
+		params = ctx.Params()
+	}
+	if sunset, err := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, params); err != nil {
+		return nil, err
+	} else if sunset {
+		return nil, vmerr.ErrABLegacyCryptoDisabled
+	}
 	_, keyIdHash, err := m.validateSend(sendBlock, false)
 	if err != nil {
 		return nil, err
@@ -323,10 +332,6 @@ func (m *RetrieveAssetsMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 	frontier := ctx.FrontierMomentum()
 	if frontier == nil {
 		return nil, vmerr.ErrInvalidArguments
-	}
-	params := m.params
-	if ctx.Params() != nil {
-		params = ctx.Params()
 	}
 
 	deposit, err := GetSwapEntry(ctx, keyIdHash)

@@ -1071,11 +1071,11 @@ func TestPhase1AParamsDefaultsValidationAndSporkMask64(t *testing.T) {
 	if p.MomentumVersionV3() != 3 || cfg.MomentumVersionV3 != 3 {
 		t.Fatalf("MomentumVersionV3 = %d, want 3", p.MomentumVersionV3())
 	}
-	if p.Phase1ASporksEnabled() {
-		t.Fatal("Phase1ASporksEnabled must default to false until PR-PQ-06 lands all enforcement hooks")
+	if !p.Phase1ASporksEnabled() {
+		t.Fatal("Phase1ASporksEnabled must default to true once PR-PQ-06 lands all enforcement hooks")
 	}
-	if p.EffectiveMaxProtocolVersion() != ProtocolVersionPhase10 {
-		t.Fatalf("EffectiveMaxProtocolVersion(disabled) = %d, want %d", p.EffectiveMaxProtocolVersion(), ProtocolVersionPhase10)
+	if p.EffectiveMaxProtocolVersion() != CurrentProtocolVersion {
+		t.Fatalf("EffectiveMaxProtocolVersion(default) = %d, want %d", p.EffectiveMaxProtocolVersion(), CurrentProtocolVersion)
 	}
 	if p.HardForkEnforcementDelay() != 8_640 {
 		t.Fatalf("HardForkEnforcementDelay = %d, want 8640", p.HardForkEnforcementDelay())
@@ -1115,26 +1115,26 @@ func TestPhase1AParamsDefaultsValidationAndSporkMask64(t *testing.T) {
 		if !p.IsPhase1ASpork(s.ID) {
 			t.Fatalf("IsPhase1ASpork(%s) = false", s.Name)
 		}
-		if p.IsSporkImplemented(s.ID) {
-			t.Fatalf("IsSporkImplemented(%s) must be false when Phase1ASporksEnabled=false", s.Name)
+		if !p.IsSporkImplemented(s.ID) {
+			t.Fatalf("IsSporkImplemented(%s) must be true when Phase1ASporksEnabled=true", s.Name)
+		}
+		if !p.RequiresHardForkDelay(s.ID) {
+			t.Fatalf("RequiresHardForkDelay(%s) = false", s.Name)
 		}
 	}
 
-	enabled, err := p.With(func(c *ProtocolParamsConfig) {
-		c.Phase1ASporksEnabled = true
+	disabled, err := p.With(func(c *ProtocolParamsConfig) {
+		c.Phase1ASporksEnabled = false
 	})
 	if err != nil {
-		t.Fatalf("enabling Phase1ASporksEnabled failed: %v", err)
+		t.Fatalf("disabling Phase1ASporksEnabled failed: %v", err)
 	}
-	if enabled.EffectiveMaxProtocolVersion() != CurrentProtocolVersion {
-		t.Fatalf("EffectiveMaxProtocolVersion(enabled) = %d, want %d", enabled.EffectiveMaxProtocolVersion(), CurrentProtocolVersion)
+	if disabled.EffectiveMaxProtocolVersion() != ProtocolVersionPhase10 {
+		t.Fatalf("EffectiveMaxProtocolVersion(disabled) = %d, want %d", disabled.EffectiveMaxProtocolVersion(), ProtocolVersionPhase10)
 	}
 	for _, s := range p1a {
-		if !enabled.IsSporkImplemented(s.ID) {
-			t.Fatalf("enabled.IsSporkImplemented(%s) = false", s.Name)
-		}
-		if !enabled.RequiresHardForkDelay(s.ID) {
-			t.Fatalf("enabled.RequiresHardForkDelay(%s) = false", s.Name)
+		if disabled.IsSporkImplemented(s.ID) {
+			t.Fatalf("disabled.IsSporkImplemented(%s) must be false when Phase1ASporksEnabled=false", s.Name)
 		}
 	}
 	if p.RequiresHardForkDelay(cfg.DynamicPlasmaSporkID) {
@@ -1149,7 +1149,7 @@ func TestPhase1AParamsDefaultsValidationAndSporkMask64(t *testing.T) {
 	}
 	// Deferred Phase 1B-1D sporks (#11..#13) remain unimplemented so ErrUnknownActiveSpork halts fail-closed.
 	for _, deferredID := range [][32]byte{cfg.MomentumMahiPQSporkID, cfg.ProofFirstZenoSporkID, cfg.BitcoinAndEdgeSporkID} {
-		if enabled.IsSporkImplemented(deferredID) || enabled.IsPhase1ASpork(deferredID) {
+		if p.IsSporkImplemented(deferredID) || p.IsPhase1ASpork(deferredID) {
 			t.Fatalf("deferred Phase 1B-1D spork %x unexpectedly reported as implemented", deferredID)
 		}
 	}

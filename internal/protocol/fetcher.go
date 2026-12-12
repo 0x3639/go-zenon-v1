@@ -202,7 +202,10 @@ type FetcherConfig struct {
 	OnImported func(dm *nom.DetailedMomentum)
 	// OnFatalError is invoked when canonical state becomes uncertain or an unknown active spork halts tip import.
 	OnFatalError func(error)
-	Clock        common.Clock
+	// Params optionally supplies ProtocolParams so pre-SunsetAnchor tip gossip
+	// is refused until the Downloader anchors canonical history at SunsetAnchorCheckpoint.
+	Params *common.ProtocolParams
+	Clock  common.Clock
 }
 
 // Fetcher handles gossiped NewBlockMsg (0x17) admission and NewBlockHashesMsg
@@ -374,9 +377,24 @@ func (f *Fetcher) EnqueueRequested(origin p2p.NodeID, dm *nom.DetailedMomentum) 
 	return f.enqueue(origin, dm, true)
 }
 
+func (f *Fetcher) isPreSunsetAnchor() bool {
+	if f.cfg.Params == nil || f.cfg.CurrentHead == nil {
+		return false
+	}
+	anchor := f.cfg.Params.SunsetAnchor()
+	if !anchor.Enabled {
+		return false
+	}
+	_, headHeight := f.cfg.CurrentHead()
+	return headHeight < anchor.Height
+}
+
 func (f *Fetcher) enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum, requested bool) (bool, error) {
 	if dm == nil || dm.Momentum == nil {
 		return false, ErrNilBlock
+	}
+	if f.isPreSunsetAnchor() {
+		return false, ErrFetcherNotSynced
 	}
 	m := dm.Momentum
 	if f.cfg.HasMomentum != nil && f.cfg.HasMomentum(m.Hash) {
@@ -478,7 +496,7 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 	if len(hashes) > MaxHashFetch {
 		hashes = hashes[:MaxHashFetch]
 	}
-	if len(hashes) == 0 {
+	if len(hashes) == 0 || f.isPreSunsetAnchor() {
 		return 0
 	}
 

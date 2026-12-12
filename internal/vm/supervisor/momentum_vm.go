@@ -206,6 +206,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 	executedBlocks := make([]*nom.AccountBlock, len(detailed.AccountBlocks))
 	var contractSendIdxs []int
 	var executedDescendants map[types.AccountHeader]*nom.AccountBlock
+	sporkMutatedInMom := false
 
 	for i, blk := range detailed.AccountBlocks {
 		if blk == nil {
@@ -244,6 +245,8 @@ func (mvm *MomentumVM) ApplyMomentum(
 			InclusionHeight:        m.Height,
 			InclusionMomentumStore: momStore,
 			Step0Prepared:          true,
+			InclusionSporkMask:     incMask,
+			HasInclusionSporkMask:  !sporkMutatedInMom,
 		}
 
 		tx, err := mvm.supervisor.ApplyBlock(blockVctx, blk, applyOpts)
@@ -258,6 +261,10 @@ func (mvm *MomentumVM) ApplyMomentum(
 				}
 			}
 			return nil, vmerr.UncommittedBodyError(err)
+		}
+
+		if blk.Address == types.SporkContract && blk.BlockType == nom.BlockTypeContractReceive {
+			sporkMutatedInMom = true
 		}
 
 		storedAccountPatch, err := buildStoredAccountPatch(tx.Block, tx.Changes)

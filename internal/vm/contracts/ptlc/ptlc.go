@@ -584,10 +584,21 @@ func (m *CreateMethod) ValidateSendBlock(block *nom.AccountBlock) error {
 	return err
 }
 
+func isClassicalPtlcPointType(pt uint8) bool {
+	return pt <= PointTypeSecp256k1Point
+}
+
 func (m *CreateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.AccountBlock) ([]*nom.AccountBlock, error) {
 	param, err := m.validateSend(sendBlock, false)
 	if err != nil {
 		return nil, err
+	}
+	if isClassicalPtlcPointType(param.PointType) {
+		if sunset, sErr := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, nil); sErr != nil {
+			return nil, sErr
+		} else if sunset {
+			return nil, vmerr.ErrABLegacyCryptoDisabled
+		}
 	}
 	frontier := ctx.FrontierMomentum()
 	if frontier == nil {
@@ -675,6 +686,13 @@ func (m *CreateWithReclaimLockMethod) ReceiveBlock(ctx abi_common.VmContext, sen
 	if err != nil {
 		return nil, err
 	}
+	if isClassicalPtlcPointType(param.PointType) || isClassicalPtlcPointType(param.ReclaimPointType) {
+		if sunset, sErr := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, nil); sErr != nil {
+			return nil, sErr
+		} else if sunset {
+			return nil, vmerr.ErrABLegacyCryptoDisabled
+		}
+	}
 	frontier := ctx.FrontierMomentum()
 	if frontier == nil {
 		return nil, vmerr.ErrInvalidArguments
@@ -726,6 +744,13 @@ func receiveUnlock(
 	entry, err := GetPtlcInfo(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if isClassicalPtlcPointType(entry.PointType) {
+		if sunset, sErr := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, fallbackParams); sErr != nil {
+			return nil, sErr
+		} else if sunset {
+			return nil, vmerr.ErrABLegacyCryptoDisabled
+		}
 	}
 	pqActive := pqAccountsActive || (ctx.SporkMask()&uint64(pow.SporkBitPQAccounts)) != 0
 	if !IsPayableDestinationForEra(dest, pqActive) {
@@ -917,10 +942,23 @@ func (m *ReclaimMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Ac
 	if entry.TimeLocked != sendBlock.Address {
 		return nil, vmerr.ErrPermissionDenied
 	}
-	if _, hasReclaim, err := GetPtlcReclaimLock(ctx, id); err != nil {
+	reclaimLock, hasReclaim, err := GetPtlcReclaimLock(ctx, id)
+	if err != nil {
 		return nil, err
-	} else if hasReclaim {
-		return nil, vmerr.ErrReclaimSignatureRequired
+	}
+	if hasReclaim {
+		// Pre-sunset: Reclaim(id) requires ReclaimWithSignature when a reclaim lock exists.
+		// Post-sunset (H_inc >= H_sunset, R4-03): classical {0, 1, 2} ReclaimWithSignature
+		// is disabled, so expired PTLCs may be reclaimed directly by entry.TimeLocked
+		// (authenticated by TimeLocked's post-sunset PQ key) and MUST delete both [0x01]
+		// and [0x02] so zero funds are stranded and zero [0x02] keys leak in smt-v1!
+		sunset, sErr := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, nil)
+		if sErr != nil {
+			return nil, sErr
+		}
+		if !sunset || (reclaimLock != nil && !isClassicalPtlcPointType(reclaimLock.PointType)) {
+			return nil, vmerr.ErrReclaimSignatureRequired
+		}
 	}
 	now := int64(frontier.TimestampUnix)
 	if now < entry.ExpirationTime {
@@ -929,6 +967,11 @@ func (m *ReclaimMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Ac
 
 	if err := DeletePtlcInfo(ctx, id); err != nil {
 		return nil, err
+	}
+	if hasReclaim {
+		if err := DeletePtlcReclaimLock(ctx, id); err != nil {
+			return nil, err
+		}
 	}
 	blk := ctx.EmitContractSend(entry.TimeLocked, entry.TokenStandard, entry.Amount, nil)
 	return []*nom.AccountBlock{blk}, nil
@@ -998,6 +1041,13 @@ func (m *ReclaimWithSignatureMethod) ReceiveBlock(ctx abi_common.VmContext, send
 	}
 	if !hasReclaim {
 		return nil, vmerr.ErrNoReclaimLock
+	}
+	if isClassicalPtlcPointType(reclaimLock.PointType) {
+		if sunset, sErr := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, m.params); sErr != nil {
+			return nil, sErr
+		} else if sunset {
+			return nil, vmerr.ErrABLegacyCryptoDisabled
+		}
 	}
 	now := int64(frontier.TimestampUnix)
 	if now < entry.ExpirationTime {

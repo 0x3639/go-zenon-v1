@@ -509,6 +509,20 @@ func (kp *PQKeyPair) Zeroize() {
 	kp.mldsaPriv = nil
 }
 
+// SignLegacyEd25519 produces a raw 64-byte RFC 8032 Ed25519 signature over msg32
+// strictly when kp.algID == AlgEd25519 (for pre-Spork #10 v1 AccountBlocks and
+// Momentum v1..v2 headers), returning ErrUnsupportedPQAlg for all non-Ed25519 suites.
+func (kp *PQKeyPair) SignLegacyEd25519(msg32 []byte) ([Ed25519SigSize]byte, error) {
+	var zero [Ed25519SigSize]byte
+	if kp == nil || kp.algID != AlgEd25519 {
+		return zero, ErrUnsupportedPQAlg
+	}
+	if len(msg32) != 32 {
+		return zero, ErrInvalidBoundMsgLen
+	}
+	return SignEd25519(kp.edPriv, msg32)
+}
+
 // SignBound produces the canonical wire signature ([algID] || rawSig) over
 // BoundSigningDigest(domainCtx, kp.pubWire, msg32) using hedged CSPRNG randomness
 // from crypto/rand for all PQ suites (ML-DSA-44, FN-DSA-512, SLH-DSA-SHAKE-128s,

@@ -523,6 +523,11 @@ func (m *HaltMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Accou
 		return nil, vmerr.ErrBridgeHalted
 	}
 	if sendBlock.Address != bi.Administrator {
+		if sunset, sErr := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, m.params); sErr != nil {
+			return nil, sErr
+		} else if sunset {
+			return nil, vmerr.ErrABLegacyCryptoDisabled
+		}
 		msgHash, err := HaltMessageHash(resolveChainID(ctx, m.params), bi.TssNonce)
 		if err != nil {
 			return nil, err
@@ -712,6 +717,11 @@ func (m *ChangeTssECDSAPubKeyMethod) ValidateSendBlock(block *nom.AccountBlock) 
 }
 
 func (m *ChangeTssECDSAPubKeyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+	if sunset, err := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, m.params); err != nil {
+		return nil, err
+	} else if sunset {
+		return nil, vmerr.ErrABLegacyCryptoDisabled
+	}
 	p, pubBytes, err := m.validateSend(sendBlock, false)
 	if err != nil {
 		return nil, err

@@ -449,11 +449,13 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 		ImportBatch:       reorg.ApplyAttributedBatch,
 		PreverifyBatch:    pipe.Preverify,
 		ImportPreverified: reorg.ApplyAttributedBatchPreverified,
+		RecoverPreAnchor:  reorg.RecoverPreAnchorChain,
 		Quarantine:        reorg.Quarantine(),
 		PeerAddr:          pm.peerRemoteAddr,
 		MinPeers:          cfg.MinPeers,
 		OnDropPeer:        pm.dropPeer,
 		OnFatalError:      cfg.OnFatalError,
+		Params:            params,
 		Clock:             clk,
 		Logger:            cfg.Logger,
 		SpillDir:          cfg.SpillDir,
@@ -484,6 +486,7 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 			pm.BroadcastMomentum(dm, true)
 		},
 		OnFatalError: cfg.OnFatalError,
+		Params:       params,
 		Clock:        clk,
 	})
 

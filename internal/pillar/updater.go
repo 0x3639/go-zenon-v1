@@ -3,18 +3,22 @@ package pillar
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
-	"fmt"
 	"math"
+	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
+	pillar_contract "github.com/0x3639/go-zenon-v1/internal/vm/contracts/pillar"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
 	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
@@ -121,6 +125,29 @@ func (ar *AutoReceiver) NextContractIndex() int {
 // are halted after an unrecoverable reorg (chain.ErrAccountPoolAdmissionHalted),
 // the pass stops and returns the receives generated so far together with that
 // error instead of treating the contract as merely empty (LUP-196).
+func (ar *AutoReceiver) activeEmbeddedContracts() []types.Address {
+	if ar == nil || ar.mp == nil {
+		return types.EmbeddedContractsList()
+	}
+	frontierStore, release := ar.mp.GetFrontierMomentumStore()
+	if frontierStore == nil {
+		return types.EmbeddedContractsList()
+	}
+	defer release()
+
+	var params *common.ProtocolParams
+	if ar.sup != nil {
+		params = ar.sup.Params()
+	}
+	hh, err := frontierStore.Identifier()
+	if err == nil && hh.Height > 0 {
+		if incMask, mErr := frontierStore.SporkMaskAtHeight(hh.Height+1, params); mErr == nil {
+			return types.EmbeddedContractsForSporkMask(incMask)
+		}
+	}
+	return types.EmbeddedContractsForSporkMask(frontierStore.SporkMask())
+}
+
 func (ar *AutoReceiver) GenerateRoundRobin(ctx context.Context, maxPerPass int) ([]*nom.AccountBlock, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -129,8 +156,11 @@ func (ar *AutoReceiver) GenerateRoundRobin(ctx context.Context, maxPerPass int) 
 		maxPerPass = DefaultMaxAutoReceivesPerPass
 	}
 
-	contracts := types.EmbeddedContractsList()
+	contracts := ar.activeEmbeddedContracts()
 	totalContracts := len(contracts)
+	if totalContracts == 0 {
+		return nil, nil
+	}
 	var generated []*nom.AccountBlock
 	consecutiveEmpty := 0
 
@@ -140,8 +170,8 @@ func (ar *AutoReceiver) GenerateRoundRobin(ctx context.Context, maxPerPass int) 
 		}
 
 		ar.mu.Lock()
-		idx := ar.rrIdx
-		ar.rrIdx = (ar.rrIdx + 1) % totalContracts
+		idx := ar.rrIdx % totalContracts
+		ar.rrIdx = (idx + 1) % totalContracts
 		ar.mu.Unlock()
 
 		contractAddr := contracts[idx]
@@ -216,39 +246,15 @@ func (ar *AutoReceiver) generateNextForContractFenced(contractAddr types.Address
 		return nil, err
 	}
 
-	acctFrontier, err := acctStore.Identifier()
-	if err != nil {
-		return nil, err
+	// Route both first-in-pool and chained receives through Supervisor.GenerateContractReceive,
+	// which layers PrepareStep0AuthOverlay for AuthRegistryContract (#14) underneath
+	// AccountPool's uncommitted chain (F-02, H-3).
+	vctx := verifier.NewStoreContext(frontierStore, ar.mp, ar.ap, ar.sup.Params()).
+		WithInclusionHeight(frontierMom.Height + 1)
+	if ar.storeLoader != nil {
+		vctx = vctx.WithMomentumStoreLoader(ar.storeLoader)
 	}
-	committedFrontier, err := frontierStore.GetAccountStore(contractAddr).Identifier()
-	if err != nil {
-		return nil, err
-	}
-
-	var tx *chain.AccountBlockTransaction
-	var fatalErr error
-
-	if acctFrontier == committedFrontier {
-		vctx := verifier.NewStoreContext(frontierStore, ar.mp, ar.ap, ar.sup.Params())
-		if ar.storeLoader != nil {
-			vctx = vctx.WithMomentumStoreLoader(ar.storeLoader)
-		}
-		tx, _, fatalErr = ar.sup.GenerateContractReceive(vctx, contractAddr, frontHdr.Hash, types.ZeroHashHeight, ar.storeLoader)
-	} else {
-		// Contract already has uncommitted ContractReceive(s) in AccountPool:
-		// chain the next FIFO receive directly on top of acctStore's uncommitted state.
-		vmCtx := supervisor.NewAccountVmContext(supervisor.AccountVmContextConfig{
-			Address:          contractAddr,
-			BaseAccountStore: acctStore,
-			MomentumStore:    frontierStore,
-			Params:           ar.sup.Params(),
-			EpochStats:       ar.epochStats,
-			ChainCache:       ar.mp.ChainCache(),
-			StoreLoader:      ar.storeLoader,
-		})
-		defer vmCtx.Release()
-		tx, fatalErr = ar.generateChainedSafe(vmCtx, frontHdr.Hash)
-	}
+	tx, _, fatalErr := ar.sup.GenerateContractReceive(vctx, contractAddr, frontHdr.Hash, types.ZeroHashHeight, ar.storeLoader)
 	if fatalErr != nil || tx == nil || tx.Block == nil {
 		return nil, fatalErr
 	}
@@ -263,20 +269,6 @@ func (ar *AutoReceiver) generateNextForContractFenced(contractAddr types.Address
 		return nil, err
 	}
 	return tx.Block, nil
-}
-
-func (ar *AutoReceiver) generateChainedSafe(
-	vmCtx *supervisor.AccountVmContext,
-	fromBlockHash types.Hash,
-) (tx *chain.AccountBlockTransaction, fatalErr error) {
-	defer func() {
-		if r := recover(); r != nil {
-			tx = nil
-			fatalErr = fmt.Errorf("%w: %v", vmerr.ErrVmRunPanic, r)
-		}
-	}()
-	genTx, _, fErr := ar.sup.VM().GenerateEmbeddedReceive(vmCtx, fromBlockHash, types.ZeroHashHeight)
-	return genTx, fErr
 }
 
 // -----------------------------------------------------------------------------
@@ -331,14 +323,16 @@ func ComputeUpdatePlasma(basePlasma, nextFusionPrice, availableFusion uint64, is
 
 // ContractUpdaterConfig configures a Dynamic Plasma ContractUpdater.
 type ContractUpdaterConfig struct {
-	MomentumPool *chain.MomentumPool
-	AccountPool  *chain.AccountPool
-	Supervisor   *supervisor.Supervisor
-	CoinbaseKey  *wallet.KeyPair
-	Params       *common.ProtocolParams
-	StoreLoader  verifier.MomentumStoreLoader // optional; defaults to MomentumPool.GetMomentumStoreAt (#74)
-	// OnGenerated is optionally called outside all locks when an Update() send
-	// block is inserted into or replaces an underpriced block in AccountPool.
+	MomentumPool   *chain.MomentumPool
+	AccountPool    *chain.AccountPool
+	Supervisor     *supervisor.Supervisor
+	CoinbaseKey    *wallet.KeyPair
+	CoinbaseSigner wallet.BlockSigner // optional PQ / polymorphic signer; defaults to CoinbaseKey when nil
+	Params         *common.ProtocolParams
+	StoreLoader    verifier.MomentumStoreLoader // optional; defaults to MomentumPool.GetMomentumStoreAt (#74)
+	// OnGenerated is optionally called outside all locks when an Update() or
+	// SetMaxProtocolVersion() send block is inserted into or replaces an
+	// underpriced block in AccountPool.
 	OnGenerated func(block *nom.AccountBlock)
 }
 
@@ -346,6 +340,13 @@ type ContractUpdaterConfig struct {
 type UpdateRunResult struct {
 	Replaced  *nom.AccountBlock   // non-nil if the lowest underpriced coinbase Update() was replaced
 	Scheduled []*nom.AccountBlock // newly scheduled Update() send blocks in UpdatableContracts order
+}
+
+type attestPoWTarget struct {
+	chainID  uint64
+	addr     types.Address
+	prevHash types.Hash
+	useV2    bool
 }
 
 // ContractUpdater schedules coinbase Update() calls across UpdatableContracts
@@ -358,6 +359,7 @@ type ContractUpdater struct {
 	ap          *chain.AccountPool
 	sup         *supervisor.Supervisor
 	coinbase    *wallet.KeyPair
+	signer      wallet.BlockSigner
 	params      *common.ProtocolParams
 	storeLoader verifier.MomentumStoreLoader
 	onGenerated func(block *nom.AccountBlock)
@@ -365,6 +367,23 @@ type ContractUpdater struct {
 	// afterPlanSnapshot is a test seam invoked right after Run pins its
 	// planning frontier snapshot (nil in production).
 	afterPlanSnapshot func()
+
+	// Off-slot resumable background PoW state for unfused SetMaxProtocolVersion
+	// attestations so PoW search never blocks or stalls slot production (H-1).
+	powMu         sync.Mutex
+	powWG         sync.WaitGroup
+	powClosed     bool
+	powRunning    bool
+	powGen        uint64
+	powCancel     context.CancelFunc
+	powDoneCh     chan struct{}
+	powTarget     attestPoWTarget
+	powNextCtr    atomic.Uint64
+	powSearchDiff uint64
+	powSolved     bool
+	powSolvedDiff uint64
+	powNonce      nom.Nonce
+	powEquiX      []byte
 }
 
 // NewContractUpdater constructs a ContractUpdater.
@@ -378,7 +397,11 @@ func NewContractUpdater(cfg ContractUpdaterConfig) (*ContractUpdater, error) {
 	if cfg.Supervisor == nil {
 		return nil, ErrNilSupervisor
 	}
-	if cfg.CoinbaseKey == nil || len(cfg.CoinbaseKey.Public) != 32 || len(cfg.CoinbaseKey.Private) != 64 {
+	signer := cfg.CoinbaseSigner
+	if signer == nil && cfg.CoinbaseKey != nil {
+		signer = cfg.CoinbaseKey
+	}
+	if signer == nil || !signer.Valid() {
 		return nil, ErrNilProducerKey
 	}
 	params := cfg.Params
@@ -390,10 +413,241 @@ func NewContractUpdater(cfg ContractUpdaterConfig) (*ContractUpdater, error) {
 		ap:          cfg.AccountPool,
 		sup:         cfg.Supervisor,
 		coinbase:    cfg.CoinbaseKey,
+		signer:      signer,
 		params:      params,
 		storeLoader: historicalStoreLoader(cfg.MomentumPool, cfg.StoreLoader),
 		onGenerated: cfg.OnGenerated,
 	}, nil
+}
+
+func (cu *ContractUpdater) coinbaseAddress() types.Address {
+	if cu.signer != nil {
+		return cu.signer.SignerAddress()
+	}
+	if cu.coinbase != nil {
+		return cu.coinbase.Address
+	}
+	return types.ZeroAddress
+}
+
+// StopBackgroundPoW cancels any in-flight background PoW search and blocks until
+// all background workers exit cleanly, WITHOUT permanently disabling future PoW
+// searches if the worker is subsequently restarted.
+func (cu *ContractUpdater) StopBackgroundPoW() {
+	if cu == nil {
+		return
+	}
+	cu.powMu.Lock()
+	cancel := cu.powCancel
+	cu.powCancel = nil
+	cu.powMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	cu.powWG.Wait()
+}
+
+// Close permanently shuts down background PoW workers on this ContractUpdater.
+// Safe to call multiple times.
+func (cu *ContractUpdater) Close() {
+	if cu == nil {
+		return
+	}
+	cu.powMu.Lock()
+	cu.powClosed = true
+	cancel := cu.powCancel
+	cu.powCancel = nil
+	cu.powMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	cu.powWG.Wait()
+}
+
+// WaitBackgroundPoW waits for any currently active background attestation PoW
+// search to finish (or ctx cancellation). Returns nil immediately when idle.
+func (cu *ContractUpdater) WaitBackgroundPoW(ctx context.Context) error {
+	if cu == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cu.powMu.Lock()
+	doneCh := cu.powDoneCh
+	running := cu.powRunning
+	cu.powMu.Unlock()
+	if !running || doneCh == nil {
+		return nil
+	}
+	select {
+	case <-doneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (cu *ContractUpdater) pollOrStartAttestPoW(
+	target attestPoWTarget,
+	floorDiff, desiredDiff uint64,
+) (nom.Nonce, []byte, uint64, bool) {
+	if floorDiff == 0 {
+		return nom.Nonce{}, nil, 0, true
+	}
+	if desiredDiff < floorDiff {
+		desiredDiff = floorDiff
+	}
+	cu.powMu.Lock()
+	if cu.powClosed {
+		cu.powMu.Unlock()
+		return nom.Nonce{}, nil, 0, false
+	}
+	if cu.powSolved && cu.powTarget == target && cu.powSolvedDiff >= floorDiff {
+		nonce := cu.powNonce
+		equix := append([]byte(nil), cu.powEquiX...)
+		solvedDiff := cu.powSolvedDiff
+		cu.powSolved = false
+		cu.powMu.Unlock()
+		return nonce, equix, solvedDiff, true
+	}
+	if cu.powRunning && cu.powTarget == target && cu.powSearchDiff >= floorDiff {
+		cu.powMu.Unlock()
+		return nom.Nonce{}, nil, 0, false
+	}
+
+	prevCancel := cu.powCancel
+	if cu.powTarget != target {
+		cu.powTarget = target
+		cu.powNextCtr.Store(0)
+		cu.powSolved = false
+		cu.powSolvedDiff = 0
+	}
+	cu.powGen++
+	gen := cu.powGen
+	cu.powSearchDiff = desiredDiff
+	cu.powRunning = true
+	mineCtx, cancel := context.WithCancel(context.Background())
+	doneCh := make(chan struct{})
+	cu.powCancel = cancel
+	cu.powDoneCh = doneCh
+	cu.powWG.Add(1)
+	cu.powMu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	go cu.runBackgroundAttestPoW(mineCtx, cancel, doneCh, gen, target, desiredDiff)
+	return nom.Nonce{}, nil, 0, false
+}
+
+func (cu *ContractUpdater) runBackgroundAttestPoW(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	doneCh chan struct{},
+	gen uint64,
+	target attestPoWTarget,
+	difficulty uint64,
+) {
+	defer cu.powWG.Done()
+	defer close(doneCh)
+	defer cancel()
+
+	workers := runtime.GOMAXPROCS(0) / 2
+	if workers < 1 {
+		workers = 1
+	} else if workers > 4 {
+		workers = 4
+	}
+
+	var (
+		foundOnce sync.Once
+		found     bool
+		winNonce  nom.Nonce
+		winEquiX  []byte
+		wg        sync.WaitGroup
+	)
+
+	recordWin := func(n nom.Nonce, eq []byte) {
+		foundOnce.Do(func() {
+			found = true
+			winNonce = n
+			winEquiX = eq
+			cancel()
+		})
+	}
+
+	if target.useV2 {
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				heap := pow.NewEquiXSolverHeap()
+				for {
+					if ctx.Err() != nil {
+						return
+					}
+					ctr := cu.powNextCtr.Add(1) - 1
+					var nonce nom.Nonce
+					binary.LittleEndian.PutUint64(nonce.Data[:], ctr)
+					challenge := pow.DeriveEquiXChallenge(target.chainID, target.addr, target.prevHash, nonce)
+					sols := pow.EquiXSolve(challenge[:], heap)
+					for _, sol := range sols {
+						if pow.CheckEquiXEffort(challenge, sol, difficulty) {
+							out := make([]byte, crypto.EquiXSolutionSize)
+							copy(out, sol[:])
+							recordWin(nonce, out)
+							return
+						}
+					}
+				}
+			}()
+		}
+	} else {
+		powTarget := pow.GetTargetByDifficulty(difficulty)
+		dataHash := pow.GetDataHash(target.addr, target.prevHash)
+		const chunk = uint64(4096)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var buf [pow.NonceSize + types.HashSize]byte
+				copy(buf[pow.NonceSize:], dataHash[:])
+				for {
+					if ctx.Err() != nil {
+						return
+					}
+					start := cu.powNextCtr.Add(chunk) - chunk
+					end := start + chunk
+					for ctr := start; ctr < end; ctr++ {
+						binary.LittleEndian.PutUint64(buf[:pow.NonceSize], ctr)
+						digest := crypto.SHA3256(buf[:])
+						if binary.LittleEndian.Uint64(digest[:8]) >= powTarget {
+							var nonce nom.Nonce
+							copy(nonce.Data[:], buf[:pow.NonceSize])
+							recordWin(nonce, nil)
+							return
+						}
+					}
+				}
+			}()
+		}
+	}
+
+	wg.Wait()
+
+	cu.powMu.Lock()
+	if cu.powGen == gen {
+		cu.powRunning = false
+		if found && cu.powTarget == target {
+			cu.powSolved = true
+			cu.powSolvedDiff = difficulty
+			cu.powNonce = winNonce
+			cu.powEquiX = winEquiX
+		}
+	}
+	cu.powMu.Unlock()
 }
 
 // Run checks for underpriced uncommitted coinbase Update() blocks (replacing the
@@ -444,19 +698,39 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 	isDP := frontierMom.Height > 1 && frontierStore.IsSporkActive(types.Hash(cu.params.Config().DynamicPlasmaSporkID))
 	pF, pW := pow.ActivePrices(frontierMom.Version, frontierMom.NextFusionPrice, frontierMom.NextWorkPrice)
 	sporkMask := frontierStore.SporkMask()
+	coinbaseAddr := cu.coinbaseAddress()
 
-	fusedQsr, err := readBeneficiaryFusedQsr(frontierStore, cu.coinbase.Address)
+	// If coinbaseAddr cannot yet author transactions at frontierStore's MA spork era
+	// (e.g. a pure-PQ 0x02 signer before Spork #10 is enforced at frontierMom.Height),
+	// return a clean no-op until the required spork activates.
+	useV2 := (sporkMask & uint64(pow.SporkBitPQAccounts)) != 0
+	if !useV2 && (cu.signer.AlgID() != crypto.AlgEd25519 || coinbaseAddr[0] == types.PQUserAddrByte) {
+		if err := cu.ap.ValidateAdmissionTicket(ticket); err != nil {
+			return &UpdateRunResult{}, err
+		}
+		return &UpdateRunResult{}, nil
+	}
+	if ok, err := cu.signerMatchesActiveAuth(frontierStore, frontierMom.Height+1); err != nil {
+		return nil, err
+	} else if !ok {
+		if err := cu.ap.ValidateAdmissionTicket(ticket); err != nil {
+			return &UpdateRunResult{}, err
+		}
+		return &UpdateRunResult{}, nil
+	}
+
+	fusedQsr, err := readBeneficiaryFusedQsr(frontierStore, coinbaseAddr)
 	if err != nil {
 		return nil, err
 	}
-	baselineChainPlasma, err := frontierStore.GetAccountStore(cu.coinbase.Address).ChainPlasma()
+	baselineChainPlasma, err := frontierStore.GetAccountStore(coinbaseAddr).ChainPlasma()
 	if err != nil {
 		return nil, err
 	}
 
 	res := &UpdateRunResult{}
 	updateData := abi_common.PackUpdate()
-	uncommitted := cu.ap.GetUncommittedAccountBlocksByAddress(cu.coinbase.Address)
+	uncommitted := cu.ap.GetUncommittedAccountBlocksByAddress(coinbaseAddr)
 
 	// Step 1: Under DynamicPlasma, locate and replace the lowest-height underpriced
 	// uncommitted coinbase Update() block when prices have risen above its bid.
@@ -478,24 +752,36 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 
 			// Found the lowest-height underpriced uncommitted coinbase Update() block.
 			prevHH := blk.Previous()
+			probe, err := cu.buildProbeBlock(frontierStore, prevHH, blk.ToAddress, updateData, useV2, false)
+			if err != nil {
+				return res, err
+			}
+			repBasePlasma, err := pow.GetBasePlasmaForAccountBlock(probe, sporkMask)
+			if err != nil {
+				continue
+			}
 			avail, err := cu.availableFusionAt(frontierStore, prevHH, fusedQsr, baselineChainPlasma, true)
 			if err != nil {
 				return res, err
 			}
-			floor, desired := ComputeUpdatePlasma(basePlasma, pF, avail, true)
+			floor, desired := ComputeUpdatePlasma(repBasePlasma, pF, avail, true)
 			if desired < floor {
 				// Insufficient available fused plasma to cover the new price floor;
 				// do not inject an underpriced replacement.
 				break
 			}
 
-			replaced, err := cu.buildAndSubmitUpdate(
+			replaced, err := cu.buildAndSubmitCoinbaseSend(
+				ctx,
 				ticket,
 				frontierStore,
 				frontierMom,
 				blk.ToAddress,
+				updateData,
 				prevHH,
 				desired,
+				0,
+				useV2,
 				true,
 				pF,
 				pW,
@@ -508,16 +794,21 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 				cu.onGenerated(replaced.Copy())
 			}
 			// Refresh uncommitted chain because AccountPool evicted entries above replaced.
-			uncommitted = cu.ap.GetUncommittedAccountBlocksByAddress(cu.coinbase.Address)
+			uncommitted = cu.ap.GetUncommittedAccountBlocksByAddress(coinbaseAddr)
 			break
 		}
 	}
 
-	// Build set of contracts already targeted by an uncommitted coinbase Update().
+	// Build set of contracts already targeted by an uncommitted coinbase Update(),
+	// and check whether a SetMaxProtocolVersion attestation is already queued.
 	pendingTargets := make(map[types.Address]struct{}, len(UpdatableContracts))
+	hasPendingVerAttest := false
 	for _, blk := range uncommitted {
 		if isCoinbaseUpdateBlock(blk, updateData) {
 			pendingTargets[blk.ToAddress] = struct{}{}
+		}
+		if isSetMaxProtocolVersionBlock(blk) {
+			hasPendingVerAttest = true
 		}
 	}
 
@@ -525,6 +816,94 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 	curFrontier, err := cu.coinbaseFrontier(frontierStore, uncommitted)
 	if err != nil {
 		return res, err
+	}
+
+	// Step 1.5 (D-2): Once StateRootSpork (#9) is active at frontierStore, automatically
+	// attest Pillar.SetMaxProtocolVersion(params.EffectiveMaxProtocolVersion()) from the
+	// hot BlockProducingAddress whenever on-chain MaxVersion < targetVer.
+	if !hasPendingVerAttest && (sporkMask&uint64(pow.SporkBitStateRoot)) != 0 {
+		targetVer := cu.params.EffectiveMaxProtocolVersion()
+		if needsAttest, aErr := cu.needsProtocolVersionAttestation(frontierStore, targetVer); aErr == nil && needsAttest {
+			verData, pErr := pillar_contract.ABI().PackMethod("SetMaxProtocolVersion", targetVer)
+			if pErr == nil {
+				probe, prErr := cu.buildProbeBlock(frontierStore, curFrontier, types.PillarContract, verData, useV2, false)
+				if prErr == nil {
+					if basePlasma, bErr := pow.GetBasePlasmaForAccountBlock(probe, sporkMask); bErr == nil {
+						avail, avErr := cu.availableFusionAt(frontierStore, curFrontier, fusedQsr, baselineChainPlasma, isDP)
+						if avErr != nil {
+							return res, avErr
+						}
+						floor, desired := ComputeUpdatePlasma(basePlasma, pF, avail, isDP)
+						var fused uint64
+						var diff uint64
+						var preNonce nom.Nonce
+						var preEquiX []byte
+						canSubmit := false
+						if desired >= floor {
+							fused = desired
+							canSubmit = true
+						} else if powProbe, pwErr := cu.buildProbeBlock(frontierStore, curFrontier, types.PillarContract, verData, useV2, true); pwErr == nil {
+							if powBase, pbErr := pow.GetBasePlasmaForAccountBlock(powProbe, sporkMask); pbErr == nil {
+								maxPoW := pow.MaxPoWPlasmaForAccountBlock(isDP)
+								floorPoW, desiredPoW := ComputeUpdatePlasma(powBase, pW, maxPoW, isDP)
+								if floorPoW <= maxPoW && floorPoW <= math.MaxUint64/pow.PoWDifficultyPerPlasma {
+									floorDiff := floorPoW * pow.PoWDifficultyPerPlasma
+									headroomPoW := floorPoW + floorPoW/4 // 1.25x headroom (> +12.5% max 1-slot NextWorkPrice step)
+									if headroomPoW > desiredPoW {
+										headroomPoW = desiredPoW
+									}
+									if headroomPoW < floorPoW || headroomPoW > math.MaxUint64/pow.PoWDifficultyPerPlasma {
+										headroomPoW = floorPoW
+									}
+									desiredDiff := headroomPoW * pow.PoWDifficultyPerPlasma
+									chainID := frontierMom.ChainIdentifier
+									if chainID == 0 {
+										chainID = cu.params.Config().ChainIdentifier
+									}
+									preNonce, preEquiX, diff, canSubmit = cu.pollOrStartAttestPoW(attestPoWTarget{
+										chainID:  chainID,
+										addr:     coinbaseAddr,
+										prevHash: curFrontier.Hash,
+										useV2:    useV2,
+									}, floorDiff, desiredDiff)
+								}
+							}
+						}
+						if canSubmit {
+							attested, subErr := cu.buildAndSubmitCoinbaseSendWithPremined(
+								ctx,
+								ticket,
+								frontierStore,
+								frontierMom,
+								types.PillarContract,
+								verData,
+								curFrontier,
+								fused,
+								diff,
+								diff > 0,
+								preNonce,
+								preEquiX,
+								useV2,
+								isDP,
+								pF,
+								pW,
+							)
+							if subErr != nil {
+								if errors.Is(subErr, chain.ErrAccountPoolReorgInProgress) || errors.Is(subErr, chain.ErrAccountPoolAdmissionHalted) || ctx.Err() != nil {
+									return res, subErr
+								}
+							} else if attested != nil {
+								res.Scheduled = append(res.Scheduled, attested)
+								curFrontier = attested.Identifier()
+								if cu.onGenerated != nil {
+									cu.onGenerated(attested.Copy())
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 
 	// Step 2: Schedule due Update() calls in exact UpdatableContracts order.
@@ -541,12 +920,10 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 		}
 
 		// Compute canonical base plasma for target.Update() under active spork mask
-		// (52,500 for Pillar/Stake/Sentinel/Liquidity; 73,500 for Accelerator).
-		probe := &nom.AccountBlock{
-			BlockType: nom.BlockTypeUserSend,
-			Address:   cu.coinbase.Address,
-			ToAddress: target,
-			Data:      updateData,
+		// (including WitnessPlasma when authoring AccountBlock v2!).
+		probe, err := cu.buildProbeBlock(frontierStore, curFrontier, target, updateData, useV2, false)
+		if err != nil {
+			continue
 		}
 		basePlasma, err := pow.GetBasePlasmaForAccountBlock(probe, sporkMask)
 		if err != nil {
@@ -563,13 +940,17 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 			continue
 		}
 
-		created, err := cu.buildAndSubmitUpdate(
+		created, err := cu.buildAndSubmitCoinbaseSend(
+			ctx,
 			ticket,
 			frontierStore,
 			frontierMom,
 			target,
+			updateData,
 			curFrontier,
 			desired,
+			0,
+			useV2,
 			isDP,
 			pF,
 			pW,
@@ -606,6 +987,25 @@ func isCoinbaseUpdateBlock(blk *nom.AccountBlock, updateData []byte) bool {
 		bytes.Equal(blk.Data, updateData)
 }
 
+func isSetMaxProtocolVersionBlock(blk *nom.AccountBlock) bool {
+	return blk != nil &&
+		blk.BlockType == nom.BlockTypeUserSend &&
+		blk.ToAddress == types.PillarContract &&
+		len(blk.Data) >= 4 &&
+		bytes.Equal(blk.Data[:4], pillar_contract.SelectorSetMaxProtocolVersion[:])
+}
+
+func isSetMaxProtocolVersionAtLeast(blk *nom.AccountBlock, targetVer uint16) bool {
+	if !isSetMaxProtocolVersionBlock(blk) {
+		return false
+	}
+	var maxVer uint16
+	if err := pillar_contract.ABI().UnpackMethod(&maxVer, "SetMaxProtocolVersion", blk.Data); err != nil {
+		return false
+	}
+	return maxVer >= targetVer
+}
+
 func (cu *ContractUpdater) coinbaseFrontier(
 	frontierStore *chain.MomentumStore,
 	uncommitted []*nom.AccountBlock,
@@ -613,7 +1013,7 @@ func (cu *ContractUpdater) coinbaseFrontier(
 	if len(uncommitted) > 0 {
 		return uncommitted[len(uncommitted)-1].Identifier(), nil
 	}
-	return frontierStore.GetAccountStore(cu.coinbase.Address).Identifier()
+	return frontierStore.GetAccountStore(cu.coinbaseAddress()).Identifier()
 }
 
 func (cu *ContractUpdater) availableFusionAt(
@@ -623,7 +1023,8 @@ func (cu *ContractUpdater) availableFusionAt(
 	baselineChainPlasma common.Uint256,
 	isDP bool,
 ) (uint64, error) {
-	as, releaseAS, err := cu.ap.GetAccountStore(cu.coinbase.Address, prevHH)
+	addr := cu.coinbaseAddress()
+	as, releaseAS, err := cu.ap.GetAccountStore(addr, prevHH)
 	if err != nil {
 		return 0, err
 	}
@@ -636,7 +1037,7 @@ func (cu *ContractUpdater) availableFusionAt(
 		}
 	} else {
 		releaseAS()
-		curChainPlasma, err = frontierStore.GetAccountStore(cu.coinbase.Address).ChainPlasma()
+		curChainPlasma, err = frontierStore.GetAccountStore(addr).ChainPlasma()
 		if err != nil {
 			return 0, err
 		}
@@ -647,6 +1048,171 @@ func (cu *ContractUpdater) availableFusionAt(
 		usedSinceMA, _ = curChainPlasma.Sub(baselineChainPlasma)
 	}
 	return pow.AvailableFusionPlasma(fusedQsr, usedSinceMA, isDP), nil
+}
+
+func (cu *ContractUpdater) signerMatchesActiveAuth(frontierStore *chain.MomentumStore, incHeight uint64) (bool, error) {
+	addr := cu.coinbaseAddress()
+	rec, hasRec, err := frontierStore.EffectiveAuthRecordAt(addr, incHeight)
+	if err != nil {
+		return false, err
+	}
+	if hasRec && rec.HasActiveKey() {
+		return bytes.Equal(rec.ActivePubKeyWire(), cu.signer.PublicKeyWire()), nil
+	}
+	return true, nil
+}
+
+func (cu *ContractUpdater) shouldOmitV2PublicKey(
+	frontierStore *chain.MomentumStore,
+	prevHH types.HashHeight,
+	incHeight uint64,
+) (bool, error) {
+	addr := cu.coinbaseAddress()
+	rec, hasRec, err := frontierStore.EffectiveAuthRecordAt(addr, incHeight)
+	if err != nil {
+		return false, err
+	}
+	if hasRec && rec.HasActiveKey() {
+		return true, nil
+	}
+	if prevHH.Height == 0 {
+		return false, nil
+	}
+	as, releaseAS, err := cu.ap.GetAccountStore(addr, prevHH)
+	if err != nil {
+		return false, err
+	}
+	if as != nil {
+		_, hasCached, cErr := as.GetCachedPublicKey()
+		releaseAS()
+		return hasCached, cErr
+	}
+	releaseAS()
+	_, hasCached, cErr := frontierStore.GetAccountStore(addr).GetCachedPublicKey()
+	return hasCached, cErr
+}
+
+func (cu *ContractUpdater) buildProbeBlock(
+	frontierStore *chain.MomentumStore,
+	prevHH types.HashHeight,
+	target types.Address,
+	data []byte,
+	useV2 bool,
+	withPoW bool,
+) (*nom.AccountBlock, error) {
+	cfg := cu.params.Config()
+	if !useV2 {
+		return &nom.AccountBlock{
+			Version:   cfg.AccountBlockVersion,
+			BlockType: nom.BlockTypeUserSend,
+			Address:   cu.coinbaseAddress(),
+			ToAddress: target,
+			Data:      data,
+		}, nil
+	}
+	v2 := cfg.AccountBlockVersionV2
+	if v2 == 0 {
+		v2 = 2
+	}
+	var incH uint64
+	if hh, err := frontierStore.Identifier(); err == nil && hh.Height > 0 {
+		incH = hh.Height + 1
+	}
+	omitPK, err := cu.shouldOmitV2PublicKey(frontierStore, prevHH, incH)
+	if err != nil {
+		return nil, err
+	}
+	var pk []byte
+	if !omitPK {
+		pk = cu.signer.PublicKeyWire()
+	}
+	sigLen, ok := crypto.ExpectedWireSigSize(cu.signer.AlgID())
+	if !ok {
+		return nil, crypto.ErrUnsupportedPQAlg
+	}
+	var equix []byte
+	var diff uint64
+	if withPoW {
+		diff = 1
+		equix = make([]byte, crypto.EquiXSolutionSize)
+	}
+	sig := make([]byte, sigLen)
+	sig[0] = cu.signer.AlgID()
+	return &nom.AccountBlock{
+		Version:       v2,
+		BlockType:     nom.BlockTypeUserSend,
+		Address:       cu.coinbaseAddress(),
+		ToAddress:     target,
+		Data:          data,
+		Difficulty:    diff,
+		PublicKey:     pk,
+		Signature:     sig,
+		EquiXSolution: equix,
+	}, nil
+}
+
+func (cu *ContractUpdater) needsProtocolVersionAttestation(
+	frontierStore *chain.MomentumStore,
+	targetVer uint16,
+) (bool, error) {
+	if targetVer < common.ProtocolVersionPhase10 {
+		return false, nil
+	}
+	addr := cu.coinbaseAddress()
+	prodKey := pillar_contract.ProducingPillarNameKey(addr)
+	rawName, ok, err := frontierStore.GetAccountStore(types.PillarContract).GetStorage(prodKey[:])
+	if err != nil || !ok || len(rawName) == 0 {
+		return false, err
+	}
+	var name string
+	if err := pillar_contract.ABI().UnpackVariable(&name, "producingPillarName", rawName); err != nil {
+		return false, err
+	}
+	infoKey := pillar_contract.PillarInfoKey(name)
+	rawInfo, ok, err := frontierStore.GetAccountStore(types.PillarContract).GetStorage(infoKey[:])
+	if err != nil || !ok || len(rawInfo) == 0 {
+		return false, err
+	}
+	info := &pillar_contract.PillarInfo{}
+	if err := pillar_contract.ABI().UnpackVariable(info, "pillarInfo", rawInfo); err != nil {
+		return false, err
+	}
+	if !info.IsActive() || info.BlockProducingAddress != addr {
+		return false, nil
+	}
+	pv, hasPV, err := pillar_contract.GetPillarProtocolVersionFromStore(frontierStore, name)
+	if err != nil {
+		return false, err
+	}
+	if hasPV && pv != nil && pv.MaxVersion >= targetVer {
+		return false, nil
+	}
+	// Do not re-send while a recently confirmed SetMaxProtocolVersion(>= targetVer)
+	// send from coinbase is already sitting in PillarContract's unreceived mailbox (H-1).
+	coinbaseAS := frontierStore.GetAccountStore(addr)
+	pillarAS := frontierStore.GetAccountStore(types.PillarContract)
+	if hh, idErr := coinbaseAS.Identifier(); idErr == nil && hh.Height > 0 {
+		minH := uint64(1)
+		if hh.Height > 32 {
+			minH = hh.Height - 32
+		}
+		for h := hh.Height; h >= minH; h-- {
+			b, bErr := coinbaseAS.ByHeight(h)
+			if bErr != nil || b == nil {
+				break
+			}
+			if isSetMaxProtocolVersionAtLeast(b, targetVer) {
+				received, rErr := pillarAS.IsReceived(b.Hash)
+				if rErr == nil && !received {
+					return false, nil
+				}
+			}
+			if h == 1 {
+				break
+			}
+		}
+	}
+	return true, nil
 }
 
 func (cu *ContractUpdater) contractNeedsUpdate(
@@ -684,13 +1250,54 @@ func (cu *ContractUpdater) contractNeedsUpdate(
 	return true, nil
 }
 
-func (cu *ContractUpdater) buildAndSubmitUpdate(
+func (cu *ContractUpdater) buildAndSubmitCoinbaseSend(
+	ctx context.Context,
 	ticket chain.AdmissionTicket,
 	frontierStore *chain.MomentumStore,
 	frontierMom *nom.Momentum,
 	target types.Address,
+	data []byte,
 	prevHH types.HashHeight,
 	fusedPlasma uint64,
+	difficulty uint64,
+	useV2 bool,
+	isDP bool,
+	pF, pW uint64,
+) (*nom.AccountBlock, error) {
+	return cu.buildAndSubmitCoinbaseSendWithPremined(
+		ctx,
+		ticket,
+		frontierStore,
+		frontierMom,
+		target,
+		data,
+		prevHH,
+		fusedPlasma,
+		difficulty,
+		false,
+		nom.Nonce{},
+		nil,
+		useV2,
+		isDP,
+		pF,
+		pW,
+	)
+}
+
+func (cu *ContractUpdater) buildAndSubmitCoinbaseSendWithPremined(
+	ctx context.Context,
+	ticket chain.AdmissionTicket,
+	frontierStore *chain.MomentumStore,
+	frontierMom *nom.Momentum,
+	target types.Address,
+	data []byte,
+	prevHH types.HashHeight,
+	fusedPlasma uint64,
+	difficulty uint64,
+	hasPremined bool,
+	preNonce nom.Nonce,
+	preEquiX []byte,
+	useV2 bool,
 	isDP bool,
 	pF, pW uint64,
 ) (*nom.AccountBlock, error) {
@@ -699,28 +1306,75 @@ func (cu *ContractUpdater) buildAndSubmitUpdate(
 	if chainID == 0 {
 		chainID = cfg.ChainIdentifier
 	}
+	coinbaseAddr := cu.coinbaseAddress()
+	version := cfg.AccountBlockVersion
+	var pubKey []byte
+	nonce := preNonce
+	var equixSol []byte
+	if len(preEquiX) > 0 {
+		equixSol = append([]byte(nil), preEquiX...)
+	}
+
+	if useV2 {
+		version = cfg.AccountBlockVersionV2
+		if version == 0 {
+			version = 2
+		}
+		omitPK, err := cu.shouldOmitV2PublicKey(frontierStore, prevHH, frontierMom.Height+1)
+		if err != nil {
+			return nil, err
+		}
+		if !omitPK {
+			pubKey = cu.signer.PublicKeyWire()
+		}
+		if difficulty > 0 && !hasPremined {
+			var mErr error
+			nonce, equixSol, mErr = pow.MineEquiXPoW(ctx, chainID, coinbaseAddr, prevHH.Hash, difficulty)
+			if mErr != nil {
+				return nil, mErr
+			}
+		}
+	} else {
+		pubKey = cu.signer.PublicKeyV1()
+		if difficulty > 0 && !hasPremined {
+			var mErr error
+			nonce, mErr = pow.MinePoWNonce(ctx, coinbaseAddr, prevHH.Hash, difficulty)
+			if mErr != nil {
+				return nil, mErr
+			}
+		}
+	}
 
 	blk := &nom.AccountBlock{
-		Version:              cfg.AccountBlockVersion,
+		Version:              version,
 		ChainIdentifier:      chainID,
 		BlockType:            nom.BlockTypeUserSend,
 		PreviousHash:         prevHH.Hash,
 		Height:               prevHH.Height + 1,
 		MomentumAcknowledged: frontierMom.Identifier(),
-		Address:              cu.coinbase.Address,
+		Address:              coinbaseAddr,
 		ToAddress:            target,
 		TokenStandard:        types.ZnnTokenStandard,
 		Amount:               common.ZeroUint256(),
-		Data:                 abi_common.PackUpdate(),
+		Data:                 append([]byte(nil), data...),
 		FusedPlasma:          fusedPlasma,
-		PublicKey:            append([]byte(nil), cu.coinbase.Public...),
+		Difficulty:           difficulty,
+		Nonce:                nonce,
+		PublicKey:            pubKey,
+		EquiXSolution:        equixSol,
 	}
 	blk.Hash = blk.ComputeHash()
-	sig, err := cu.coinbase.Sign(blk.Hash[:])
+	var sig []byte
+	var err error
+	if useV2 {
+		sig, err = cu.signer.SignBound(crypto.DomainAccountBlockV2, blk.Hash[:])
+	} else {
+		sig, err = cu.signer.SignV1(blk.Hash[:])
+	}
 	if err != nil {
 		return nil, err
 	}
-	blk.Signature = sig[:]
+	blk.Signature = sig
 
 	vctx := verifier.NewStoreContext(frontierStore, cu.mp, cu.ap, cu.params)
 	if cu.storeLoader != nil {

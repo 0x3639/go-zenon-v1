@@ -157,7 +157,12 @@ func (e *LegacyDposV1) SetFinalityRollbackWindow(w uint64) {
 
 // FinalizedHeightFor computes the monotonic legacy FinalityWatermark height
 // for frontierHeight: max(1, frontierHeight - finalityRollbackWindow) (P3-04).
+// While an enabled SunsetAnchorCheckpoint has not yet been reached, classical
+// pre-sunset frontiers are unanchored and report 0 (DEEZ-B11).
 func (e *LegacyDposV1) FinalizedHeightFor(frontierHeight uint64) uint64 {
+	if anchor := e.effectiveParams().SunsetAnchor(); anchor.Enabled && frontierHeight < anchor.Height {
+		return 0
+	}
 	e.mu.Lock()
 	w := e.finalityRollbackWindow
 	e.mu.Unlock()
@@ -207,10 +212,9 @@ func (e *LegacyDposV1) InsertMomentum(m *nom.Momentum) {
 	}
 	e.mu.Lock()
 	mp := e.pool
-	w := e.finalityRollbackWindow
 	e.mu.Unlock()
 	if mp != nil {
-		if fin := LegacyFinalizedHeight(m.Height, w); fin > 0 {
+		if fin := e.FinalizedHeightFor(m.Height); fin > 0 {
 			mp.SetFinalizedHeight(fin)
 		}
 	}
