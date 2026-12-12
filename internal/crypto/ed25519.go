@@ -381,3 +381,41 @@ func ValidateEd25519PointLock(pointLock []byte) error {
 	}
 	return nil
 }
+
+// isCanonicalEd25519Y reports whether the 255-bit little-endian integer in b[0..31]
+// (with sign bit b[31]&0x80 ignored) is strictly less than p = 2^255 - 19 (RFC 8032 §5.1.3).
+func isCanonicalEd25519Y(b []byte) bool {
+	if len(b) != 32 {
+		return false
+	}
+	if (b[31] & 0x7f) < 0x7f {
+		return true
+	}
+	for i := 30; i >= 1; i-- {
+		if b[i] < 0xff {
+			return true
+		}
+	}
+	return b[0] < 0xed
+}
+
+// ValidateEd25519PublicKey enforces strict RFC 8032 canonical public-key encoding
+// (y < 2^255 - 19, valid curve point, no negative zero x=0 with sign=1) AND rejects
+// all 8 small-order torsion points ([8]A == Identity) so torsion keys cannot verify
+// arbitrary messages in v2 / hybrid 0x81 key parsing.
+func ValidateEd25519PublicKey(pub []byte) error {
+	if len(pub) != Ed25519PubKeySize || !isCanonicalEd25519Y(pub) {
+		return ErrInvalidEd25519Point
+	}
+	pt, err := DecompressEd25519Point(pub)
+	if err != nil {
+		return err
+	}
+	if pt.X.isZero() && (pub[31]>>7) == 1 {
+		return ErrInvalidEd25519Point
+	}
+	if pt.IsSmallOrder() {
+		return ErrEd25519SmallOrder
+	}
+	return nil
+}
