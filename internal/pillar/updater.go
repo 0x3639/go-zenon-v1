@@ -363,6 +363,7 @@ type ContractUpdater struct {
 	params      *common.ProtocolParams
 	storeLoader verifier.MomentumStoreLoader
 	onGenerated func(block *nom.AccountBlock)
+	runMu       sync.Mutex // serializes Run() and SetCoinbaseSigner()
 
 	// afterPlanSnapshot is a test seam invoked right after Run pins its
 	// planning frontier snapshot (nil in production).
@@ -428,6 +429,30 @@ func (cu *ContractUpdater) coinbaseAddress() types.Address {
 		return cu.coinbase.Address
 	}
 	return types.ZeroAddress
+}
+
+// SetCoinbaseSigner replaces the coinbase BlockSigner for an in-place rotated
+// Pillar address (matching coinbaseAddress()), serializing safely against Run().
+func (cu *ContractUpdater) SetCoinbaseSigner(signer wallet.BlockSigner) error {
+	if cu == nil {
+		return nil
+	}
+	if signer == nil || !signer.Valid() {
+		return ErrNilProducerKey
+	}
+	cu.runMu.Lock()
+	defer cu.runMu.Unlock()
+	if addr := cu.coinbaseAddress(); addr != types.ZeroAddress && signer.SignerAddress() != addr {
+		return ErrNilProducerKey
+	}
+	cu.StopBackgroundPoW()
+	cu.signer = signer
+	if kp, ok := signer.(*wallet.KeyPair); ok {
+		cu.coinbase = kp
+	} else {
+		cu.coinbase = nil
+	}
+	return nil
 }
 
 // StopBackgroundPoW cancels any in-flight background PoW search and blocks until
@@ -671,6 +696,8 @@ func (cu *ContractUpdater) Run(ctx context.Context) (*UpdateRunResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	cu.runMu.Lock()
+	defer cu.runMu.Unlock()
 
 	// Holds no locks or views while (briefly) waiting out an open reorg window.
 	ticket, err := cu.ap.AwaitAdmissionTicket(ctx)

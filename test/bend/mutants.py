@@ -1437,6 +1437,78 @@ MUTANTS: Dict[str, List[Mutant]] = {
             description="ContentSelector batch_usage omits DescSpec descendant wire/proto/block-count work when checking momentum caps",
         ),
     ],
+    "pq_consensus": [
+        Mutant(
+            name="bound-digest-drops-alg-id",
+            rel_path="model.bend",
+            old="def bound_alg_tag(alg: Nat) -> Nat:\n  alg",
+            new="def bound_alg_tag(alg: Nat) -> Nat:\n  0n",
+            description="BoundSigningDigest drops algId tag allowing hybrid 0x81 -> 0x00/0x01 algorithm stripping",
+        ),
+        Mutant(
+            name="bound-digest-drops-pubkey-hash",
+            rel_path="model.bend",
+            old="def bound_pkh_tag(pkh: Nat) -> Nat:\n  pkh",
+            new="def bound_pkh_tag(pkh: Nat) -> Nat:\n  0n",
+            description="BoundSigningDigest omits SHA3-256(pubWire) allowing public-key splicing across 0x81 halves",
+        ),
+        Mutant(
+            name="witness-plasma-ignores-excess-bytes",
+            rel_path="model.bend",
+            old="def witness_byte_plasma() -> Nat:\n  17n",
+            new="def witness_byte_plasma() -> Nat:\n  0n",
+            description="WitnessPlasma zeroes ABWitnessBytePlasma (17/byte) charging 0 for PQ witness bytes above 96B",
+        ),
+        Mutant(
+            name="spork-mask-skips-stateroot-closure",
+            rel_path="model.bend",
+            old="def close_state_root(sr: Bool, pqa: Bool) -> Bool:\n  Bool.or(sr, pqa)",
+            new="def close_state_root(sr: Bool, pqa: Bool) -> Bool:\n  sr",
+            description="NormalizeSporkMask64 skips PQAccounts => StateRoot downward implication closure",
+        ),
+        Mutant(
+            name="sunset-uses-ma-height",
+            rel_path="model.bend",
+            old="def sunset_enforced_at(sunset_enabled: Bool, h_sunset: Nat, h_inc: Nat, _ma_h: Nat) -> Bool:\n  Bool.and(sunset_enabled, Nat.is_le(h_sunset, h_inc))",
+            new="def sunset_enforced_at(sunset_enabled: Bool, h_sunset: Nat, h_inc: Nat, _ma_h: Nat) -> Bool:\n  Bool.and(sunset_enabled, Nat.is_le(h_sunset, _ma_h))",
+            description="LegacyCryptoSunsetSpork evaluates MomentumAcknowledged.Height instead of H_inc (Landmine #2)",
+        ),
+        Mutant(
+            name="sunset-admits-hybrid",
+            rel_path="model.bend",
+            old="def is_pure_pq_alg(+alg: Nat) -> Bool:\n  Bool.or(Nat.is_eq(alg, 1n), Bool.or(Nat.is_eq(alg, 2n), Nat.is_eq(alg, 3n)))",
+            new="def is_pure_pq_alg(+alg: Nat) -> Bool:\n  Bool.or(Nat.is_eq(alg, 129n), Bool.or(Nat.is_eq(alg, 1n), Bool.or(Nat.is_eq(alg, 2n), Nat.is_eq(alg, 3n))))",
+            description="Post-sunset admission treats Hybrid 0x81 (Ed25519+ML-DSA-44) as pure PQ",
+        ),
+        Mutant(
+            name="d0-allows-duplicate-active-stake",
+            rel_path="model.bend",
+            old="def check_stake_free_d0(ps: List<&2, PillarEntry>, +stake: Nat) -> Bool:\n  Bool.not(has_active_stake(ps, stake))",
+            new="def check_stake_free_d0(ps: List<&2, PillarEntry>, +stake: Nat) -> Bool:\n  True{}",
+            description="Pillar.Register bypasses D-0 uniqueness check allowing 2 active Pillars on one StakeAddress",
+        ),
+        Mutant(
+            name="d2-relaxes-85pct-threshold",
+            rel_path="model.bend",
+            old="def readiness_threshold_bps() -> Nat:\n  8500n",
+            new="def readiness_threshold_bps() -> Nat:\n  8000n",
+            description="Hard-fork readiness gate lowers 8,500 bps (85%) stake threshold to 8,000 bps (80%)",
+        ),
+        Mutant(
+            name="smt-leaf-internal-tag-collision",
+            rel_path="model.bend",
+            old="def smt_internal_tag() -> Nat:\n  1n",
+            new="def smt_internal_tag() -> Nat:\n  0n",
+            description="smt-v1 InternalHash uses leaf tag 0x00 instead of 0x01 allowing leaf/branch hash collision",
+        ),
+        Mutant(
+            name="auth-promotes-at-same-height",
+            rel_path="model.bend",
+            old="def auth_schedule_offset() -> Nat:\n  1n",
+            new="def auth_schedule_offset() -> Nat:\n  0n",
+            description="AuthRegistry schedules PendingEffectiveHeight at H_inc instead of H_inc + 1",
+        ),
+    ],
 }
 
 

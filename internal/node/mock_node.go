@@ -28,8 +28,13 @@ type MockNodeOptions struct {
 	DataPath          string
 	GenesisConfig     *genesis.GenesisConfig
 	Params            *common.ProtocolParams
-	ProducerKey       *wallet.KeyPair // nil for non-producing observer
-	NetKey            *p2p.PrivateKey
+	ProducerKey       *wallet.KeyPair    // nil for non-producing observer
+	ProducerSigner    wallet.BlockSigner // optional PQ / polymorphic producer signer
+	ProducerConfig    *ProducerConfig    // optional encrypted keyfile producer config
+	NetKey            *p2p.PrivateKey    // optional classical secp256k1 P2P key
+	PQNetKey          *p2p.PQPrivateKey  // optional ML-DSA-44 P2P identity key
+	UsePQIdentity     bool               // opt into ML-DSA-44 P2P identity pre-sunset
+	PQSeeders         []string           // optional PQ multiaddr seeders
 	Clock             common.Clock
 	P2PBackend        string // "", "auto", "legacy", "libp2p"
 	DisableP2P        bool
@@ -79,9 +84,14 @@ func NewMockNode(ctx context.Context, opts MockNodeOptions) (*MockNode, error) {
 	cfg.Net.MinPeers = 0
 	cfg.Net.MinConnectedPeers = 0
 	cfg.Net.Seeders = nil
-	cfg.Net.PQSeeders = nil
+	cfg.Net.PQSeeders = append([]string(nil), opts.PQSeeders...)
+	cfg.Net.UsePQIdentity = opts.UsePQIdentity
 	cfg.Net.BootstrapPeers = nil
 	cfg.Net.PeerstoreDir = &emptyPeerstore
+	if opts.ProducerConfig != nil {
+		pc := *opts.ProducerConfig
+		cfg.Producer = &pc
+	}
 
 	clk := opts.Clock
 	if clk == nil {
@@ -100,7 +110,9 @@ func NewMockNode(ctx context.Context, opts MockNodeOptions) (*MockNode, error) {
 		GenesisConfig:       opts.GenesisConfig,
 		Params:              opts.Params,
 		ProducerKey:         opts.ProducerKey,
+		ProducerSigner:      opts.ProducerSigner,
 		NetKey:              opts.NetKey,
+		PQNetKey:            opts.PQNetKey,
 		Clock:               clk,
 		LogWriter:           logOut,
 		SharedCacheBytes:    8 << 20, // 8 MiB for lightweight multi-node runs
@@ -411,6 +423,7 @@ func (m *MockNode) ProduceSlotAt(ctx context.Context, slotStartUnix uint64) (*pi
 	if pw == nil {
 		return nil, errors.New("node: observer node has no PillarWorker")
 	}
+	_ = m.SyncProducerSignerFromChain()
 	blockTime := time.Duration(m.Consensus().EpochTicker().BlockTime) * time.Second
 	start := time.Unix(int64(slotStartUnix), 0).UTC()
 	return pw.ProduceSlot(ctx, pillar.SlotEvent{

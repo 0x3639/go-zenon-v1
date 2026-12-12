@@ -21,8 +21,20 @@ set -euo pipefail
 EXPECTED_BEND_VERSION="bend 2.0.40"
 BEND_MODE="${BEND_MODE:-auto}"
 BEND_BIN="${BEND_BIN:-}"
-IMAGE="${IMAGE:-go-zenon-bend:2.0.40}"
-VIMAGE="${VIMAGE:-go-zenon-bend:2.0.40-verdict}"
+resolve_default_image() {
+  local preferred="$1"
+  local fallback="$2"
+  if command -v docker >/dev/null 2>&1; then
+    if ! docker image inspect "${preferred}" >/dev/null 2>&1 && docker image inspect "${fallback}" >/dev/null 2>&1; then
+      printf '%s' "${fallback}"
+      return 0
+    fi
+  fi
+  printf '%s' "${preferred}"
+}
+
+IMAGE="${IMAGE:-$(resolve_default_image go-zenon-bend:2.0.40 nomctl-bend:2.0.40)}"
+VIMAGE="${VIMAGE:-$(resolve_default_image go-zenon-bend:2.0.40-verdict nomctl-bend:2.0.40-verdict)}"
 PHASE="${PHASE:-all}"
 RULES="${RULES:-}"
 VERDICT="${VERDICT:-1}"
@@ -99,6 +111,7 @@ ALL_SUITES=(
   bridge_swap
   sync_reorg
   selector_rpc
+  pq_consensus
 )
 
 # Map PHASE to candidate suites.
@@ -118,6 +131,7 @@ resolve_rules() {
     6) echo "sync_reorg" ;;
     7) echo "${ALL_SUITES[@]}" ;;
     7-only|selector_rpc) echo "selector_rpc" ;;
+    8|pq_consensus) echo "pq_consensus" ;;
     all)
       local found=""
       local s
@@ -151,6 +165,7 @@ suite_go_test_regex() {
     bridge_swap)     echo "TestBendBridgeSwap" ;;
     sync_reorg)      echo "TestBendSyncReorg" ;;
     selector_rpc)    echo "TestBendSelectorRPC" ;;
+    pq_consensus)    echo "TestBendPQConsensus" ;;
     *)               echo "TestBend" ;;
   esac
 }

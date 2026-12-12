@@ -983,6 +983,166 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             description="Bypass cur >= g.limit check in rpc.ConcurrencyGate.TryAcquire admitting requests above 256 cap",
         ),
     ],
+    "pq_consensus": [
+        NodeFault(
+            name="bound-digest-drops-alg-id",
+            suite="pq_consensus",
+            file_rel="internal/crypto/pq.go",
+            replacements=(
+                (
+                    "\t_, _ = h.Write([]byte{0x00, algID})",
+                    "\t_, _ = h.Write([]byte{0x00, 0x00})",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPQConsensus$",
+            description="Drop algID tag in crypto.ComputeBoundSigningDigestFromHash allowing hybrid 0x81 -> 0x00/0x01 stripping",
+        ),
+        NodeFault(
+            name="bound-digest-drops-pubkey-hash",
+            suite="pq_consensus",
+            file_rel="internal/crypto/pq.go",
+            replacements=(
+                (
+                    "\t_, _ = h.Write(pubWireHash[:])",
+                    "\t_, _ = h.Write(make([]byte, 32))",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPQConsensus$",
+            description="Zero pubWireHash in crypto.ComputeBoundSigningDigestFromHash allowing key splicing",
+        ),
+        NodeFault(
+            name="witness-plasma-zeros-excess-bytes",
+            suite="pq_consensus",
+            file_rel="internal/pow/plasma.go",
+            replacements=(
+                (
+                    "\treturn excess*ABWitnessBytePlasma + sigPlasma + starkPlasma, nil",
+                    "\treturn excess*0 + sigPlasma + starkPlasma, nil",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPQConsensus$",
+            description="Omit excess*ABWitnessBytePlasma (17/byte above 96B) surcharge in pow.WitnessPlasma",
+        ),
+        NodeFault(
+            name="spork-mask-skips-stateroot-closure",
+            suite="pq_consensus",
+            file_rel="internal/common/params.go",
+            replacements=(
+                (
+                    "\tif mask&SporkBitPQAccounts != 0 {\n"
+                    "\t\tmask |= SporkBitStateRoot\n"
+                    "\t}",
+                    "\tif false && mask&SporkBitPQAccounts != 0 {\n"
+                    "\t\tmask |= SporkBitStateRoot\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPQConsensus$",
+            description="Skip PQAccounts => StateRoot downward implication in common.NormalizeSporkMask64",
+        ),
+        NodeFault(
+            name="verifier-sunset-ignores-explicit-inclusion-height",
+            suite="pq_consensus",
+            file_rel="internal/vm/verifier/account_block.go",
+            replacements=(
+                (
+                    "\tif v.ctx != nil && v.ctx.inclusionHeight > 0 {\n"
+                    "\t\treturn v.ctx.inclusionHeight\n"
+                    "\t}",
+                    "\tif false && v.ctx != nil && v.ctx.inclusionHeight > 0 {\n"
+                    "\t\treturn v.ctx.inclusionHeight\n"
+                    "\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPQConsensus$",
+            description="Ignore explicit InclusionHeight in verifier.effectiveInclusionHeight falling back to MomentumAcknowledged frontier (Landmine #2)",
+        ),
+        NodeFault(
+            name="verifier-sunset-admits-hybrid-normal-send",
+            suite="pq_consensus",
+            file_rel="internal/vm/verifier/account_block.go",
+            replacements=(
+                (
+                    "\t\tcase crypto.AlgHybridEdMLDSA44:\n"
+                    "\t\t\tif !isPostSunsetHybridUpgradeEscape(block) {\n"
+                    "\t\t\t\treturn vmerr.ErrABLegacyCryptoDisabled\n"
+                    "\t\t\t}",
+                    "\t\tcase crypto.AlgHybridEdMLDSA44:\n"
+                    "\t\t\tif false && !isPostSunsetHybridUpgradeEscape(block) {\n"
+                    "\t\t\t\treturn vmerr.ErrABLegacyCryptoDisabled\n"
+                    "\t\t\t}",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPQConsensus$",
+            description="Admit normal user send blocks signed with Hybrid 0x81 after Spork #14 LegacyCryptoSunsetSpork",
+        ),
+        NodeFault(
+            name="pillar-d0-bypasses-stake-uniqueness",
+            suite="pq_consensus",
+            file_rel="internal/vm/contracts/pillar/pillar.go",
+            replacements=(
+                (
+                    "\tif mappedName, ok, err := GetStakePillarName(ctx, stakeAddr); err != nil {",
+                    "\tif true {\n\t\treturn nil\n\t}\n\tif mappedName, ok, err := GetStakePillarName(ctx, stakeAddr); err != nil {",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPQConsensus$",
+            description="Bypass D-0 checkStakeAddressUniqueness in PillarContract allowing 2 active Pillars on one StakeAddress",
+        ),
+        NodeFault(
+            name="spork-d2-relaxes-85pct-threshold",
+            suite="pq_consensus",
+            file_rel="internal/vm/contracts/spork/spork.go",
+            replacements=(
+                (
+                    "\trhs := new(big.Int).Mul(totalWeight, new(big.Int).SetUint64(reqBps))",
+                    "\trhs := new(big.Int).Mul(totalWeight, new(big.Int).SetUint64(reqBps-500))",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPQConsensus$",
+            description="Relax D-2 hard-fork readiness stake threshold in SporkContract from 8,500 bps (85%) to 8,000 bps (80%)",
+        ),
+        NodeFault(
+            name="smt-internal-uses-leaf-domain-tag",
+            suite="pq_consensus",
+            file_rel="internal/storage/smt/smt_v1.go",
+            replacements=(
+                (
+                    "\tvar buf [1 + 2*types.HashSize]byte\n"
+                    "\tbuf[0] = DomainInternal",
+                    "\tvar buf [1 + 2*types.HashSize]byte\n"
+                    "\tbuf[0] = DomainLeaf",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPQConsensus$",
+            description="Use DomainLeaf (0x00) instead of DomainInternal (0x01) in smt.InternalHash breaking RFC-6962 domain separation",
+        ),
+        NodeFault(
+            name="auth-registry-promotes-at-same-height",
+            suite="pq_consensus",
+            file_rel="internal/vm/contracts/auth_registry/auth_registry.go",
+            replacements=(
+                (
+                    "\teffHeight := incHeight + 1\n"
+                    "\tpubCopy := make([]byte, len(newPubRaw))",
+                    "\teffHeight := incHeight\n"
+                    "\tpubCopy := make([]byte, len(newPubRaw))",
+                ),
+            ),
+            go_pkg="./test/bend/...",
+            test_regex="^TestBendPQConsensus$",
+            description="Schedule AuthRegistry PendingEffectiveHeight at H_inc instead of H_inc + 1",
+        ),
+    ],
 }
 
 

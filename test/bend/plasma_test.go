@@ -935,7 +935,7 @@ func (st *plasmaNodeState) evalLine(line string) (traceLine string, checkErr str
 		mask := st.sporkIdx.SporkMaskAt(q)
 
 		var chk string
-		maskDP := (mask & uint8(pow.SporkBitDynamicPlasma)) != 0
+		maskDP := (mask & uint64(pow.SporkBitDynamicPlasma)) != 0
 		if maskDP != active {
 			chk = fmt.Sprintf("SporkMaskAt(%d) DP bit=%v disagrees with IsSporkActiveAt=%v", q, maskDP, active)
 		} else if q <= 1 && active {

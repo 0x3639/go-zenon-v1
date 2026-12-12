@@ -761,6 +761,9 @@ func (n *Node) startSlotSchedulerLocked(ctx context.Context, ticker election.Tic
 				}
 
 				lastSubmittedSlot = slotStartUnix
+				if syncErr := n.SyncProducerSignerFromChain(); syncErr != nil && n.logger != nil {
+					n.logger.Warn("failed to sync producer signer from chain", "err", syncErr)
+				}
 				pw.SubmitSlot(pillar.SlotEvent{
 					Producer:  elected,
 					StartTime: time.Unix(int64(slotStartUnix), 0).UTC(),
@@ -1574,6 +1577,155 @@ func (n *Node) PillarWorker() *pillar.PillarWorker {
 	n.stateMu.RLock()
 	defer n.stateMu.RUnlock()
 	return n.pillarWorker
+}
+
+// SetProducerSigner atomically switches the active BlockSigner on a running
+// Pillar node (matching its immutable ProducerAddress) after an in-place
+// AuthRegistry.RotateKey promotion. Caller retains ownership of signer's lifecycle.
+func (n *Node) SetProducerSigner(signer wallet.BlockSigner) error {
+	return n.setProducerSigner(signer, false)
+}
+
+func (n *Node) setProducerSigner(signer wallet.BlockSigner, ownedByNode bool) error {
+	if n == nil || signer == nil || !signer.Valid() {
+		return pillar.ErrNilProducerKey
+	}
+	pw := n.PillarWorker()
+	if pw == nil {
+		return ErrNodeStopped
+	}
+	if err := pw.SetProducerSigner(signer); err != nil {
+		return err
+	}
+	n.stateMu.Lock()
+	if n.ownsProdKey {
+		if pqKP, ok := n.producerSigner.(*wallet.PQKeyPair); ok && pqKP != signer {
+			pqKP.Zeroize()
+		} else if kp, ok := n.producerSigner.(*wallet.KeyPair); ok && kp != signer {
+			kp.Zeroize()
+		}
+		if n.producerKey != nil && wallet.BlockSigner(n.producerKey) != signer {
+			n.producerKey.Zeroize()
+		}
+	}
+	n.ownsProdKey = ownedByNode
+	n.producerSigner = signer
+	if kp, ok := signer.(*wallet.KeyPair); ok {
+		n.producerKey = kp
+	} else {
+		n.producerKey = nil
+	}
+	n.stateMu.Unlock()
+	return nil
+}
+
+// SyncProducerSignerFromChain inspects the next-momentum EffectiveAuthRecordAt
+// for a Pillar node configured via ProducerConfig (encrypted keyfile). Whenever
+// an on-chain AuthRegistry rotation promotes a PQ key derived from that keyfile,
+// SyncProducerSignerFromChain automatically derives, binds, and hot-swaps the
+// active BlockSigner without requiring a daemon restart (R1-L5).
+func (n *Node) SyncProducerSignerFromChain() error {
+	if n == nil || n.cfg == nil || n.cfg.Producer == nil || n.cfg.Producer.KeyFilePath == "" {
+		return nil
+	}
+	n.stateMu.RLock()
+	mp := n.momentumPool
+	wm := n.walletMgr
+	curSigner := n.producerSigner
+	pw := n.pillarWorker
+	n.stateMu.RUnlock()
+	if mp == nil || wm == nil || curSigner == nil || pw == nil {
+		return nil
+	}
+	prodAddr := pw.ProducerAddress()
+	ms, rel := mp.GetFrontierMomentumStore()
+	if ms == nil {
+		return nil
+	}
+	frontier, fErr := ms.Frontier()
+	if fErr != nil || frontier == nil {
+		rel()
+		return nil
+	}
+	effRec, hasRec, rErr := ms.EffectiveAuthRecordAt(prodAddr, frontier.Height+1)
+	rel()
+	if rErr != nil {
+		return rErr
+	}
+
+	pc := n.cfg.Producer
+	openKeyStore := func() (*wallet.KeyStore, error) {
+		if ks, ok := wm.Get(pc.KeyFilePath); ok && ks != nil {
+			return ks, nil
+		}
+		return wm.Open(pc.KeyFilePath, pc.Password)
+	}
+
+	// If a 1-block reorg rolled back an unconfirmed rotation on a classical 0x00
+	// Pillar address, swap back to the keyfile's classical Ed25519 signer (R2-L8).
+	if !hasRec || !effRec.HasActiveKey() || effRec.ActiveAlgId == crypto.AlgEd25519 {
+		if curSigner.AlgID() != crypto.AlgEd25519 && prodAddr[0] == types.UserAddrByte {
+			ks, err := openKeyStore()
+			if err != nil {
+				return err
+			}
+			kp, dErr := ks.DeriveForIndexPath(pc.Index)
+			if dErr != nil {
+				return dErr
+			}
+			if kp.Address != prodAddr {
+				kp.Zeroize()
+				found, _, fErr := ks.FindAddress(prodAddr, wallet.MaxSearchIndex)
+				if fErr != nil {
+					return fErr
+				}
+				kp = found
+			}
+			if err := n.setProducerSigner(kp, true); err != nil {
+				kp.Zeroize()
+				return err
+			}
+		}
+		return nil
+	}
+
+	curWire := curSigner.PublicKeyWire()
+	if curSigner.AlgID() == effRec.ActiveAlgId && len(curWire) > 1 && bytes.Equal(curWire[1:], effRec.ActivePublicKey) {
+		return nil
+	}
+
+	ks, err := openKeyStore()
+	if err != nil {
+		return err
+	}
+	derived, dErr := ks.DeriveSignerForAlg(effRec.ActiveAlgId, pc.Index)
+	if dErr != nil {
+		return dErr
+	}
+	pqKP, _ := derived.(*wallet.PQKeyPair)
+	if pqKP == nil {
+		return nil
+	}
+	if !bytes.Equal(pqKP.PublicKeyWire()[1:], effRec.ActivePublicKey) {
+		pqKP.Zeroize()
+		return nil
+	}
+	var nextSigner wallet.BlockSigner = pqKP
+	if pqKP.Address != prodAddr {
+		bound, bErr := wallet.NewPQKeyPairForAddress(prodAddr, pqKP.Key)
+		if bErr != nil {
+			pqKP.Zeroize()
+			return bErr
+		}
+		nextSigner = bound
+	}
+	if err := n.setProducerSigner(nextSigner, true); err != nil {
+		if z, ok := nextSigner.(*wallet.PQKeyPair); ok {
+			z.Zeroize()
+		}
+		return err
+	}
+	return nil
 }
 
 // HTTPAddr returns the bound HTTP JSON-RPC listen address (empty if disabled/stopped).

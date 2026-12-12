@@ -144,6 +144,7 @@ type WorkerConfig struct {
 type PillarWorker struct {
 	mp             *chain.MomentumPool
 	ap             *chain.AccountPool
+	producerAddr   types.Address
 	producerKey    *wallet.KeyPair
 	producerSigner wallet.BlockSigner
 	builder        MomentumBuilder
@@ -309,6 +310,7 @@ func NewPillarWorker(cfg WorkerConfig) (*PillarWorker, error) {
 	return &PillarWorker{
 		mp:                     cfg.MomentumPool,
 		ap:                     ap,
+		producerAddr:           signer.SignerAddress(),
 		producerKey:            cfg.ProducerKey,
 		producerSigner:         signer,
 		builder:                builder,
@@ -330,13 +332,37 @@ func NewPillarWorker(cfg WorkerConfig) (*PillarWorker, error) {
 
 // ProducerAddress returns the Zenon address of this worker's producer signer.
 func (w *PillarWorker) ProducerAddress() types.Address {
-	if w.producerSigner != nil {
-		return w.producerSigner.SignerAddress()
+	if w == nil {
+		return types.ZeroAddress
 	}
-	if w.producerKey != nil {
-		return w.producerKey.Address
+	return w.producerAddr
+}
+
+// SetProducerSigner atomically switches the active BlockSigner for this Pillar's
+// immutable producerAddr (used after an on-chain AuthRegistry.RotateKey promotion
+// at H_inc + 1), serializing against any active ProduceSlot execution.
+func (w *PillarWorker) SetProducerSigner(signer wallet.BlockSigner) error {
+	if w == nil || signer == nil || !signer.Valid() {
+		return ErrNilProducerKey
 	}
-	return types.ZeroAddress
+	if signer.SignerAddress() != w.producerAddr {
+		return fmt.Errorf("pillar: signer address %s does not match worker producer address %s",
+			signer.SignerAddress(), w.producerAddr)
+	}
+	w.working.Lock()
+	defer w.working.Unlock()
+	if w.updater != nil {
+		if err := w.updater.SetCoinbaseSigner(signer); err != nil {
+			return err
+		}
+	}
+	w.producerSigner = signer
+	if kp, ok := signer.(*wallet.KeyPair); ok {
+		w.producerKey = kp
+	} else {
+		w.producerKey = nil
+	}
+	return nil
 }
 
 // Start launches the worker's structured TaskGroup slot loop consuming events

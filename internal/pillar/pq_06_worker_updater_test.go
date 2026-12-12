@@ -682,3 +682,185 @@ func TestPQ06_SelectorSlot0PoKoSAntiStarvation_SkipsInvalidDecoyAndRescuesAt1xFl
 		t.Fatalf("loserAddr skip reason = %q, want %q", sel.SkippedAddresses[loserAddr], SkipUserPlasma)
 	}
 }
+
+func TestPQ08_SetCoinbaseSignerAndSetProducerSignerGuardsLockingAndCoinbaseTxSwap(t *testing.T) {
+	t.Parallel()
+
+	const genesisTs = 1_700_000_000
+	sporkOwner := testKeyPair(t, 0xd1)
+	legacyProd := testKeyPair(t, 0xd2)
+	otherProd := testKeyPair(t, 0xd3)
+	zeroizedKP := testKeyPair(t, 0xd4)
+	zeroizedKP.Zeroize()
+
+	var mlSeed [32]byte
+	mlSeed[0] = 0xd5
+	mlCore, err := crypto.NewMLDSA44PQKeyPair(mlSeed[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundML, err := wallet.NewPQKeyPairForAddress(legacyProd.Address, mlCore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongAddrML, err := wallet.NewPQKeyPairForAddress(otherProd.Address, mlCore)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	params, err := pqPillarParams(t, sporkOwner.Address).With(func(c *common.ProtocolParamsConfig) {
+		c.UpdateMinMomentumHeightDiff = 1
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := params.Config()
+
+	mp, ap, sup, mvm := pq06NewTestStack(t, params, uint64(genesisTs), func(p *storage.Patch) {
+		pqFundAndFusePatch(t, p, legacyProd.Address)
+		pq06SeedActivePillarPatch(t, p, "HotSwapPillar", legacyProd.Address, legacyProd.Address, cfg.PillarRegisterZnnAmount, genesisTs)
+
+		// Stage PendingEffectiveHeight = 3 ML-DSA-44 rotation on legacyProd.Address so
+		// H=2 is classical Ed25519 while H=3 requires ML-DSA-44 for BOTH Momentum seal AND coinbase txs!
+		encRec, rErr := chain.EncodeAuthRecord(chain.AuthRecord{
+			PendingAlgId:           crypto.AlgMLDSA44,
+			PendingPublicKey:       mlCore.PublicKeyWire()[1:],
+			PendingEffectiveHeight: 3,
+			RotationNonce:          1,
+		})
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		kAuth := chain.NomAuthRecordLogicalKey(legacyProd.Address)
+		p.Put(kAuth[:], encRec)
+
+		pqPutSporkPatch(t, p, types.Hash(cfg.AcceleratorSporkID), "accel", 2)
+		pqPutSporkPatch(t, p, types.Hash(cfg.DynamicPlasmaSporkID), "dp", 2)
+		pqPutSporkPatch(t, p, types.Hash(cfg.EpochRewardTermsSporkID), "ert", 2)
+		pqPutSporkPatch(t, p, types.Hash(cfg.StateRootSporkID), "sr", 2)
+		pqPutSporkPatch(t, p, types.Hash(cfg.PQAccountsSporkID), "pq", 2)
+	})
+
+	readyEntered := make(chan struct{})
+	readyRelease := make(chan struct{})
+	var readyCalls int
+
+	clk := common.NewMockClock(time.Unix(genesisTs+10, 0).UTC())
+	worker, err := NewPillarWorker(WorkerConfig{
+		MomentumPool: mp,
+		AccountPool:  ap,
+		MomentumVM:   mvm,
+		Supervisor:   sup,
+		ProducerKey:  legacyProd,
+		Params:       params,
+		Clock:        clk,
+		ReadyToProduce: func() bool {
+			readyCalls++
+			if readyCalls == 2 { // 2nd call in ProduceSlot runs WHILE holding w.working!
+				close(readyEntered)
+				<-readyRelease
+			}
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPillarWorker: %v", err)
+	}
+	defer worker.Stop()
+
+	// 1. Nil receiver, nil signer, zeroized signer, and mismatched address MUST all fail closed!
+	var nilWorker *PillarWorker
+	if err := nilWorker.SetProducerSigner(boundML); !errors.Is(err, ErrNilProducerKey) {
+		t.Fatalf("nilWorker.SetProducerSigner = %v, want ErrNilProducerKey", err)
+	}
+	var nilUpdater *ContractUpdater
+	if err := nilUpdater.SetCoinbaseSigner(boundML); err != nil {
+		t.Fatalf("nilUpdater.SetCoinbaseSigner = %v, want nil", err)
+	}
+	for _, bad := range []wallet.BlockSigner{nil, zeroizedKP, otherProd, wrongAddrML} {
+		if err := worker.SetProducerSigner(bad); err == nil {
+			t.Fatalf("SetProducerSigner(%v) unexpectedly succeeded", bad)
+		}
+		if err := worker.updater.SetCoinbaseSigner(bad); err == nil {
+			t.Fatalf("SetCoinbaseSigner(%v) unexpectedly succeeded", bad)
+		}
+	}
+
+	// 2. H=2 produces with classical Ed25519 while simultaneously proving SetProducerSigner
+	//    serializes on w.working (cannot swap mid-slot while ProduceSlot holds w.working!).
+	s2 := time.Unix(genesisTs+10, 0).UTC()
+	clk.Set(s2)
+	slot2ErrCh := make(chan error, 1)
+	go func() {
+		_, sErr := worker.ProduceSlot(context.Background(), SlotEvent{
+			Producer:  legacyProd.Address,
+			StartTime: s2,
+			EndTime:   s2.Add(10 * time.Second),
+		})
+		slot2ErrCh <- sErr
+	}()
+	<-readyEntered
+
+	swapDone := make(chan error, 1)
+	go func() {
+		swapDone <- worker.SetProducerSigner(boundML)
+	}()
+	select {
+	case sErr := <-swapDone:
+		close(readyRelease)
+		t.Fatalf("SetProducerSigner returned (%v) while ProduceSlot held w.working!", sErr)
+	case <-time.After(40 * time.Millisecond):
+		// Expected: blocked on w.working!
+	}
+
+	close(readyRelease)
+	if sErr := <-slot2ErrCh; sErr != nil {
+		t.Fatalf("H=2 ProduceSlot: %v", sErr)
+	}
+	if sErr := <-swapDone; sErr != nil {
+		t.Fatalf("SetProducerSigner(boundML) after slot 2: %v", sErr)
+	}
+	if worker.producerKey != nil || worker.updater.coinbase != nil {
+		t.Fatal("swapping to PQKeyPair must clear legacy producerKey and updater.coinbase")
+	}
+
+	// 3. H=3 (advance into Epoch 1 + grace so ContractUpdater schedules coinbase Update()/SetMaxProtocolVersion):
+	//    BOTH Momentum v3 seal AND ContractUpdater's coinbase AccountBlock v2 MUST be signed with boundML (0x01)!
+	s3 := time.Unix(genesisTs+86_400+4_000, 0).UTC()
+	clk.Set(s3)
+	res3, err := worker.ProduceSlot(context.Background(), SlotEvent{
+		Producer:  legacyProd.Address,
+		StartTime: s3,
+		EndTime:   s3.Add(10 * time.Second),
+	})
+	if err != nil || res3 == nil || res3.Detailed == nil {
+		t.Fatalf("H=3 ProduceSlot after SetProducerSigner: res=%+v err=%v", res3, err)
+	}
+	if !bytes.Equal(res3.Detailed.Momentum.PublicKey, boundML.PublicKeyWire()) ||
+		len(res3.Detailed.Momentum.Signature) != crypto.WireMLDSA44SigSize ||
+		res3.Detailed.Momentum.Signature[0] != crypto.AlgMLDSA44 {
+		t.Fatalf("H=3 Momentum not sealed with hot-swapped ML-DSA-44 key: pkLen=%d sigLen=%d",
+			len(res3.Detailed.Momentum.PublicKey), len(res3.Detailed.Momentum.Signature))
+	}
+	sawMLCoinbaseTx := false
+	for _, b := range res3.Detailed.AccountBlocks {
+		if b.Address == legacyProd.Address {
+			if b.Version != 2 || len(b.Signature) != crypto.WireMLDSA44SigSize || b.Signature[0] != crypto.AlgMLDSA44 {
+				t.Fatalf("ContractUpdater did not use hot-swapped ML-DSA-44 signer on coinbase tx: ver=%d sigLen=%d",
+					b.Version, len(b.Signature))
+			}
+			sawMLCoinbaseTx = true
+		}
+	}
+	if !sawMLCoinbaseTx {
+		t.Fatalf("expected ContractUpdater to emit ML-DSA-44-signed coinbase tx in H=3, got %+v", res3.Detailed.AccountBlocks)
+	}
+
+	// 4. Swapping back to a *wallet.KeyPair matching producerAddr restores producerKey & updater.coinbase.
+	if err := worker.SetProducerSigner(legacyProd); err != nil {
+		t.Fatalf("SetProducerSigner(legacyProd): %v", err)
+	}
+	if worker.producerKey != legacyProd || worker.updater.coinbase != legacyProd {
+		t.Fatal("swapping back to *wallet.KeyPair must restore producerKey and updater.coinbase")
+	}
+}

@@ -713,3 +713,127 @@ func TestPointStoreCoalescedSyncStoreLoaderAndDelegationIndexWindowHit(t *testin
 		t.Fatal("staged storeLoader release function was not invoked")
 	}
 }
+
+func TestPointStoreGetPeriodPointCreditsNativePQAndRotatedClassicalPillars(t *testing.T) {
+	t.Parallel()
+
+	const T0 = uint64(1_700_000_000)
+	tk := election.Ticker{
+		GenesisTs:     T0,
+		TickDuration:  300,
+		BlockTime:     10,
+		NodeCount:     2,
+		RandCount:     0,
+		EpochDuration: 300 * 4,
+	}
+
+	pubA, addrA := testPillarKey(0x21)
+	var slhSeed [48]byte
+	slhSeed[0] = 0x33
+	slhKP, err := crypto.NewSLHDSA128sPQKeyPair(slhSeed[:])
+	if err != nil {
+		t.Fatalf("NewSLHDSA128sPQKeyPair: %v", err)
+	}
+	slhAddr, err := types.DerivePQAddressFromWire(slhKP.PublicKeyWire())
+	if err != nil {
+		t.Fatalf("DerivePQAddressFromWire: %v", err)
+	}
+
+	var mldsaSeed [32]byte
+	mldsaSeed[0] = 0x44
+	mldsaKP, err := crypto.NewMLDSA44PQKeyPair(mldsaSeed[:])
+	if err != nil {
+		t.Fatalf("NewMLDSA44PQKeyPair: %v", err)
+	}
+	squatterAddr, err := types.DerivePQAddressFromWire(mldsaKP.PublicKeyWire())
+	if err != nil {
+		t.Fatalf("DerivePQAddressFromWire(squatter): %v", err)
+	}
+
+	// Include a 3rd zero-election-slot squatter Pillar whose BlockProducingAddress is
+	// set to DerivePQAddressFromWire(alpha's rotated ML-DSA-44 key) (R1-H1 regression:
+	// squatter must NEVER steal alpha-rotated-0x00's FactualNum credit!).
+	pillars := []testPillarInit{
+		{name: "alpha-rotated-0x00", pub: pubA, addr: addrA, weight: 1000},
+		{name: "beta-native-0x02-slh", pub: slhKP.PublicKeyWire(), addr: slhAddr, weight: 900},
+		{name: "gamma-squatter-0x02", pub: mldsaKP.PublicKeyWire(), addr: squatterAddr, weight: 100},
+	}
+
+	// Bootstrap genesis at T0 so we can resolve tick 0's exact elected slot schedule.
+	mp0, ms0, cleanup0 := buildTestChainPool(t, T0, pillars, []testMomentumSpec{
+		{tsUnix: T0, pub: pubA, salt: 1},
+	})
+	consDB0 := storage.NewMemEngine()
+	el0, _ := election.NewElectionStore(consDB0, 16)
+	ps0, _ := NewPointStore(consDB0, el0, tk, mp0.DelegationIndex(), mp0, 16)
+	ed1, _, err := ps0.ResolveElection(ms0, 1)
+	if err != nil || ed1 == nil {
+		cleanup0()
+		t.Fatalf("ResolveElection(1): %v", err)
+	}
+	var slotA, slotB int = -1, -1
+	for idx, prod := range ed1.Producers {
+		if prod == addrA && slotA < 0 {
+			slotA = idx
+		} else if prod == slhAddr && slotB < 0 {
+			slotB = idx
+		}
+	}
+	cleanup0()
+	_ = consDB0.Close()
+	if slotA < 0 || slotB < 0 {
+		t.Fatalf("failed to find slots in tick 1 for both pillars: slotA=%d slotB=%d", slotA, slotB)
+	}
+
+	// Order the two slot timestamps ascending in tick 1:
+	//   - alpha (0x00 BlockProducingAddress) seals Momentum v3 with its rotated ML-DSA-44 wire key!
+	//   - beta  (0x02 PQUserAddress)         seals Momentum v3 with its 33B SLH-DSA-128s wire key!
+	specs := []testMomentumSpec{{tsUnix: T0, pub: pubA, salt: 1}}
+	if slotA < slotB {
+		specs = append(specs,
+			testMomentumSpec{tsUnix: tk.SlotStart(1, slotA), pub: mldsaKP.PublicKeyWire(), salt: 2},
+			testMomentumSpec{tsUnix: tk.SlotStart(1, slotB), pub: slhKP.PublicKeyWire(), salt: 3},
+		)
+	} else {
+		specs = append(specs,
+			testMomentumSpec{tsUnix: tk.SlotStart(1, slotB), pub: slhKP.PublicKeyWire(), salt: 2},
+			testMomentumSpec{tsUnix: tk.SlotStart(1, slotA), pub: mldsaKP.PublicKeyWire(), salt: 3},
+		)
+	}
+	// Advance frontier into tick 2 with [0x00]||pubA wire Ed25519 so tick 1 is finished.
+	wireEdA := append([]byte{crypto.AlgEd25519}, pubA...)
+	specs = append(specs, testMomentumSpec{tsUnix: T0 + 600, pub: wireEdA, salt: 4})
+
+	mp, ms, cleanup := buildTestChainPool(t, T0, pillars, specs)
+	defer cleanup()
+
+	consDB := storage.NewMemEngine()
+	defer consDB.Close()
+	el, _ := election.NewElectionStore(consDB, 16)
+	ps, err := NewPointStore(consDB, el, tk, mp.DelegationIndex(), mp, 16)
+	if err != nil {
+		t.Fatalf("NewPointStore: %v", err)
+	}
+	pt1, err := ps.GetPeriodPoint(ms, 1)
+	if err != nil || pt1 == nil {
+		t.Fatalf("GetPeriodPoint(1): %v", err)
+	}
+	if got := pt1.Content["alpha-rotated-0x00"].FactualNum; got != 1 {
+		t.Fatalf("alpha-rotated-0x00 FactualNum = %d, want 1", got)
+	}
+	if got := pt1.Content["beta-native-0x02-slh"].FactualNum; got != 1 {
+		t.Fatalf("beta-native-0x02-slh FactualNum = %d, want 1", got)
+	}
+	if got := pt1.Content["gamma-squatter-0x02"].FactualNum; got != 0 {
+		t.Fatalf("gamma-squatter-0x02 stole rotated pillar credit: FactualNum = %d, want 0", got)
+	}
+
+	// Verify tick 2 explicitly credits [0x00]||pubA wire-Ed25519 Momentum v3 seal (R1-L3).
+	pt2, err := ps.GetPeriodPoint(ms, 2)
+	if err != nil || pt2 == nil {
+		t.Fatalf("GetPeriodPoint(2): %v", err)
+	}
+	if got := pt2.Content["alpha-rotated-0x00"].FactualNum; got != 1 {
+		t.Fatalf("tick 2 [0x00]||pubA wire-Ed25519 FactualNum = %d, want 1", got)
+	}
+}
