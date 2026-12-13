@@ -67,7 +67,7 @@ func CheckAndPerformUpdateEpochRecord(ctx VmContext, lastEpoch *LastEpochUpdate)
 	}
 	ticker, err := EpochTickerFromContext(ctx)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	grace := EpochUpdateGracePeriodSec
 	if params := ctx.Params(); params != nil && params.Config().EpochUpdateGracePeriodSec > 0 {
@@ -370,13 +370,13 @@ func (m WithdrawQsrMethod) ReceiveBlock(ctx VmContext, sendBlock *nom.AccountBlo
 	}
 	dep, err := GetQsrDeposit(ctx, sendBlock.Address)
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	if dep.Qsr.IsZero() {
 		return nil, vmerr.ErrNothingToWithdraw
 	}
 	if err := DeleteQsrDeposit(ctx, sendBlock.Address); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	blk := ctx.EmitContractSend(sendBlock.Address, types.QsrTokenStandard, dep.Qsr, nil)
 	return []*nom.AccountBlock{blk}, nil

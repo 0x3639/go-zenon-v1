@@ -1412,20 +1412,7 @@ func (mp *MomentumPool) pruneStaleAccountPoolAfterCommit(newFrontierH uint64) []
 	if !mp.sporkIdx.IsSporkActiveAt(newFrontierH, types.DynamicPlasmaSpork) {
 		return nil
 	}
-	ms, release := mp.GetFrontierMomentumStore()
-	if ms == nil {
-		return nil
-	}
-	defer release()
-	req, err := NewAcknowledgementRequirement(ms)
-	if err != nil {
-		mp.accountPool.MarkPruneDirty()
-		return nil
-	}
-	if !req.Active() {
-		return nil
-	}
-	batches, _ := mp.accountPool.pruneStaleUncommittedDeferred(req)
+	batches, _ := mp.accountPool.pruneStaleAtLiveFrontierDeferred(mp.GetFrontierMomentumStore)
 	return batches
 }
 

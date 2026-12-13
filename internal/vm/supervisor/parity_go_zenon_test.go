@@ -1131,7 +1131,15 @@ func (r *failingKeyKVReader) Get(key []byte) ([]byte, io.Closer, error) {
 
 type errDelegationsProvider struct {
 	stubEpochStatsProvider
-	delErr error
+	statsErr error
+	delErr   error
+}
+
+func (p *errDelegationsProvider) EpochStats(ms *chain.MomentumStore, epoch uint64) (*engine.EpochStats, error) {
+	if p.statsErr != nil {
+		return nil, p.statsErr
+	}
+	return p.stubEpochStatsProvider.EpochStats(ms, epoch)
 }
 
 func (p *errDelegationsProvider) GetPillarDelegationsByEpoch(ms *chain.MomentumStore, epoch uint64) (map[string]*engine.PillarDelegationDetail, error) {
@@ -1209,7 +1217,8 @@ func TestSupervisorGenerateEmbeddedReceiveStorageFaultAborts(t *testing.T) {
 				piKey := pillar.PillarInfoKey("SoloPillar")
 				_ = ms.GetAccountStore(types.PillarContract).SetStorage(piKey[:], rawPI)
 
-				// Seed FusionInfo on PlasmaContract for CancelFuse (expired at height 1).
+				// Seed FusionInfo + FusedAmount on PlasmaContract for CancelFuse (expired at height 1)
+				// so CancelFuse succeeds post-spork too and reaches Step 5 descendant balance check.
 				rawFI, err := plasma.ABI().PackVariable("fusionInfo",
 					common.FromUint64(100), uint64(1), alice.addr)
 				if err != nil {
@@ -1217,6 +1226,9 @@ func TestSupervisorGenerateEmbeddedReceiveStorageFaultAborts(t *testing.T) {
 				}
 				fiKey := plasma.FusionInfoKey(alice.addr, fuseID)
 				_ = ms.GetAccountStore(types.PlasmaContract).SetStorage(fiKey[:], rawFI)
+				faKey := plasma.FusedAmountKey(alice.addr)
+				faVal := common.FromUint64(100).ToBytes32()
+				_ = ms.GetAccountStore(types.PlasmaContract).SetStorage(faKey[:], faVal[:])
 			})
 
 			// Commit m2 at height 2 (> 300 momentums? Set height via genesis+m2 with enough ts;
@@ -1254,6 +1266,7 @@ func TestSupervisorGenerateEmbeddedReceiveStorageFaultAborts(t *testing.T) {
 				contract types.Address,
 				sendBlk *nom.AccountBlock,
 				prov engine.EpochStatsProvider,
+				wantCause error,
 				matchFault func(key []byte) bool,
 			) {
 				t.Helper()
@@ -1278,6 +1291,9 @@ func TestSupervisorGenerateEmbeddedReceiveStorageFaultAborts(t *testing.T) {
 				if fatalErr == nil || !vmerr.IsInternalError(fatalErr) {
 					t.Fatalf("%s (%s): fatalErr = %v, want vmerr.InternalError", name, mode, fatalErr)
 				}
+				if wantCause != nil && !errors.Is(fatalErr, wantCause) {
+					t.Fatalf("%s (%s): fatalErr = %v, want wrapped cause %v", name, mode, fatalErr, wantCause)
+				}
 			}
 
 			baseStats := &stubEpochStatsProvider{
@@ -1300,7 +1316,7 @@ func TestSupervisorGenerateEmbeddedReceiveStorageFaultAborts(t *testing.T) {
 			}
 
 			// 1. Pillar.Update -> AddReward reward-history read I/O fault ([0x04][0x84]...).
-			runFaultedReceive("Pillar.Update/AddRewardHistoryIO", types.PillarContract, sendPillarUpdate, baseStats, func(key []byte) bool {
+			runFaultedReceive("Pillar.Update/AddRewardHistoryIO", types.PillarContract, sendPillarUpdate, baseStats, ioErr, func(key []byte) bool {
 				return len(key) >= 2 && key[0] == chain.PrefixAccountContractStorage && key[1] == abi_common.PrefixRewardDepositHistory
 			})
 
@@ -1308,64 +1324,104 @@ func TestSupervisorGenerateEmbeddedReceiveStorageFaultAborts(t *testing.T) {
 			runFaultedReceive("Pillar.Update/DelegationsProviderErr", types.PillarContract, sendPillarUpdate, &errDelegationsProvider{
 				stubEpochStatsProvider: *baseStats,
 				delErr:                 providerErr,
-			}, nil)
+			}, providerErr, nil)
+
+			// 2b. Pillar.Update -> nil EpochStatsProvider (local wiring error -> fatal InternalError).
+			runFaultedReceive("Pillar.Update/NilProvider", types.PillarContract, sendPillarUpdate, nil, nil, nil)
+
+			// 2c. Pillar.Update -> EpochStats error returns ordinary rollback (status-2 receive,
+			//     matching go-zenon pillars.go:655-658 which returns context.EpochStats errors).
+			{
+				statsErr := errors.New("epoch stats not ready")
+				ov := storage.NewFlatOverlay(ms.GetAccountStore(types.PillarContract).KVReader(), nil, nil)
+				ctxStatsErr := NewAccountVmContext(AccountVmContextConfig{
+					Address:          types.PillarContract,
+					Overlay:          ov,
+					MomentumStore:    ms,
+					FrontierMomentum: m2,
+					Params:           tightUpdateParams,
+					EpochStats: &errDelegationsProvider{
+						stubEpochStatsProvider: *baseStats,
+						statsErr:               statsErr,
+					},
+				})
+				txStats, rbStats, fatalStats := vm.GenerateEmbeddedReceive(ctxStatsErr, sendPillarUpdate.Hash, m2.Identifier())
+				if fatalStats != nil || txStats == nil || !errors.Is(rbStats, statsErr) {
+					t.Fatalf("Pillar.Update/EpochStatsErr (%s): tx=%v rb=%v fatal=%v, want status-2 rollback with statsErr", mode, txStats, rbStats, fatalStats)
+				}
+			}
 
 			// 3. Token.Burn -> GetTokenInfo storage read I/O fault ([0x04][0x01]...).
-			runFaultedReceive("Token.Burn/GetTokenInfoIO", types.TokenContract, sendTokenBurn, nil, func(key []byte) bool {
+			runFaultedReceive("Token.Burn/GetTokenInfoIO", types.TokenContract, sendTokenBurn, nil, ioErr, func(key []byte) bool {
 				return len(key) >= 2 && key[0] == chain.PrefixAccountContractStorage && key[1] == token.PrefixTokenInfo
 			})
 
 			// 4. Plasma.CancelFuse -> GetFusedAmount storage read I/O fault ([0x04][0x02]...).
-			runFaultedReceive("Plasma.CancelFuse/GetFusedAmountIO", types.PlasmaContract, sendCancelFuse, nil, func(key []byte) bool {
+			runFaultedReceive("Plasma.CancelFuse/GetFusedAmountIO", types.PlasmaContract, sendCancelFuse, nil, ioErr, func(key []byte) bool {
 				return len(key) >= 2 && key[0] == chain.PrefixAccountContractStorage && key[1] == plasma.PrefixFusedAmount
 			})
 
-			// 5. Pillar.DepositQsr -> GetQsrDeposit storage read I/O fault ([0x04][0x82]...).
-			// Advance sequencer past sendPillarUpdate or directly check DepositQsr at mailbox front:
-			// Since sendPillarUpdate is first in PillarContract mailbox, test DepositQsr via a fresh
-			// harness where sendDepositQsr is the first block in PillarContract's mailbox.
-			hDep := newSupHarness(t, tightUpdateParams)
-			hDep.commitGenesis(func(ms *chain.MomentumStore) {
-				if enforced {
-					seedSpork(t, ms, types.DynamicPlasmaSpork, "DynamicPlasmaSpork", true, 1)
-				}
+			// 4b. Plasma.CancelFuse -> descendant ApplySend QSR balance read I/O fault ([0x03]||QSR)
+			//     (ReceiveBlock succeeds and emits ContractSend, Step 5 ApplyTransfer fails reading balance).
+			runFaultedReceive("Plasma.CancelFuse/DescendantBalanceIO", types.PlasmaContract, sendCancelFuse, nil, ioErr, func(key []byte) bool {
+				return len(key) >= 1+len(types.QsrTokenStandard) &&
+					key[0] == chain.PrefixAccountBalance &&
+					string(key[1:1+len(types.QsrTokenStandard)]) == string(types.QsrTokenStandard[:])
 			})
-			sbDep := &nom.AccountBlock{
-				Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
-				Address: alice.addr, ToAddress: types.PillarContract, Height: 1,
-				TokenStandard: types.QsrTokenStandard, Amount: common.FromUint64(100), Data: abi_common.PackDepositQsr(),
-			}
-			signAB(sbDep, alice)
-			m2Dep := hDep.commitCustomMomentum(gen.TimestampUnix+20, 1, 0, 0, func(ms *chain.MomentumStore) {
-				ovTmp := storage.NewFlatOverlay(nil, nil, nil)
-				asTmp := chain.NewAccountStoreOverlay(sbDep.Address, ovTmp)
-				if err := asTmp.SetFrontier(sbDep); err != nil {
-					t.Fatalf("SetFrontier(sbDep): %v", err)
+
+			// 5. DepositQsr & WithdrawQsr -> GetQsrDeposit storage read I/O fault ([0x04][0x82]...).
+			for _, methodCase := range []struct {
+				name   string
+				amount common.Uint256
+				zts    types.ZenonTokenStandard
+				data   []byte
+			}{
+				{"DepositQsr", common.FromUint64(100), types.QsrTokenStandard, abi_common.PackDepositQsr()},
+				{"WithdrawQsr", common.ZeroUint256(), types.ZnnTokenStandard, abi_common.PackWithdrawQsr()},
+			} {
+				hDep := newSupHarness(t, tightUpdateParams)
+				hDep.commitGenesis(func(ms *chain.MomentumStore) {
+					if enforced {
+						seedSpork(t, ms, types.DynamicPlasmaSpork, "DynamicPlasmaSpork", true, 1)
+					}
+				})
+				sbDep := &nom.AccountBlock{
+					Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+					Address: alice.addr, ToAddress: types.PillarContract, Height: 1,
+					TokenStandard: methodCase.zts, Amount: methodCase.amount, Data: methodCase.data,
 				}
-				if err := ms.ApplyAccountBlockCommit(sbDep, ovTmp.Changes(), 2); err != nil {
-					t.Fatalf("ApplyAccountBlockCommit(sbDep): %v", err)
+				signAB(sbDep, alice)
+				m2Dep := hDep.commitCustomMomentum(gen.TimestampUnix+20, 1, 0, 0, func(ms *chain.MomentumStore) {
+					ovTmp := storage.NewFlatOverlay(nil, nil, nil)
+					asTmp := chain.NewAccountStoreOverlay(sbDep.Address, ovTmp)
+					if err := asTmp.SetFrontier(sbDep); err != nil {
+						t.Fatalf("SetFrontier(%s): %v", methodCase.name, err)
+					}
+					if err := ms.ApplyAccountBlockCommit(sbDep, ovTmp.Changes(), 2); err != nil {
+						t.Fatalf("ApplyAccountBlockCommit(%s): %v", methodCase.name, err)
+					}
+				})
+				vDep := hDep.nomStore.AcquireView()
+				msDep := chain.NewMomentumStoreReader(vDep, nil, nil, nil)
+				ovDep := storage.NewFlatOverlay(&failingKeyKVReader{
+					KVReader: msDep.GetAccountStore(types.PillarContract).KVReader(),
+					match: func(key []byte) bool {
+						return len(key) >= 2 && key[0] == chain.PrefixAccountContractStorage && key[1] == abi_common.PrefixQsrDeposit
+					},
+					failErr: ioErr,
+				}, nil, nil)
+				ctxDep := NewAccountVmContext(AccountVmContextConfig{
+					Address:          types.PillarContract,
+					Overlay:          ovDep,
+					MomentumStore:    msDep,
+					FrontierMomentum: m2Dep,
+					Params:           tightUpdateParams,
+				})
+				txDep, _, fatalDep := vm.GenerateEmbeddedReceive(ctxDep, sbDep.Hash, m2Dep.Identifier())
+				vDep.Release()
+				if txDep != nil || fatalDep == nil || !vmerr.IsInternalError(fatalDep) || !errors.Is(fatalDep, ioErr) {
+					t.Fatalf("%s/GetQsrDepositIO (%s): tx=%v fatalErr=%v, want (nil, InternalError(%v))", methodCase.name, mode, txDep, fatalDep, ioErr)
 				}
-			})
-			vDep := hDep.nomStore.AcquireView()
-			defer vDep.Release()
-			msDep := chain.NewMomentumStoreReader(vDep, nil, nil, nil)
-			ovDep := storage.NewFlatOverlay(&failingKeyKVReader{
-				KVReader: msDep.GetAccountStore(types.PillarContract).KVReader(),
-				match: func(key []byte) bool {
-					return len(key) >= 2 && key[0] == chain.PrefixAccountContractStorage && key[1] == abi_common.PrefixQsrDeposit
-				},
-				failErr: ioErr,
-			}, nil, nil)
-			ctxDep := NewAccountVmContext(AccountVmContextConfig{
-				Address:          types.PillarContract,
-				Overlay:          ovDep,
-				MomentumStore:    msDep,
-				FrontierMomentum: m2Dep,
-				Params:           tightUpdateParams,
-			})
-			txDep, _, fatalDep := vm.GenerateEmbeddedReceive(ctxDep, sbDep.Hash, m2Dep.Identifier())
-			if txDep != nil || fatalDep == nil || !vmerr.IsInternalError(fatalDep) {
-				t.Fatalf("DepositQsr/GetQsrDepositIO (%s): tx=%v fatalErr=%v, want (nil, InternalError)", mode, txDep, fatalDep)
 			}
 		})
 	}

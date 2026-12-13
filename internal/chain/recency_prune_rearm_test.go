@@ -831,12 +831,133 @@ func TestRollbackToZeroEvictsPendingBlocks(t *testing.T) {
 	}
 }
 
-// TestRollbackPruneAtLiveFrontierKeepsBlockAdmittedToNewerTip verifies M2:
-// pruneAfterRollbackAtLiveFrontierDeferred pins the live MomentumStore under
-// ap.mu, so when a replacement frontier H' has already committed and a valid
-// block acknowledging H' is in AccountPool, rollback pruning sees H' and keeps
-// the block instead of evicting it against an older pre-commit view.
-func TestRollbackPruneAtLiveFrontierKeepsBlockAdmittedToNewerTip(t *testing.T) {
+// TestLiveFrontierPrunesHoldPoolLockAndAbortOnRollbackSeq verifies M2 and the
+// ordinary stale-prune snapshot discipline:
+//  1. Both pruneAfterRollbackAtLiveFrontierDeferred and pruneStaleAtLiveFrontierDeferred
+//     acquire the live MomentumStore WHILE holding ap.mu (blocking concurrent
+//     admissions until snapshot acquisition + prune complete).
+//  2. If rollbackSeq advances mid-scan (simulating a concurrent compensating
+//     rollback), BOTH prunes abort BEFORE mutating ap.managers, emit 0 deletion
+//     batches, and re-arm their respective dirty flags.
+//  3. If a reorg window is open when ap.mu is acquired, BOTH prunes skip
+//     without mutating and re-arm their dirty flags.
+func TestLiveFrontierPrunesHoldPoolLockAndAbortOnRollbackSeq(t *testing.T) {
+	f := newPruneRearmFixture(t)
+	f.commit(12)
+
+	// a1 is definitively stale at height 12 (acknowledges height 9 < minAck 12).
+	a1 := f.send(f.alice, 1, types.ZeroHash, pruneRearmFaultedH, 1)
+	f.forceAdd(a1)
+	f.ap.consumeForceAddDirty()
+	f.ap.consumeRollbackPruneDirty()
+
+	// 1. Assert ap.mu is held during acquireMS AND blocks a concurrent admission
+	//    until acquireMS returns, for both rollback and ordinary stale prunes.
+	for _, isRollback := range []bool{true, false} {
+		label := "stale"
+		if isRollback {
+			label = "rollback"
+		}
+		t.Run("lock-held-"+label, func(t *testing.T) {
+			admitDone := make(chan struct{})
+			acquireCalled := false
+			acquire := func() (*MomentumStore, func()) {
+				acquireCalled = true
+				if f.ap.mu.TryLock() {
+					f.ap.mu.Unlock()
+					t.Errorf("%s acquireMS ran WITHOUT holding ap.mu", label)
+				}
+				// Spawn a concurrent admission: it MUST block on ap.mu until prune finishes.
+				c1 := f.send(f.carol, 1, types.ZeroHash, 12, 77)
+				go func() {
+					_ = f.ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: c1})
+					close(admitDone)
+				}()
+				// Return nil store so we test pure lock discipline without evicting a1 yet.
+				return nil, func() {}
+			}
+			if isRollback {
+				f.ap.pruneAfterRollbackAtLiveFrontierDeferred(acquire)
+			} else {
+				f.ap.pruneStaleAtLiveFrontierDeferred(acquire)
+			}
+			if !acquireCalled {
+				t.Fatalf("%s acquireMS was not called", label)
+			}
+			<-admitDone
+			// Remove carol's block cleanly before next subtest.
+			f.ap.mu.Lock()
+			if mgr := f.ap.managers[f.carol]; mgr != nil {
+				f.ap.removeManagerLocked(f.carol, mgr)
+			}
+			f.ap.mu.Unlock()
+			f.ap.consumeForceAddDirty()
+		})
+	}
+
+	// 2. Concurrent rollbackSeq advance mid-scan aborts BEFORE destructive mutation
+	//    and re-arms the dirty flag, keeping a1 untouched with 0 batches emitted.
+	for _, isRollback := range []bool{true, false} {
+		label := "stale"
+		if isRollback {
+			label = "rollback"
+		}
+		t.Run("rollbackSeq-abort-"+label, func(t *testing.T) {
+			f.ap.consumeForceAddDirty()
+			f.ap.consumeRollbackPruneDirty()
+
+			acquireWithRace := func() (*MomentumStore, func()) {
+				ms, rel := f.mp.GetFrontierMomentumStore()
+				// Simulate a concurrent rollback completing before apply runs.
+				f.mp.rollbackSeq.Add(2)
+				return ms, rel
+			}
+			var batches []accountDeletionBatch
+			var evicted int
+			if isRollback {
+				batches, evicted = f.ap.pruneAfterRollbackAtLiveFrontierDeferred(acquireWithRace)
+				if !f.ap.rollbackPruneDirty.Load() {
+					t.Fatalf("rollback prune did not re-arm rollbackPruneDirty on rollbackSeq race")
+				}
+			} else {
+				batches, evicted = f.ap.pruneStaleAtLiveFrontierDeferred(acquireWithRace)
+				if !f.ap.forceAddDirty.Load() {
+					t.Fatalf("stale prune did not re-arm forceAddDirty on rollbackSeq race")
+				}
+			}
+			if len(batches) != 0 || evicted != 0 {
+				t.Fatalf("%s prune mutated pool on rollbackSeq race: batches=%d evicted=%d, want 0", label, len(batches), evicted)
+			}
+			assertPending(t, f.ap, f.alice, a1)
+		})
+	}
+
+	// 3. Reorg window open under ap.mu skips without mutating and re-arms.
+	_ = f.ap.BeginReorgWindow()
+	f.ap.consumeForceAddDirty()
+	f.ap.consumeRollbackPruneDirty()
+	if b, n := f.ap.pruneAfterRollbackAtLiveFrontierDeferred(f.mp.GetFrontierMomentumStore); len(b) != 0 || n != 0 || !f.ap.rollbackPruneDirty.Load() {
+		t.Fatalf("rollback prune during open reorg window: batches=%d evicted=%d dirty=%v", len(b), n, f.ap.rollbackPruneDirty.Load())
+	}
+	if b, n := f.ap.pruneStaleAtLiveFrontierDeferred(f.mp.GetFrontierMomentumStore); len(b) != 0 || n != 0 || !f.ap.forceAddDirty.Load() {
+		t.Fatalf("stale prune during open reorg window: batches=%d evicted=%d dirty=%v", len(b), n, f.ap.forceAddDirty.Load())
+	}
+	f.ap.EndReorgWindow(nil)
+	assertPending(t, f.ap, f.alice, a1)
+
+	// 4. Clean run (closed window, stable rollbackSeq) now evicts stale a1.
+	batches, evicted := f.ap.pruneStaleAtLiveFrontierDeferred(f.mp.GetFrontierMomentumStore)
+	if evicted != 1 || len(batches) != 1 || batches[0].addr != f.alice {
+		t.Fatalf("clean stale prune = (%+v, %d), want alice evicted", batches, evicted)
+	}
+	assertPending(t, f.ap, f.alice)
+}
+
+// TestRollbackPrunePreservesConfirmedPrefixTTLProgress verifies that when
+// rollback pruning removes a confirmed prefix A from pending user chain [A, B],
+// it advances B's headSinceHeight to A's actual confirmation momentum height
+// and updates earliestExpiryHeight so B does not prematurely expire on A's old deadline.
+func TestRollbackPrunePreservesConfirmedPrefixTTLProgress(t *testing.T) {
 	eng := storage.NewMemEngine()
 	t.Cleanup(func() { _ = eng.Close() })
 	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
@@ -845,55 +966,101 @@ func TestRollbackPruneAtLiveFrontierKeepsBlockAdmittedToNewerTip(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = vs.Close() })
 
-	ap := NewAccountPool(vs)
+	// Configure a 5-momentum uncommitted user TTL.
+	ap := NewAccountPoolWithConfig(AccountPoolConfig{
+		Stable:                  vs,
+		UncommittedUserBlockTTL: 5,
+	})
 	mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs, AccountPool: ap})
 	if err != nil {
 		t.Fatalf("NewMomentumPool: %v", err)
 	}
 	t.Cleanup(func() { _ = mp.Close() })
 
-	m1 := makeMomentum(1, 1010, types.ZeroHash, types.ZeroHash)
-	m2 := makeMomentum(2, 1020, m1.Hash, types.ZeroHash)
-	for _, m := range []*nom.Momentum{m1, m2} {
+	var moms []*nom.Momentum
+	prev := types.ZeroHash
+	for h := uint64(1); h <= 10; h++ {
+		p := storage.NewPatch()
+		if h == 2 {
+			raw, _ := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 4}.EncodeABI()
+			k := NomSporkKey(types.DynamicPlasmaSpork)
+			p.Put(k[:], raw)
+		}
+		m := makeMomentum(h, 1000+h*10, prev, p.PatchHash())
 		if err := mp.AddMomentumTransaction(&MomentumTransaction{
 			Detailed: &nom.DetailedMomentum{Momentum: m},
-			Changes:  storage.NewPatch(),
+			Changes:  p,
 		}); err != nil {
-			t.Fatalf("commit M%d: %v", m.Height, err)
+			t.Fatalf("commit M%d: %v", h, err)
 		}
+		moms = append(moms, m)
+		prev = m.Hash
 	}
 
-	// Simulate: Pop(2->1), then before Pop's prune acquires ap.mu, a replacement
-	// M2' commits and alice admits a valid block acknowledging M2'.
-	if err := mp.Pop(); err != nil {
-		t.Fatalf("Pop: %v", err)
+	// Admit pending chain [A, B] at frontier 10 (TTL=5 => A's expiry deadline is 15).
+	alice := testUserAddr(0x88)
+	bob := testUserAddr(0x89)
+	blkA := makePricedSendBlock(alice, bob, 1, types.ZeroHash, moms[9].Identifier(), 21_000, 0, 21_000, 21_000, 1)
+	blkB := makePricedSendBlock(alice, bob, 2, blkA.Hash, moms[9].Identifier(), 21_000, 0, 21_000, 21_000, 2)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: blkA}, true, 1000, 1000); err != nil {
+		t.Fatalf("admit A: %v", err)
 	}
-	m2Prime := makeMomentum(2, 1025, m1.Hash, types.ZeroHash)
-	if err := mp.AddMomentumTransaction(&MomentumTransaction{
-		Detailed: &nom.DetailedMomentum{Momentum: m2Prime},
-		Changes:  storage.NewPatch(),
-	}); err != nil {
-		t.Fatalf("commit M2': %v", err)
-	}
-
-	alice := testUserAddr(0x83)
-	validBlk := makePricedSendBlock(alice, testUserAddr(0x84), 1, types.ZeroHash, m2Prime.Identifier(), 21_000, 0, 21_000, 21_000, 11)
-	if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: validBlk}); err != nil {
-		t.Fatalf("ForceAdd validBlk: %v", err)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: blkB}, true, 1000, 1000); err != nil {
+		t.Fatalf("admit B: %v", err)
 	}
 
-	// Now run the live-frontier rollback prune: it MUST acquire M2' under ap.mu
-	// and preserve validBlk (while still evicting any stale block acknowledging old M2).
-	bob := testUserAddr(0x85)
-	orphanedBlk := makePricedSendBlock(bob, testUserAddr(0x84), 1, types.ZeroHash, m2.Identifier(), 21_000, 0, 21_000, 21_000, 12)
-	if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: orphanedBlk}); err != nil {
-		t.Fatalf("ForceAdd orphanedBlk: %v", err)
+	// Advance chain to height 14, confirming A at height 14 WITHOUT passing blkA
+	// in Detailed.AccountBlocks (so ordinary reconciliation doesn't remove A;
+	// rollback pruning removes A via committedHH).
+	for h := uint64(11); h <= 14; h++ {
+		p := storage.NewPatch()
+		if h == 14 {
+			ov := storage.NewFlatOverlay(nil, nil, nil)
+			as := NewAccountStoreOverlay(alice, ov)
+			if err := as.SetFrontier(blkA); err != nil {
+				t.Fatalf("SetFrontier(A): %v", err)
+			}
+			msOv := NewMomentumStoreOverlay(storage.NewFlatOverlay(nil, nil, nil), nil, nil)
+			if err := msOv.ApplyAccountBlockCommit(blkA, ov.Changes(), 14); err != nil {
+				t.Fatalf("ApplyAccountBlockCommit(A): %v", err)
+			}
+			p = msOv.MomentumChanges()
+		}
+		m := makeMomentum(h, 1000+h*10, prev, p.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			t.Fatalf("commit M%d: %v", h, err)
+		}
+		moms = append(moms, m)
+		prev = m.Hash
 	}
 
+	// Run rollback prune at live frontier 14: A must be removed, B must survive,
+	// and B's headSinceHeight MUST advance from 10 to 14 (A's confirmation height).
 	batches := mp.pruneAccountPoolAfterRollback()
-	if len(batches) != 1 || batches[0].addr != bob {
-		t.Fatalf("pruneAccountPoolAfterRollback batches = %+v, want only bob evicted", batches)
+	if len(batches) != 1 || len(batches[0].deleted) != 1 || batches[0].deleted[0].Hash != blkA.Hash {
+		t.Fatalf("pruneAccountPoolAfterRollback = %+v, want only blkA removed", batches)
 	}
-	assertPending(t, ap, alice, validBlk)
-	assertPending(t, ap, bob)
+	assertPending(t, ap, alice, blkB)
+
+	ap.mu.RLock()
+	gotHeadSince := ap.managers[alice].headSinceHeight
+	ap.mu.RUnlock()
+	if gotHeadSince != 14 {
+		t.Fatalf("surviving head B headSinceHeight = %d, want 14 (A's confirmation height)", gotHeadSince)
+	}
+
+	// At height 15 (A's old expiry 10+5), B MUST NOT expire!
+	if evicted := ap.PruneExpiredUncommitted(15); evicted != 0 {
+		t.Fatalf("PruneExpiredUncommitted(15) evicted %d blocks; B prematurely expired on A's old TTL", evicted)
+	}
+	assertPending(t, ap, alice, blkB)
+
+	// At height 19 (14+5), B now expires as expected.
+	if evicted := ap.PruneExpiredUncommitted(19); evicted != 1 {
+		t.Fatalf("PruneExpiredUncommitted(19) evicted %d blocks, want 1", evicted)
+	}
+	assertPending(t, ap, alice)
 }

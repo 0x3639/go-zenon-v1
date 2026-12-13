@@ -98,13 +98,16 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.ProtocolParams, useEpochTerms bool) error {
 	provider := ctx.EpochStatsProvider()
 	if provider == nil {
-		return errMissingEpochStatsProv
+		return vmerr.InternalError(errMissingEpochStatsProv)
 	}
 	ms := ctx.GetMomentumStore()
 
+	// EpochStats errors propagate as returned (matching go-zenon pillars.go:655-658,
+	// which returns context.EpochStats errors via rollback rather than DealWithErr),
+	// whereas GetPillarDelegationsByEpoch uses common.DealWithErr (fatal InternalError).
 	stats, err := provider.EpochStats(ms, epoch)
 	if err != nil {
-		return vmerr.InternalError(err)
+		return err
 	}
 	if stats == nil {
 		if abi_common.IsConsensusHardeningEnforced(ctx) {
