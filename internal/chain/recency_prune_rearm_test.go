@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -1009,19 +1010,21 @@ func TestRollbackPrunePreservesConfirmedPrefixTTLProgress(t *testing.T) {
 		t.Fatalf("admit B: %v", err)
 	}
 
-	// Advance chain to height 14, confirming A at height 14 WITHOUT passing blkA
-	// in Detailed.AccountBlocks (so ordinary reconciliation doesn't remove A;
-	// rollback pruning removes A via committedHH).
+	// Advance chain to height 14, confirming A at height 12 (distinct from
+	// pruning frontier 14) WITHOUT passing blkA in Detailed.AccountBlocks so
+	// ordinary reconciliation doesn't remove A; rollback pruning removes A via
+	// committedHH and MUST use A's actual confirmation height 12 rather than
+	// falling back to frontier height 14.
 	for h := uint64(11); h <= 14; h++ {
 		p := storage.NewPatch()
-		if h == 14 {
+		if h == 12 {
 			ov := storage.NewFlatOverlay(nil, nil, nil)
 			as := NewAccountStoreOverlay(alice, ov)
 			if err := as.SetFrontier(blkA); err != nil {
 				t.Fatalf("SetFrontier(A): %v", err)
 			}
 			msOv := NewMomentumStoreOverlay(storage.NewFlatOverlay(nil, nil, nil), nil, nil)
-			if err := msOv.ApplyAccountBlockCommit(blkA, ov.Changes(), 14); err != nil {
+			if err := msOv.ApplyAccountBlockCommit(blkA, ov.Changes(), 12); err != nil {
 				t.Fatalf("ApplyAccountBlockCommit(A): %v", err)
 			}
 			p = msOv.MomentumChanges()
@@ -1038,7 +1041,8 @@ func TestRollbackPrunePreservesConfirmedPrefixTTLProgress(t *testing.T) {
 	}
 
 	// Run rollback prune at live frontier 14: A must be removed, B must survive,
-	// and B's headSinceHeight MUST advance from 10 to 14 (A's confirmation height).
+	// and B's headSinceHeight MUST advance from 10 to 12 (A's actual confirmation
+	// height, NOT fallback frontier 14).
 	batches := mp.pruneAccountPoolAfterRollback()
 	if len(batches) != 1 || len(batches[0].deleted) != 1 || batches[0].deleted[0].Hash != blkA.Hash {
 		t.Fatalf("pruneAccountPoolAfterRollback = %+v, want only blkA removed", batches)
@@ -1048,19 +1052,172 @@ func TestRollbackPrunePreservesConfirmedPrefixTTLProgress(t *testing.T) {
 	ap.mu.RLock()
 	gotHeadSince := ap.managers[alice].headSinceHeight
 	ap.mu.RUnlock()
-	if gotHeadSince != 14 {
-		t.Fatalf("surviving head B headSinceHeight = %d, want 14 (A's confirmation height)", gotHeadSince)
+	if gotHeadSince != 12 {
+		t.Fatalf("surviving head B headSinceHeight = %d, want 12 (A's confirmation height, not frontier 14)", gotHeadSince)
 	}
 
-	// At height 15 (A's old expiry 10+5), B MUST NOT expire!
-	if evicted := ap.PruneExpiredUncommitted(15); evicted != 0 {
-		t.Fatalf("PruneExpiredUncommitted(15) evicted %d blocks; B prematurely expired on A's old TTL", evicted)
+	// At height 16 (past A's old expiry 10+5=15, before B's new expiry 12+5=17),
+	// B MUST NOT expire.
+	if evicted := ap.PruneExpiredUncommitted(16); evicted != 0 {
+		t.Fatalf("PruneExpiredUncommitted(16) evicted %d blocks; B prematurely expired on A's old TTL", evicted)
 	}
 	assertPending(t, ap, alice, blkB)
 
-	// At height 19 (14+5), B now expires as expected.
-	if evicted := ap.PruneExpiredUncommitted(19); evicted != 1 {
-		t.Fatalf("PruneExpiredUncommitted(19) evicted %d blocks, want 1", evicted)
+	// At height 17 (12+5), B now expires (proving fallback height 14+5=19 was NOT used).
+	if evicted := ap.PruneExpiredUncommitted(17); evicted != 1 {
+		t.Fatalf("PruneExpiredUncommitted(17) evicted %d blocks, want 1 (confirmation height 12 + TTL 5)", evicted)
 	}
 	assertPending(t, ap, alice)
+}
+
+// TestLivePruneSkipsProvisionalCommitThatSubsequentlyFails deterministically
+// exercises the provisional publication window: a coalesced commit publishes
+// a spork-enforcement frontier to NomStore (where Alice's pending block looks
+// stale), pauses at coalescedHookCommitted before a failing ChainCache commit,
+// and concurrent live stale + rollback prunes run while paused. Both prunes
+// MUST observe odd commitPublishSeq, skip with 0 evictions, re-arm their dirty
+// flags, and leave Alice's valid block intact after the compensating rollback
+// restores the previous canonical frontier.
+func TestLivePruneSkipsProvisionalCommitThatSubsequentlyFails(t *testing.T) {
+	nomEng := storage.NewMemEngine()
+	t.Cleanup(func() { _ = nomEng.Close() })
+	vs, err := storage.NewVersionedStore(nomEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	t.Cleanup(func() { _ = vs.Close() })
+
+	cacheEng := &coalescedFaultEngine{KVEngine: storage.NewMemEngine()}
+	t.Cleanup(func() { _ = cacheEng.Close() })
+	cc, err := cache.NewChainCache(cacheEng)
+	if err != nil {
+		t.Fatalf("NewChainCache: %v", err)
+	}
+	t.Cleanup(func() { _ = cc.Close() })
+
+	ap := NewAccountPool(vs)
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:    vs,
+		ChainCache:  cc,
+		AccountPool: ap,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	t.Cleanup(func() { _ = mp.Close() })
+
+	var moms []*nom.Momentum
+	prev := types.ZeroHash
+	for h := uint64(1); h <= 6; h++ {
+		p := storage.NewPatch()
+		switch h {
+		case 2:
+			raw, _ := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 4}.EncodeABI()
+			k := NomSporkKey(types.DynamicPlasmaSpork)
+			p.Put(k[:], raw)
+		case 5:
+			raw, _ := SporkRecord{ID: types.EmbeddedRefundSpork, Name: "refund", Activated: true, EnforcementHeight: 7}.EncodeABI()
+			k := NomSporkKey(types.EmbeddedRefundSpork)
+			p.Put(k[:], raw)
+		}
+		m := makeMomentum(h, 1000+h*10, prev, p.PatchHash())
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  p,
+		}); err != nil {
+			t.Fatalf("commit M%d: %v", h, err)
+		}
+		moms = append(moms, m)
+		prev = m.Hash
+	}
+
+	// Alice admits a block acknowledging M5 (valid at frontier 6, would appear
+	// stale at provisional frontier 7 where EmbeddedRefundSpork enforces).
+	alice := testUserAddr(0x91)
+	blk := makePricedSendBlock(alice, testUserAddr(0x92), 1, types.ZeroHash, moms[4].Identifier(), 21_000, 0, 21_000, 21_000, 1)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: blk}, true, 1000, 1000); err != nil {
+		t.Fatalf("admit blk: %v", err)
+	}
+	ap.consumeForceAddDirty()
+	ap.consumeRollbackPruneDirty()
+
+	// Prepare coalesced M7 whose NomStore commit succeeds, then arm ChainCache
+	// batch commit failure and invoke BOTH live prunes at coalescedHookCommitted.
+	m7 := makeMomentum(7, 1070, prev, types.ZeroHash)
+	bc, err := vs.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("NewBatchCommitter: %v", err)
+	}
+	fp7, err := ensureMomentumFrontierPatch(m7, storage.NewPatch())
+	if err != nil {
+		bc.Abort()
+		t.Fatalf("ensureMomentumFrontierPatch(7): %v", err)
+	}
+	if err := bc.Stage(m7.Height, m7.Hash, fp7); err != nil {
+		bc.Abort()
+		t.Fatalf("bc.Stage(7): %v", err)
+	}
+
+	var hookRan bool
+	mp.coalescedHook = func(pt coalescedHookPoint) {
+		if pt != coalescedHookCommitted {
+			return
+		}
+		hookRan = true
+		// Confirm NomStore has provisionally published M7 (height 7) while commitPublishSeq is odd.
+		if vs.Height() != 7 {
+			t.Errorf("at coalescedHookCommitted NomStore height = %d, want provisional 7", vs.Height())
+		}
+		if mp.commitPublishSeq.Load()&1 == 0 {
+			t.Errorf("at coalescedHookCommitted commitPublishSeq = %d, want odd", mp.commitPublishSeq.Load())
+		}
+		// Run BOTH live-frontier prunes in separate goroutines (not holding opMu):
+		// neither may evict blk against provisional M7.
+		staleDone := make(chan []accountDeletionBatch, 1)
+		go func() {
+			staleDone <- mp.pruneStaleAccountPoolAfterCommit(7)
+		}()
+		if b := <-staleDone; len(b) != 0 {
+			t.Errorf("pruneStaleAccountPoolAfterCommit during provisional commit evicted %+v, want 0", b)
+		}
+		if !ap.forceAddDirty.Load() {
+			t.Errorf("forceAddDirty = false after skipping provisional commit, want true")
+		}
+
+		rbDone := make(chan []accountDeletionBatch, 1)
+		go func() {
+			rbDone <- mp.pruneAccountPoolAfterRollback()
+		}()
+		if b := <-rbDone; len(b) != 0 {
+			t.Errorf("pruneAccountPoolAfterRollback during provisional commit evicted %+v, want 0", b)
+		}
+		if !ap.rollbackPruneDirty.Load() {
+			t.Errorf("rollbackPruneDirty = false after skipping provisional commit, want true")
+		}
+
+		// Now force Step 5 ChainCache batch commit to fail so compensating rollback runs.
+		cacheEng.failCommits.Store(true)
+	}
+
+	_, commitErr := mp.CommitCoalescedBatch(bc, []CoalescedMomentumItem{{
+		Detailed:  &nom.DetailedMomentum{Momentum: m7},
+		FullPatch: fp7,
+	}})
+	mp.coalescedHook = nil
+	cacheEng.failCommits.Store(false)
+
+	if !hookRan {
+		t.Fatalf("coalescedHookCommitted never fired")
+	}
+	if commitErr == nil {
+		t.Fatalf("CommitCoalescedBatch(7) succeeded despite injected ChainCache commit failure")
+	}
+	if mp.commitPublishSeq.Load()&1 != 0 {
+		t.Fatalf("commitPublishSeq leaked odd (%d) after failed coalesced commit", mp.commitPublishSeq.Load())
+	}
+	if mp.Height() != 6 {
+		t.Fatalf("frontier after compensating rollback = %d, want 6", mp.Height())
+	}
+	// Alice's valid pending block (acknowledging M5 at canonical height 6) MUST survive!
+	assertPending(t, ap, alice, blk)
 }

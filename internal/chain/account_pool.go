@@ -315,6 +315,7 @@ type accountPoolMomentumHelpers struct {
 	sporkIdx         *SporkIndex
 	chainCache       *cache.ChainCache
 	rollbackSeq      *atomic.Uint64
+	commitPublishSeq *atomic.Uint64
 	frontierHdrCache *atomic.Pointer[cachedMomentumHeader]
 }
 
@@ -418,6 +419,10 @@ func (ap *AccountPool) attachMomentumHelpersWithRollbackSeq(sporkIdx *SporkIndex
 }
 
 func (ap *AccountPool) attachMomentumHelpersWithHeaderCache(sporkIdx *SporkIndex, cc *cache.ChainCache, rollbackSeq *atomic.Uint64, frontierHdrCache *atomic.Pointer[cachedMomentumHeader]) {
+	ap.attachMomentumHelpersWithSeqs(sporkIdx, cc, rollbackSeq, nil, frontierHdrCache)
+}
+
+func (ap *AccountPool) attachMomentumHelpersWithSeqs(sporkIdx *SporkIndex, cc *cache.ChainCache, rollbackSeq, commitPublishSeq *atomic.Uint64, frontierHdrCache *atomic.Pointer[cachedMomentumHeader]) {
 	if ap == nil {
 		return
 	}
@@ -425,6 +430,7 @@ func (ap *AccountPool) attachMomentumHelpersWithHeaderCache(sporkIdx *SporkIndex
 		sporkIdx:         sporkIdx,
 		chainCache:       cc,
 		rollbackSeq:      rollbackSeq,
+		commitPublishSeq: commitPublishSeq,
 		frontierHdrCache: frontierHdrCache,
 	})
 }
@@ -2545,9 +2551,10 @@ func (ap *AccountPool) pruneStaleAtLiveFrontierDeferred(acquireMS func() (*Momen
 	if acquireMS == nil {
 		return nil, 0
 	}
-	var rollbackSeq *atomic.Uint64
+	var rollbackSeq, commitPublishSeq *atomic.Uint64
 	if h := ap.momHelpers.Load(); h != nil {
 		rollbackSeq = h.rollbackSeq
+		commitPublishSeq = h.commitPublishSeq
 	}
 
 	ap.mu.Lock()
@@ -2560,10 +2567,18 @@ func (ap *AccountPool) pruneStaleAtLiveFrontierDeferred(acquireMS func() (*Momen
 		ap.mu.Unlock()
 		return nil, 0
 	}
-	var seqBefore uint64
+	var seqBefore, pubBefore uint64
 	if rollbackSeq != nil {
 		seqBefore = rollbackSeq.Load()
 		if seqBefore&1 != 0 {
+			ap.forceAddDirty.Store(true)
+			ap.mu.Unlock()
+			return nil, 0
+		}
+	}
+	if commitPublishSeq != nil {
+		pubBefore = commitPublishSeq.Load()
+		if pubBefore&1 != 0 {
 			ap.forceAddDirty.Store(true)
 			ap.mu.Unlock()
 			return nil, 0
@@ -2587,7 +2602,8 @@ func (ap *AccountPool) pruneStaleAtLiveFrontierDeferred(acquireMS func() (*Momen
 		return nil, 0
 	}
 	actions, rearm := ap.planPruneStaleLocked(req)
-	if rollbackSeq != nil && rollbackSeq.Load() != seqBefore {
+	if (rollbackSeq != nil && rollbackSeq.Load() != seqBefore) ||
+		(commitPublishSeq != nil && commitPublishSeq.Load() != pubBefore) {
 		ap.forceAddDirty.Store(true)
 		release()
 		ap.mu.Unlock()
@@ -2657,9 +2673,10 @@ func (ap *AccountPool) pruneAfterRollbackAtLiveFrontierDeferred(acquireMS func()
 	if acquireMS == nil {
 		return nil, 0
 	}
-	var rollbackSeq *atomic.Uint64
+	var rollbackSeq, commitPublishSeq *atomic.Uint64
 	if h := ap.momHelpers.Load(); h != nil {
 		rollbackSeq = h.rollbackSeq
+		commitPublishSeq = h.commitPublishSeq
 	}
 
 	ap.mu.Lock()
@@ -2672,10 +2689,18 @@ func (ap *AccountPool) pruneAfterRollbackAtLiveFrontierDeferred(acquireMS func()
 		ap.mu.Unlock()
 		return nil, 0
 	}
-	var seqBefore uint64
+	var seqBefore, pubBefore uint64
 	if rollbackSeq != nil {
 		seqBefore = rollbackSeq.Load()
 		if seqBefore&1 != 0 {
+			ap.rollbackPruneDirty.Store(true)
+			ap.mu.Unlock()
+			return nil, 0
+		}
+	}
+	if commitPublishSeq != nil {
+		pubBefore = commitPublishSeq.Load()
+		if pubBefore&1 != 0 {
 			ap.rollbackPruneDirty.Store(true)
 			ap.mu.Unlock()
 			return nil, 0
@@ -2694,7 +2719,8 @@ func (ap *AccountPool) pruneAfterRollbackAtLiveFrontierDeferred(acquireMS func()
 		return nil, 0
 	}
 	actions, rearm := ap.planPruneAfterRollbackLocked(ms, req)
-	if rollbackSeq != nil && rollbackSeq.Load() != seqBefore {
+	if (rollbackSeq != nil && rollbackSeq.Load() != seqBefore) ||
+		(commitPublishSeq != nil && commitPublishSeq.Load() != pubBefore) {
 		ap.rollbackPruneDirty.Store(true)
 		release()
 		ap.mu.Unlock()
@@ -2956,29 +2982,38 @@ func (ap *AccountPool) pruneExpiredUncommittedDeferred(currentHeight uint64) ([]
 	}
 
 	ap.mu.Lock()
-	batches, totalEvicted := ap.pruneExpiredLocked(currentHeight, nil, 0)
+	batches, totalEvicted := ap.pruneExpiredLocked(currentHeight, nil, 0, nil, 0)
 	ap.mu.Unlock()
 	return batches, totalEvicted
 }
 
 // pruneExpiredAtLiveFrontierDeferred prunes stalled user-block heads against
 // the live canonical FrontierView height read under ap.mu, validated with
-// MomentumPool's rollbackSeq seqlock so an un-fenced concurrent RollbackTo
-// cannot cause eviction at a rolled-back height.
+// MomentumPool's rollbackSeq and commitPublishSeq seqlocks so neither an
+// un-fenced concurrent RollbackTo nor a provisional commit that subsequently
+// fails can cause eviction at a non-final height.
 func (ap *AccountPool) pruneExpiredAtLiveFrontierDeferred(sporkIdx *SporkIndex) ([]accountDeletionBatch, int) {
 	if ap.uncommittedUserTTL == 0 || sporkIdx == nil {
 		return nil, 0
 	}
-	var rollbackSeq *atomic.Uint64
+	var rollbackSeq, commitPublishSeq *atomic.Uint64
 	if h := ap.momHelpers.Load(); h != nil {
 		rollbackSeq = h.rollbackSeq
+		commitPublishSeq = h.commitPublishSeq
 	}
 
 	ap.mu.Lock()
-	var seqBefore uint64
+	var seqBefore, pubBefore uint64
 	if rollbackSeq != nil {
 		seqBefore = rollbackSeq.Load()
 		if seqBefore&1 != 0 {
+			ap.mu.Unlock()
+			return nil, 0
+		}
+	}
+	if commitPublishSeq != nil {
+		pubBefore = commitPublishSeq.Load()
+		if pubBefore&1 != 0 {
 			ap.mu.Unlock()
 			return nil, 0
 		}
@@ -2999,12 +3034,12 @@ func (ap *AccountPool) pruneExpiredAtLiveFrontierDeferred(sporkIdx *SporkIndex) 
 		ap.mu.Unlock()
 		return nil, 0
 	}
-	batches, totalEvicted := ap.pruneExpiredLocked(curH, rollbackSeq, seqBefore)
+	batches, totalEvicted := ap.pruneExpiredLocked(curH, rollbackSeq, seqBefore, commitPublishSeq, pubBefore)
 	ap.mu.Unlock()
 	return batches, totalEvicted
 }
 
-func (ap *AccountPool) pruneExpiredLocked(currentHeight uint64, rollbackSeq *atomic.Uint64, seqBefore uint64) ([]accountDeletionBatch, int) {
+func (ap *AccountPool) pruneExpiredLocked(currentHeight uint64, rollbackSeq *atomic.Uint64, seqBefore uint64, commitPublishSeq *atomic.Uint64, pubBefore uint64) ([]accountDeletionBatch, int) {
 	if ap.evictOrder.Len() == 0 {
 		ap.earliestExpiryHeight.Store(0)
 		return nil, 0
@@ -3029,7 +3064,8 @@ func (ap *AccountPool) pruneExpiredLocked(currentHeight uint64, rollbackSeq *ato
 			}
 		}
 	}
-	if rollbackSeq != nil && rollbackSeq.Load() != seqBefore {
+	if (rollbackSeq != nil && rollbackSeq.Load() != seqBefore) ||
+		(commitPublishSeq != nil && commitPublishSeq.Load() != pubBefore) {
 		return nil, 0
 	}
 
