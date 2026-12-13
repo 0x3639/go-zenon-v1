@@ -663,16 +663,12 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             file_rel="internal/vm/contracts/ptlc/ptlc.go",
             replacements=(
                 (
-                    "\tif _, hasReclaim, err := GetPtlcReclaimLock(ctx, id); err != nil {\n"
-                    "\t\treturn nil, err\n"
-                    "\t} else if hasReclaim {\n"
-                    "\t\treturn nil, vmerr.ErrReclaimSignatureRequired\n"
-                    "\t}",
-                    "\tif _, hasReclaim, err := GetPtlcReclaimLock(ctx, id); err != nil {\n"
-                    "\t\treturn nil, err\n"
-                    "\t} else if false && hasReclaim {\n"
-                    "\t\treturn nil, vmerr.ErrReclaimSignatureRequired\n"
-                    "\t}",
+                    "\t\tif !sunset || (reclaimLock != nil && !isClassicalPtlcPointType(reclaimLock.PointType)) {\n"
+                    "\t\t\treturn nil, vmerr.ErrReclaimSignatureRequired\n"
+                    "\t\t}",
+                    "\t\tif false && (!sunset || (reclaimLock != nil && !isClassicalPtlcPointType(reclaimLock.PointType))) {\n"
+                    "\t\t\treturn nil, vmerr.ErrReclaimSignatureRequired\n"
+                    "\t\t}",
                 ),
             ),
             go_pkg="./test/bend/...",
@@ -876,12 +872,10 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             file_rel="internal/protocol/reorg.go",
             replacements=(
                 (
-                    "\t\trollbackDepth := ourHeight - forkHH.Height\n"
-                    "\t\teffectiveMax := rm.EffectiveMaxReorgDepth(ourHeight, finalizedHeight)\n"
-                    "\t\tif rollbackDepth > effectiveMax {",
-                    "\t\trollbackDepth := ourHeight - forkHH.Height\n"
-                    "\t\teffectiveMax := rm.EffectiveMaxReorgDepth(ourHeight, finalizedHeight)\n"
-                    "\t\tif false && rollbackDepth > effectiveMax {",
+                    "\t\tif rollbackDepth > effectiveMax {\n"
+                    "\t\t\treturn ReorgOutcome{}, nil, fmt.Errorf(\"%w: depth=%d > max=%d (frontier=%d finalized=%d)\",",
+                    "\t\tif false && rollbackDepth > effectiveMax {\n"
+                    "\t\t\treturn ReorgOutcome{}, nil, fmt.Errorf(\"%w: depth=%d > max=%d (frontier=%d finalized=%d)\",",
                 ),
             ),
             go_pkg="./test/bend/...",
