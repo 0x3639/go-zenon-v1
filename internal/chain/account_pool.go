@@ -1066,23 +1066,22 @@ func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStor
 	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), ap.releaseFuncFor(view)
 }
 
-// FrontierAccountStoreOverMomentumStore returns a read-only AccountStore at
+// FrontierAccountStoreOverMomentumStoreErr returns a read-only AccountStore at
 // addr's latest state (ms's committed frontier + any uncommitted AccountPool
-// blocks linking cleanly to it) WITHOUT acquiring an extra FrontierView, so
-// ms's own lifetime governs the returned store with zero extra view releases
-// and zero allocations on uncommitted misses.
-func (ap *AccountPool) FrontierAccountStoreOverMomentumStore(ms *MomentumStore, addr types.Address) *AccountStore {
+// blocks linking cleanly to it) WITHOUT acquiring an extra FrontierView,
+// returning an error if reading addr's committed frontier identifier fails.
+func (ap *AccountPool) FrontierAccountStoreOverMomentumStoreErr(ms *MomentumStore, addr types.Address) (*AccountStore, error) {
 	if ms == nil {
-		return nil
+		return nil, nil
 	}
 	if ap == nil {
-		return ms.GetAccountStore(addr)
+		return ms.GetAccountStore(addr), nil
 	}
 	ap.mu.RLock()
 	mgr, ok := ap.managers[addr]
 	if !ok || len(mgr.entries) == 0 {
 		ap.mu.RUnlock()
-		return ms.GetAccountStore(addr)
+		return ms.GetAccountStore(addr), nil
 	}
 	entries := make([]uncommittedEntry, len(mgr.entries))
 	copy(entries, mgr.entries)
@@ -1091,7 +1090,7 @@ func (ap *AccountPool) FrontierAccountStoreOverMomentumStore(ms *MomentumStore, 
 	baseAS := ms.GetAccountStore(addr)
 	committedHH, err := baseAS.Identifier()
 	if err != nil {
-		return baseAS
+		return nil, err
 	}
 
 	startIdx := 0
@@ -1105,7 +1104,7 @@ func (ap *AccountPool) FrontierAccountStoreOverMomentumStore(ms *MomentumStore, 
 		}
 	}
 	if startIdx >= len(entries) {
-		return baseAS
+		return baseAS, nil
 	}
 
 	pref := AccountStorePrefix(addr)
@@ -1113,7 +1112,23 @@ func (ap *AccountPool) FrontierAccountStoreOverMomentumStore(ms *MomentumStore, 
 	for i := startIdx; i < len(entries); i++ {
 		applyPatchToOverlay(ov, entries[i].storedPatch)
 	}
-	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil)
+	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), nil
+}
+
+// FrontierAccountStoreOverMomentumStore returns a read-only AccountStore at
+// addr's latest state (ms's committed frontier + any uncommitted AccountPool
+// blocks linking cleanly to it) WITHOUT acquiring an extra FrontierView, so
+// ms's own lifetime governs the returned store with zero extra view releases
+// and zero allocations on uncommitted misses.
+func (ap *AccountPool) FrontierAccountStoreOverMomentumStore(ms *MomentumStore, addr types.Address) *AccountStore {
+	as, err := ap.FrontierAccountStoreOverMomentumStoreErr(ms, addr)
+	if err != nil {
+		if ms == nil {
+			return nil
+		}
+		return ms.GetAccountStore(addr)
+	}
+	return as
 }
 
 // GetAccountStore returns a read-only AccountStore positioned at exact state
@@ -2521,14 +2536,94 @@ func (ap *AccountPool) pruneAfterRollbackDeferred(ms *MomentumStore, req *Acknow
 		return nil, 0
 	}
 
-	var batches []accountDeletionBatch
-	totalEvicted := 0
-	rearm := false
+	ap.mu.Lock()
+	batches, totalEvicted := ap.pruneAfterRollbackLocked(ms, req)
+	ap.mu.Unlock()
+	return batches, totalEvicted
+}
+
+// pruneAfterRollbackAtLiveFrontierDeferred acquires the live canonical frontier
+// MomentumStore UNDER ap.mu (guarded by MomentumPool's rollbackSeq seqlock) so
+// an un-fenced concurrent commit + admission on a newer frontier cannot be
+// evaluated against a stale pre-commit snapshot and falsely evicted.
+func (ap *AccountPool) pruneAfterRollbackAtLiveFrontierDeferred(acquireMS func() (*MomentumStore, func())) ([]accountDeletionBatch, int) {
+	if acquireMS == nil {
+		return nil, 0
+	}
+	var rollbackSeq *atomic.Uint64
+	if h := ap.momHelpers.Load(); h != nil {
+		rollbackSeq = h.rollbackSeq
+	}
 
 	ap.mu.Lock()
 	if len(ap.managers) == 0 {
 		ap.mu.Unlock()
 		return nil, 0
+	}
+	var seqBefore uint64
+	if rollbackSeq != nil {
+		seqBefore = rollbackSeq.Load()
+		if seqBefore&1 != 0 {
+			ap.rollbackPruneDirty.Store(true)
+			ap.mu.Unlock()
+			return nil, 0
+		}
+	}
+	ms, release := acquireMS()
+	if ms == nil {
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	req, err := NewAcknowledgementRequirement(ms)
+	if err != nil {
+		ap.rollbackPruneDirty.Store(true)
+		release()
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	batches, totalEvicted := ap.pruneAfterRollbackLocked(ms, req)
+	if rollbackSeq != nil && rollbackSeq.Load() != seqBefore {
+		ap.rollbackPruneDirty.Store(true)
+	}
+	release()
+	ap.mu.Unlock()
+	return batches, totalEvicted
+}
+
+func (ap *AccountPool) pruneAfterRollbackLocked(ms *MomentumStore, req *AcknowledgementRequirement) ([]accountDeletionBatch, int) {
+	if len(ap.managers) == 0 {
+		return nil, 0
+	}
+
+	var batches []accountDeletionBatch
+	totalEvicted := 0
+	rearm := false
+
+	frontierHH, fErr := ms.Identifier()
+	if fErr != nil {
+		ap.rollbackPruneDirty.Store(true)
+		return nil, 0
+	}
+	// Resetting the chain to height 0 (genesis removed) invalidates every pending
+	// uncommitted chain regardless of its acknowledged height or spork state.
+	if frontierHH.Height == 0 {
+		for addr, mgr := range ap.managers {
+			if mgr == nil || len(mgr.entries) == 0 {
+				continue
+			}
+			del := make([]*nom.AccountBlock, 0, len(mgr.entries))
+			for _, e := range mgr.entries {
+				if e.block != nil {
+					del = append(del, e.block.Copy())
+				}
+			}
+			ap.removeManagerLocked(addr, mgr)
+			if len(del) > 0 {
+				batches = append(batches, accountDeletionBatch{addr: addr, deleted: del})
+				totalEvicted += len(del)
+			}
+		}
+		return batches, totalEvicted
 	}
 
 	for addr, mgr := range ap.managers {
@@ -2630,7 +2725,6 @@ func (ap *AccountPool) pruneAfterRollbackDeferred(ms *MomentumStore, req *Acknow
 	if rearm {
 		ap.rollbackPruneDirty.Store(true)
 	}
-	ap.mu.Unlock()
 	return batches, totalEvicted
 }
 

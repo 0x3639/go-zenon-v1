@@ -588,7 +588,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             replacements=(
                 (
                     "\tif err := DeleteRewardDeposit(ctx, sendBlock.Address); err != nil {\n"
-                    "\t\treturn nil, err\n"
+                    "\t\treturn nil, vmerr.InternalError(err)\n"
                     "\t}",
                     "\t// fault: omit DeleteRewardDeposit so [0x80] remains claimable",
                 ),

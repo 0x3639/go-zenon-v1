@@ -509,7 +509,10 @@ func (m *BurnMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Accou
 	}
 	info, err := GetTokenInfo(ctx, sendBlock.TokenStandard)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, vmerr.ErrDataNonExistent) {
+			return nil, err
+		}
+		return nil, vmerr.InternalError(err)
 	}
 	if !info.IsBurnable && info.Owner != sendBlock.Address {
 		return nil, vmerr.ErrPermissionDenied
@@ -531,10 +534,13 @@ func (m *BurnMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Accou
 	}
 	info.TotalSupply = nextTotal
 	if err := SaveTokenInfo(ctx, info); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	if err := ctx.SubBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
-		return nil, err
+		if errors.Is(err, vmerr.ErrInsufficientBalance) {
+			return nil, err
+		}
+		return nil, vmerr.InternalError(err)
 	}
 	return nil, nil
 }

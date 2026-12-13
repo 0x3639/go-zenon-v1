@@ -4528,7 +4528,28 @@ func TestPhase7_PillarRankingCacheExcludesConcurrentUncommittedPillar(t *testing
 		t.Fatalf("first getAll missing CommittedPillar: %s", res1)
 	}
 
-	// While the uncommitted block IS in AccountPool, calls bypass the cache and see it.
+	// While the uncommitted block IS in AccountPool:
+	//  - the cacheable committed path (includePool=false) MUST exclude UncommittedPillar
+	//    (directly testing the race fix: reverting committedContractVmContext fails here);
+	//  - the uncached pool-aware path (includePool=true) and RPC getAll MUST include it.
+	ms, rel := env.mp.GetFrontierMomentumStore()
+	committedNames, err := rpc.ComputeAllPillarsRankedNamesForTest(&env.backend, ms, false)
+	if err != nil {
+		rel()
+		t.Fatalf("ComputeAllPillarsRankedNamesForTest(includePool=false): %v", err)
+	}
+	poolNames, err := rpc.ComputeAllPillarsRankedNamesForTest(&env.backend, ms, true)
+	rel()
+	if err != nil {
+		t.Fatalf("ComputeAllPillarsRankedNamesForTest(includePool=true): %v", err)
+	}
+	if len(committedNames) != 1 || committedNames[0] != "CommittedPillar" {
+		t.Fatalf("committed ranking with pending Pillar block = %v, want [CommittedPillar]", committedNames)
+	}
+	if len(poolNames) != 2 {
+		t.Fatalf("pool-aware ranking with pending Pillar block = %v, want 2 pillars", poolNames)
+	}
+
 	res2, rpcErr := callRPC(t, d, "embedded.pillar.getAll", []any{0, 10})
 	if rpcErr != nil {
 		t.Fatalf("second getAll (with pending): %v", rpcErr)
@@ -4548,5 +4569,118 @@ func TestPhase7_PillarRankingCacheExcludesConcurrentUncommittedPillar(t *testing
 	}
 	if strings.Contains(string(res3), `"UncommittedPillar"`) {
 		t.Fatalf("committed ranking cache was polluted by UncommittedPillar: %s", res3)
+	}
+}
+
+type failingAccountHeightEngine struct {
+	storage.KVEngine
+	addr    types.Address
+	failErr error
+	armed   atomic.Bool
+}
+
+func (e *failingAccountHeightEngine) NewSnapshot() storage.KVSnapshot {
+	return &failingAccountHeightSnapshot{KVSnapshot: e.KVEngine.NewSnapshot(), eng: e}
+}
+
+type failingAccountHeightSnapshot struct {
+	storage.KVSnapshot
+	eng *failingAccountHeightEngine
+}
+
+func (s *failingAccountHeightSnapshot) Get(key []byte) ([]byte, io.Closer, error) {
+	if s.eng.armed.Load() && len(key) == 2+types.AddressSize+1 &&
+		key[0] == storage.PrefixFrontier &&
+		key[1] == chain.PrefixMomentumAccountStore &&
+		bytes.Equal(key[2:2+types.AddressSize], s.eng.addr[:]) &&
+		key[2+types.AddressSize] == chain.KeyFrontierIdentifier {
+		return nil, nil, s.eng.failErr
+	}
+	return s.KVSnapshot.Get(key)
+}
+
+// TestPhase7_FrontierAccountStoreOverMomentumStoreErrPropagatesReadFailure
+// verifies L1: when an account (such as TokenContract) has uncommitted entries
+// in AccountPool and reading its committed frontier identifier encounters an
+// I/O error, ledger.getAccountInfoByAddress returns an RPC error rather than
+// silently falling back to the committed store and dropping the overlay.
+func TestPhase7_FrontierAccountStoreOverMomentumStoreErrPropagatesReadFailure(t *testing.T) {
+	alice := makeKey(96)
+	readErr := fmt.Errorf("injected token frontier identifier I/O failure")
+
+	eng := &failingAccountHeightEngine{
+		KVEngine: storage.NewMemEngine(),
+		addr:     types.TokenContract,
+		failErr:  readErr,
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	t.Cleanup(func() { _ = vs.Close() })
+
+	ap := chain.NewAccountPool(vs)
+	mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{NomStore: vs, AccountPool: ap})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	t.Cleanup(func() { _ = mp.Close() })
+
+	params := common.AlphanetParams().WithGenesis(1_700_000_000, types.DefaultSporkAddress)
+	p := storage.NewPatch()
+	pref := chain.AccountStorePrefix(alice.addr)
+	balKey := append(append([]byte(nil), pref[:]...), chain.PrefixAccountBalance)
+	balKey = append(balKey, types.ZnnTokenStandard[:]...)
+	b32 := common.FromUint64(1000).ToBytes32()
+	p.Put(balKey, b32[:])
+	m1 := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: 1,
+		Height:          1,
+		TimestampUnix:   1_700_000_000,
+		ChangesHash:     p.PatchHash(),
+	}
+	m1.Hash = m1.ComputeHash()
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m1},
+		Changes:  p,
+	}); err != nil {
+		t.Fatalf("commit M1: %v", err)
+	}
+
+	// Put an uncommitted block on TokenContract so FrontierAccountStoreOverMomentumStoreErr
+	// must read TokenContract's committed frontier identifier.
+	pendingTok := &nom.AccountBlock{
+		Version:         1,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeContractReceive,
+		Address:         types.TokenContract,
+		Height:          1,
+		FromBlockHash:   types.NewHash([]byte("pending-token-issue")),
+	}
+	pendingTok.Hash = pendingTok.ComputeHash()
+	if err := ap.ForceAddAccountBlockTransaction(&chain.AccountBlockTransaction{
+		Block:   pendingTok,
+		Changes: storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("ForceAdd pendingTok: %v", err)
+	}
+
+	backend := rpc.Backend{
+		MomentumPool: mp,
+		AccountPool:  ap,
+		Params:       params,
+	}
+	srv := rpc.NewServer(rpc.DefaultConfig(), backend)
+	d := srv.Dispatcher()
+
+	eng.armed.Store(true)
+	res, rpcErr := callRPC(t, d, "ledger.getAccountInfoByAddress", []any{alice.addr.String()})
+	if rpcErr == nil {
+		t.Fatalf("getAccountInfoByAddress succeeded with %s despite TokenContract frontier identifier I/O failure", res)
+	}
+	if !strings.Contains(rpcErr.Message, readErr.Error()) {
+		t.Fatalf("getAccountInfoByAddress error = %q, want %q", rpcErr.Message, readErr.Error())
 	}
 }

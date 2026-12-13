@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"io"
 	"math"
 	"strings"
 	"testing"
@@ -951,5 +952,421 @@ func TestExecuteMomentumOversizedExecProtoIsBodyDeliveryError(t *testing.T) {
 	}
 	if !vmerr.IsBodyDeliveryError(execErr) {
 		t.Fatalf("ApplyMomentum oversized executed proto error %v must satisfy IsBodyDeliveryError", execErr)
+	}
+}
+
+// TestApplyMomentumInflatedWireDerivedPlasmaAcceptedWhenExecutedFits is the
+// inverse of TestExecuteMomentumOversizedExecProtoIsBodyDeliveryError (M1):
+// incoming BasePlasma/TotalPlasma are not hash-committed and are recomputed
+// during execution, so inflated wire varints that push wire SerializeProto()
+// over MaxMomentumContentBytes MUST still be accepted when the canonical
+// post-execution proto fits.
+func TestApplyMomentumInflatedWireDerivedPlasmaAcceptedWhenExecutedFits(t *testing.T) {
+	t.Parallel()
+
+	alice := newKP(0x33)
+	bob := newKP(0x34)
+
+	baseParams := common.AlphanetParams().WithGenesis(1_700_000_000, [20]byte(newKP(0x99).addr))
+	h := newSupHarness(t, baseParams)
+	gen := h.commitGenesis(func(ms *chain.MomentumStore) {
+		seedBalance(t, ms, alice.addr, types.ZnnTokenStandard, common.FromUint64(1_000_000_000))
+		fKey := plasma.FusedAmountKey(alice.addr)
+		fVal := common.FromUint64(2_000_000_000).ToBytes32()
+		if err := ms.GetAccountStore(types.PlasmaContract).SetStorage(fKey[:], fVal[:]); err != nil {
+			t.Fatalf("seed fusedAmount: %v", err)
+		}
+		seedSpork(t, ms, types.DynamicPlasmaSpork, "DynamicPlasmaSpork", true, 1)
+	})
+	m2 := h.commitCustomMomentum(gen.TimestampUnix+10, 1, 0, 0, nil)
+
+	send := &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      1,
+		BlockType:            nom.BlockTypeUserSend,
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Height:               1,
+		Amount:               common.FromUint64(10),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+		MomentumAcknowledged: m2.Identifier(),
+	}
+	signAB(send, alice)
+
+	// First execute with generous cap to discover exact canonical executed proto size.
+	parentView := h.nomStore.AcquireView()
+	defer parentView.Release()
+	parentMS := chain.NewMomentumStoreReader(parentView, nil, nil, nil)
+
+	probeMom := &nom.Momentum{
+		Version:         baseParams.Config().MomentumVersionV2,
+		ChainIdentifier: 1,
+		Height:          3,
+		TimestampUnix:   m2.TimestampUnix + 10,
+		PreviousHash:    m2.Hash,
+		Content:         nom.NewMomentumContent([]*nom.AccountBlock{send}),
+		NextFusionPrice: 1000,
+		NextWorkPrice:   1000,
+	}
+	signMom(probeMom, h.producer)
+
+	probeMVM := NewMomentumVM(NewSupervisor(SupervisorConfig{Params: baseParams}))
+	probeTx, err := probeMVM.ApplyMomentum(parentMS, &nom.DetailedMomentum{
+		Momentum:      probeMom,
+		AccountBlocks: []*nom.AccountBlock{send},
+	}, ApplyMomentumOptions{
+		NowUnix:          m2.TimestampUnix + 10,
+		BuildChangesHash: true,
+	})
+	if err != nil {
+		t.Fatalf("probe ApplyMomentum: %v", err)
+	}
+	execRaw, err := probeTx.Detailed.AccountBlocks[0].SerializeProto()
+	if err != nil {
+		t.Fatalf("SerializeProto(exec): %v", err)
+	}
+
+	// Now cap MaxMomentumContentBytes at exact canonical executed size, and inflate
+	// wire BasePlasma & TotalPlasma to math.MaxUint64 so raw wire size > cap.
+	inflated := send.Copy()
+	inflated.BasePlasma = math.MaxUint64
+	inflated.TotalPlasma = math.MaxUint64
+	inflatedWire, err := inflated.SerializeProto()
+	if err != nil {
+		t.Fatalf("SerializeProto(inflated): %v", err)
+	}
+	if len(inflatedWire) <= len(execRaw) {
+		t.Fatalf("expected inflated wire size (%d) > canonical executed size (%d)", len(inflatedWire), len(execRaw))
+	}
+
+	exactParams, err := baseParams.With(func(c *common.ProtocolParamsConfig) {
+		c.MaxMomentumContentBytes = len(execRaw)
+	})
+	if err != nil {
+		t.Fatalf("With(MaxMomentumContentBytes): %v", err)
+	}
+	m3 := probeTx.Detailed.Momentum.Copy()
+	m3.Hash = m3.ComputeHash()
+	signMom(m3, h.producer)
+
+	exactMVM := NewMomentumVM(NewSupervisor(SupervisorConfig{Params: exactParams}))
+	gotTx, err := exactMVM.ApplyMomentum(parentMS, &nom.DetailedMomentum{
+		Momentum:      m3,
+		AccountBlocks: []*nom.AccountBlock{inflated},
+	}, ApplyMomentumOptions{
+		NowUnix: m2.TimestampUnix + 10,
+	})
+	if err != nil {
+		t.Fatalf("ApplyMomentum rejected inflated wire BasePlasma/TotalPlasma whose executed proto fits: %v", err)
+	}
+	if gotTx.Detailed.AccountBlocks[0].BasePlasma == math.MaxUint64 || gotTx.Detailed.AccountBlocks[0].TotalPlasma == math.MaxUint64 {
+		t.Fatalf("ApplyMomentum did not recompute canonical plasma fields: base=%d total=%d",
+			gotTx.Detailed.AccountBlocks[0].BasePlasma, gotTx.Detailed.AccountBlocks[0].TotalPlasma)
+	}
+}
+
+// TestPillarUpdateSkipsExtraNilDelegationDetail verifies L2 parity with go-zenon:
+// a synthetic nil entry in GetPillarDelegationsByEpoch for a pillar absent from
+// EpochStats is ignored in both pre-spork and post-spork modes, while a non-nil
+// extra entry still fails settlement.
+func TestPillarUpdateSkipsExtraNilDelegationDetail(t *testing.T) {
+	t.Parallel()
+	const t0 uint64 = 1_700_000_000
+	params := common.AlphanetParams().WithGenesis(int64(t0), types.DefaultSporkAddress)
+	owner := newKP(0x71).addr
+	updM, _ := pillar.NewContract(params).GetMethod(pillar.SelectorUpdate)
+
+	for _, enforced := range []bool{false, true} {
+		// Extra nil entry -> ignored, update succeeds.
+		ctxNil := newParityVmCtx(types.PillarContract, 500, t0+86400+3600+10, params)
+		ctxNil.sporks[types.DynamicPlasmaSpork] = enforced
+		ctxNil.statsProvider = &stubEpochStatsProvider{
+			ticker: election.NewTicker(t0),
+			stats: map[uint64]*engine.EpochStats{
+				0: {Epoch: 0, Pillars: map[string]*engine.PillarEpochStat{}},
+			},
+			delegations: map[uint64]map[string]*engine.PillarDelegationDetail{
+				0: {"UnusedNilPillar": nil},
+			},
+		}
+		if _, err := updM.ReceiveBlock(ctxNil, &nom.AccountBlock{
+			Address: owner, ToAddress: types.PillarContract, TokenStandard: types.ZnnTokenStandard, Data: abi_common.PackUpdate(),
+		}); err != nil {
+			t.Fatalf("extra nil delegation (enforced=%v) = %v, want nil", enforced, err)
+		}
+
+		// Extra non-nil entry -> rejected.
+		ctxNonNil := newParityVmCtx(types.PillarContract, 500, t0+86400+3600+10, params)
+		ctxNonNil.sporks[types.DynamicPlasmaSpork] = enforced
+		ctxNonNil.statsProvider = &stubEpochStatsProvider{
+			ticker: election.NewTicker(t0),
+			stats: map[uint64]*engine.EpochStats{
+				0: {Epoch: 0, Pillars: map[string]*engine.PillarEpochStat{}},
+			},
+			delegations: map[uint64]map[string]*engine.PillarDelegationDetail{
+				0: {"GhostPillar": {Name: "GhostPillar"}},
+			},
+		}
+		if _, err := updM.ReceiveBlock(ctxNonNil, &nom.AccountBlock{
+			Address: owner, ToAddress: types.PillarContract, TokenStandard: types.ZnnTokenStandard, Data: abi_common.PackUpdate(),
+		}); err == nil {
+			t.Fatalf("extra non-nil delegation (enforced=%v) = nil, want error", enforced)
+		}
+	}
+}
+
+type failingKeyKVReader struct {
+	storage.KVReader
+	match   func(key []byte) bool
+	failErr error
+}
+
+func (r *failingKeyKVReader) Get(key []byte) ([]byte, io.Closer, error) {
+	if r.match != nil && r.match(key) {
+		return nil, nil, r.failErr
+	}
+	return r.KVReader.Get(key)
+}
+
+type errDelegationsProvider struct {
+	stubEpochStatsProvider
+	delErr error
+}
+
+func (p *errDelegationsProvider) GetPillarDelegationsByEpoch(ms *chain.MomentumStore, epoch uint64) (map[string]*engine.PillarDelegationDetail, error) {
+	if p.delErr != nil {
+		return nil, p.delErr
+	}
+	return p.stubEpochStatsProvider.GetPillarDelegationsByEpoch(ms, epoch)
+}
+
+// TestSupervisorGenerateEmbeddedReceiveStorageFaultAborts verifies H1 parity
+// with go-zenon's common.DealWithErr: local storage/decode/provider failures
+// during embedded receives abort GenerateEmbeddedReceive with tx == nil and
+// vmerr.IsInternalError(fatalErr) == true (never emitting a status-2 failed
+// receive block), in both pre-spork and post-spork modes.
+func TestSupervisorGenerateEmbeddedReceiveStorageFaultAborts(t *testing.T) {
+	t.Parallel()
+
+	const t0 uint64 = 1_700_000_000
+	ioErr := errors.New("injected local pebble I/O error")
+	providerErr := errors.New("injected delegation provider failure")
+
+	for _, enforced := range []bool{false, true} {
+		mode := "pre_spork"
+		if enforced {
+			mode = "post_spork"
+		}
+		t.Run(mode, func(t *testing.T) {
+			params := common.AlphanetParams().WithGenesis(int64(t0), [20]byte(newKP(0x99).addr))
+			h := newSupHarness(t, params)
+			alice := newKP(0x75)
+			rewAddr := newKP(0x76).addr
+			prodAddr := newKP(0x77).addr
+			ztsCustom := types.ZenonTokenStandard{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a}
+			fuseID := types.NewHash([]byte("fuse-h1-fault"))
+
+			var sendPillarUpdate, sendTokenBurn, sendCancelFuse, sendDepositQsr *nom.AccountBlock
+			sendPillarUpdate = &nom.AccountBlock{
+				Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+				Address: alice.addr, ToAddress: types.PillarContract, Height: 1,
+				TokenStandard: types.ZnnTokenStandard, Data: abi_common.PackUpdate(),
+			}
+			signAB(sendPillarUpdate, alice)
+
+			sendTokenBurn = &nom.AccountBlock{
+				Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+				Address: alice.addr, ToAddress: types.TokenContract, Height: 2, PreviousHash: sendPillarUpdate.Hash,
+				TokenStandard: ztsCustom, Amount: common.FromUint64(5), Data: abi_common.PackTokenBurn(),
+			}
+			signAB(sendTokenBurn, alice)
+
+			cancelData, _ := plasma.ABI().PackMethod("CancelFuse", fuseID)
+			sendCancelFuse = &nom.AccountBlock{
+				Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+				Address: alice.addr, ToAddress: types.PlasmaContract, Height: 3, PreviousHash: sendTokenBurn.Hash,
+				TokenStandard: types.ZnnTokenStandard, Data: cancelData,
+			}
+			signAB(sendCancelFuse, alice)
+
+			sendDepositQsr = &nom.AccountBlock{
+				Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+				Address: alice.addr, ToAddress: types.PillarContract, Height: 4, PreviousHash: sendCancelFuse.Hash,
+				TokenStandard: types.QsrTokenStandard, Amount: common.FromUint64(100), Data: abi_common.PackDepositQsr(),
+			}
+			signAB(sendDepositQsr, alice)
+
+			gen := h.commitGenesis(func(ms *chain.MomentumStore) {
+				if enforced {
+					seedSpork(t, ms, types.DynamicPlasmaSpork, "DynamicPlasmaSpork", true, 1)
+				}
+				// Seed PillarInfo for SoloPillar.
+				rawPI, _ := pillar.ABI().PackVariable("pillarInfo",
+					"SoloPillar", prodAddr, alice.addr, rewAddr,
+					common.FromUint64(15000_00000000), int64(t0), int64(0),
+					uint8(0), uint8(0), pillar.PillarTypeNormal)
+				piKey := pillar.PillarInfoKey("SoloPillar")
+				_ = ms.GetAccountStore(types.PillarContract).SetStorage(piKey[:], rawPI)
+
+				// Seed FusionInfo on PlasmaContract for CancelFuse (expired at height 1).
+				rawFI, err := plasma.ABI().PackVariable("fusionInfo",
+					common.FromUint64(100), uint64(1), alice.addr)
+				if err != nil {
+					t.Fatalf("PackVariable(fusionInfo): %v", err)
+				}
+				fiKey := plasma.FusionInfoKey(alice.addr, fuseID)
+				_ = ms.GetAccountStore(types.PlasmaContract).SetStorage(fiKey[:], rawFI)
+			})
+
+			// Commit m2 at height 2 (> 300 momentums? Set height via genesis+m2 with enough ts;
+			// CheckAndPerformUpdate requires frontier.Height >= 300, so seed LastUpdate=0 and commit m2 at height=2
+			// won't pass CheckAndPerformUpdate unless UpdateMinMomentumHeightDiff=1).
+			tightUpdateParams, err := params.With(func(c *common.ProtocolParamsConfig) {
+				c.UpdateMinMomentumHeightDiff = 1
+			})
+			if err != nil {
+				t.Fatalf("With(UpdateMinMomentumHeightDiff): %v", err)
+			}
+
+			// Commit m2 confirming all four send blocks (with their SetFrontier patches)
+			// so they are stored and queued in each contract's mailbox.
+			m2 := h.commitCustomMomentum(gen.TimestampUnix+86400+3600+10, 1, 0, 0, func(ms *chain.MomentumStore) {
+				for _, sb := range []*nom.AccountBlock{sendPillarUpdate, sendTokenBurn, sendCancelFuse, sendDepositQsr} {
+					ovTmp := storage.NewFlatOverlay(nil, nil, nil)
+					asTmp := chain.NewAccountStoreOverlay(sb.Address, ovTmp)
+					if err := asTmp.SetFrontier(sb); err != nil {
+						t.Fatalf("SetFrontier(%s): %v", sb.Hash, err)
+					}
+					if err := ms.ApplyAccountBlockCommit(sb, ovTmp.Changes(), 2); err != nil {
+						t.Fatalf("ApplyAccountBlockCommit(%s): %v", sb.Hash, err)
+					}
+				}
+			})
+
+			vm := NewVM(NewFullRegistry(tightUpdateParams))
+			view := h.nomStore.AcquireView()
+			defer view.Release()
+			ms := chain.NewMomentumStoreReader(view, nil, nil, nil)
+
+			runFaultedReceive := func(
+				name string,
+				contract types.Address,
+				sendBlk *nom.AccountBlock,
+				prov engine.EpochStatsProvider,
+				matchFault func(key []byte) bool,
+			) {
+				t.Helper()
+				baseReader := ms.GetAccountStore(contract).KVReader()
+				var reader storage.KVReader = baseReader
+				if matchFault != nil {
+					reader = &failingKeyKVReader{KVReader: baseReader, match: matchFault, failErr: ioErr}
+				}
+				ov := storage.NewFlatOverlay(reader, nil, nil)
+				ctx := NewAccountVmContext(AccountVmContextConfig{
+					Address:          contract,
+					Overlay:          ov,
+					MomentumStore:    ms,
+					FrontierMomentum: m2,
+					Params:           tightUpdateParams,
+					EpochStats:       prov,
+				})
+				tx, rbCause, fatalErr := vm.GenerateEmbeddedReceive(ctx, sendBlk.Hash, m2.Identifier())
+				if tx != nil {
+					t.Fatalf("%s (%s): generated receive block on storage/provider fault (data=%x, rollbackCause=%v), want nil tx", name, mode, tx.Block.Data, rbCause)
+				}
+				if fatalErr == nil || !vmerr.IsInternalError(fatalErr) {
+					t.Fatalf("%s (%s): fatalErr = %v, want vmerr.InternalError", name, mode, fatalErr)
+				}
+			}
+
+			baseStats := &stubEpochStatsProvider{
+				ticker: election.NewTicker(t0),
+				stats: map[uint64]*engine.EpochStats{
+					0: {
+						Epoch:       0,
+						TotalWeight: common.FromUint64(1000),
+						Pillars: map[string]*engine.PillarEpochStat{
+							"SoloPillar": {
+								Name:             "SoloPillar",
+								ProducedBlockNum: 10,
+								ExpectedBlockNum: 10,
+								Weight:           common.FromUint64(1000),
+							},
+						},
+					},
+				},
+				delegations: map[uint64]map[string]*engine.PillarDelegationDetail{0: {}},
+			}
+
+			// 1. Pillar.Update -> AddReward reward-history read I/O fault ([0x04][0x84]...).
+			runFaultedReceive("Pillar.Update/AddRewardHistoryIO", types.PillarContract, sendPillarUpdate, baseStats, func(key []byte) bool {
+				return len(key) >= 2 && key[0] == chain.PrefixAccountContractStorage && key[1] == abi_common.PrefixRewardDepositHistory
+			})
+
+			// 2. Pillar.Update -> GetPillarDelegationsByEpoch provider error.
+			runFaultedReceive("Pillar.Update/DelegationsProviderErr", types.PillarContract, sendPillarUpdate, &errDelegationsProvider{
+				stubEpochStatsProvider: *baseStats,
+				delErr:                 providerErr,
+			}, nil)
+
+			// 3. Token.Burn -> GetTokenInfo storage read I/O fault ([0x04][0x01]...).
+			runFaultedReceive("Token.Burn/GetTokenInfoIO", types.TokenContract, sendTokenBurn, nil, func(key []byte) bool {
+				return len(key) >= 2 && key[0] == chain.PrefixAccountContractStorage && key[1] == token.PrefixTokenInfo
+			})
+
+			// 4. Plasma.CancelFuse -> GetFusedAmount storage read I/O fault ([0x04][0x02]...).
+			runFaultedReceive("Plasma.CancelFuse/GetFusedAmountIO", types.PlasmaContract, sendCancelFuse, nil, func(key []byte) bool {
+				return len(key) >= 2 && key[0] == chain.PrefixAccountContractStorage && key[1] == plasma.PrefixFusedAmount
+			})
+
+			// 5. Pillar.DepositQsr -> GetQsrDeposit storage read I/O fault ([0x04][0x82]...).
+			// Advance sequencer past sendPillarUpdate or directly check DepositQsr at mailbox front:
+			// Since sendPillarUpdate is first in PillarContract mailbox, test DepositQsr via a fresh
+			// harness where sendDepositQsr is the first block in PillarContract's mailbox.
+			hDep := newSupHarness(t, tightUpdateParams)
+			hDep.commitGenesis(func(ms *chain.MomentumStore) {
+				if enforced {
+					seedSpork(t, ms, types.DynamicPlasmaSpork, "DynamicPlasmaSpork", true, 1)
+				}
+			})
+			sbDep := &nom.AccountBlock{
+				Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+				Address: alice.addr, ToAddress: types.PillarContract, Height: 1,
+				TokenStandard: types.QsrTokenStandard, Amount: common.FromUint64(100), Data: abi_common.PackDepositQsr(),
+			}
+			signAB(sbDep, alice)
+			m2Dep := hDep.commitCustomMomentum(gen.TimestampUnix+20, 1, 0, 0, func(ms *chain.MomentumStore) {
+				ovTmp := storage.NewFlatOverlay(nil, nil, nil)
+				asTmp := chain.NewAccountStoreOverlay(sbDep.Address, ovTmp)
+				if err := asTmp.SetFrontier(sbDep); err != nil {
+					t.Fatalf("SetFrontier(sbDep): %v", err)
+				}
+				if err := ms.ApplyAccountBlockCommit(sbDep, ovTmp.Changes(), 2); err != nil {
+					t.Fatalf("ApplyAccountBlockCommit(sbDep): %v", err)
+				}
+			})
+			vDep := hDep.nomStore.AcquireView()
+			defer vDep.Release()
+			msDep := chain.NewMomentumStoreReader(vDep, nil, nil, nil)
+			ovDep := storage.NewFlatOverlay(&failingKeyKVReader{
+				KVReader: msDep.GetAccountStore(types.PillarContract).KVReader(),
+				match: func(key []byte) bool {
+					return len(key) >= 2 && key[0] == chain.PrefixAccountContractStorage && key[1] == abi_common.PrefixQsrDeposit
+				},
+				failErr: ioErr,
+			}, nil, nil)
+			ctxDep := NewAccountVmContext(AccountVmContextConfig{
+				Address:          types.PillarContract,
+				Overlay:          ovDep,
+				MomentumStore:    msDep,
+				FrontierMomentum: m2Dep,
+				Params:           tightUpdateParams,
+			})
+			txDep, _, fatalDep := vm.GenerateEmbeddedReceive(ctxDep, sbDep.Hash, m2Dep.Identifier())
+			if txDep != nil || fatalDep == nil || !vmerr.IsInternalError(fatalDep) {
+				t.Fatalf("DepositQsr/GetQsrDepositIO (%s): tx=%v fatalErr=%v, want (nil, InternalError)", mode, txDep, fatalDep)
+			}
+		})
 	}
 }

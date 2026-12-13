@@ -621,3 +621,279 @@ func TestCommitDuringReorgWindowDefersRollbackPrune(t *testing.T) {
 		})
 	}
 }
+
+// frontierKeyFaultEngine fails snapshot reads of KeyFrontierIdentifier once the
+// frontier has reached faultHeight (so committing faultHeight succeeds, then
+// post-commit NewAcknowledgementRequirement fails on its store.Identifier() read).
+type frontierKeyFaultEngine struct {
+	storage.KVEngine
+	faultHeight uint64
+	failErr     error
+	armed       atomic.Bool
+	fired       atomic.Int32
+}
+
+func (e *frontierKeyFaultEngine) NewSnapshot() storage.KVSnapshot {
+	return &frontierKeyFaultSnapshot{KVSnapshot: e.KVEngine.NewSnapshot(), eng: e}
+}
+
+type frontierKeyFaultSnapshot struct {
+	storage.KVSnapshot
+	eng *frontierKeyFaultEngine
+}
+
+func (s *frontierKeyFaultSnapshot) Get(key []byte) ([]byte, io.Closer, error) {
+	val, closer, err := s.KVSnapshot.Get(key)
+	if err == nil && s.eng.armed.Load() && len(key) == 2 &&
+		key[0] == storage.PrefixFrontier && key[1] == KeyFrontierIdentifier {
+		if hh, decErr := nom.DeserializeHashHeightProto(val); decErr == nil && hh.Height == s.eng.faultHeight {
+			if closer != nil {
+				_ = closer.Close()
+			}
+			s.eng.fired.Add(1)
+			return nil, nil, s.eng.failErr
+		}
+	}
+	return val, closer, err
+}
+
+// TestStalePruneConstructorFaultRearmsForceAddDirty verifies M3: when
+// NewAcknowledgementRequirement fails during an ordinary post-commit stale prune
+// (triggered by a spork boundary on either single or coalesced commits),
+// forceAddDirty is re-armed so the next commit retries and evicts the stale block.
+func TestStalePruneConstructorFaultRearmsForceAddDirty(t *testing.T) {
+	for _, coalesced := range []bool{false, true} {
+		name := "single"
+		if coalesced {
+			name = "coalesced"
+		}
+		t.Run(name, func(t *testing.T) {
+			eng := &frontierKeyFaultEngine{
+				KVEngine:    storage.NewMemEngine(),
+				faultHeight: 7,
+				failErr:     errors.New("injected frontier-height I/O error"),
+			}
+			t.Cleanup(func() { _ = eng.Close() })
+			vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+			if err != nil {
+				t.Fatalf("NewVersionedStore: %v", err)
+			}
+			t.Cleanup(func() { _ = vs.Close() })
+
+			ap := NewAccountPool(vs)
+			mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs, AccountPool: ap})
+			if err != nil {
+				t.Fatalf("NewMomentumPool: %v", err)
+			}
+			t.Cleanup(func() { _ = mp.Close() })
+
+			var moms []*nom.Momentum
+			prevHash := types.ZeroHash
+			commitOne := func(h uint64, useCoalesced bool) {
+				p := storage.NewPatch()
+				switch h {
+				case 2:
+					raw, _ := SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 4}.EncodeABI()
+					k := NomSporkKey(types.DynamicPlasmaSpork)
+					p.Put(k[:], raw)
+				case 5:
+					raw, _ := SporkRecord{ID: types.EmbeddedRefundSpork, Name: "refund", Activated: true, EnforcementHeight: 7}.EncodeABI()
+					k := NomSporkKey(types.EmbeddedRefundSpork)
+					p.Put(k[:], raw)
+				}
+				m := makeMomentum(h, 1000+h*10, prevHash, p.PatchHash())
+				if !useCoalesced {
+					if err := mp.AddMomentumTransaction(&MomentumTransaction{
+						Detailed: &nom.DetailedMomentum{Momentum: m},
+						Changes:  p,
+					}); err != nil {
+						t.Fatalf("AddMomentumTransaction(%d): %v", h, err)
+					}
+				} else {
+					bc, err := vs.NewBatchCommitter()
+					if err != nil {
+						t.Fatalf("NewBatchCommitter(%d): %v", h, err)
+					}
+					fp, err := ensureMomentumFrontierPatch(m, p)
+					if err != nil {
+						bc.Abort()
+						t.Fatalf("ensureMomentumFrontierPatch(%d): %v", h, err)
+					}
+					if err := bc.Stage(m.Height, m.Hash, fp); err != nil {
+						bc.Abort()
+						t.Fatalf("bc.Stage(%d): %v", h, err)
+					}
+					if _, err := mp.CommitCoalescedBatch(bc, []CoalescedMomentumItem{{
+						Detailed:  &nom.DetailedMomentum{Momentum: m},
+						FullPatch: fp,
+					}}); err != nil {
+						t.Fatalf("CommitCoalescedBatch(%d): %v", h, err)
+					}
+				}
+				moms = append(moms, m)
+				prevHash = m.Hash
+			}
+
+			for h := uint64(1); h <= 6; h++ {
+				commitOne(h, false)
+			}
+
+			// Admit a block acknowledging height 5 (valid at height 6, stale at height 7).
+			alice := testUserAddr(0x71)
+			blk := makePricedSendBlock(alice, testUserAddr(0x72), 1, types.ZeroHash, moms[4].Identifier(), 21_000, 0, 21_000, 21_000, 1)
+			if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: blk}, true, 1000, 1000); err != nil {
+				t.Fatalf("admit blk: %v", err)
+			}
+			if ap.forceAddDirty.Load() {
+				t.Fatalf("forceAddDirty unexpectedly set before spork boundary")
+			}
+
+			// Fault NewAcknowledgementRequirement (PrefixMomentumHeight read) at spork boundary h=7.
+			eng.armed.Store(true)
+			commitOne(7, coalesced)
+			if eng.fired.Load() == 0 {
+				t.Fatalf("h=7 stale prune never attempted NewAcknowledgementRequirement")
+			}
+			assertPending(t, ap, alice, blk)
+			if !ap.forceAddDirty.Load() {
+				t.Fatalf("forceAddDirty = false after NewAcknowledgementRequirement error, want re-armed")
+			}
+
+			// Disarm fault and commit ordinary h=8 (no spork boundary): re-armed flag must evict blk!
+			eng.armed.Store(false)
+			commitOne(8, coalesced)
+			assertPending(t, ap, alice)
+			if ap.forceAddDirty.Load() {
+				t.Fatalf("forceAddDirty still true after clean recovery prune")
+			}
+		})
+	}
+}
+
+// TestRollbackToZeroEvictsPendingBlocks verifies M4: both Pop() from height 1
+// and RollbackTo(0) evict all uncommitted blocks acknowledging genesis rather
+// than clearing prune flags and returning early on newFrontierH == 0.
+func TestRollbackToZeroEvictsPendingBlocks(t *testing.T) {
+	for _, usePop := range []bool{true, false} {
+		name := "RollbackTo(0)"
+		if usePop {
+			name = "Pop(1->0)"
+		}
+		t.Run(name, func(t *testing.T) {
+			eng := storage.NewMemEngine()
+			t.Cleanup(func() { _ = eng.Close() })
+			vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+			if err != nil {
+				t.Fatalf("NewVersionedStore: %v", err)
+			}
+			t.Cleanup(func() { _ = vs.Close() })
+
+			ap := NewAccountPool(vs)
+			mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs, AccountPool: ap})
+			if err != nil {
+				t.Fatalf("NewMomentumPool: %v", err)
+			}
+			t.Cleanup(func() { _ = mp.Close() })
+
+			m1 := makeMomentum(1, 1010, types.ZeroHash, types.ZeroHash)
+			if err := mp.AddMomentumTransaction(&MomentumTransaction{
+				Detailed: &nom.DetailedMomentum{Momentum: m1},
+				Changes:  storage.NewPatch(),
+			}); err != nil {
+				t.Fatalf("commit M1: %v", err)
+			}
+
+			alice := testUserAddr(0x81)
+			blk := makePricedSendBlock(alice, testUserAddr(0x82), 1, types.ZeroHash, m1.Identifier(), 21_000, 0, 21_000, 21_000, 9)
+			if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: blk}); err != nil {
+				t.Fatalf("ForceAdd blk: %v", err)
+			}
+
+			if usePop {
+				if err := mp.Pop(); err != nil {
+					t.Fatalf("Pop(1->0): %v", err)
+				}
+			} else {
+				if err := mp.RollbackTo(0); err != nil {
+					t.Fatalf("RollbackTo(0): %v", err)
+				}
+			}
+
+			assertPending(t, ap, alice)
+			if mp.Height() != 0 {
+				t.Fatalf("Height after reset = %d, want 0", mp.Height())
+			}
+			if mp.accountPoolNeedsPrune.Load() || ap.rollbackPruneDirty.Load() || ap.forceAddDirty.Load() {
+				t.Fatalf("unexpected dirty flags after height-0 reset: needsPrune=%v rollbackDirty=%v forceAddDirty=%v",
+					mp.accountPoolNeedsPrune.Load(), ap.rollbackPruneDirty.Load(), ap.forceAddDirty.Load())
+			}
+		})
+	}
+}
+
+// TestRollbackPruneAtLiveFrontierKeepsBlockAdmittedToNewerTip verifies M2:
+// pruneAfterRollbackAtLiveFrontierDeferred pins the live MomentumStore under
+// ap.mu, so when a replacement frontier H' has already committed and a valid
+// block acknowledging H' is in AccountPool, rollback pruning sees H' and keeps
+// the block instead of evicting it against an older pre-commit view.
+func TestRollbackPruneAtLiveFrontierKeepsBlockAdmittedToNewerTip(t *testing.T) {
+	eng := storage.NewMemEngine()
+	t.Cleanup(func() { _ = eng.Close() })
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	t.Cleanup(func() { _ = vs.Close() })
+
+	ap := NewAccountPool(vs)
+	mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs, AccountPool: ap})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	t.Cleanup(func() { _ = mp.Close() })
+
+	m1 := makeMomentum(1, 1010, types.ZeroHash, types.ZeroHash)
+	m2 := makeMomentum(2, 1020, m1.Hash, types.ZeroHash)
+	for _, m := range []*nom.Momentum{m1, m2} {
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  storage.NewPatch(),
+		}); err != nil {
+			t.Fatalf("commit M%d: %v", m.Height, err)
+		}
+	}
+
+	// Simulate: Pop(2->1), then before Pop's prune acquires ap.mu, a replacement
+	// M2' commits and alice admits a valid block acknowledging M2'.
+	if err := mp.Pop(); err != nil {
+		t.Fatalf("Pop: %v", err)
+	}
+	m2Prime := makeMomentum(2, 1025, m1.Hash, types.ZeroHash)
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2Prime},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("commit M2': %v", err)
+	}
+
+	alice := testUserAddr(0x83)
+	validBlk := makePricedSendBlock(alice, testUserAddr(0x84), 1, types.ZeroHash, m2Prime.Identifier(), 21_000, 0, 21_000, 21_000, 11)
+	if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: validBlk}); err != nil {
+		t.Fatalf("ForceAdd validBlk: %v", err)
+	}
+
+	// Now run the live-frontier rollback prune: it MUST acquire M2' under ap.mu
+	// and preserve validBlk (while still evicting any stale block acknowledging old M2).
+	bob := testUserAddr(0x85)
+	orphanedBlk := makePricedSendBlock(bob, testUserAddr(0x84), 1, types.ZeroHash, m2.Identifier(), 21_000, 0, 21_000, 21_000, 12)
+	if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: orphanedBlk}); err != nil {
+		t.Fatalf("ForceAdd orphanedBlk: %v", err)
+	}
+
+	batches := mp.pruneAccountPoolAfterRollback()
+	if len(batches) != 1 || batches[0].addr != bob {
+		t.Fatalf("pruneAccountPoolAfterRollback batches = %+v, want only bob evicted", batches)
+	}
+	assertPending(t, ap, alice, validBlk)
+	assertPending(t, ap, bob)
+}

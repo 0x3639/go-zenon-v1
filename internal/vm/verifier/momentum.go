@@ -431,21 +431,22 @@ func verifyMomentumContent(
 		maxContractBlocks := vars.MaxBasePlasmaInMomentum / pow.EmbeddedSimplePlasma
 		pF, pW := pow.ActivePrices(prevM.Version, prevM.NextFusionPrice, prevM.NextWorkPrice)
 
-		// Pass 1: upfront contentByteBound check across all blocks (matching
-		// go-zenon verifier/momentum.go:300-304 check order before ValidPrice;
-		// MomentumVM.ApplyMomentum additionally enforces MaxMomentumContentBytes
-		// after ApplyBlock populates canonical BasePlasma & TotalPlasma).
-		var totalWireProtoBytes uint64
+		// Pass 1: upfront lower-bound contentByteBound check across all blocks.
+		// Excludes wire BasePlasma/TotalPlasma (which are not hash-committed and
+		// are recomputed during execution) so inflated wire plasma varints cannot
+		// reject a body whose canonical executed proto fits, while MomentumVM.ApplyMomentum
+		// enforces the exact post-execution MaxMomentumContentBytes cap.
+		var totalMinProtoBytes uint64
 		for _, blk := range detailed.AccountBlocks {
-			raw, err := blk.SerializeProto()
+			blkSz, err := blk.ProtoSizeMinExecuted()
 			if err != nil {
 				if errors.Is(err, nom.ErrMaxDescendantDepth) {
 					return vmerr.UncommittedBodyError(vmerr.ErrMContentTooBig)
 				}
 				return vmerr.InternalError(err)
 			}
-			totalWireProtoBytes += uint64(len(raw))
-			if totalWireProtoBytes > maxContentBytes {
+			totalMinProtoBytes += uint64(blkSz)
+			if totalMinProtoBytes > maxContentBytes {
 				return vmerr.UncommittedBodyError(vmerr.ErrMContentTooBig)
 			}
 		}

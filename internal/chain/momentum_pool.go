@@ -940,7 +940,7 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 			}
 			if hadRollback {
 				mp.accountPool.consumeForceAddDirty()
-				if pruned := mp.pruneAccountPoolAfterRollback(m.Height); len(pruned) > 0 {
+				if pruned := mp.pruneAccountPoolAfterRollback(); len(pruned) > 0 {
 					apBatches = append(apBatches, pruned...)
 				}
 			} else if needSporkPrune || mp.accountPool.consumeForceAddDirty() {
@@ -1276,7 +1276,7 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 			}
 			if hadRollback {
 				mp.accountPool.consumeForceAddDirty()
-				if pruned := mp.pruneAccountPoolAfterRollback(lastH); len(pruned) > 0 {
+				if pruned := mp.pruneAccountPoolAfterRollback(); len(pruned) > 0 {
 					apBatches = append(apBatches, pruned...)
 				}
 			} else if needSporkPrune || mp.accountPool.consumeForceAddDirty() {
@@ -1418,28 +1418,22 @@ func (mp *MomentumPool) pruneStaleAccountPoolAfterCommit(newFrontierH uint64) []
 	}
 	defer release()
 	req, err := NewAcknowledgementRequirement(ms)
-	if err != nil || !req.Active() {
+	if err != nil {
+		mp.accountPool.MarkPruneDirty()
+		return nil
+	}
+	if !req.Active() {
 		return nil
 	}
 	batches, _ := mp.accountPool.pruneStaleUncommittedDeferred(req)
 	return batches
 }
 
-func (mp *MomentumPool) pruneAccountPoolAfterRollback(newFrontierH uint64) []accountDeletionBatch {
-	if mp.accountPool == nil || newFrontierH == 0 || mp.accountPool.UncommittedBlockCount() == 0 {
+func (mp *MomentumPool) pruneAccountPoolAfterRollback() []accountDeletionBatch {
+	if mp.accountPool == nil || mp.accountPool.UncommittedBlockCount() == 0 {
 		return nil
 	}
-	ms, release := mp.GetFrontierMomentumStore()
-	if ms == nil {
-		return nil
-	}
-	defer release()
-	req, err := NewAcknowledgementRequirement(ms)
-	if err != nil {
-		mp.accountPool.MarkRollbackPruneDirty()
-		return nil
-	}
-	batches, _ := mp.accountPool.pruneAfterRollbackDeferred(ms, req)
+	batches, _ := mp.accountPool.pruneAfterRollbackAtLiveFrontierDeferred(mp.GetFrontierMomentumStore)
 	return batches
 }
 
@@ -1697,7 +1691,7 @@ func (mp *MomentumPool) Pop() error {
 		mp.accountPoolNeedsPrune.Store(false)
 		mp.accountPool.consumeRollbackPruneDirty()
 		mp.accountPool.consumeForceAddDirty()
-		apBatches = mp.pruneAccountPoolAfterRollback(targetH)
+		apBatches = mp.pruneAccountPoolAfterRollback()
 	}
 	mp.notifyDelete(popped)
 	if mp.accountPool != nil && len(apBatches) > 0 {
@@ -1761,7 +1755,7 @@ func (mp *MomentumPool) RollbackToDeferred(targetHeight uint64) (*DeferredChainE
 		mp.accountPoolNeedsPrune.Store(false)
 		mp.accountPool.consumeRollbackPruneDirty()
 		mp.accountPool.consumeForceAddDirty()
-		apBatches = mp.pruneAccountPoolAfterRollback(targetHeight)
+		apBatches = mp.pruneAccountPoolAfterRollback()
 	}
 
 	return &DeferredChainEvents{

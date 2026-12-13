@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
@@ -148,4 +149,19 @@ func (l *ErrorLogRecorder) Take() []ErrorLogRecord {
 	out := l.records
 	l.records = nil
 	return out
+}
+
+// ComputeAllPillarsRankedNamesForTest calls computeAllPillarsRanked directly
+// with the requested includePool mode and returns the ranked pillar names so
+// tests can assert committed-only vs pool-aware ranking isolation directly (L3).
+func ComputeAllPillarsRankedNamesForTest(b *Backend, ms *chain.MomentumStore, includePool bool) ([]string, error) {
+	list, err := computeAllPillarsRanked(b, ms, includePool)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, len(list))
+	for i, p := range list {
+		names[i] = p.Name
+	}
+	return names, nil
 }

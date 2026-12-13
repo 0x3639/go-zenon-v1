@@ -851,7 +851,7 @@ func (m *RegisterLegacyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 
 	legacyEntry, err := GetLegacyPillarEntry(ctx, keyIdHash)
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	if legacyEntry == nil || (abi_common.IsConsensusHardeningEnforced(ctx) && legacyEntry.PillarCount == 0) {
 		return nil, vmerr.ErrNotEnoughSlots
@@ -859,12 +859,12 @@ func (m *RegisterLegacyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 
 	kInfo := PillarInfoKey(param.Name)
 	if _, exists, err := getRaw(ctx, kInfo[:]); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	} else if exists {
 		return nil, vmerr.ErrNotUnique
 	}
 	if prevName, exists, err := GetProducingPillarName(ctx, param.ProducerAddress); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	} else if exists && prevName != param.Name {
 		return nil, vmerr.ErrNotUnique
 	}
@@ -874,7 +874,7 @@ func (m *RegisterLegacyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 		return nil, err
 	}
 	if err := SaveLegacyPillarEntry(ctx, keyIdHash, legacyEntry.PillarCount-1); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 
 	info := &PillarInfo{
@@ -890,10 +890,10 @@ func (m *RegisterLegacyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 		PillarType:                   PillarTypeLegacy,
 	}
 	if err := SavePillarInfo(ctx, info); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	if err := SaveProducingPillarName(ctx, param.ProducerAddress, param.Name); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	burnBlk := ctx.EmitContractSend(types.TokenContract, types.QsrTokenStandard, flatQsrCost, abi_common.PackTokenBurn())
 	return []*nom.AccountBlock{burnBlk}, nil

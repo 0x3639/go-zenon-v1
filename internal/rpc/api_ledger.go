@@ -934,7 +934,10 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager, opt
 
 		var as *chain.AccountStore
 		if b.AccountPool != nil {
-			as = b.AccountPool.FrontierAccountStoreOverMomentumStore(ms, addr)
+			as, err = b.AccountPool.FrontierAccountStoreOverMomentumStoreErr(ms, addr)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if as == nil {
 			as = ms.GetAccountStore(addr)

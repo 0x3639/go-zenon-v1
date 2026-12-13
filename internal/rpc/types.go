@@ -442,7 +442,11 @@ func newRPCVmContextWithPool(ms *chain.MomentumStore, ap *chain.AccountPool, con
 	}
 	var as *chain.AccountStore
 	if ap != nil {
-		as = ap.FrontierAccountStoreOverMomentumStore(ms, contractAddr)
+		var err error
+		as, err = ap.FrontierAccountStoreOverMomentumStoreErr(ms, contractAddr)
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		as = ms.GetAccountStore(contractAddr)
 	}

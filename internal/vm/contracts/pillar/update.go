@@ -76,7 +76,7 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 
 	lastEpoch, err := abi_common.GetLastEpochUpdate(ctx)
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 
 	useEpochTerms := ctx.IsSporkActive(types.Hash(cfg.EpochRewardTermsSporkID))
@@ -104,7 +104,7 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 
 	stats, err := provider.EpochStats(ms, epoch)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	if stats == nil {
 		if abi_common.IsConsensusHardeningEnforced(ctx) {
@@ -112,16 +112,15 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 		}
 		return vmerr.InternalError(errors.New("pillar: nil epoch stats"))
 	}
-	if len(stats.Pillars) == 0 {
-		for range stats.Pillars {
-		}
-	}
 
 	delegations, err := provider.GetPillarDelegationsByEpoch(ms, epoch)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
-	for name := range delegations {
+	for name, detail := range delegations {
+		if detail == nil {
+			continue
+		}
 		if _, ok := stats.Pillars[name]; !ok {
 			return errors.New("pillar " + name + " in delegations missing from epoch stats")
 		}
@@ -155,12 +154,12 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 			if errors.Is(err, vmerr.ErrDataNonExistent) {
 				return errors.New("pillar " + name + " missing from storage")
 			}
-			return err
+			return vmerr.InternalError(err)
 		}
 
 		giveBlock, giveDelegate, err := resolveEpochTerms(ctx, info, epoch, useEpochTerms)
 		if err != nil {
-			return err
+			return vmerr.InternalError(err)
 		}
 
 		// Save [0x05] || le_u64(epoch) || raw_bytes(name) history record.
@@ -173,7 +172,7 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 			ExpectedBlockNum:             int32(st.ExpectedBlockNum),
 			Weight:                       st.Weight,
 		}); err != nil {
-			return err
+			return vmerr.InternalError(err)
 		}
 
 		// Compute exact two-pool BlockReward_p and DelegationReward_p (spec/06 §3.2 #6):
