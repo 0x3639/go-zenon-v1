@@ -23,6 +23,7 @@ type tokenTestCtx struct {
 	as       *chain.AccountStore
 	frontier *nom.Momentum
 	params   *common.ProtocolParams
+	sporks   map[types.Hash]bool
 }
 
 func newTokenTestCtx(params *common.ProtocolParams) *tokenTestCtx {
@@ -32,6 +33,7 @@ func newTokenTestCtx(params *common.ProtocolParams) *tokenTestCtx {
 		as:       chain.NewAccountStoreOverlay(types.TokenContract, ov),
 		frontier: &nom.Momentum{ChainIdentifier: 1, Height: 100, TimestampUnix: 1_700_000_000},
 		params:   params,
+		sporks:   make(map[types.Hash]bool),
 	}
 }
 
@@ -41,7 +43,7 @@ func (c *tokenTestCtx) FrontierMomentum() *nom.Momentum               { return c
 func (c *tokenTestCtx) GetBlock() *nom.AccountBlock                   { return nil }
 func (c *tokenTestCtx) Params() *common.ProtocolParams                { return c.params }
 func (c *tokenTestCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
-func (c *tokenTestCtx) IsSporkActive(types.Hash) bool                 { return false }
+func (c *tokenTestCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
 func (c *tokenTestCtx) SporkMask() uint8                              { return 0 }
 func (c *tokenTestCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
@@ -365,11 +367,11 @@ func TestTokenIssueMintBurnUpdateLifecycle(t *testing.T) {
 	}
 }
 
-// TestTokenBurnUnderflowRejectedUnconditionally pins the production Token.Burn
-// underflow guard (matching ledger Law 17): with all sporks off, burning more
-// than TotalSupply (or MaxSupply for non-mintable tokens) returns
+// TestTokenBurnUnderflowRejectedPostSpork pins the post-DynamicPlasmaSpork
+// Token.Burn underflow guard (matching ledger Law 17 and go-zenon#359): burning
+// more than TotalSupply (or MaxSupply for non-mintable tokens) returns
 // ErrTokenInvalidAmount and leaves TotalSupply and MaxSupply unchanged.
-func TestTokenBurnUnderflowRejectedUnconditionally(t *testing.T) {
+func TestTokenBurnUnderflowRejectedPostSpork(t *testing.T) {
 	t.Parallel()
 
 	c := token.NewContract(nil)
@@ -386,7 +388,8 @@ func TestTokenBurnUnderflowRejectedUnconditionally(t *testing.T) {
 			name = "mintable"
 		}
 		t.Run(name, func(t *testing.T) {
-			ctx := newTokenTestCtx(nil) // zero sporks enabled
+			ctx := newTokenTestCtx(nil)
+			ctx.sporks[types.DynamicPlasmaSpork] = true
 			zts := types.ZenonTokenStandard{0xaa, 0xbb, byte(map[bool]int{false: 1, true: 2}[mintable])}
 			initTotal := common.FromUint64(10)
 			initMax := common.FromUint64(10)

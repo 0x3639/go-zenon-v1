@@ -655,7 +655,14 @@ func (p *ProtocolParams) With(fn func(*ProtocolParamsConfig)) (*ProtocolParams, 
 	if fn != nil {
 		fn(&next)
 	}
-	return NewProtocolParams(next)
+	params, err := NewProtocolParams(next)
+	if err != nil {
+		return nil, err
+	}
+	if p.sporkAddrBound && next.SporkAddress == p.cfg.SporkAddress {
+		params.sporkAddrBound = true
+	}
+	return params, nil
 }
 
 // WithGenesis returns a new immutable *ProtocolParams bound to the given

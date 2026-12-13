@@ -1470,8 +1470,8 @@ func TestP5_14_P5_17_SetAllowKeyGenAndSetOrchestratorInfoOrder(t *testing.T) {
 	}
 }
 
-// TestBridgeRedeemRequiresExactPairAndRedeemable pins the production Bridge.Redeem
-// guard (matching bridge_swap Law 6):
+// TestBridgeRedeemRequiresExactPairAndRedeemable pins the post-DynamicPlasmaSpork
+// hardened Bridge.Redeem guard (matching bridge_swap Law 6):
 //   - matching TokenStandard with changed TokenAddress returns ErrTokenNotFound
 //     and leaves the unwrap request unredeemed;
 //   - matching (TokenStandard, TokenAddress) with Redeemable=false returns
@@ -1482,6 +1482,7 @@ func TestBridgeRedeemRequiresExactPairAndRedeemable(t *testing.T) {
 
 	c := NewContract(nil)
 	ctx := newTestVmCtx(200, 1_700_000_000, nil)
+	ctx.sporks[types.DynamicPlasmaSpork] = true
 	bootstrapBridge(t, c, ctx, 0x57)
 
 	user := makeAddr(0x61)

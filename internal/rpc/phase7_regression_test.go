@@ -4409,3 +4409,144 @@ func TestLiveTipRPCParityFixes(t *testing.T) {
 		t.Fatalf("getAccountInfoByAddress MUST keep real zero-balance QSR entry, got %s", res)
 	}
 }
+
+type failingTokenGetStorageCtx struct {
+	abi_common.VmContext
+	failErr error
+}
+
+func (f *failingTokenGetStorageCtx) GetStorage(key []byte) ([]byte, error) {
+	if f.GetAccountStore().Address() == types.TokenContract {
+		return nil, f.failErr
+	}
+	return f.VmContext.GetStorage(key)
+}
+
+func TestPhase7_GetAccountInfoPropagatesTokenReadError(t *testing.T) {
+	alice := makeKey(91)
+	env := newRPCTestEnv(t, []testKey{alice}, nil)
+	defer env.close()
+
+	readErr := fmt.Errorf("injected token storage I/O failure")
+	rpc.SetVmContextWrapper(&env.backend, func(inner abi_common.VmContext) abi_common.VmContext {
+		return &failingTokenGetStorageCtx{VmContext: inner, failErr: readErr}
+	})
+
+	srv := rpc.NewServer(rpc.DefaultConfig(), env.backend)
+	d := srv.Dispatcher()
+
+	res, rpcErr := callRPC(t, d, "ledger.getAccountInfoByAddress", []any{alice.addr.String()})
+	if rpcErr == nil {
+		t.Fatalf("getAccountInfoByAddress succeeded with %s on token storage error, want RPC error", res)
+	}
+	if !strings.Contains(rpcErr.Message, readErr.Error()) {
+		t.Fatalf("getAccountInfoByAddress error = %q, want %q", rpcErr.Message, readErr.Error())
+	}
+}
+
+type injectPendingOnPillarIterCtx struct {
+	abi_common.VmContext
+	inject func()
+	once   *sync.Once
+}
+
+func (w *injectPendingOnPillarIterCtx) NewStorageIter(prefix []byte) (storage.KVIterator, error) {
+	if w.GetAccountStore().Address() == types.PillarContract && w.once != nil {
+		w.once.Do(w.inject)
+	}
+	return w.VmContext.NewStorageIter(prefix)
+}
+
+func TestPhase7_PillarRankingCacheExcludesConcurrentUncommittedPillar(t *testing.T) {
+	ownerA := makeKey(92)
+	ownerB := makeKey(93)
+	prodA := makeKey(94)
+	prodB := makeKey(95)
+
+	p := storage.NewPatch()
+	rawA, _ := pillar.ABI().PackVariable("pillarInfo",
+		"CommittedPillar", prodA.addr, ownerA.addr, ownerA.addr,
+		common.FromUint64(15000_00000000), int64(1700000000), int64(0),
+		uint8(10), uint8(20), pillar.PillarTypeNormal)
+	kA := pillar.PillarInfoKey("CommittedPillar")
+	p.Put(contractStorageKey(types.PillarContract, kA[:]), rawA)
+
+	env := newRPCTestEnv(t, []testKey{ownerA, ownerB}, p)
+	defer env.close()
+
+	// Build an uncommitted PillarContract block that adds UncommittedPillar.
+	rawB, _ := pillar.ABI().PackVariable("pillarInfo",
+		"UncommittedPillar", prodB.addr, ownerB.addr, ownerB.addr,
+		common.FromUint64(15000_00000000), int64(1700000010), int64(0),
+		uint8(10), uint8(20), pillar.PillarTypeNormal)
+	kB := pillar.PillarInfoKey("UncommittedPillar")
+	pendingPatch := storage.NewPatch()
+	pendingPatch.Put(append([]byte{chain.PrefixAccountContractStorage}, kB[:]...), rawB)
+	pendingBlk := &nom.AccountBlock{
+		Version:         1,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeContractReceive,
+		Address:         types.PillarContract,
+		Height:          1,
+		FromBlockHash:   types.NewHash([]byte("pending-pillar-send")),
+	}
+	pendingBlk.Hash = pendingBlk.ComputeHash()
+
+	// Capture an empty snapshot before injecting UncommittedPillar so we can
+	// cleanly evict it later without advancing the canonical momentum frontier.
+	emptySnap := env.ap.BeginReorgWindow()
+	env.ap.EndReorgWindow(nil)
+
+	var once sync.Once
+	rpc.SetVmContextWrapper(&env.backend, func(inner abi_common.VmContext) abi_common.VmContext {
+		return &injectPendingOnPillarIterCtx{
+			VmContext: inner,
+			once:      &once,
+			inject: func() {
+				_ = env.ap.ForceAddAccountBlockTransaction(&chain.AccountBlockTransaction{
+					Block:   pendingBlk,
+					Changes: pendingPatch,
+				})
+			},
+		}
+	})
+
+	srv := rpc.NewServer(rpc.DefaultConfig(), env.backend)
+	d := srv.Dispatcher()
+
+	// First call enters the cacheable committed path (pool empty before call), while
+	// the hook injects UncommittedPillar concurrently. The committed cache MUST NOT
+	// observe or store UncommittedPillar.
+	res1, rpcErr := callRPC(t, d, "embedded.pillar.getAll", []any{0, 10})
+	if rpcErr != nil {
+		t.Fatalf("first getAll: %v", rpcErr)
+	}
+	if strings.Contains(string(res1), `"UncommittedPillar"`) {
+		t.Fatalf("cacheable committed ranking leaked concurrent UncommittedPillar: %s", res1)
+	}
+	if !strings.Contains(string(res1), `"CommittedPillar"`) {
+		t.Fatalf("first getAll missing CommittedPillar: %s", res1)
+	}
+
+	// While the uncommitted block IS in AccountPool, calls bypass the cache and see it.
+	res2, rpcErr := callRPC(t, d, "embedded.pillar.getAll", []any{0, 10})
+	if rpcErr != nil {
+		t.Fatalf("second getAll (with pending): %v", rpcErr)
+	}
+	if !strings.Contains(string(res2), `"UncommittedPillar"`) {
+		t.Fatalf("uncached getAll while pending present missed UncommittedPillar: %s", res2)
+	}
+
+	// Once the uncommitted block leaves AccountPool without advancing the frontier,
+	// subsequent calls hit the committed cache and MUST NOT see UncommittedPillar.
+	_ = env.ap.BeginReorgWindow()
+	env.ap.EndReorgWindow(emptySnap)
+
+	res3, rpcErr := callRPC(t, d, "embedded.pillar.getAll", []any{0, 10})
+	if rpcErr != nil {
+		t.Fatalf("third getAll (after pool cleared): %v", rpcErr)
+	}
+	if strings.Contains(string(res3), `"UncommittedPillar"`) {
+		t.Fatalf("committed ranking cache was polluted by UncommittedPillar: %s", res3)
+	}
+}

@@ -865,3 +865,91 @@ func TestConsensusHardeningSpork_PostActivationParity(t *testing.T) {
 		}
 	}
 }
+
+// TestExecuteMomentumOversizedExecProtoIsBodyDeliveryError verifies that a v2
+// momentum whose executed AccountBlocks exceed MaxMomentumContentBytes fails
+// with ErrMContentTooBig wrapped as an uncommitted-body delivery error so
+// ReorgManager does not blacklist a valid canonical momentum hash.
+func TestExecuteMomentumOversizedExecProtoIsBodyDeliveryError(t *testing.T) {
+	t.Parallel()
+
+	alice := newKP(0x31)
+	bob := newKP(0x32)
+
+	baseParams := common.AlphanetParams().WithGenesis(1_700_000_000, [20]byte(newKP(0x99).addr))
+	h := newSupHarness(t, baseParams)
+	gen := h.commitGenesis(func(ms *chain.MomentumStore) {
+		seedBalance(t, ms, alice.addr, types.ZnnTokenStandard, common.FromUint64(1_000_000_000))
+		// Fuse 20 QSR for alice so the user send executes without PoW.
+		fKey := plasma.FusedAmountKey(alice.addr)
+		fVal := common.FromUint64(2_000_000_000).ToBytes32()
+		if err := ms.GetAccountStore(types.PlasmaContract).SetStorage(fKey[:], fVal[:]); err != nil {
+			t.Fatalf("seed fusedAmount: %v", err)
+		}
+		// Activate DynamicPlasmaSpork at height 1 so v2 momentum executes post-DP.
+		seedSpork(t, ms, types.DynamicPlasmaSpork, "DynamicPlasmaSpork", true, 1)
+	})
+
+	// Commit m2 (v1, height 2) so DynamicPlasmaSpork (EnforcementHeight=1) is
+	// enforced at parent m2 (height 2) and m3 (height 3) MUST be v2.
+	m2 := h.commitCustomMomentum(gen.TimestampUnix+10, 1, 0, 0, nil)
+
+	// Build a valid post-DP user send whose wire proto omits BasePlasma/UsedPlasma.
+	send := &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      1,
+		BlockType:            nom.BlockTypeUserSend,
+		Address:              alice.addr,
+		ToAddress:            bob.addr,
+		Height:               1,
+		Amount:               common.FromUint64(10),
+		TokenStandard:        types.ZnnTokenStandard,
+		FusedPlasma:          21_000,
+		MomentumAcknowledged: m2.Identifier(),
+	}
+	signAB(send, alice)
+
+	wireRaw, err := send.SerializeProto()
+	if err != nil {
+		t.Fatalf("SerializeProto(wire): %v", err)
+	}
+	// Cap right at len(wireRaw)+1: passes the upfront wire-size check in VerifyMomentum,
+	// then fails the post-execution serialized proto check once execution populates
+	// BasePlasma, UsedPlasma, and FusedPlasma.
+	tightParams, err := baseParams.With(func(c *common.ProtocolParamsConfig) {
+		c.MaxMomentumContentBytes = len(wireRaw) + 1
+	})
+	if err != nil {
+		t.Fatalf("With(MaxMomentumContentBytes): %v", err)
+	}
+
+	parentView := h.nomStore.AcquireView()
+	defer parentView.Release()
+	parentMS := chain.NewMomentumStoreReader(parentView, nil, nil, nil)
+
+	m3 := &nom.Momentum{
+		Version:         tightParams.Config().MomentumVersionV2,
+		ChainIdentifier: 1,
+		Height:          3,
+		TimestampUnix:   m2.TimestampUnix + 10,
+		PreviousHash:    m2.Hash,
+		Content:         nom.NewMomentumContent([]*nom.AccountBlock{send}),
+		NextFusionPrice: 1000,
+		NextWorkPrice:   1000,
+	}
+	signMom(m3, h.producer)
+
+	mvm := NewMomentumVM(NewSupervisor(SupervisorConfig{Params: tightParams}))
+	_, execErr := mvm.ApplyMomentum(parentMS, &nom.DetailedMomentum{
+		Momentum:      m3,
+		AccountBlocks: []*nom.AccountBlock{send},
+	}, ApplyMomentumOptions{
+		NowUnix: m2.TimestampUnix + 10,
+	})
+	if !errors.Is(execErr, vmerr.ErrMContentTooBig) {
+		t.Fatalf("ApplyMomentum oversized executed proto = %v, want ErrMContentTooBig", execErr)
+	}
+	if !vmerr.IsBodyDeliveryError(execErr) {
+		t.Fatalf("ApplyMomentum oversized executed proto error %v must satisfy IsBodyDeliveryError", execErr)
+	}
+}

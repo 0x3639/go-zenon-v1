@@ -346,8 +346,13 @@ type AccountPool struct {
 	momHelpers atomic.Pointer[accountPoolMomentumHelpers]
 	// forceAddDirty asks MomentumPool to run a recency prune on its next commit.
 	// It is set when blocks enter without the admission recency check (force-add,
-	// snapshot restore) and when a prune keeps a block it could not judge.
+	// snapshot restore) and when a recency prune keeps a block it could not judge.
 	forceAddDirty atomic.Bool
+	// rollbackPruneDirty asks MomentumPool to retry a full rollback prune on its
+	// next commit (including before DynamicPlasmaSpork activates). It is set when
+	// a rollback prune cannot judge a retained entry due to a transient read error
+	// or cannot construct an AcknowledgementRequirement.
+	rollbackPruneDirty atomic.Bool
 
 	// earliestExpiryHeight is a conservative lower bound on the earliest
 	// canonical momentum height at which any tracked non-embedded account's
@@ -385,6 +390,21 @@ func (ap *AccountPool) consumeForceAddDirty() bool {
 		return false
 	}
 	return ap.forceAddDirty.Swap(false)
+}
+
+func (ap *AccountPool) consumeRollbackPruneDirty() bool {
+	if ap == nil {
+		return false
+	}
+	return ap.rollbackPruneDirty.Swap(false)
+}
+
+// MarkRollbackPruneDirty schedules a full post-rollback AccountPool prune on
+// the next momentum commit (even before DynamicPlasmaSpork is active).
+func (ap *AccountPool) MarkRollbackPruneDirty() {
+	if ap != nil {
+		ap.rollbackPruneDirty.Store(true)
+	}
 }
 
 // attachMomentumHelpers wires MomentumPool's SporkIndex and ChainCache into ap
@@ -2608,7 +2628,7 @@ func (ap *AccountPool) pruneAfterRollbackDeferred(ms *MomentumStore, req *Acknow
 	}
 
 	if rearm {
-		ap.forceAddDirty.Store(true)
+		ap.rollbackPruneDirty.Store(true)
 	}
 	ap.mu.Unlock()
 	return batches, totalEvicted

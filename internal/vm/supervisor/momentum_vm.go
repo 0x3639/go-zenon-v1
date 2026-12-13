@@ -235,7 +235,7 @@ func (mvm *MomentumVM) ApplyMomentum(
 			}
 			totalExecProto += uint64(len(raw))
 			if totalExecProto > maxContentBytes {
-				return nil, vmerr.ErrMContentTooBig
+				return nil, vmerr.UncommittedBodyError(vmerr.ErrMContentTooBig)
 			}
 		}
 	}

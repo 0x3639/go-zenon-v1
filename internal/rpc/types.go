@@ -235,6 +235,20 @@ func (b *Backend) contractVmContext(ms *chain.MomentumStore, contract types.Addr
 	return vctx, nil
 }
 
+// committedContractVmContext builds the read-only VmContext of contract over
+// ms's committed state only (excluding uncommitted AccountPool blocks), wrapped
+// by b.vmContextWrap when a test has installed one.
+func (b *Backend) committedContractVmContext(ms *chain.MomentumStore, contract types.Address) (abi_common.VmContext, error) {
+	vctx, err := newRPCVmContext(ms, contract, b.params(), b.Consensus)
+	if err != nil {
+		return nil, err
+	}
+	if b != nil && b.vmContextWrap != nil {
+		return b.vmContextWrap(vctx), nil
+	}
+	return vctx, nil
+}
+
 func (b *Backend) params() *common.ProtocolParams {
 	if b != nil && b.Params != nil {
 		return b.Params

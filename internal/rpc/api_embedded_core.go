@@ -345,7 +345,7 @@ func (c *pillarRankingCache) get(b *Backend, ms *chain.MomentumStore) ([]rpcPill
 		return nil, err
 	}
 	if hh.Height == 0 || hh.Hash == types.ZeroHash || (b != nil && b.AccountPool != nil && b.AccountPool.HasUncommittedBlocks(types.PillarContract)) {
-		return computeAllPillarsRanked(b, ms)
+		return computeAllPillarsRanked(b, ms, true)
 	}
 
 	c.mu.Lock()
@@ -363,7 +363,7 @@ func (c *pillarRankingCache) get(b *Backend, ms *chain.MomentumStore) ([]rpcPill
 	c.inFlight[hh] = fl
 	c.mu.Unlock()
 
-	list, compErr := computeAllPillarsRanked(b, ms)
+	list, compErr := computeAllPillarsRanked(b, ms, false)
 
 	c.mu.Lock()
 	delete(c.inFlight, hh)
@@ -378,8 +378,16 @@ func (c *pillarRankingCache) get(b *Backend, ms *chain.MomentumStore) ([]rpcPill
 	return list, compErr
 }
 
-func computeAllPillarsRanked(b *Backend, ms *chain.MomentumStore) ([]rpcPillarInfo, error) {
-	vctx, err := b.contractVmContext(ms, types.PillarContract)
+func computeAllPillarsRanked(b *Backend, ms *chain.MomentumStore, includePool bool) ([]rpcPillarInfo, error) {
+	var (
+		vctx abi_common.VmContext
+		err  error
+	)
+	if includePool {
+		vctx, err = b.contractVmContext(ms, types.PillarContract)
+	} else {
+		vctx, err = b.committedContractVmContext(ms, types.PillarContract)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -578,9 +586,6 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		if len(all) > int(MaxPageSize) {
-			all = all[:MaxPageSize]
-		}
 		ownerStr := owner.String()
 		out := make([]rpcPillarInfo, 0)
 		for _, p := range all {
@@ -608,9 +613,6 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 		all, err := rankCache.get(b, ms)
 		if err != nil {
 			return nil, err
-		}
-		if len(all) > int(MaxPageSize) {
-			all = all[:MaxPageSize]
 		}
 		for i := range all {
 			if all[i].Name == name {

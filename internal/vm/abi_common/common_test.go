@@ -560,8 +560,9 @@ func TestCheckSporkAuthorityWindows(t *testing.T) {
 	}
 }
 
-// TestAddRewardUint256OverflowAndTimeChallengeOverflowSafe pins the production
-// PR #359 guards in abi_common (matching rewards Law 29 and bridge_swap Law 10):
+// TestAddRewardUint256OverflowAndTimeChallengeOverflowSafe pins the post-
+// DynamicPlasmaSpork PR #359 guards in abi_common (matching rewards Law 29 and
+// bridge_swap Law 10):
 //   - AddReward rejects Uint256 overflow in either pending deposit or epoch history;
 //   - TimeChallenge uses overflow-safe subtraction (frontier - start <= delay)
 //     so ChallengeStartHeight + delay wrapping uint64 never executes early.
@@ -569,6 +570,7 @@ func TestAddRewardUint256OverflowAndTimeChallengeOverflowSafe(t *testing.T) {
 	t.Parallel()
 
 	ctx := newMockVmContext(types.PillarContract, &nom.Momentum{Height: 100, TimestampUnix: 1_700_000_000}, nil)
+	ctx.sporks[types.DynamicPlasmaSpork] = true
 	addr := types.Address{0x00, 0x91}
 
 	// 1. AddReward pending ZNN overflow leaves pending deposit untouched.

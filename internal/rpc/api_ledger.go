@@ -933,14 +933,12 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager, opt
 		defer rel()
 
 		var as *chain.AccountStore
-		asRel := func() {}
 		if b.AccountPool != nil {
-			as, asRel = b.AccountPool.GetFrontierAccountStore(addr)
+			as = b.AccountPool.FrontierAccountStoreOverMomentumStore(ms, addr)
 		}
 		if as == nil {
 			as = ms.GetAccountStore(addr)
 		}
-		defer asRel()
 
 		id, err := as.Identifier()
 		if err != nil {
@@ -960,7 +958,13 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager, opt
 				continue
 			}
 			ti, tErr := token.GetTokenInfo(tokCtx, zts)
-			if tErr != nil || ti == nil {
+			if errors.Is(tErr, vmerr.ErrDataNonExistent) {
+				continue
+			}
+			if tErr != nil {
+				return nil, tErr
+			}
+			if ti == nil {
 				continue
 			}
 			infoMap[zts.String()] = &RPCBalanceInfoEntry{

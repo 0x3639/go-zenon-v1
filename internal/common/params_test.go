@@ -1058,3 +1058,53 @@ func TestValidateRejectsNonPositiveSizingCaps(t *testing.T) {
 		}
 	}
 }
+
+func TestProtocolParamsWithPreservesZeroSporkBinding(t *testing.T) {
+	t.Parallel()
+
+	var zeroAddr [20]byte
+
+	boundZero := AlphanetParams().WithGenesis(1_700_000_000, zeroAddr)
+	if !boundZero.HasBoundSporkAddress() {
+		t.Fatalf("WithGenesis(zero) HasBoundSporkAddress() = false, want true")
+	}
+
+	derived, err := boundZero.With(func(c *ProtocolParamsConfig) {
+		c.ChainIdentifier = 42
+	})
+	if err != nil {
+		t.Fatalf("With() error: %v", err)
+	}
+	if !derived.HasBoundSporkAddress() {
+		t.Fatalf("With() dropped explicit zero sporkAddrBound")
+	}
+	if got := derived.SporkAddress(); got != zeroAddr {
+		t.Fatalf("SporkAddress after With() = %x, want zero address", got)
+	}
+
+	// Changing SporkAddress to a non-zero address still binds the new address.
+	explicit := mustHex20(t, "2222222222222222222222222222222222222222")
+	rebound, err := boundZero.With(func(c *ProtocolParamsConfig) {
+		c.SporkAddress = explicit
+	})
+	if err != nil {
+		t.Fatalf("With(explicit) error: %v", err)
+	}
+	if !rebound.HasBoundSporkAddress() || rebound.SporkAddress() != explicit {
+		t.Fatalf("With(explicit) binding mismatch: bound=%v sporkAddr=%x", rebound.HasBoundSporkAddress(), rebound.SporkAddress())
+	}
+
+	// Unbound params with zero SporkAddress remain unbound across With().
+	unbound, err := AlphanetParams().With(func(c *ProtocolParamsConfig) {
+		c.ChainIdentifier = 42
+	})
+	if err != nil {
+		t.Fatalf("AlphanetParams().With() error: %v", err)
+	}
+	if unbound.HasBoundSporkAddress() {
+		t.Fatalf("unbound With() unexpectedly set sporkAddrBound=true")
+	}
+	if got := unbound.SporkAddress(); got != zeroAddr {
+		t.Fatalf("unbound SporkAddress = %x, want zero address", got)
+	}
+}

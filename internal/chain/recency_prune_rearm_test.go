@@ -368,3 +368,256 @@ func TestAccountPoolPruneRearmsOnlyOnIndeterminateKeep(t *testing.T) {
 		})
 	}
 }
+
+// confHeightFaultEngine wraps a KVEngine so snapshot reads of a single block's
+// PrefixMomentumBlockConfHeight key fail while armed.
+type confHeightFaultEngine struct {
+	storage.KVEngine
+	blockHash types.Hash
+	failErr   error
+	armed     atomic.Bool
+	fired     atomic.Int32
+}
+
+func (e *confHeightFaultEngine) NewSnapshot() storage.KVSnapshot {
+	return &confHeightFaultSnapshot{KVSnapshot: e.KVEngine.NewSnapshot(), eng: e}
+}
+
+type confHeightFaultSnapshot struct {
+	storage.KVSnapshot
+	eng *confHeightFaultEngine
+}
+
+func (s *confHeightFaultSnapshot) Get(key []byte) ([]byte, io.Closer, error) {
+	if s.eng.armed.Load() && len(key) == 2+types.HashSize &&
+		key[0] == storage.PrefixFrontier && key[1] == PrefixMomentumBlockConfHeight &&
+		bytes.Equal(key[2:], s.eng.blockHash[:]) {
+		s.eng.fired.Add(1)
+		return nil, nil, s.eng.failErr
+	}
+	return s.KVSnapshot.Get(key)
+}
+
+// TestRollbackPruneRetriesPreDynamicPlasma verifies that a transient read error
+// during rollback pruning sets rollbackPruneDirty (not forceAddDirty) and retries
+// the full rollback scan on subsequent ordinary commits even before
+// DynamicPlasmaSpork activates.
+func TestRollbackPruneRetriesPreDynamicPlasma(t *testing.T) {
+	sendBlk := makePricedSendBlock(testUserAddr(0x51), testUserAddr(0x52), 1, types.ZeroHash, types.ZeroHashHeight, 21_000, 0, 21_000, 21_000, 1)
+
+	eng := &confHeightFaultEngine{
+		KVEngine:  storage.NewMemEngine(),
+		blockHash: sendBlk.Hash,
+		failErr:   errors.New("injected conf-height I/O error"),
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	t.Cleanup(func() { _ = vs.Close() })
+
+	ap := NewAccountPool(vs)
+	mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs, AccountPool: ap})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	t.Cleanup(func() { _ = mp.Close() })
+
+	// Commit M1 (genesis-like) and M2 (confirms sendBlk at height 2); NO sporks active.
+	m1 := makeMomentum(1, 1010, types.ZeroHash, types.ZeroHash)
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m1},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("commit M1: %v", err)
+	}
+
+	p2 := storage.NewPatch()
+	var confKey [1 + types.HashSize]byte
+	confKey[0] = PrefixMomentumBlockConfHeight
+	copy(confKey[1:], sendBlk.Hash[:])
+	var hBuf [8]byte
+	hBuf[7] = 2
+	p2.Put(confKey[:], hBuf[:])
+	m2 := makeMomentum(2, 1020, m1.Hash, p2.PatchHash())
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2},
+		Changes:  p2,
+	}); err != nil {
+		t.Fatalf("commit M2: %v", err)
+	}
+
+	// Admit an uncommitted receive block on bob referencing sendBlk, acknowledging M1.
+	bob := testUserAddr(0x52)
+	recv := &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      1,
+		BlockType:            nom.BlockTypeUserReceive,
+		Address:              bob,
+		Height:               1,
+		FromBlockHash:        sendBlk.Hash,
+		MomentumAcknowledged: m1.Identifier(),
+	}
+	recv.Hash = recv.ComputeHash()
+	if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: recv}); err != nil {
+		t.Fatalf("ForceAdd recv: %v", err)
+	}
+	ap.consumeForceAddDirty()
+
+	// Pop M2 while conf-height reads fail: recv is kept and rollbackPruneDirty is armed (NOT forceAddDirty).
+	eng.armed.Store(true)
+	if err := mp.Pop(); err != nil {
+		t.Fatalf("Pop M2: %v", err)
+	}
+	if eng.fired.Load() == 0 {
+		t.Fatalf("Pop M2 rollback prune never read conf-height")
+	}
+	assertPending(t, ap, bob, recv)
+	if !ap.rollbackPruneDirty.Load() {
+		t.Fatalf("rollbackPruneDirty = false after faulted rollback prune, want true")
+	}
+	if ap.forceAddDirty.Load() {
+		t.Fatalf("forceAddDirty = true after faulted rollback prune, want false")
+	}
+
+	// Commit M2' (without sendBlk) while fault stays armed: rollback retry runs and stays armed.
+	firedBefore := eng.fired.Load()
+	m2b := makeMomentum(2, 1025, m1.Hash, types.ZeroHash)
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2b},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("commit M2': %v", err)
+	}
+	if eng.fired.Load() == firedBefore {
+		t.Fatalf("pre-DP commit M2' did not retry rollback prune")
+	}
+	assertPending(t, ap, bob, recv)
+	if !ap.rollbackPruneDirty.Load() {
+		t.Fatalf("rollbackPruneDirty = false while fault persists, want true")
+	}
+
+	// Clear fault and commit M3 (still pre-DP): retry judges recv's missing source and evicts it.
+	eng.armed.Store(false)
+	m3 := makeMomentum(3, 1035, m2b.Hash, types.ZeroHash)
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m3},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatalf("commit M3: %v", err)
+	}
+	assertPending(t, ap, bob)
+	if ap.rollbackPruneDirty.Load() || mp.accountPoolNeedsPrune.Load() {
+		t.Fatalf("rollback prune triggers still set after recovery: rollbackPruneDirty=%v accountPoolNeedsPrune=%v",
+			ap.rollbackPruneDirty.Load(), mp.accountPoolNeedsPrune.Load())
+	}
+}
+
+// TestCommitDuringReorgWindowDefersRollbackPrune verifies that both single-momentum
+// and coalesced-batch commits skip rollback pruning and leave accountPoolNeedsPrune
+// set while an AccountPool reorg window is open, then run the rollback prune once
+// a commit occurs after the window closes.
+func TestCommitDuringReorgWindowDefersRollbackPrune(t *testing.T) {
+	for _, coalesced := range []bool{false, true} {
+		name := "single"
+		if coalesced {
+			name = "coalesced"
+		}
+		t.Run(name, func(t *testing.T) {
+			eng := storage.NewMemEngine()
+			t.Cleanup(func() { _ = eng.Close() })
+			vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+			if err != nil {
+				t.Fatalf("NewVersionedStore: %v", err)
+			}
+			t.Cleanup(func() { _ = vs.Close() })
+
+			ap := NewAccountPool(vs)
+			mp, err := NewMomentumPool(MomentumPoolConfig{NomStore: vs, AccountPool: ap})
+			if err != nil {
+				t.Fatalf("NewMomentumPool: %v", err)
+			}
+			t.Cleanup(func() { _ = mp.Close() })
+
+			m1 := makeMomentum(1, 1010, types.ZeroHash, types.ZeroHash)
+			m2 := makeMomentum(2, 1020, m1.Hash, types.ZeroHash)
+			for _, m := range []*nom.Momentum{m1, m2} {
+				if err := mp.AddMomentumTransaction(&MomentumTransaction{
+					Detailed: &nom.DetailedMomentum{Momentum: m},
+					Changes:  storage.NewPatch(),
+				}); err != nil {
+					t.Fatalf("commit M%d: %v", m.Height, err)
+				}
+			}
+
+			// Uncommitted block acknowledging pre-reorg tip M2.
+			alice := testUserAddr(0x61)
+			blk := makePricedSendBlock(alice, testUserAddr(0x62), 1, types.ZeroHash, m2.Identifier(), 21_000, 0, 21_000, 21_000, 7)
+			if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: blk}); err != nil {
+				t.Fatalf("ForceAdd blk: %v", err)
+			}
+			ap.consumeForceAddDirty()
+
+			// Open reorg window, roll back to M1, and commit an intermediate side-chain M2'.
+			_ = ap.BeginReorgWindow()
+			if _, err := mp.RollbackToDeferred(1); err != nil {
+				t.Fatalf("RollbackToDeferred(1): %v", err)
+			}
+			if !mp.accountPoolNeedsPrune.Load() {
+				t.Fatalf("accountPoolNeedsPrune = false after rollback inside open window")
+			}
+
+			m2Side := makeMomentum(2, 1025, m1.Hash, types.ZeroHash)
+			if !coalesced {
+				if _, err := mp.AddMomentumTransactionDeferred(&MomentumTransaction{
+					Detailed: &nom.DetailedMomentum{Momentum: m2Side},
+					Changes:  storage.NewPatch(),
+				}); err != nil {
+					t.Fatalf("AddMomentumTransactionDeferred(M2'): %v", err)
+				}
+			} else {
+				bc, err := vs.NewBatchCommitter()
+				if err != nil {
+					t.Fatalf("NewBatchCommitter: %v", err)
+				}
+				fp, err := ensureMomentumFrontierPatch(m2Side, storage.NewPatch())
+				if err != nil {
+					bc.Abort()
+					t.Fatalf("ensureMomentumFrontierPatch(M2'): %v", err)
+				}
+				if err := bc.Stage(m2Side.Height, m2Side.Hash, fp); err != nil {
+					bc.Abort()
+					t.Fatalf("bc.Stage(M2'): %v", err)
+				}
+				if _, err := mp.CommitCoalescedBatch(bc, []CoalescedMomentumItem{{
+					Detailed:  &nom.DetailedMomentum{Momentum: m2Side},
+					FullPatch: fp,
+				}}); err != nil {
+					t.Fatalf("CommitCoalescedBatch(M2'): %v", err)
+				}
+			}
+
+			// While the reorg window is still open, blk must NOT be pruned and the flag must stay set.
+			assertPending(t, ap, alice, blk)
+			if !mp.accountPoolNeedsPrune.Load() {
+				t.Fatalf("accountPoolNeedsPrune was cleared during open reorg window")
+			}
+
+			// Close the window and commit M3': rollback prune now evicts blk and clears the flag.
+			ap.EndReorgWindow(nil)
+			m3Side := makeMomentum(3, 1035, m2Side.Hash, types.ZeroHash)
+			if err := mp.AddMomentumTransaction(&MomentumTransaction{
+				Detailed: &nom.DetailedMomentum{Momentum: m3Side},
+				Changes:  storage.NewPatch(),
+			}); err != nil {
+				t.Fatalf("commit M3': %v", err)
+			}
+			assertPending(t, ap, alice)
+			if mp.accountPoolNeedsPrune.Load() {
+				t.Fatalf("accountPoolNeedsPrune still true after post-window commit")
+			}
+		})
+	}
+}
