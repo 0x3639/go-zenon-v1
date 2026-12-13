@@ -16,12 +16,15 @@ import (
 	lp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/crypto/zkverify"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/libp2p/tlspq"
+	pillarprod "github.com/0x3639/go-zenon-v1/internal/pillar"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/rpc"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
@@ -29,7 +32,13 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/auth_registry"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/pillar"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/plasma"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/spork"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
+	"github.com/0x3639/go-zenon-v1/internal/wallet"
+	"github.com/0x3639/go-zenon-v1/internal/wallet/pokos"
 )
 
 func seedAccountBlockV2() *nom.AccountBlock {
@@ -842,5 +851,810 @@ func FuzzTLSPQIdentityAndHandshake(f *testing.F) {
 		}
 		_ = c2.Close()
 		<-done
+	})
+}
+
+// -----------------------------------------------------------------------------
+// 20. KeyFile v1 / v2 JSON, Header Validation & AES-256-GCM / Argon2id Decrypt Fuzz
+// -----------------------------------------------------------------------------
+
+func FuzzKeyFileV2DecodeAndDecrypt(f *testing.F) {
+	const goldenPW = "zenon-pq-fuzz-pw!"
+	ent := bytes.Repeat([]byte{0x42}, 16)
+	pqSeed := bytes.Repeat([]byte{0x99}, wallet.PQSeedBytes)
+
+	bipKS, err := wallet.NewKeyStoreFromEntropy(ent)
+	if err != nil {
+		f.Fatalf("NewKeyStoreFromEntropy: %v", err)
+	}
+	defer bipKS.Zeroize()
+
+	pqKS, err := wallet.NewKeyStoreFromPQSeed(pqSeed, crypto.AlgMLDSA44)
+	if err != nil {
+		f.Fatalf("NewKeyStoreFromPQSeed: %v", err)
+	}
+	defer pqKS.Zeroize()
+
+	kfV1, err := bipKS.EncryptAt(goldenPW, 1_700_000_000)
+	if err != nil {
+		f.Fatalf("EncryptAt v1: %v", err)
+	}
+	kfV2ML, err := bipKS.EncryptV2At(goldenPW, crypto.AlgMLDSA44, 1_700_000_001)
+	if err != nil {
+		f.Fatalf("EncryptV2At bip39 ML-DSA: %v", err)
+	}
+	kfV2Hyb, err := bipKS.EncryptV2At(goldenPW, crypto.AlgHybridEdMLDSA44, 1_700_000_002)
+	if err != nil {
+		f.Fatalf("EncryptV2At bip39 Hybrid: %v", err)
+	}
+	kfV2PQ256, err := pqKS.EncryptV2At(goldenPW, crypto.AlgMLDSA44, 1_700_000_003)
+	if err != nil {
+		f.Fatalf("EncryptV2At pq-seed-256: %v", err)
+	}
+
+	// Deterministic positive + fail-open tamper checks run once at setup so
+	// broken AAD / MAC / downgrade checks fail immediately without throttling fuzz speed.
+	for _, kf := range []*wallet.KeyFile{kfV1, kfV2ML, kfV2Hyb, kfV2PQ256} {
+		dec, dErr := kf.Decrypt(goldenPW)
+		if dErr != nil || dec == nil || dec.BaseAddress != kf.BaseAddress {
+			f.Fatalf("golden KeyFile v%d failed Decrypt: err=%v", kf.Version, dErr)
+		}
+		dec.Zeroize()
+
+		if bad, bErr := kf.Decrypt(goldenPW + "x"); bErr == nil {
+			bad.Zeroize()
+			f.Fatalf("KeyFile v%d decrypted with wrong password", kf.Version)
+		}
+		// Bit-flip CipherData -> must fail AES-GCM tag!
+		tamperCT := *kf
+		tamperCT.Crypto.CipherData = append([]byte(nil), kf.Crypto.CipherData...)
+		tamperCT.Crypto.CipherData[0] ^= 0x01
+		if bad, bErr := tamperCT.Decrypt(goldenPW); bErr == nil {
+			bad.Zeroize()
+			f.Fatalf("KeyFile v%d decrypted with bit-flipped CipherData", kf.Version)
+		}
+		// Bit-flip Nonce -> must fail AES-GCM!
+		tamperNonce := *kf
+		tamperNonce.Crypto.Nonce = append([]byte(nil), kf.Crypto.Nonce...)
+		tamperNonce.Crypto.Nonce[0] ^= 0x80
+		if bad, bErr := tamperNonce.Decrypt(goldenPW); bErr == nil {
+			bad.Zeroize()
+			f.Fatalf("KeyFile v%d decrypted with bit-flipped Nonce", kf.Version)
+		}
+		if kf.Version == wallet.KeyFileVersionV2 {
+			// Tamper AAD-bound BaseAddress -> must fail AES-GCM!
+			tamperAddr := *kf
+			tamperAddr.BaseAddress[19] ^= 0x01
+			if bad, bErr := tamperAddr.Decrypt(goldenPW); bErr == nil {
+				bad.Zeroize()
+				f.Fatal("KeyFile v2 decrypted with tampered BaseAddress (AAD mismatch)")
+			}
+			// Tamper AAD-bound DefaultAlgID -> must fail AES-GCM!
+			altAlg := uint8(crypto.AlgFNDSA512)
+			tamperAlg := *kf
+			tamperAlg.DefaultAlgID = &altAlg
+			if bad, bErr := tamperAlg.Decrypt(goldenPW); bErr == nil {
+				bad.Zeroize()
+				f.Fatal("KeyFile v2 decrypted with tampered DefaultAlgID (AAD mismatch)")
+			}
+			// Version downgrade 2 -> 1 must fail ValidateHeader or Decrypt!
+			downgrade := *kf
+			downgrade.Version = wallet.KeyFileVersion
+			downgrade.DefaultAlgID = nil
+			downgrade.SeedMode = ""
+			if bad, bErr := downgrade.Decrypt(goldenPW); bErr == nil {
+				bad.Zeroize()
+				f.Fatal("KeyFile v2 succeeded after version 2->1 downgrade")
+			}
+		}
+	}
+
+	rawV1, _ := json.Marshal(kfV1)
+	rawV2ML, _ := json.Marshal(kfV2ML)
+	rawV2Hyb, _ := json.Marshal(kfV2Hyb)
+	rawV2PQ, _ := json.Marshal(kfV2PQ256)
+	goldenSet := [][]byte{rawV1, rawV2ML, rawV2Hyb, rawV2PQ}
+
+	for _, r := range goldenSet {
+		f.Add(r, goldenPW)
+		f.Add(r, "wrong-password")
+	}
+	f.Add([]byte(`{}`), "")
+	f.Add([]byte(`{"version":2,"defaultAlgId":255,"seedMode":"pq-seed-256"}`), "pw")
+	f.Add([]byte(`{"version":2,"defaultAlgId":129,"seedMode":"pq-seed-256","crypto":{"cipherName":"aes-256-gcm","kdf":"argon2.IDKey","cipherData":"0x00112233445566778899aabbccddeeff","nonce":"0x00112233445566778899aabb","argon2Params":{"salt":"0x00112233445566778899aabbccddeeff"}}}`), "pw")
+	f.Add([]byte(`"0xdeadbeef"`), "")
+	f.Add([]byte(`"not-hex"`), "")
+
+	f.Fuzz(func(t *testing.T, rawJSON []byte, password string) {
+		if len(rawJSON) > 64*1024 {
+			rawJSON = rawJSON[:64*1024]
+		}
+		if len(password) > 256 {
+			password = password[:256]
+		}
+
+		// Exercise HexBytes JSON codec on arbitrary bytes.
+		var hb wallet.HexBytes
+		if err := json.Unmarshal(rawJSON, &hb); err == nil && hb != nil {
+			if re, mErr := json.Marshal(hb); mErr == nil {
+				var hb2 wallet.HexBytes
+				if uErr := json.Unmarshal(re, &hb2); uErr != nil || !bytes.Equal(hb, hb2) {
+					t.Fatalf("HexBytes JSON round-trip mismatch: err=%v", uErr)
+				}
+			}
+		}
+
+		var kf wallet.KeyFile
+		if err := json.Unmarshal(rawJSON, &kf); err != nil {
+			return
+		}
+		if err := kf.ValidateHeader(); err != nil {
+			return
+		}
+
+		// Header invariants once ValidateHeader passes:
+		if kf.Crypto.CipherName != wallet.KeyFileCipherName || kf.Crypto.KDF != wallet.KeyFileKDF {
+			t.Fatalf("ValidateHeader accepted unsupported cipher/kdf: %s/%s", kf.Crypto.CipherName, kf.Crypto.KDF)
+		}
+		if len(kf.Crypto.Nonce) != wallet.GCMNonceLen || len(kf.Crypto.Argon2Params.Salt) != wallet.Argon2SaltLen || len(kf.Crypto.CipherData) < wallet.GCMTagLen {
+			t.Fatalf("ValidateHeader accepted invalid crypto lengths: nonce=%d salt=%d ct=%d",
+				len(kf.Crypto.Nonce), len(kf.Crypto.Argon2Params.Salt), len(kf.Crypto.CipherData))
+		}
+		switch kf.Version {
+		case wallet.KeyFileVersion:
+			if kf.DefaultAlgID != nil || kf.SeedMode != "" {
+				t.Fatal("ValidateHeader accepted v1 KeyFile with v2 metadata")
+			}
+		case wallet.KeyFileVersionV2:
+			if kf.DefaultAlgID == nil {
+				t.Fatal("ValidateHeader accepted v2 KeyFile without DefaultAlgID")
+			}
+			if kf.SeedMode == wallet.SeedModePQ256 && !crypto.IsPurePQAlg(*kf.DefaultAlgID) {
+				t.Fatalf("ValidateHeader accepted pq-seed-256 with non-pure-PQ alg 0x%02x", *kf.DefaultAlgID)
+			}
+		default:
+			t.Fatalf("ValidateHeader accepted unsupported version %d", kf.Version)
+		}
+
+		// Re-marshal / re-unmarshal stability check.
+		reJSON, err := json.Marshal(&kf)
+		if err != nil {
+			t.Fatalf("re-marshal valid KeyFile failed: %v", err)
+		}
+		var kf2 wallet.KeyFile
+		if err := json.Unmarshal(reJSON, &kf2); err != nil || kf2.ValidateHeader() != nil {
+			t.Fatalf("re-unmarshal valid KeyFile failed: err=%v", err)
+		}
+
+		// Full Argon2id + AES-256-GCM Decrypt path on valid headers:
+		ks, err := kf.Decrypt(password)
+		if err == nil {
+			defer ks.Zeroize()
+			if ks.BaseAddress != kf.BaseAddress {
+				t.Fatalf("Decrypt returned mismatched BaseAddress %s != %s", ks.BaseAddress, kf.BaseAddress)
+			}
+			for _, g := range goldenSet {
+				if bytes.Equal(rawJSON, g) && password != goldenPW {
+					t.Fatalf("Decrypt accepted wrong password %q for golden KeyFile", password)
+				}
+			}
+		}
+	})
+}
+
+// -----------------------------------------------------------------------------
+// 21. Stateful PQ AuthRegistry, D-0 Pillar Stake & MomentumPool Rollback/SMT Fuzz
+// -----------------------------------------------------------------------------
+
+func FuzzStatefulPQAuthRegistryAndReorg(f *testing.F) {
+	params, err := common.AlphanetParams().With(func(c *common.ProtocolParamsConfig) {
+		c.Phase1ASporksEnabled = true
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	genTs := uint64(params.Config().GenesisTimestampSec)
+
+	makeKS := func(tag byte) *wallet.KeyStore {
+		h := crypto.SHA3256([]byte("stateful-pq-fuzz-ks:"), []byte{tag})
+		ks, kErr := wallet.NewKeyStoreFromEntropy(h[:16])
+		if kErr != nil {
+			f.Fatalf("NewKeyStoreFromEntropy(%d): %v", tag, kErr)
+		}
+		return ks
+	}
+
+	prodKS := makeKS(0x01)
+	acctAKS := makeKS(0x02)
+	acctBKS := makeKS(0x03)
+	pqCKS := makeKS(0x04)
+	hybDKS := makeKS(0x05)
+	coldEKS := makeKS(0x06)
+
+	prodKP, _ := prodKS.DeriveForIndexPath(0)
+	acctAEd, _ := acctAKS.DeriveForIndexPath(0)
+	acctAMLCore, _ := acctAKS.DerivePQForIndex(crypto.AlgMLDSA44, 0)
+	acctAML, _ := wallet.NewPQKeyPairForAddress(acctAEd.Address, acctAMLCore.Key)
+	acctAFNCore, _ := acctAKS.DerivePQForIndex(crypto.AlgFNDSA512, 0)
+	acctAFN, _ := wallet.NewPQKeyPairForAddress(acctAEd.Address, acctAFNCore.Key)
+
+	acctBEd, _ := acctBKS.DeriveForIndexPath(0)
+	acctBMLCore, _ := acctBKS.DerivePQForIndex(crypto.AlgMLDSA44, 0)
+	acctBML, _ := wallet.NewPQKeyPairForAddress(acctBEd.Address, acctBMLCore.Key)
+	acctBFNCore, _ := acctBKS.DerivePQForIndex(crypto.AlgFNDSA512, 0)
+	acctBFN, _ := wallet.NewPQKeyPairForAddress(acctBEd.Address, acctBFNCore.Key)
+
+	pqC, _ := pqCKS.DerivePQForIndex(crypto.AlgMLDSA44, 0)
+	hybD, _ := hybDKS.DeriveHybridForIndex(0)
+	hybDPureCore, _ := hybD.Key.ExtractPureMLDSA44KeyPair()
+	hybDPure, _ := wallet.NewPQKeyPairForAddress(hybD.Address, hybDPureCore)
+	coldE, _ := coldEKS.DerivePQForIndex(crypto.AlgFNDSA512, 0)
+
+	contractKey := func(contract types.Address, sub []byte) []byte {
+		k := make([]byte, 1+types.AddressSize+1+len(sub))
+		k[0] = chain.PrefixMomentumAccountStore
+		copy(k[1:], contract[:])
+		k[1+types.AddressSize] = chain.PrefixAccountContractStorage
+		copy(k[1+types.AddressSize+1:], sub)
+		return k
+	}
+	balKeyFor := func(addr types.Address) []byte {
+		k := make([]byte, 1+types.AddressSize+1+types.ZTSSize)
+		k[0] = chain.PrefixMomentumAccountStore
+		copy(k[1:], addr[:])
+		k[1+types.AddressSize] = chain.PrefixAccountBalance
+		copy(k[1+types.AddressSize+1:], types.ZnnTokenStandard[:])
+		return k
+	}
+
+	buildGenesisPatch := func() *storage.Patch {
+		p := storage.NewPatch()
+		znnRaw, _ := token.ABI().PackVariable("tokenInfo",
+			types.TokenContract, "Zenon", "ZNN", "zenon.network",
+			common.FromUint64(10_000_000_000), common.FromUint64(100_000_000_000),
+			uint8(8), true, true, true,
+		)
+		qsrRaw, _ := token.ABI().PackVariable("tokenInfo",
+			types.TokenContract, "Quasar", "QSR", "zenon.network",
+			common.FromUint64(50_000_000_000), common.FromUint64(500_000_000_000),
+			uint8(8), true, true, true,
+		)
+		zk := token.TokenInfoKey(types.ZnnTokenStandard)
+		qk := token.TokenInfoKey(types.QsrTokenStandard)
+		p.Put(contractKey(types.TokenContract, zk[:]), znnRaw)
+		p.Put(contractKey(types.TokenContract, qk[:]), qsrRaw)
+
+		for _, spID := range []types.SporkId{
+			types.AcceleratorSpork,
+			types.HtlcSpork,
+			types.BridgeAndLiquiditySpork,
+			types.EmbeddedRefundSpork,
+			types.DynamicPlasmaSpork,
+			types.EpochRewardTermsSpork,
+			types.PtlcSpork,
+			types.Libp2pSpork,
+			types.StateRootSpork,
+			types.PQAccountsSpork,
+		} {
+			spRaw, _ := spork.ABI().PackVariable("sporkInfo", types.Hash(spID), "spork", "spork", true, uint64(0))
+			sk := spork.SporkInfoKey(spID)
+			p.Put(contractKey(types.SporkContract, sk[:]), spRaw)
+		}
+
+		for _, addr := range []types.Address{acctAEd.Address, acctBEd.Address, pqC.Address, hybD.Address, coldE.Address} {
+			b32 := common.FromUint64(5_000_000_000).ToBytes32()
+			p.Put(balKeyFor(addr), b32[:])
+			mirror := make([]byte, 1+types.AddressSize)
+			mirror[0] = chain.PrefixMomentumZnnBalance
+			copy(mirror[1:], addr[:])
+			p.Put(mirror, b32[:])
+
+			fusedRaw, _ := plasma.ABI().PackVariable("fusedAmount", common.FromUint64(5_000_000_000_000))
+			fak := plasma.FusedAmountKey(addr)
+			p.Put(contractKey(types.PlasmaContract, fak[:]), fusedRaw)
+		}
+
+		for _, pSpec := range []struct {
+			name string
+			addr types.Address
+		}{
+			{"Pillar1", acctAEd.Address},
+			{"Pillar2", acctBEd.Address},
+		} {
+			piRaw, _ := pillar.ABI().PackVariable("pillarInfo",
+				pSpec.name, pSpec.addr, pSpec.addr, pSpec.addr,
+				common.FromUint64(15_000*100_000_000), int64(genTs), int64(0),
+				uint8(0), uint8(100), uint8(1),
+			)
+			pik := pillar.PillarInfoKey(pSpec.name)
+			p.Put(contractKey(types.PillarContract, pik[:]), piRaw)
+			snRaw, _ := pillar.ABI().PackVariable("stakePillarName", pSpec.name)
+			snk := pillar.StakePillarNameKey(pSpec.addr)
+			p.Put(contractKey(types.PillarContract, snk[:]), snRaw)
+			pnRaw, _ := pillar.ABI().PackVariable("producingPillarName", pSpec.name)
+			pnk := pillar.ProducingPillarNameKey(pSpec.addr)
+			p.Put(contractKey(types.PillarContract, pnk[:]), pnRaw)
+		}
+		return p
+	}
+
+	// Deterministic corpus covering precommit, rotate, hybrid upgrade, exposure, D-0 transfer + conflict, commit, and multi-height rollback!
+	f.Add([]byte{0x00, 0x06, 0x06, 0x04, 0x14, 0x06, 0x06, 0x07, 0x01, 0x06, 0x06, 0x02, 0x06, 0x06, 0x17})
+	f.Add([]byte{0x01, 0x06, 0x06, 0x11, 0x06, 0x06, 0x03, 0x05, 0x06, 0x06, 0x07, 0x06})
+	f.Add([]byte{0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x06, 0x07})
+	f.Add([]byte{})
+
+	trackedAddrs := []types.Address{acctAEd.Address, acctBEd.Address, pqC.Address, hybD.Address, coldE.Address}
+	balKeyA := balKeyFor(acctAEd.Address)
+
+	f.Fuzz(func(t *testing.T, ops []byte) {
+		if len(ops) > 16 {
+			ops = ops[:16]
+		}
+		ctx := context.Background()
+
+		nomStore, err := storage.NewVersionedStore(storage.NewMemEngine(), storage.DefaultVersionedOptions())
+		if err != nil {
+			t.Fatalf("NewVersionedStore: %v", err)
+		}
+		defer func() { _ = nomStore.Close() }()
+		cc, err := cache.NewChainCache(storage.NewMemEngine())
+		if err != nil {
+			t.Fatalf("NewChainCache: %v", err)
+		}
+		defer func() { _ = cc.Close() }()
+
+		ap := chain.NewAccountPool(nomStore)
+		mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
+			NomStore:    nomStore,
+			ChainCache:  cc,
+			AccountPool: ap,
+			Params:      params,
+		})
+		if err != nil {
+			t.Fatalf("NewMomentumPool: %v", err)
+		}
+		defer func() { _ = mp.Close() }()
+
+		genPatch := buildGenesisPatch()
+		genMom := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: params.ChainIdentifier(),
+			Height:          1,
+			TimestampUnix:   genTs,
+			ChangesHash:     genPatch.PatchHash(),
+			PublicKey:       prodKP.PublicKeyV1(),
+		}
+		genMom.Hash = genMom.ComputeHash()
+		sig1, _ := prodKP.SignV1(genMom.Hash[:])
+		genMom.Signature = sig1
+		if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: genMom},
+			Changes:  genPatch,
+		}); err != nil {
+			t.Fatalf("commit genesis: %v", err)
+		}
+
+		view1 := nomStore.AcquireView()
+		emptyPatch2 := storage.NewPatch()
+		stagedSMT, sr2, err := mp.StateTree().StageFromLogicalReaderAndPatch(view1, emptyPatch2)
+		view1.Release()
+		if err != nil {
+			t.Fatalf("StageFromLogicalReaderAndPatch: %v", err)
+		}
+		mom2 := &nom.Momentum{
+			Version:         3,
+			ChainIdentifier: params.ChainIdentifier(),
+			PreviousHash:    genMom.Hash,
+			Height:          2,
+			TimestampUnix:   genTs + 10,
+			ChangesHash:     types.ZeroHash,
+			NextFusionPrice: pow.MinResourcePrice,
+			NextWorkPrice:   pow.MinResourcePrice,
+			StateRoot:       sr2,
+			PublicKey:       prodKP.PublicKeyV1(),
+		}
+		mom2.Hash = mom2.ComputeHash()
+		sig2, _ := prodKP.SignV1(mom2.Hash[:])
+		mom2.Signature = sig2
+		if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+			Detailed:  &nom.DetailedMomentum{Momentum: mom2},
+			Changes:   emptyPatch2,
+			StagedSMT: stagedSMT,
+		}); err != nil {
+			t.Fatalf("commit momentum 2: %v", err)
+		}
+
+		sup := supervisor.NewSupervisor(supervisor.SupervisorConfig{
+			Params:     params,
+			Registry:   supervisor.NewFullRegistry(params),
+			ChainCache: cc,
+		})
+		mvm := supervisor.NewMomentumVM(sup)
+		ar, err := pillarprod.NewAutoReceiver(pillarprod.AutoReceiverConfig{
+			MomentumPool: mp,
+			AccountPool:  ap,
+			Supervisor:   sup,
+		})
+		if err != nil {
+			t.Fatalf("NewAutoReceiver: %v", err)
+		}
+		cs := pillarprod.NewContentSelector(pillarprod.ContentSelectorConfig{
+			MomentumPool: mp,
+			AccountPool:  ap,
+			MomentumVM:   mvm,
+			Params:       params,
+		})
+
+		readPillarInfo := func(ms *chain.MomentumStore, name string) (pillar.PillarInfo, bool) {
+			k := chain.NomPillarInfoKey(name)
+			raw, closer, gErr := ms.KVReader().Get(k[:])
+			if gErr != nil {
+				return pillar.PillarInfo{}, false
+			}
+			var pi pillar.PillarInfo
+			uErr := pillar.ABI().UnpackVariable(&pi, "pillarInfo", raw)
+			if closer != nil {
+				_ = closer.Close()
+			}
+			if uErr != nil {
+				t.Fatalf("unpack %s: %v", name, uErr)
+			}
+			return pi, true
+		}
+
+		nextAccountState := func(addr types.Address) (uint64, types.Hash) {
+			as, rel := ap.GetFrontierAccountStore(addr)
+			defer rel()
+			if front, fErr := as.Frontier(); fErr == nil && front != nil {
+				return front.Height + 1, front.Hash
+			}
+			return 1, types.ZeroHash
+		}
+
+		type heightSnap struct {
+			root   types.Hash
+			nonces map[types.Address]uint64
+		}
+		snaps := map[uint64]heightSnap{}
+
+		captureAndCheckInvariants := func(expectExact *heightSnap) {
+			ms, rel := mp.GetFrontierMomentumStore()
+			defer rel()
+			fm, fErr := ms.Frontier()
+			if fErr != nil || fm == nil {
+				t.Fatalf("Frontier: %v", fErr)
+			}
+			// Invariant 1: smt-v1 root matches Momentum v3 StateRoot!
+			if fm.Version >= 3 {
+				treeRoot := mp.StateTree().Root()
+				if treeRoot != fm.StateRoot {
+					t.Fatalf("smt-v1 root drift at h=%d: tree=%s momentum=%s", fm.Height, treeRoot, fm.StateRoot)
+				}
+				proof, val, ok, _, pErr := mp.StateTree().Prove(balKeyA)
+				if pErr != nil || !ok || !smt.VerifySMTInclusion(fm.StateRoot, balKeyA, val, proof) {
+					t.Fatalf("smt-v1 proof invalid at h=%d: ok=%v err=%v", fm.Height, ok, pErr)
+				}
+				if expectExact != nil && treeRoot != expectExact.root {
+					t.Fatalf("post-rollback smt-v1 root mismatch at h=%d: got=%s want=%s", fm.Height, treeRoot, expectExact.root)
+				}
+			}
+
+			// Invariant 2: D-0 Pillar StakeAddress uniqueness!
+			p1Info, ok1 := readPillarInfo(ms, "Pillar1")
+			p2Info, ok2 := readPillarInfo(ms, "Pillar2")
+			if ok1 && ok2 && p1Info.StakeAddress == p2Info.StakeAddress {
+				t.Fatalf("D-0 invariant violated at h=%d: Pillar1 and Pillar2 share StakeAddress %s", fm.Height, p1Info.StakeAddress)
+			}
+
+			// Invariant 3: AuthRecord validity & exact rollback restoration of RotationNonce!
+			nonces := make(map[types.Address]uint64, len(trackedAddrs))
+			for _, addr := range trackedAddrs {
+				rec, hasRec, rErr := ms.EffectiveAuthRecordAt(addr, fm.Height+1)
+				if rErr != nil {
+					t.Fatalf("EffectiveAuthRecordAt(%s, %d): %v", addr, fm.Height+1, rErr)
+				}
+				if hasRec {
+					if rec.ActiveAlgId == crypto.AlgEd25519 || rec.ActivePubKeyHash == types.ZeroHash {
+						t.Fatalf("invalid AuthRecord for %s at h=%d: %+v", addr, fm.Height, rec)
+					}
+					nonces[addr] = rec.RotationNonce
+				}
+				if expectExact != nil && nonces[addr] != expectExact.nonces[addr] {
+					t.Fatalf("post-rollback RotationNonce mismatch for %s at h=%d: got=%d want=%d",
+						addr, fm.Height, nonces[addr], expectExact.nonces[addr])
+				}
+			}
+			snaps[fm.Height] = heightSnap{root: fm.StateRoot, nonces: nonces}
+		}
+
+		activeSignerFor := func(addr types.Address) (wallet.BlockSigner, uint64, types.Hash) {
+			ms, rel := mp.GetFrontierMomentumStore()
+			defer rel()
+			fm, _ := ms.Frontier()
+			rec, hasRec, _ := ms.EffectiveAuthRecordAt(addr, fm.Height+1)
+			var nonce uint64
+			var prevHash types.Hash
+			if hasRec {
+				nonce = rec.RotationNonce
+				prevHash = rec.ActivePubKeyHash
+			}
+			switch addr {
+			case acctAEd.Address:
+				if hasRec && rec.ActiveAlgId == crypto.AlgMLDSA44 {
+					return acctAML, nonce, prevHash
+				}
+				if hasRec && rec.ActiveAlgId == crypto.AlgFNDSA512 {
+					return acctAFN, nonce, prevHash
+				}
+				return acctAEd, nonce, prevHash
+			case acctBEd.Address:
+				if hasRec && rec.ActiveAlgId == crypto.AlgMLDSA44 {
+					return acctBML, nonce, prevHash
+				}
+				if hasRec && rec.ActiveAlgId == crypto.AlgFNDSA512 {
+					return acctBFN, nonce, prevHash
+				}
+				return acctBEd, nonce, prevHash
+			case pqC.Address:
+				return pqC, nonce, prevHash
+			case hybD.Address:
+				if hasRec && rec.ActiveAlgId == crypto.AlgMLDSA44 {
+					return hybDPure, nonce, prevHash
+				}
+				return hybD, nonce, prevHash
+			default:
+				return coldE, nonce, prevHash
+			}
+		}
+
+		submitSend := func(sender wallet.BlockSigner, to types.Address, data []byte) {
+			ms, rel := mp.GetFrontierMomentumStore()
+			fm, _ := ms.Frontier()
+			sporkMask := ms.SporkMask()
+			rel()
+
+			vctx := verifier.NewPoolContext(mp, ap, params)
+			nextH, prevHash := nextAccountState(sender.SignerAddress())
+			blk := &nom.AccountBlock{
+				Version:              2,
+				ChainIdentifier:      params.ChainIdentifier(),
+				BlockType:            nom.BlockTypeUserSend,
+				PreviousHash:         prevHash,
+				Height:               nextH,
+				MomentumAcknowledged: types.HashHeight{Hash: fm.Hash, Height: fm.Height},
+				Address:              sender.SignerAddress(),
+				ToAddress:            to,
+				Amount:               common.ZeroUint256(),
+				TokenStandard:        types.ZeroTokenStandard,
+				Data:                 data,
+				PublicKey:            sender.PublicKeyWire(),
+			}
+			if wantSigLen, ok := crypto.ExpectedWireSigSize(sender.AlgID()); ok {
+				dummy := make([]byte, wantSigLen)
+				dummy[0] = sender.AlgID()
+				blk.Signature = dummy
+			}
+			basePlasma, bErr := pow.GetBasePlasmaForAccountBlock(blk, sporkMask)
+			if bErr != nil {
+				return
+			}
+			blk.BasePlasma = basePlasma
+			blk.FusedPlasma = basePlasma
+			blk.TotalPlasma = basePlasma
+			blk.Hash = blk.ComputeHash()
+			_, sigW, sErr := wallet.SignAccountBlockHashV2(sender, blk.Hash)
+			if sErr != nil {
+				return
+			}
+			blk.Signature = sigW
+
+			ms2, rel2 := mp.GetFrontierMomentumStore()
+			defer rel2()
+			tx, aErr := sup.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
+				StrictPoW:            true,
+				ContractReceiveRules: true,
+				External:             true,
+				MomentumStore:        ms2,
+				StoreLoader:          mp.GetMomentumStoreAt,
+			})
+			if aErr != nil {
+				return
+			}
+			_ = ap.AddAccountBlockTransaction(tx, true, pow.MinResourcePrice, pow.MinResourcePrice)
+		}
+
+		nextSlotTs := genTs + 20
+		sealNext := func() {
+			if _, gErr := ar.GenerateRoundRobin(ctx, 32); gErr != nil {
+				t.Fatalf("GenerateRoundRobin: %v", gErr)
+			}
+			built, bErr := cs.SelectAndBuildMomentum(ctx, pillarprod.BuildRequest{
+				ProducerKey:   prodKP,
+				SlotStartTime: time.Unix(int64(nextSlotTs), 0),
+				NowUnix:       nextSlotTs,
+			})
+			nextSlotTs += 10
+			if bErr != nil {
+				t.Fatalf("SelectAndBuildMomentum: %v", bErr)
+			}
+			if err := mp.AddMomentumTransaction(built.Tx); err != nil {
+				t.Fatalf("AddMomentumTransaction: %v", err)
+			}
+			captureAndCheckInvariants(nil)
+		}
+
+		captureAndCheckInvariants(nil)
+
+		for _, op := range ops {
+			mutCorrupt := (op & 0x08) != 0
+			altTarget := (op & 0x10) != 0
+			switch op & 0x07 {
+			case 0: // AuthRegistry.PrecommitKey on coldE
+				senderAddr := acctAEd.Address
+				if altTarget {
+					senderAddr = pqC.Address
+				}
+				sender, _, _ := activeSignerFor(senderAddr)
+				nextH, _ := nextAccountState(senderAddr)
+				_, coldNonce, _ := activeSignerFor(coldE.Address)
+				pubRaw, popSig, _, err := pokos.SignAuthPop(coldE, pokos.AuthPopInput{
+					ChainIdentifier:       params.ChainIdentifier(),
+					GenesisMomentumHash:   genMom.Hash,
+					OpByte:                pokos.OpPrecommitKey,
+					TargetAddress:         coldE.Address,
+					SenderAddress:         senderAddr,
+					SenderHeight:          nextH,
+					ExpectedRotationNonce: coldNonce,
+					PrevActivePubKeyHash:  types.ZeroHash,
+				})
+				if err == nil {
+					if mutCorrupt && len(popSig) > 1 {
+						popSig[1] ^= 0x01
+					}
+					if cd, pErr := auth_registry.ABI().PackMethod("PrecommitKey", coldE.Address, crypto.AlgFNDSA512, pubRaw, popSig); pErr == nil {
+						submitSend(sender, types.AuthRegistryContract, cd)
+					}
+				}
+
+			case 1: // AuthRegistry.RotateKey on acctA or acctB
+				targetAddr := acctAEd.Address
+				destA, destB := acctAML, acctAFN
+				if altTarget {
+					targetAddr = acctBEd.Address
+					destA, destB = acctBML, acctBFN
+				}
+				sender, rotNonce, prevHash := activeSignerFor(targetAddr)
+				destPQ := destA
+				if sender.AlgID() == crypto.AlgMLDSA44 {
+					destPQ = destB
+				}
+				nextH, _ := nextAccountState(targetAddr)
+				useNonce := rotNonce
+				if mutCorrupt {
+					useNonce = rotNonce + 1
+				}
+				pubRaw, popSig, _, err := pokos.SignAuthPop(destPQ, pokos.AuthPopInput{
+					ChainIdentifier:       params.ChainIdentifier(),
+					GenesisMomentumHash:   genMom.Hash,
+					OpByte:                pokos.OpRotateKey,
+					TargetAddress:         targetAddr,
+					SenderAddress:         targetAddr,
+					SenderHeight:          nextH,
+					ExpectedRotationNonce: useNonce,
+					PrevActivePubKeyHash:  prevHash,
+				})
+				if err == nil {
+					if cd, pErr := auth_registry.ABI().PackMethod("RotateKey", destPQ.AlgID(), useNonce, pubRaw, popSig); pErr == nil {
+						submitSend(sender, types.AuthRegistryContract, cd)
+					}
+				}
+
+			case 2: // AuthRegistry.UpgradeHybridToPureMLDSA44 on hybD
+				sender, rotNonce, prevHash := activeSignerFor(hybD.Address)
+				nextH, _ := nextAccountState(hybD.Address)
+				popSig, _, err := pokos.SignUpgradeHybridPop(hybD, pokos.AuthPopInput{
+					ChainIdentifier:       params.ChainIdentifier(),
+					GenesisMomentumHash:   genMom.Hash,
+					OpByte:                pokos.OpUpgradeHybrid,
+					TargetAddress:         hybD.Address,
+					SenderAddress:         hybD.Address,
+					SenderHeight:          nextH,
+					ExpectedRotationNonce: rotNonce,
+					PrevActivePubKeyHash:  prevHash,
+				})
+				if err == nil {
+					if mutCorrupt && len(popSig) > 1 {
+						popSig[1] ^= 0x02
+					}
+					if cd, pErr := auth_registry.ABI().PackMethod("UpgradeHybridToPureMLDSA44", rotNonce, popSig); pErr == nil {
+						submitSend(sender, types.AuthRegistryContract, cd)
+					}
+				}
+
+			case 3: // AuthRegistry.RecordExposedEd25519Key
+				sender, _, _ := activeSignerFor(pqC.Address)
+				pub := append([]byte(nil), acctBEd.Public...)
+				if mutCorrupt {
+					pub[0] ^= 0xff
+				}
+				if cd, pErr := auth_registry.ABI().PackMethod("RecordExposedEd25519Key", pub); pErr == nil {
+					submitSend(sender, types.AuthRegistryContract, cd)
+				}
+
+			case 4: // Pillar.TransferStakeAddress (D-0 unique active stake stress!)
+				pName := "Pillar1"
+				curStakeAddr := acctAEd.Address
+				if altTarget {
+					pName = "Pillar2"
+					curStakeAddr = acctBEd.Address
+				}
+				ms, rel := mp.GetFrontierMomentumStore()
+				if pi, okP := readPillarInfo(ms, pName); okP {
+					curStakeAddr = pi.StakeAddress
+				}
+				rel()
+				destStake := coldE.Address
+				if mutCorrupt {
+					destStake = pqC.Address
+				}
+				sender, _, _ := activeSignerFor(curStakeAddr)
+				if cd, pErr := pillar.ABI().PackMethod("TransferStakeAddress", pName, destStake); pErr == nil {
+					submitSend(sender, types.PillarContract, cd)
+				}
+
+			case 5: // Pillar.SetMaxProtocolVersion
+				senderAddr := acctAEd.Address
+				if altTarget {
+					senderAddr = acctBEd.Address
+				}
+				sender, _, _ := activeSignerFor(senderAddr)
+				ver := uint16(3)
+				if mutCorrupt {
+					ver = 0
+				}
+				if cd, pErr := pillar.ABI().PackMethod("SetMaxProtocolVersion", ver); pErr == nil {
+					submitSend(sender, types.PillarContract, cd)
+				}
+
+			case 6: // Seal next Momentum v3
+				sealNext()
+
+			case 7: // RollbackTo 1..3 heights (clamped >= 2) & verify exact smt-v1 + state restoration!
+				curFM, _ := mp.Frontier()
+				curH := uint64(0)
+				if curFM != nil {
+					curH = curFM.Height
+				}
+				if curH > 2 {
+					drop := uint64(1 + (op>>4)%3)
+					targetH := uint64(2)
+					if curH > 2+drop {
+						targetH = curH - drop
+					}
+					if rbErr := mp.RollbackTo(targetH); rbErr != nil {
+						t.Fatalf("RollbackTo(%d from %d): %v", targetH, curH, rbErr)
+					}
+					// Clear any stale entries above targetH from snaps map before verifying.
+					for h := range snaps {
+						if h > targetH {
+							delete(snaps, h)
+						}
+					}
+					snap := snaps[targetH]
+					captureAndCheckInvariants(&snap)
+					// Advance nextSlotTs safely past rolled-back frontier timestamp.
+					ms, rel := mp.GetFrontierMomentumStore()
+					if fm, _ := ms.Frontier(); fm != nil && nextSlotTs <= fm.TimestampUnix {
+						nextSlotTs = fm.TimestampUnix + 10
+					}
+					rel()
+				}
+			}
+		}
+
+		// Always finalize with two momentum seals so trailing sends + ContractReceives execute and verify!
+		sealNext()
+		sealNext()
 	})
 }

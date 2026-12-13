@@ -225,6 +225,7 @@ func runPhase1Bootstrap(ctx context.Context, c *PQCluster) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	c.Phase0Height = h
 	note := fmt.Sprintf("5 OS processes converged at h=%d (Momentum v1, Phase-0 v1 send/receive verified)", h)
 	fmt.Printf("  [OK] %s\n", note)
 	return note, nil
@@ -280,6 +281,7 @@ func runPhase2SporkLadder(ctx context.Context, c *PQCluster) (string, error) {
 	if fm9.Version != 3 || fm9.StateRoot == "" || fm9.StateRoot == types.ZeroHash.String() {
 		return "", fmt.Errorf("expected Momentum v3 with non-zero smt-v1 stateRoot after Spork #9, got v=%d sr=%q", fm9.Version, fm9.StateRoot)
 	}
+	c.Spork9Height = fm9.Height
 
 	// Cryptographically verify smt-v1 inclusion & non-inclusion proofs via ledger.getStateProof!
 	balKey := make([]byte, 0, 1+types.AddressSize+1+len(types.ZnnTokenStandard))
@@ -389,6 +391,7 @@ func runPhase2SporkLadder(ctx context.Context, c *PQCluster) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	c.Spork10Height = h
 	note := fmt.Sprintf("Libp2p, DynamicPlasma, Spork #9 (smt-v1 verified), negative D-2 rejection, & Spork #10 active at h=%d", h)
 	fmt.Printf("  [OK] %s\n", note)
 	return note, nil
@@ -926,8 +929,13 @@ func runPhase6LegacySunsetAndPurePQ(ctx context.Context, c *PQCluster) (string, 
 		return "", fmt.Errorf("LegacyExposed did not transition to exposed status")
 	}
 
-	// 6b. Activate Spork #14 (LegacyCryptoSunsetSpork) — all 4 Pillars already signaled v3 for >= 2 epochs
-	// and all Pillars + SporkAdmin are pure PQ!
+	// 6b. Capture a guaranteed pre-Spork-#14 height (Sporks #9 & #10 active, #14 NOT active)
+	// for Phase 12 offline rollback verification, then activate Spork #14 (LegacyCryptoSunsetSpork)!
+	pre14FM, err := obs.FrontierMomentum()
+	if err != nil {
+		return "", fmt.Errorf("read pre-Spork-#14 frontier: %w", err)
+	}
+	c.PreSpork14Height = pre14FM.Height
 	if _, err := c.activateSpork(ctx, types.LegacyCryptoSunsetSpork); err != nil {
 		return "", fmt.Errorf("activate Spork #14 (LegacyCryptoSunsetSpork): %w", err)
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	crand "crypto/rand"
 	"encoding/json"
@@ -8,7 +9,9 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +23,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/p2p/libp2p"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/libp2p/tlspq"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
+	"github.com/0x3639/go-zenon-v1/internal/storage/smt"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/auth_registry"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/pillar"
@@ -644,6 +648,467 @@ func runPhase10FaultsAndColdPQSync(ctx context.Context, c *PQCluster) (string, e
 	}
 
 	note := fmt.Sprintf("SIGKILL recovery + full 5-node restart + 6th cold node synced H=1..%d over /znn/tls-pq/1.0.0 with exact Hash & smt-v1 StateRoot parity (0 panics)", targetSyncH)
+	fmt.Printf("  [OK] %s\n", note)
+	return note, nil
+}
+
+// =============================================================================
+// PHASE 11: Live Pure-PQ 2v2 Network Partition & Competing PQ Fork Reorg
+//
+//	Splits the 4 pure-PQ Pillars into Partition A (pillar-1, pillar-2) vs
+//	Partition B (pillar-3, pillar-4, observer) over /znn/tls-pq/1.0.0, confirms
+//	conflicting AccountBlock v2 spends on each fork (divergent Momentum v3 Hashes,
+//	smt-v1 StateRoots, and [0x11] sidecars), heals the mesh, and verifies clean
+//	reorg convergence, smt-v1 proof parity, and resumed PQ block production.
+//
+// =============================================================================
+func runPhase11PQPartitionReorg(ctx context.Context, c *PQCluster) (string, error) {
+	const phase = "Phase11-PurePQ-2v2-Partition-Reorg"
+	fmt.Printf("\n=== %s ===\n", phase)
+
+	partA := []int{0, 1}    // pillar-1 (ML-DSA-44), pillar-2 (FN-DSA-512)
+	partB := []int{2, 3, 4} // pillar-3 (ML-DSA-44), pillar-4 (FN-DSA-512), observer
+
+	forkBaseH, err := c.AssertNoChainSplit(phase+"-pre", c.AllIndices())
+	if err != nil {
+		return "", err
+	}
+
+	// Stop all processes (including Phase 10 ColdNode so it cannot bridge partitions) and wipe peerstores!
+	c.StopAll()
+	time.Sleep(500 * time.Millisecond)
+	for _, n := range c.Nodes {
+		n.ClearPeerstore()
+	}
+
+	// Write strictly isolated pure-PQ configs for Partition A vs Partition B.
+	partAPeers := func(selfIdx int) []string {
+		var out []string
+		for _, idx := range partA {
+			if idx != selfIdx {
+				out = append(out, c.Nodes[idx].PQMultiaddr)
+			}
+		}
+		return out
+	}
+	partBPeers := func(selfIdx int) []string {
+		var out []string
+		for _, idx := range partB {
+			if idx != selfIdx {
+				out = append(out, c.Nodes[idx].PQMultiaddr)
+			}
+		}
+		return out
+	}
+	for _, idx := range partA {
+		if err := c.Nodes[idx].WritePurePQConfig(c.GenesisPath, partAPeers(idx), 1); err != nil {
+			return "", fmt.Errorf("write Partition A pure-PQ config (%s): %w", c.Nodes[idx].Name, err)
+		}
+	}
+	for _, idx := range partB {
+		if err := c.Nodes[idx].WritePurePQConfig(c.GenesisPath, partBPeers(idx), 2); err != nil {
+			return "", fmt.Errorf("write Partition B pure-PQ config (%s): %w", c.Nodes[idx].Name, err)
+		}
+	}
+
+	if err := c.StartAll(); err != nil {
+		return "", fmt.Errorf("start partitioned pure-PQ nodes: %w", err)
+	}
+	if err := c.WaitReady(partA, 1, 45*time.Second); err != nil {
+		return "", fmt.Errorf("Partition A pure-PQ ready: %w", err)
+	}
+	if err := c.WaitReady(partB, 2, 45*time.Second); err != nil {
+		return "", fmt.Errorf("Partition B pure-PQ ready: %w", err)
+	}
+	niA, _ := c.Nodes[0].RPC.NetworkInfo()
+	niB, _ := c.Observer().RPC.NetworkInfo()
+	if niA.NumPeers != 1 || niB.NumPeers != 2 {
+		return "", fmt.Errorf("partition isolation broken: pillar-1 peers=%d (want 1), observer peers=%d (want 2)", niA.NumPeers, niB.NumPeers)
+	}
+	fmt.Printf("  [SPLIT] Isolated pure-PQ partitions live at h=%d: PartA(pillar-1,2 peers=%d) vs PartB(pillar-3,4,obs peers=%d)\n",
+		forkBaseH, niA.NumPeers, niB.NumPeers)
+
+	// Build and submit conflicting AccountBlock v2 sends from the SAME PQ account & height onto each island!
+	splitAcct := c.FuzzUsers[0]
+	txMinority, err := c.Nodes[0].RPC.BuildSignedBlock(ctx, splitAcct.Signer, TxBuildOpts{
+		ToAddress:     c.UserMLDSA.Address,
+		TokenStandard: types.ZnnTokenStandard,
+		Amount:        Coins(3),
+	})
+	if err != nil {
+		return "", fmt.Errorf("build minority PQ tx: %w", err)
+	}
+	txMajority, err := c.Observer().RPC.BuildSignedBlock(ctx, splitAcct.Signer, TxBuildOpts{
+		ToAddress:     c.UserFNDSA.Address,
+		TokenStandard: types.ZnnTokenStandard,
+		Amount:        Coins(7),
+	})
+	if err != nil {
+		return "", fmt.Errorf("build majority PQ tx: %w", err)
+	}
+	if txMinority.Height != txMajority.Height || txMinority.Hash == txMajority.Hash {
+		return "", fmt.Errorf("invalid conflicting PQ fork txs (hA=%d hB=%d hashEq=%v)",
+			txMinority.Height, txMajority.Height, txMinority.Hash == txMajority.Hash)
+	}
+	if err := c.Nodes[0].RPC.PublishBlock(txMinority); err != nil {
+		return "", fmt.Errorf("publish minority PQ tx onto PartA: %w", err)
+	}
+	if err := c.Observer().RPC.PublishBlock(txMajority); err != nil {
+		return "", fmt.Errorf("publish majority PQ tx onto PartB: %w", err)
+	}
+
+	if err := c.Nodes[0].RPC.WaitConfirmed(txMinority.Hash, 40*time.Second); err != nil {
+		return "", fmt.Errorf("txMinority not confirmed on PartA: %w", err)
+	}
+	if err := c.Observer().RPC.WaitConfirmed(txMajority.Hash, 40*time.Second); err != nil {
+		return "", fmt.Errorf("txMajority not confirmed on PartB: %w", err)
+	}
+	if _, err := c.WaitAllHeight(partA, forkBaseH+2, 40*time.Second); err != nil {
+		return "", fmt.Errorf("PartA failed to advance +2 blocks: %w", err)
+	}
+	if _, err := c.WaitAllHeight(partB, forkBaseH+2, 40*time.Second); err != nil {
+		return "", fmt.Errorf("PartB failed to advance +2 blocks: %w", err)
+	}
+
+	// Capture minority fork frontier (Hash + smt-v1 StateRoot), then freeze Partition A while Partition B extends!
+	var loserH uint64
+	var loserHash, loserRoot string
+	for _, idx := range partA {
+		fm, err := c.Nodes[idx].RPC.FrontierMomentum()
+		if err != nil {
+			return "", err
+		}
+		if fm.Height >= loserH {
+			loserH = fm.Height
+			loserHash = fm.Hash
+			loserRoot = fm.StateRoot
+		}
+	}
+	for _, idx := range partA {
+		c.Nodes[idx].StopGraceful()
+	}
+
+	winnerTarget := loserH + 6
+	winnerH, err := c.WaitAllHeight(partB, winnerTarget, 60*time.Second)
+	if err != nil {
+		return "", fmt.Errorf("PartB failed to outpace PartA to h=%d: %w", winnerTarget, err)
+	}
+	majorityAtLoser, err := c.Observer().RPC.MomentumByHeight(loserH)
+	if err != nil {
+		return "", err
+	}
+	if majorityAtLoser.Hash == loserHash || majorityAtLoser.StateRoot == loserRoot {
+		return "", fmt.Errorf("expected distinct competing PQ fork Hash & StateRoot at h=%d: loser=(%s sr=%s) majority=(%s sr=%s)",
+			loserH, loserHash, loserRoot, majorityAtLoser.Hash, majorityAtLoser.StateRoot)
+	}
+	winnerFM, err := c.Observer().RPC.MomentumByHeight(winnerH)
+	if err != nil {
+		return "", err
+	}
+	fmt.Printf("  [FORK] True competing PQ fork confirmed at h=%d: PartA=(%s.. sr=%s..) vs PartB=(%s.. sr=%s..); PartB ahead at h=%d\n",
+		loserH, loserHash[:12], loserRoot[:12], majorityAtLoser.Hash[:12], majorityAtLoser.StateRoot[:12], winnerH)
+
+	// Heal the partition: rewrite full 5-node pure-PQ /znn/tls-pq/1.0.0 mesh & restart cleanly!
+	c.StopAll()
+	time.Sleep(500 * time.Millisecond)
+	for i, n := range c.Nodes {
+		n.ClearPeerstore()
+		var peers []string
+		for j, other := range c.Nodes {
+			if i == j {
+				continue
+			}
+			peers = append(peers, other.PQMultiaddr)
+		}
+		if err := n.WritePurePQConfig(c.GenesisPath, peers, 2); err != nil {
+			return "", fmt.Errorf("write healed pure-PQ config (%s): %w", n.Name, err)
+		}
+	}
+	if err := c.StartAll(); err != nil {
+		return "", fmt.Errorf("restart healed pure-PQ mesh: %w", err)
+	}
+	if err := c.WaitReady(c.AllIndices(), 2, 50*time.Second); err != nil {
+		return "", fmt.Errorf("healed pure-PQ mesh failed to connect: %w", err)
+	}
+	healTarget := winnerH + 8
+	if _, err := c.WaitAllHeight(c.AllIndices(), healTarget, 60*time.Second); err != nil {
+		return "", fmt.Errorf("healed pure-PQ mesh failed to converge to h=%d: %w", healTarget, err)
+	}
+
+	convergedH, err := c.AssertNoChainSplit(phase+"-healed", c.AllIndices())
+	if err != nil {
+		return "", err
+	}
+
+	// Verify reorged minority pillars (pillar-1, pillar-2) adopted the winning PQ chain & evicted txMinority!
+	for _, idx := range partA {
+		n := c.Nodes[idx]
+		gotAtWin, err := n.RPC.MomentumByHeight(winnerH)
+		if err != nil {
+			return "", fmt.Errorf("%s MomentumByHeight(%d): %w", n.Name, winnerH, err)
+		}
+		if gotAtWin.Hash != winnerFM.Hash || gotAtWin.StateRoot != winnerFM.StateRoot {
+			c.RecordFinding("CRITICAL", phase, fmt.Sprintf("%s did not converge onto winning PQ fork", n.Name),
+				fmt.Sprintf("h=%d got=(%s sr=%s) want=(%s sr=%s)", winnerH, gotAtWin.Hash, gotAtWin.StateRoot, winnerFM.Hash, winnerFM.StateRoot))
+			return "", fmt.Errorf("%s post-reorg winner mismatch", n.Name)
+		}
+		majInfo, _ := n.RPC.AccountBlockByHash(txMajority.Hash)
+		minInfo, _ := n.RPC.AccountBlockByHash(txMinority.Hash)
+		majConfirmed := majInfo != nil && majInfo.ConfirmationDetail != nil && majInfo.ConfirmationDetail.MomentumHeight > 0
+		minConfirmed := minInfo != nil && minInfo.ConfirmationDetail != nil && minInfo.ConfirmationDetail.MomentumHeight > 0
+		if !majConfirmed || minConfirmed {
+			c.RecordFinding("CRITICAL", phase, fmt.Sprintf("%s post-reorg tx status wrong", n.Name),
+				fmt.Sprintf("majConfirmed=%v minConfirmed=%v", majConfirmed, minConfirmed))
+			return "", fmt.Errorf("%s post-reorg tx status mismatch (maj=%v min=%v)", n.Name, majConfirmed, minConfirmed)
+		}
+	}
+
+	// Cryptographically verify smt-v1 ledger.getStateProof on reorged pillar-1 against the converged StateRoot!
+	balKey := make([]byte, 0, 1+types.AddressSize+1+len(types.ZnnTokenStandard))
+	balKey = append(balKey, 0x03)
+	balKey = append(balKey, splitAcct.Address[:]...)
+	balKey = append(balKey, 0x03)
+	balKey = append(balKey, types.ZnnTokenStandard[:]...)
+	p1Proof, err := c.Nodes[0].RPC.StateProof(balKey, &convergedH)
+	if err != nil {
+		return "", fmt.Errorf("pillar-1 post-reorg ledger.getStateProof: %w", err)
+	}
+	srHash, err := types.ParseHash(p1Proof.StateRoot)
+	if err != nil || !p1Proof.Exists || !smt.VerifySMTInclusionBytes(srHash, balKey, p1Proof.Value, p1Proof.Proof) {
+		c.RecordFinding("CRITICAL", phase, "Reorged pillar-1 smt-v1 state proof verification failed",
+			fmt.Sprintf("exists=%v sr=%s err=%v", p1Proof.Exists, p1Proof.StateRoot, err))
+		return "", fmt.Errorf("pillar-1 post-reorg smt-v1 proof invalid")
+	}
+
+	// Verify previously-reorged pillars (pillar-1 or pillar-2) actively resumed PQ block sealing post-reorg!
+	reorgedSeals := 0
+	p1Addr := c.Nodes[0].ProducerAddr.String()
+	p2Addr := c.Nodes[1].ProducerAddr.String()
+	for hh := winnerH + 1; hh <= convergedH; hh++ {
+		m, err := c.Observer().RPC.MomentumByHeight(hh)
+		if err != nil {
+			continue
+		}
+		if m.Producer == p1Addr || m.Producer == p2Addr {
+			reorgedSeals++
+		}
+	}
+	if reorgedSeals == 0 {
+		return "", fmt.Errorf("reorged minority pillars (pillar-1/pillar-2) produced 0 blocks across h=%d..%d", winnerH+1, convergedH)
+	}
+
+	note := fmt.Sprintf("2v2 pure-PQ partition diverged at h=%d (distinct Hash & smt-v1 StateRoot), healed & reorged cleanly at h=%d (smt-v1 verified, %d resumed seals from reorged pillars)",
+		loserH, convergedH, reorgedSeals)
+	fmt.Printf("  [OK] %s\n", note)
+	return note, nil
+}
+
+// =============================================================================
+// PHASE 12: Offline node.Rollback & znnd rollback Across PQ Spork Boundaries
+//
+//	Stops observer cleanly while pillars stay live, verifies real cmd/znnd
+//	rollback --dry-run (when --znnd is supplied), rolls observer back across
+//	Spork #14 (verifying pre-sunset state & smt-v1 proof), then rolls back
+//	across Sporks #10 & #9 to Phase-0 (Momentum v1, --compact, smt-v1 reset),
+//	then restarts observer and verifies full re-sync over /znn/tls-pq/1.0.0
+//	back to the live post-Spork-#14 frontier!
+//
+// =============================================================================
+func runPhase12OfflinePQRollback(ctx context.Context, c *PQCluster) (string, error) {
+	const phase = "Phase12-Offline-PQ-Rollback-ReSync"
+	fmt.Printf("\n=== %s ===\n", phase)
+
+	if c.PreSpork14Height == 0 || c.Phase0Height == 0 {
+		return "", fmt.Errorf("missing recorded spork boundary heights (phase0=%d preSpork14=%d)", c.Phase0Height, c.PreSpork14Height)
+	}
+
+	obs := c.Observer()
+	obsCfgPath := filepath.Join(obs.DataDir, "config.json")
+	obs.StopGraceful()
+	time.Sleep(500 * time.Millisecond)
+
+	// 12a. Optional real production `cmd/znnd rollback --dry-run` verification against the live post-Spork-#14 DB!
+	dryRunVerified := false
+	if c.ZnndBin != "" {
+		cmd := exec.CommandContext(ctx, c.ZnndBin,
+			"rollback",
+			"--config", obsCfgPath,
+			"--height", strconv.FormatUint(c.PreSpork14Height, 10),
+			"--rebuild-cache",
+			"--compact",
+			"--dry-run",
+		)
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("znnd rollback --dry-run failed: %w\nstdout: %s\nstderr: %s",
+				err, strings.TrimSpace(outBuf.String()), strings.TrimSpace(errBuf.String()))
+		}
+		if !strings.Contains(outBuf.String(), "dry-run: no databases were modified") {
+			return "", fmt.Errorf("unexpected znnd rollback --dry-run stdout: %s", outBuf.String())
+		}
+		dryRunVerified = true
+		fmt.Printf("  [OK] Real cmd/znnd rollback --dry-run validated post-Spork-#14 Pebble DB -> target h=%d.\n", c.PreSpork14Height)
+	}
+
+	runOfflineRollback := func(targetH uint64, rebuildCache, compact bool) error {
+		args := []string{
+			"--rollback-worker",
+			"--worker-config", obsCfgPath,
+			"--worker-timing", c.TimingPath,
+			"--rollback-height", strconv.FormatUint(targetH, 10),
+		}
+		if rebuildCache {
+			args = append(args, "--rollback-rebuild-cache")
+		}
+		if compact {
+			args = append(args, "--rollback-compact")
+		}
+		cmd := exec.CommandContext(ctx, c.SelfBin, args...)
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("rollback-worker(h=%d) failed: %w\nstdout: %s\nstderr: %s",
+				targetH, err, strings.TrimSpace(outBuf.String()), strings.TrimSpace(errBuf.String()))
+		}
+		fmt.Printf("  [ROLLBACK] %s\n", strings.TrimSpace(outBuf.String()))
+		return nil
+	}
+
+	// 12b. Rollback Step 1: Across Spork #14 (LegacyCryptoSunset) to c.PreSpork14Height!
+	if err := runOfflineRollback(c.PreSpork14Height, true, false); err != nil {
+		return "", err
+	}
+	obs.ClearPeerstore()
+	if err := obs.WritePurePQConfig(c.GenesisPath, nil, 0); err != nil {
+		return "", err
+	}
+	if err := obs.Start(); err != nil {
+		return "", fmt.Errorf("start isolated observer at PreSpork14Height: %w", err)
+	}
+	if err := c.WaitReady([]int{4}, 0, 30*time.Second); err != nil {
+		return "", fmt.Errorf("isolated observer RPC ready at h=%d: %w", c.PreSpork14Height, err)
+	}
+	fmMid, err := obs.RPC.FrontierMomentum()
+	if err != nil {
+		return "", err
+	}
+	siMid, err := obs.RPC.SecurityInfo()
+	if err != nil {
+		return "", err
+	}
+	if fmMid.Height != c.PreSpork14Height || fmMid.Version != 3 || fmMid.StateRoot == "" {
+		return "", fmt.Errorf("post-Step1 observer frontier unexpected: h=%d v=%d sr=%q (want h=%d v=3 non-empty sr)",
+			fmMid.Height, fmMid.Version, fmMid.StateRoot, c.PreSpork14Height)
+	}
+	if !siMid.StateRootSporkActive || !siMid.PQAccountsSporkActive || siMid.LegacyCryptoSunsetSporkActive {
+		c.RecordFinding("CRITICAL", phase, "Spork flags wrong after rolling back across Spork #14", fmt.Sprintf("%+v", siMid))
+		return "", fmt.Errorf("unexpected spork flags at PreSpork14Height=%d: %+v", c.PreSpork14Height, siMid)
+	}
+	balKey := make([]byte, 0, 1+types.AddressSize+1+len(types.ZnnTokenStandard))
+	balKey = append(balKey, 0x03)
+	balKey = append(balKey, c.Funder.Address[:]...)
+	balKey = append(balKey, 0x03)
+	balKey = append(balKey, types.ZnnTokenStandard[:]...)
+	midProof, err := obs.RPC.StateProof(balKey, nil)
+	if err != nil {
+		return "", fmt.Errorf("observer ledger.getStateProof at PreSpork14Height: %w", err)
+	}
+	midSR, err := types.ParseHash(midProof.StateRoot)
+	if err != nil || !midProof.Exists || midProof.StateRoot != fmMid.StateRoot || !smt.VerifySMTInclusionBytes(midSR, balKey, midProof.Value, midProof.Proof) {
+		c.RecordFinding("CRITICAL", phase, "smt-v1 proof failed after offline rollback across Spork #14",
+			fmt.Sprintf("exists=%v proofSR=%s fmSR=%s err=%v", midProof.Exists, midProof.StateRoot, fmMid.StateRoot, err))
+		return "", fmt.Errorf("smt-v1 proof verification failed at rolled-back PreSpork14Height=%d", c.PreSpork14Height)
+	}
+	fmt.Printf("  [OK] Rolled back across Spork #14 -> h=%d (LegacySunset=false, PQAccounts=true, smt-v1 proof verified).\n", c.PreSpork14Height)
+	obs.StopGraceful()
+	time.Sleep(400 * time.Millisecond)
+
+	// 12c. Rollback Step 2: Across Spork #10 & Spork #9 all the way to Phase-0 (c.Phase0Height) with --compact!
+	if err := runOfflineRollback(c.Phase0Height, true, true); err != nil {
+		return "", err
+	}
+	if err := obs.Start(); err != nil {
+		return "", fmt.Errorf("start isolated observer at Phase0Height: %w", err)
+	}
+	if err := c.WaitReady([]int{4}, 0, 30*time.Second); err != nil {
+		return "", fmt.Errorf("isolated observer RPC ready at h=%d: %w", c.Phase0Height, err)
+	}
+	fmP0, err := obs.RPC.FrontierMomentum()
+	if err != nil {
+		return "", err
+	}
+	siP0, err := obs.RPC.SecurityInfo()
+	if err != nil {
+		return "", err
+	}
+	if fmP0.Height != c.Phase0Height || fmP0.Version != 1 || fmP0.StateRoot != "" {
+		return "", fmt.Errorf("post-Step2 observer frontier unexpected: h=%d v=%d sr=%q (want h=%d v=1 empty sr)",
+			fmP0.Height, fmP0.Version, fmP0.StateRoot, c.Phase0Height)
+	}
+	if siP0.StateRootSporkActive || siP0.PQAccountsSporkActive || siP0.LegacyCryptoSunsetSporkActive {
+		c.RecordFinding("CRITICAL", phase, "Phase 1A spork flags still active after rolling back to Phase-0", fmt.Sprintf("%+v", siP0))
+		return "", fmt.Errorf("unexpected Phase 1A spork active at Phase0Height=%d: %+v", c.Phase0Height, siP0)
+	}
+	fmt.Printf("  [OK] Rolled back across Sporks #10 & #9 -> Phase-0 h=%d (Momentum v1, StateRoot empty, compacted).\n", c.Phase0Height)
+	obs.StopGraceful()
+	time.Sleep(400 * time.Millisecond)
+
+	// 12d. Re-Sync Step 3: Point observer back at live pure-PQ pillars & re-sync from Phase-0 -> live post-Spork-#14 frontier!
+	var pillarPQAddrs []string
+	for _, p := range c.Pillars() {
+		pillarPQAddrs = append(pillarPQAddrs, p.PQMultiaddr)
+	}
+	obs.ClearPeerstore()
+	if err := obs.WritePurePQConfig(c.GenesisPath, pillarPQAddrs, 2); err != nil {
+		return "", err
+	}
+	if err := obs.Start(); err != nil {
+		return "", fmt.Errorf("restart observer for post-rollback pure-PQ re-sync: %w", err)
+	}
+	if err := c.WaitReady(c.AllIndices(), 2, 45*time.Second); err != nil {
+		return "", fmt.Errorf("re-syncing observer failed to connect over /znn/tls-pq/1.0.0: %w", err)
+	}
+	p0FM, err := c.Nodes[0].RPC.FrontierMomentum()
+	if err != nil {
+		return "", err
+	}
+	resyncTarget := p0FM.Height + 2
+	fmt.Printf("  [SYNC] Observer re-syncing from Phase-0 h=%d -> live pure-PQ frontier h>=%d...\n", c.Phase0Height, resyncTarget)
+	if _, err := c.WaitAllHeight(c.AllIndices(), resyncTarget, 90*time.Second); err != nil {
+		return "", fmt.Errorf("observer failed to re-sync from Phase-0 to live frontier: %w", err)
+	}
+	finalH, err := c.AssertNoChainSplit(phase+"-resynced", c.AllIndices())
+	if err != nil {
+		return "", err
+	}
+	siFinal, err := obs.RPC.SecurityInfo()
+	if err != nil || !siFinal.LegacyCryptoSunsetSporkActive {
+		return "", fmt.Errorf("observer post-resync SecurityInfo unexpected: %+v err=%v", siFinal, err)
+	}
+	finalProof, err := obs.RPC.StateProof(balKey, &finalH)
+	if err != nil {
+		return "", fmt.Errorf("observer post-resync ledger.getStateProof: %w", err)
+	}
+	finalSR, err := types.ParseHash(finalProof.StateRoot)
+	if err != nil || !finalProof.Exists || !smt.VerifySMTInclusionBytes(finalSR, balKey, finalProof.Value, finalProof.Proof) {
+		c.RecordFinding("CRITICAL", phase, "Observer post-resync smt-v1 proof verification failed",
+			fmt.Sprintf("exists=%v sr=%s err=%v", finalProof.Exists, finalProof.StateRoot, err))
+		return "", fmt.Errorf("observer post-resync smt-v1 proof invalid")
+	}
+
+	// Final full log panic scan across all 5 live nodes!
+	for _, n := range c.Nodes {
+		if badLines := n.ScanLogForPanics(); len(badLines) > 0 {
+			c.RecordFinding("CRITICAL", phase, fmt.Sprintf("Panic/fatal detected in %s log", n.Name), strings.Join(badLines, " | "))
+			return "", fmt.Errorf("panic detected in %s log", n.Name)
+		}
+	}
+
+	note := fmt.Sprintf("Offline rollback across Spork #14 (h=%d, smt-v1 verified) & Sporks #10/#9 (h=%d, compacted, v1) + full /znn/tls-pq/1.0.0 re-sync to h=%d (znndDryRun=%v, 0 panics)",
+		c.PreSpork14Height, c.Phase0Height, finalH, dryRunVerified)
 	fmt.Printf("  [OK] %s\n", note)
 	return note, nil
 }

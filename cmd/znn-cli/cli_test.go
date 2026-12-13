@@ -551,3 +551,335 @@ func TestZnnCLIWalletCreateAuthRotatePrecommitAndPillarCommands(t *testing.T) {
 			hasStakeRec, effStake.ActiveAlgId, err)
 	}
 }
+
+func TestZnnCLIDynamicPlasmaCongestionPricingAndEquiXWitnessPlasma(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	congestedKF := filepath.Join(dir, "congested-pq.key")
+	partialPowKF := filepath.Join(dir, "partial-pow-pq.key")
+	zeroPowKF := filepath.Join(dir, "zero-pow-pq.key")
+
+	createPQWallet := func(path, pw, alg string) types.Address {
+		var out, errBuf bytes.Buffer
+		if rc := run(ctx, []string{"wallet", "create", "--keyfile", path, "--password", pw, "--alg", alg, "--pq-seed"}, &out, &errBuf); rc != 0 {
+			t.Fatalf("wallet create %s rc=%d stderr=%s", path, rc, errBuf.String())
+		}
+		var meta struct {
+			BaseAddress string `json:"baseAddress"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &meta); err != nil {
+			t.Fatalf("unmarshal create output: %v", err)
+		}
+		addr, err := types.ParseAddress(meta.BaseAddress)
+		if err != nil {
+			t.Fatalf("ParseAddress: %v", err)
+		}
+		return addr
+	}
+
+	congestedAddr := createPQWallet(congestedKF, "pw-cong", "mldsa44")
+	partialPowAddr := createPQWallet(partialPowKF, "pw-part", "mldsa44")
+	// Classical 0x00 wallet for Case 3 pure zero-fusion v2 Equi-X user-send (~21.3k basePlasma -> fast even under -race!).
+	{
+		var out, errBuf bytes.Buffer
+		if rc := run(ctx, []string{"wallet", "create", "--keyfile", zeroPowKF, "--password", "pw-zero", "--alg", "ed25519"}, &out, &errBuf); rc != 0 {
+			t.Fatalf("wallet create zeroPowKF rc=%d stderr=%s", rc, errBuf.String())
+		}
+	}
+	zeroPowKS, err := openKeyStoreFile(zeroPowKF, "pw-zero")
+	if err != nil {
+		t.Fatalf("openKeyStoreFile(zeroPowKF): %v", err)
+	}
+	defer zeroPowKS.Zeroize()
+	zeroPowSigner, err := resolveSignerFromKeyStore(zeroPowKS, "ed25519", 0, "")
+	if err != nil {
+		t.Fatalf("resolveSignerFromKeyStore(zeroPowKF): %v", err)
+	}
+	zeroPowAddr := zeroPowSigner.SignerAddress()
+
+	params := common.AlphanetParams()
+	genTs := uint64(params.Config().GenesisTimestampSec)
+	nomStore, err := storage.NewVersionedStore(storage.NewMemEngine(), storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	cc, err := cache.NewChainCache(storage.NewMemEngine())
+	if err != nil {
+		t.Fatalf("NewChainCache: %v", err)
+	}
+	ap := chain.NewAccountPool(nomStore)
+	mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
+		NomStore:    nomStore,
+		ChainCache:  cc,
+		AccountPool: ap,
+		Params:      params,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer func() {
+		_ = mp.Close()
+		_ = cc.Close()
+		_ = nomStore.Close()
+	}()
+
+	p := storage.NewPatch()
+	znnRaw, _ := token.ABI().PackVariable("tokenInfo",
+		types.TokenContract, "Zenon", "ZNN", "zenon.network",
+		common.FromUint64(10_000_000_000), common.FromUint64(100_000_000_000),
+		uint8(8), true, true, true,
+	)
+	qsrRaw, _ := token.ABI().PackVariable("tokenInfo",
+		types.TokenContract, "Quasar", "QSR", "zenon.network",
+		common.FromUint64(50_000_000_000), common.FromUint64(500_000_000_000),
+		uint8(8), true, true, true,
+	)
+	zk := token.TokenInfoKey(types.ZnnTokenStandard)
+	qk := token.TokenInfoKey(types.QsrTokenStandard)
+	p.Put(cliContractKey(types.TokenContract, zk[:]), znnRaw)
+	p.Put(cliContractKey(types.TokenContract, qk[:]), qsrRaw)
+
+	for _, spID := range []types.SporkId{
+		types.AcceleratorSpork,
+		types.HtlcSpork,
+		types.BridgeAndLiquiditySpork,
+		types.EmbeddedRefundSpork,
+		types.DynamicPlasmaSpork,
+		types.EpochRewardTermsSpork,
+		types.PtlcSpork,
+		types.Libp2pSpork,
+		types.StateRootSpork,
+		types.PQAccountsSpork,
+	} {
+		spRaw, _ := spork.ABI().PackVariable("sporkInfo", types.Hash(spID), "spork", "spork", true, uint64(0))
+		sk := spork.SporkInfoKey(spID)
+		p.Put(cliContractKey(types.SporkContract, sk[:]), spRaw)
+	}
+
+	// Fund ZNN balances; configure fused QSR per test case:
+	//   - congestedAddr: 500 QSR (~1,050,000 plasma) -> fully fused even at 2.5x NextFusionPrice!
+	//   - partialPowAddr: 141 QSR (296,100 plasma) -> just 455 plasma BELOW 2.5x reqFused (296,555) for
+	//     pillar set-max-version, triggering mixed fusion + Equi-X v2 PoW fallback (~30ms) where missing
+	//     +272 EquiX witness plasma or NextWorkPrice scaling would cause the node to reject the tx!
+	//   - zeroPowAddr: 0 QSR -> pure zero-fusion (FusedPlasma==0) v2 Equi-X PoW fallback under congestion!
+	for _, spec := range []struct {
+		addr     types.Address
+		fusedQSR uint64
+	}{
+		{congestedAddr, 500 * 100_000_000},
+		{partialPowAddr, 141 * 100_000_000},
+		{zeroPowAddr, 0},
+	} {
+		balKey := make([]byte, 1+types.AddressSize+1+types.ZTSSize)
+		balKey[0] = chain.PrefixMomentumAccountStore
+		copy(balKey[1:], spec.addr[:])
+		balKey[1+types.AddressSize] = chain.PrefixAccountBalance
+		copy(balKey[1+types.AddressSize+1:], types.ZnnTokenStandard[:])
+		b32 := common.FromUint64(1_000_000).ToBytes32()
+		p.Put(balKey, b32[:])
+
+		if spec.fusedQSR > 0 {
+			fusedRaw, _ := plasma.ABI().PackVariable("fusedAmount", common.FromUint64(spec.fusedQSR))
+			fak := plasma.FusedAmountKey(spec.addr)
+			p.Put(cliContractKey(types.PlasmaContract, fak[:]), fusedRaw)
+		}
+	}
+
+	prodKS, _ := wallet.NewRandomKeyStore()
+	defer prodKS.Zeroize()
+	prodKP, _ := prodKS.DeriveForIndexPath(0)
+	defer prodKP.Zeroize()
+
+	genMom := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: params.ChainIdentifier(),
+		Height:          1,
+		TimestampUnix:   genTs,
+		ChangesHash:     p.PatchHash(),
+		PublicKey:       prodKP.PublicKeyV1(),
+	}
+	genMom.Hash = genMom.ComputeHash()
+	sig1, _ := prodKP.SignV1(genMom.Hash[:])
+	genMom.Signature = sig1
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: genMom},
+		Changes:  p,
+	}); err != nil {
+		t.Fatalf("commit genesis: %v", err)
+	}
+
+	// Commit Momentum 2 with CONGESTED Dynamic Plasma prices:
+	//   NextFusionPrice = 2500 (2.5x)
+	//   NextWorkPrice   = 1200 (1.2x)
+	const (
+		congFusionPrice uint64 = 2_500
+		congWorkPrice   uint64 = 1_200
+	)
+	view1 := nomStore.AcquireView()
+	emptyPatch2 := storage.NewPatch()
+	stagedSMT, stateRoot, err := mp.StateTree().StageFromLogicalReaderAndPatch(view1, emptyPatch2)
+	view1.Release()
+	if err != nil {
+		t.Fatalf("StageFromLogicalReaderAndPatch: %v", err)
+	}
+	mom2 := &nom.Momentum{
+		Version:         3,
+		ChainIdentifier: params.ChainIdentifier(),
+		PreviousHash:    genMom.Hash,
+		Height:          2,
+		TimestampUnix:   genTs + 10,
+		ChangesHash:     types.ZeroHash,
+		NextFusionPrice: congFusionPrice,
+		NextWorkPrice:   congWorkPrice,
+		StateRoot:       stateRoot,
+		PublicKey:       prodKP.PublicKeyV1(),
+	}
+	mom2.Hash = mom2.ComputeHash()
+	sig2, _ := prodKP.SignV1(mom2.Hash[:])
+	mom2.Signature = sig2
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed:  &nom.DetailedMomentum{Momentum: mom2},
+		Changes:   emptyPatch2,
+		StagedSMT: stagedSMT,
+	}); err != nil {
+		t.Fatalf("commit congested momentum 2: %v", err)
+	}
+
+	sup := supervisor.NewSupervisor(supervisor.SupervisorConfig{
+		Params:     params,
+		Registry:   supervisor.NewFullRegistry(params),
+		ChainCache: cc,
+	})
+	rpcCfg := rpc.DefaultConfig()
+	rpcCfg.EnableWS = false
+	rpcCfg.HTTPPort = 0
+	rpcSrv := rpc.NewServer(rpcCfg, rpc.Backend{
+		MomentumPool: mp,
+		AccountPool:  ap,
+		ChainCache:   cc,
+		Supervisor:   sup,
+		Params:       params,
+		Clock:        common.NewMockClock(time.Unix(int64(genTs)+30, 0)),
+	})
+	if err := rpcSrv.Start(ctx); err != nil {
+		t.Fatalf("rpcSrv.Start: %v", err)
+	}
+	defer func() { _ = rpcSrv.Stop() }()
+	rpcURL := "http://" + rpcSrv.HTTPServer().Addr()
+
+	findQueuedBlock := func(addr types.Address, hash types.Hash) *nom.AccountBlock {
+		for _, blk := range ap.GetUncommittedAccountBlocksByAddress(addr) {
+			if blk.Hash == hash {
+				return blk
+			}
+		}
+		return nil
+	}
+
+	// Case 1: Fully-fused AccountBlock v2 under 2.5x Dynamic Plasma congestion.
+	// Before the RequiredFusedPlasma fix, znn-cli set FusedPlasma = basePlasma and failed with "block price is too small"!
+	var out, errBuf bytes.Buffer
+	if rc := run(ctx, []string{
+		"auth", "rotate",
+		"--url", rpcURL,
+		"--keyfile", congestedKF,
+		"--password", "pw-cong",
+		"--new-alg", "mldsa44",
+		"--new-index", "1",
+	}, &out, &errBuf); rc != 0 {
+		t.Fatalf("Case 1 congested auth rotate failed rc=%d stderr=%s", rc, errBuf.String())
+	}
+	congTxHash, err := types.ParseHash(strings.TrimSpace(out.String()))
+	if err != nil {
+		t.Fatalf("parse Case 1 tx hash %q: %v", out.String(), err)
+	}
+	congBlk := findQueuedBlock(congestedAddr, congTxHash)
+	if congBlk == nil {
+		t.Fatalf("Case 1 block %s not found in AccountPool", congTxHash)
+	}
+	wantFused := (congBlk.BasePlasma*congFusionPrice + pow.MinResourcePrice - 1) / pow.MinResourcePrice
+	if congBlk.Version != 2 || congBlk.Difficulty != 0 || len(congBlk.EquiXSolution) != 0 {
+		t.Fatalf("Case 1 unexpected block PoW fields: v=%d diff=%d eqLen=%d", congBlk.Version, congBlk.Difficulty, len(congBlk.EquiXSolution))
+	}
+	if congBlk.FusedPlasma != wantFused || congBlk.FusedPlasma <= congBlk.BasePlasma {
+		t.Fatalf("Case 1 FusedPlasma = %d, want congested %d (base=%d)", congBlk.FusedPlasma, wantFused, congBlk.BasePlasma)
+	}
+
+	// Case 2: Mixed partial-fusion + Two-Stage Equi-X PoW fallback under 2.5x Fusion / 1.5x Work congestion.
+	// Verifies BOTH +272 EquiXSolution witness plasma AND NextWorkPrice scaling!
+	out.Reset()
+	errBuf.Reset()
+	if rc := run(ctx, []string{
+		"pillar", "set-max-version",
+		"--url", rpcURL,
+		"--keyfile", partialPowKF,
+		"--password", "pw-part",
+		"--version", "2",
+	}, &out, &errBuf); rc != 0 {
+		t.Fatalf("Case 2 partial-fusion Equi-X pillar set-max-version failed rc=%d stderr=%s", rc, errBuf.String())
+	}
+	partTxHash, err := types.ParseHash(strings.TrimSpace(out.String()))
+	if err != nil {
+		t.Fatalf("parse Case 2 tx hash %q: %v", out.String(), err)
+	}
+	partBlk := findQueuedBlock(partialPowAddr, partTxHash)
+	if partBlk == nil {
+		t.Fatalf("Case 2 block %s not found in AccountPool", partTxHash)
+	}
+	if partBlk.Version != 2 || partBlk.Difficulty == 0 || len(partBlk.EquiXSolution) != pow.EquiXSolutionSize {
+		t.Fatalf("Case 2 expected v2 Equi-X PoW block, got v=%d diff=%d eqLen=%d", partBlk.Version, partBlk.Difficulty, len(partBlk.EquiXSolution))
+	}
+	if !pow.CheckAccountBlockPoW(partBlk, false) {
+		t.Fatal("Case 2 mined Equi-X solution failed CheckAccountBlockPoW")
+	}
+	// Verify +272 Equi-X witness plasma was included in BasePlasma!
+	msCheck, relCheck := mp.GetFrontierMomentumStore()
+	sporkMask := msCheck.SporkMask()
+	relCheck()
+	noEqBlk := partBlk.Copy()
+	noEqBlk.Difficulty = 0
+	noEqBlk.EquiXSolution = nil
+	baseWithoutEq, err := pow.GetBasePlasmaForAccountBlock(noEqBlk, sporkMask)
+	if err != nil {
+		t.Fatalf("GetBasePlasmaForAccountBlock(noEq): %v", err)
+	}
+	const equixWitnessDelta = uint64(pow.EquiXSolutionSize) * pow.ABWitnessBytePlasma
+	if partBlk.BasePlasma != baseWithoutEq+equixWitnessDelta {
+		t.Fatalf("Case 2 BasePlasma = %d, want %d (+%d Equi-X witness plasma)", partBlk.BasePlasma, baseWithoutEq+equixWitnessDelta, equixWitnessDelta)
+	}
+	baseCovered := (partBlk.FusedPlasma * pow.MinResourcePrice) / congFusionPrice
+	wantRemBase := partBlk.BasePlasma - baseCovered
+	wantWorkPlasma := (wantRemBase*congWorkPrice + pow.MinResourcePrice - 1) / pow.MinResourcePrice
+	wantDiff := wantWorkPlasma * pow.PoWDifficultyPerPlasma
+	if partBlk.Difficulty < wantDiff {
+		t.Fatalf("Case 2 Difficulty = %d, want >= %d (remBase=%d workPrice=%d)", partBlk.Difficulty, wantDiff, wantRemBase, congWorkPrice)
+	}
+
+	// Case 3: Pure zero-fusion AccountBlock v2 Two-Stage Equi-X PoW fallback (FusedPlasma == 0)!
+	// Uses a plain v2 UserSend (Data == nil, basePlasma = 21,306). Runs unconditionally in normal tests (~2s);
+	// skipped under -race where the 585-solution HashX inner loop is ~30x slower (Case 2 already tests
+	// Equi-X mining & NextWorkPrice scaling under -race).
+	if !cliRaceEnabled {
+		zeroTxHash, err := buildSignAndPublishUserSend(ctx, newRPCClient(rpcURL), zeroPowSigner, congestedAddr, nil, nil, true, false)
+		if err != nil {
+			t.Fatalf("Case 3 zero-fusion Equi-X v2 UserSend failed: %v", err)
+		}
+		zeroBlk := findQueuedBlock(zeroPowAddr, zeroTxHash)
+		if zeroBlk == nil {
+			t.Fatalf("Case 3 block %s not found in AccountPool", zeroTxHash)
+		}
+		if zeroBlk.Version != 2 || zeroBlk.FusedPlasma != 0 || zeroBlk.Difficulty == 0 || len(zeroBlk.EquiXSolution) != pow.EquiXSolutionSize {
+			t.Fatalf("Case 3 unexpected zero-fusion v2 block: v=%d fused=%d diff=%d eqLen=%d",
+				zeroBlk.Version, zeroBlk.FusedPlasma, zeroBlk.Difficulty, len(zeroBlk.EquiXSolution))
+		}
+		if !pow.CheckAccountBlockPoW(zeroBlk, false) {
+			t.Fatal("Case 3 zero-fusion mined Equi-X solution failed CheckAccountBlockPoW")
+		}
+		wantZeroWork := (zeroBlk.BasePlasma*congWorkPrice + pow.MinResourcePrice - 1) / pow.MinResourcePrice
+		if zeroBlk.Difficulty < wantZeroWork*pow.PoWDifficultyPerPlasma {
+			t.Fatalf("Case 3 Difficulty = %d, want >= %d", zeroBlk.Difficulty, wantZeroWork*pow.PoWDifficultyPerPlasma)
+		}
+	}
+}

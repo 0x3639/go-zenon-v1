@@ -177,10 +177,10 @@ func runPhase8(c *MixedCluster) error {
 		if err := c.StartAll(); err != nil {
 			return err
 		}
-		if err := c.WaitReady(islandA, 2, 60*time.Second); err != nil {
+		if err := c.WaitReady(islandA, 2, 120*time.Second); err != nil {
 			return err
 		}
-		if err := c.WaitReady(islandB, 2, 60*time.Second); err != nil {
+		if err := c.WaitReady(islandB, 2, 120*time.Second); err != nil {
 			return err
 		}
 

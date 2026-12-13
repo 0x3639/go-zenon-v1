@@ -11,8 +11,8 @@
 #   unit      Run full CGO_ENABLED=0 pure-Go unit & integration test suite
 #   race      Run CGO_ENABLED=1 -race concurrency & race-detector suite
 #   bend      Run Bend 2.0.40 + Lean 4.34.0 formal verification suite (pq_consensus)
-#   fuzz      Run Go coverage-guided fuzzers across all 7 PQ fuzz targets (+12 core with --all-fuzz)
-#   testnet   Spin up the live 5+1 node local PQ testnet & run all 10 adversarial fuzzing phases
+#   fuzz      Run Go coverage-guided fuzzers across all 9 PQ fuzz targets (+12 core with --all-fuzz)
+#   testnet   Spin up the live 5+1 node local PQ testnet & run all 12 adversarial fuzzing phases
 #   serve     Spin up an interactive live 5-node local PQ testnet and keep it running until Ctrl+C
 #
 # Options:
@@ -77,6 +77,8 @@ PQ_FUZZ_TARGETS=(
   "FuzzSMTV1ProofCodecAndVerify"
   "FuzzAuthRegistryAndPillarPQValidateSend"
   "FuzzTLSPQIdentityAndHandshake"
+  "FuzzKeyFileV2DecodeAndDecrypt"
+  "FuzzStatefulPQAuthRegistryAndReorg"
 )
 
 CORE_FUZZ_TARGETS=(
@@ -156,13 +158,14 @@ run_fuzz() {
 }
 
 build_testnet_bins() {
-  echo "  Building pure-Go (CGO_ENABLED=0) znn-cli & pq-testnet-fuzzer..."
+  echo "  Building pure-Go (CGO_ENABLED=0) znnd, znn-cli & pq-testnet-fuzzer..."
+  CGO_ENABLED=0 go build -o "$WORK_DIR/bin/znnd" ./cmd/znnd
   CGO_ENABLED=0 go build -o "$WORK_DIR/bin/znn-cli" ./cmd/znn-cli
   CGO_ENABLED=0 go build -o "$WORK_DIR/bin/pq-testnet-fuzzer" ./cmd/pq-testnet-fuzzer
 }
 
 run_testnet() {
-  banner "STAGE 6: Live 5+1 Node Multi-Process PQ Testnet & 10-Phase Adversarial Fuzzer"
+  banner "STAGE 6: Live 5+1 Node Multi-Process PQ Testnet & 12-Phase Adversarial Fuzzer"
   build_testnet_bins
   local extra_args=()
   if [[ "$KEEP_ALIVE" -eq 1 ]]; then
@@ -170,6 +173,7 @@ run_testnet() {
   fi
   "$WORK_DIR/bin/pq-testnet-fuzzer" \
     --znn-cli "$WORK_DIR/bin/znn-cli" \
+    --znnd "$WORK_DIR/bin/znnd" \
     --work-dir "$WORK_DIR/testnet" \
     --seed "$SEED" \
     --fuzz-rounds "$FUZZ_ROUNDS" \

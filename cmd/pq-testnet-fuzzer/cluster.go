@@ -162,6 +162,65 @@ func (n *NodeProcess) IsRunning() bool {
 	}
 }
 
+func (n *NodeProcess) ClearPeerstore() {
+	_ = os.RemoveAll(filepath.Join(n.DataDir, "network", "libp2p-peerstore"))
+	_ = os.RemoveAll(filepath.Join(n.DataDir, "network", "nodes"))
+}
+
+func (n *NodeProcess) WritePurePQConfig(genesisPath string, pqPeers []string, minConnectedPeers int) error {
+	if pqPeers == nil {
+		pqPeers = []string{}
+	}
+	walletDir := filepath.Join(n.DataDir, "wallet")
+	netCfg := map[string]any{
+		"ListenHost":        "127.0.0.1",
+		"ListenPort":        n.P2PPort,
+		"P2PBackend":        "libp2p",
+		"UsePQIdentity":     true,
+		"MinPeers":          0,
+		"MinConnectedPeers": minConnectedPeers,
+		"MaxPeers":          60,
+		"MaxPendingPeers":   20,
+		"Seeders":           []string{},
+		"BootstrapPeers":    pqPeers,
+		"PQSeeders":         pqPeers,
+		"NATPortMap":        false,
+	}
+	cfg := map[string]any{
+		"DataPath":    n.DataDir,
+		"WalletPath":  walletDir,
+		"GenesisFile": genesisPath,
+		"Name":        n.Name,
+		"LogLevel":    "info",
+		"RPC": map[string]any{
+			"EnableHTTP":       true,
+			"EnableWS":         true,
+			"HTTPHost":         "127.0.0.1",
+			"HTTPPort":         n.HTTPPort,
+			"WSHost":           "127.0.0.1",
+			"WSPort":           n.WSPort,
+			"Endpoints":        []string{},
+			"HTTPCors":         []string{},
+			"HTTPVirtualHosts": []string{"localhost"},
+			"WSOrigins":        []string{},
+		},
+		"Net": netCfg,
+	}
+	if n.IsPillar {
+		cfg["Producer"] = map[string]any{
+			"Address":     n.ProducerAddr.String(),
+			"Index":       0,
+			"KeyFilePath": n.ProdKeyFile,
+			"Password":    PQKeyfilePassword,
+		}
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(n.DataDir, "config.json"), raw, 0o600)
+}
+
 func (n *NodeProcess) WriteConfig(genesisPath string, seeders, bootstrapPeers, pqSeeders []string, minConnectedPeers int, usePQIdentity bool) error {
 	walletDir := filepath.Join(n.DataDir, "wallet")
 	netCfg := map[string]any{
@@ -315,6 +374,7 @@ type PQCluster struct {
 	WorkDir     string
 	SelfBin     string
 	ZnnCLIBin   string
+	ZnndBin     string
 	GenesisPath string
 	TimingPath  string
 	Timing      PQDevnetTiming
@@ -324,6 +384,11 @@ type PQCluster struct {
 
 	Nodes    []*NodeProcess // 0..3 = Pillars, 4 = Observer
 	ColdNode *NodeProcess   // Phase 10 cold 6th sync node
+
+	Phase0Height     uint64
+	Spork9Height     uint64
+	Spork10Height    uint64
+	PreSpork14Height uint64
 
 	SporkAdmin      TestSignerAccount   // 0x00 at genesis, rotated to pure 0x01 ML-DSA-44 before Spork #14
 	Funder          TestSignerAccount   // 0x00 at genesis, rotated to 0x01 ML-DSA-44 in Phase 4
@@ -453,7 +518,7 @@ func makePQAcct(name string, tag byte, algID uint8, keyDir string) (TestSignerAc
 	}, nil
 }
 
-func InitPQCluster(workDir, selfBin, znnCLIBin string, basePort uint16) (*PQCluster, error) {
+func InitPQCluster(workDir, selfBin, znnCLIBin, znndBin string, basePort uint16) (*PQCluster, error) {
 	const sentinel = ".pq_testnet_fuzzer_workdir"
 	if info, err := os.Stat(workDir); err == nil && info.IsDir() {
 		entries, err := os.ReadDir(workDir)
@@ -880,6 +945,7 @@ func InitPQCluster(workDir, selfBin, znnCLIBin string, basePort uint16) (*PQClus
 		WorkDir:         workDir,
 		SelfBin:         selfBin,
 		ZnnCLIBin:       znnCLIBin,
+		ZnndBin:         znndBin,
 		GenesisPath:     genesisPath,
 		TimingPath:      timingPath,
 		Timing:          timing,
@@ -949,6 +1015,40 @@ func RunNodeWorker(ctx context.Context, configPath, timingPath string) error {
 	case <-n.FatalDone():
 		return fmt.Errorf("node fatal runtime error: %w", n.FatalError())
 	}
+}
+
+// RunRollbackWorker executes an offline node.Rollback inside this OS child process
+// using the exact persisted devnet ProtocolParams.
+func RunRollbackWorker(ctx context.Context, configPath, timingPath string, targetHeight uint64, rebuildCache, compact bool) error {
+	rawTiming, err := os.ReadFile(timingPath)
+	if err != nil {
+		return fmt.Errorf("read timing %s: %w", timingPath, err)
+	}
+	var dt PQDevnetTiming
+	if err := json.Unmarshal(rawTiming, &dt); err != nil {
+		return fmt.Errorf("parse timing %s: %w", timingPath, err)
+	}
+	params, err := dt.BuildProtocolParams()
+	if err != nil {
+		return err
+	}
+	cfg, err := node.LoadConfig(configPath, "")
+	if err != nil {
+		return fmt.Errorf("load config %s: %w", configPath, err)
+	}
+	res, err := node.Rollback(ctx, cfg, node.RollbackOptions{
+		TargetHeight: targetHeight,
+		RebuildCache: rebuildCache,
+		Compact:      compact,
+		Params:       params,
+		LogWriter:    os.Stderr,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("rollback-worker ok: %d -> %d (hash=%s cache=%s consensus=%s compacted=%v)\n",
+		res.FromHeight, res.CurrentHeight, res.CurrentHash, res.CacheAction, res.ConsensusAction, res.Compacted)
+	return nil
 }
 
 func (c *PQCluster) WaitReady(indices []int, minPeers int, timeout time.Duration) error {

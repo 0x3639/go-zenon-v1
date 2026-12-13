@@ -1,6 +1,6 @@
 // Command pq-testnet-fuzzer spins up a real, live, multi-process local Zenon Post-Quantum
 // testnet (4 Pillars + 1 Observer + 1 Cold-Sync Node running as independent OS processes)
-// and executes a 10-phase end-to-end verification and adversarial fuzzing campaign covering
+// and executes a 12-phase end-to-end verification and adversarial fuzzing campaign covering
 // every component of PR-PQ-01..PR-PQ-08:
 //
 //  1. Phase-0 Classical Bootstrap & Baseline Parity (DevP2P, Momentum v1, AccountBlock v1)
@@ -20,6 +20,9 @@
 //  9. Rogue P2P Wire Fuzzer (Classical Noise Refusal + Rogue /znn/tls-pq/1.0.0 Attacks)
 //  10. SIGKILL Crash & WAL Recovery, Full 5-Node Cold Pure-PQ Restart, & 6th Cold-Node
 //     Genesis-to-Post-Sunset Sync over /znn/tls-pq/1.0.0
+//  11. Live Pure-PQ 2v2 Network Partition & Competing PQ Fork Reorg over /znn/tls-pq/1.0.0
+//  12. Offline node.Rollback & znnd rollback Across PQ Spork Boundaries (#14 -> #10/#9 -> Phase-0)
+//     Followed by Full Re-Sync Back to Post-Sunset Frontier
 //
 // Also supports `--serve` to spin up and leave an interactive local PQ testnet running on
 // localhost (advanced to phase0, spork9, spork10, or spork14) for manual exploration.
@@ -39,11 +42,16 @@ import (
 
 func main() {
 	var (
-		nodeWorker   bool
-		workerCfg    string
-		workerTiming string
+		nodeWorker           bool
+		rollbackWorker       bool
+		rollbackHeight       uint64
+		rollbackRebuildCache bool
+		rollbackCompact      bool
+		workerCfg            string
+		workerTiming         string
 
 		znnCLIBin  string
+		znndBin    string
 		workDir    string
 		seed       uint64
 		fuzzRounds int
@@ -55,15 +63,20 @@ func main() {
 	)
 
 	flag.BoolVar(&nodeWorker, "node-worker", false, "internal child-process mode: boot one real node.Node instance")
-	flag.StringVar(&workerCfg, "worker-config", "", "path to node config.json (for --node-worker)")
-	flag.StringVar(&workerTiming, "worker-timing", "", "path to devnet-timing.json (for --node-worker)")
+	flag.BoolVar(&rollbackWorker, "rollback-worker", false, "internal child-process mode: execute offline node.Rollback with devnet params")
+	flag.Uint64Var(&rollbackHeight, "rollback-height", 0, "target height for --rollback-worker")
+	flag.BoolVar(&rollbackRebuildCache, "rollback-rebuild-cache", false, "rebuild cache during --rollback-worker")
+	flag.BoolVar(&rollbackCompact, "rollback-compact", false, "compact Pebble DBs during --rollback-worker")
+	flag.StringVar(&workerCfg, "worker-config", "", "path to node config.json (for --node-worker / --rollback-worker)")
+	flag.StringVar(&workerTiming, "worker-timing", "", "path to devnet-timing.json (for --node-worker / --rollback-worker)")
 
 	flag.StringVar(&znnCLIBin, "znn-cli", "", "path to compiled cmd/znn-cli binary (required for Phase 5)")
+	flag.StringVar(&znndBin, "znnd", "", "optional path to compiled cmd/znnd binary (used in Phase 12 rollback --dry-run)")
 	flag.StringVar(&workDir, "work-dir", "./pq-testnet-workdir", "isolated data/config/log directory")
 	flag.Uint64Var(&seed, "seed", 1337, "deterministic PRNG seed for live adversarial fuzzing")
 	flag.IntVar(&fuzzRounds, "fuzz-rounds", 240, "number of live adversarial PQ transaction/witness fuzz rounds")
 	flag.UintVar(&basePort, "base-port", 41200, "base localhost TCP/UDP port")
-	flag.IntVar(&maxPhase, "max-phase", 10, "stop cleanly after phase N (1..10)")
+	flag.IntVar(&maxPhase, "max-phase", 12, "stop cleanly after phase N (1..12)")
 	flag.BoolVar(&serveMode, "serve", false, "spin up local PQ testnet to --serve-stage and keep running until Ctrl+C")
 	flag.StringVar(&serveStage, "serve-stage", "spork14", "target stage for --serve: phase0, spork10, spork14")
 	flag.BoolVar(&keepAlive, "keep-alive", false, "keep the 5-node local PQ testnet alive after all phases pass until Ctrl+C")
@@ -79,9 +92,16 @@ func main() {
 		}
 		os.Exit(0)
 	}
+	if rollbackWorker {
+		if err := RunRollbackWorker(ctx, workerCfg, workerTiming, rollbackHeight, rollbackRebuildCache, rollbackCompact); err != nil {
+			fmt.Fprintf(os.Stderr, "rollback-worker error: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 
-	if maxPhase < 1 || maxPhase > 10 {
-		fmt.Fprintf(os.Stderr, "error: --max-phase must be in 1..10 (got %d)\n", maxPhase)
+	if maxPhase < 1 || maxPhase > 12 {
+		fmt.Fprintf(os.Stderr, "error: --max-phase must be in 1..12 (got %d)\n", maxPhase)
 		os.Exit(2)
 	}
 	if serveMode {
@@ -117,6 +137,14 @@ func main() {
 			os.Exit(2)
 		}
 	}
+	absZnnd := ""
+	if znndBin != "" {
+		absZnnd, err = filepath.Abs(znndBin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error resolving --znnd: %v\n", err)
+			os.Exit(2)
+		}
+	}
 
 	started := time.Now()
 	fmt.Println("=========================================================================")
@@ -124,12 +152,13 @@ func main() {
 	fmt.Println("=========================================================================")
 	fmt.Printf("  work-dir    : %s\n", absWork)
 	fmt.Printf("  znn-cli     : %s\n", absCLI)
+	fmt.Printf("  znnd        : %s\n", absZnnd)
 	fmt.Printf("  seed        : %d\n", seed)
 	fmt.Printf("  fuzz-rounds : %d\n", fuzzRounds)
 	fmt.Printf("  base-port   : %d\n", basePort)
 	fmt.Printf("  max-phase   : %d (serve=%v keep-alive=%v)\n", maxPhase, serveMode, keepAlive)
 
-	cluster, err := InitPQCluster(absWork, selfBin, absCLI, uint16(basePort))
+	cluster, err := InitPQCluster(absWork, selfBin, absCLI, absZnnd, uint16(basePort))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "FATAL: init cluster: %v\n", err)
 		os.Exit(1)
@@ -165,6 +194,8 @@ func main() {
 		{8, "Phase 8: 5-Node PQ JSON-RPC & WebSocket Differential Fuzzer", runPhase8RPCAndWSFuzz},
 		{9, "Phase 9: Rogue P2P Wire Fuzzer (Classical Noise Refusal + Rogue /znn/tls-pq/1.0.0)", runPhase9RoguePQP2PWireFuzzer},
 		{10, "Phase 10: SIGKILL Crash & WAL Recovery, Cold Restart & 6th Cold-Node Pure-PQ Sync", runPhase10FaultsAndColdPQSync},
+		{11, "Phase 11: Live Pure-PQ 2v2 Network Partition & Competing PQ Fork Reorg", runPhase11PQPartitionReorg},
+		{12, "Phase 12: Offline node.Rollback & znnd rollback Across PQ Sporks (#14->#10/#9->Phase0) & Re-Sync", runPhase12OfflinePQRollback},
 	}
 
 	var runErr error
