@@ -656,7 +656,8 @@ func randomUniqueUserAddresses(rng *rand.Rand, n int, seen map[types.Address]str
 	out := make([]types.Address, 0, n)
 	for len(out) < n {
 		var raw [20]byte
-		for j := range raw {
+		raw[0] = types.UserAddrByte
+		for j := 1; j < len(raw); j++ {
 			raw[j] = byte(rng.Intn(256))
 		}
 		addr := types.Address(raw)

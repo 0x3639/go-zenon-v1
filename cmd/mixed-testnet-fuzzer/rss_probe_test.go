@@ -66,13 +66,13 @@ func TestAccountPoolLookupMissProbeWarmupAndDisjointMeasure(t *testing.T) {
 		t.Fatalf("unique measured addresses = %d, want %d", len(measureAddrs), cfg.MeasureAddrs)
 	}
 	for ad := range warmupAddrs {
-		if ad == types.ZeroAddress || types.IsEmbeddedAddress(ad) {
-			t.Fatalf("warmup address %s must be non-zero non-embedded", ad)
+		if ad == types.ZeroAddress || types.IsEmbeddedAddress(ad) || !ad.IsUserAddress() {
+			t.Fatalf("warmup address %s must be a non-zero user address", ad)
 		}
 	}
 	for ad := range measureAddrs {
-		if ad == types.ZeroAddress || types.IsEmbeddedAddress(ad) {
-			t.Fatalf("measured address %s must be non-zero non-embedded", ad)
+		if ad == types.ZeroAddress || types.IsEmbeddedAddress(ad) || !ad.IsUserAddress() {
+			t.Fatalf("measured address %s must be a non-zero user address", ad)
 		}
 		if _, overlap := warmupAddrs[ad]; overlap {
 			t.Fatalf("measured address %s overlapped warmup pool", ad)
