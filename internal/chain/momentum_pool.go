@@ -130,6 +130,14 @@ type MomentumPool struct {
 	// torn or ABA ChainCache spork reads on concurrent pinned views.
 	rollbackSeq atomic.Uint64
 
+	// commitPublishSeq is a monotonic seqlock counter (odd while a commit has
+	// provisionally mutated SporkIndex/NomStore before secondary indexes and
+	// ChainCache succeed or compensating rollback completes, even at rest).
+	// Live-frontier AccountPool prunes refuse to act while commitPublishSeq is
+	// odd or changes mid-scan so a subsequently failed commit never causes false
+	// eviction of valid pending blocks.
+	commitPublishSeq atomic.Uint64
+
 	// frontierHdrCache memoizes the latest decoded header-only frontier Momentum
 	// (Content == nil) keyed by exact (Hash, Height) so lock-free readers across
 	// AccountPool, verifier, Pillar, and MomentumVM avoid re-decoding O(|Content|)
@@ -247,7 +255,7 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		params:      params,
 	}
 	if cfg.AccountPool != nil {
-		cfg.AccountPool.attachMomentumHelpersWithHeaderCache(sporkIdx, cfg.ChainCache, &mp.rollbackSeq, &mp.frontierHdrCache)
+		cfg.AccountPool.attachMomentumHelpersWithSeqs(sporkIdx, cfg.ChainCache, &mp.rollbackSeq, &mp.commitPublishSeq, &mp.frontierHdrCache)
 	}
 	if cfg.AccountPool != nil && cfg.AccountPool.UncommittedBlockCount() > 0 {
 		mp.accountPoolNeedsPrune.Store(true)
@@ -874,12 +882,27 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		return nil, ErrMomentumPoolClosed
 	}
 
+	// Mark provisional commit publication in flight (odd) across SporkIndex,
+	// NomStore, secondary indexes, ChainCache, and any compensating rollback so
+	// live-frontier AccountPool prunes never evict blocks against a commit that
+	// subsequently fails and rolls back.
+	mp.commitPublishSeq.Add(1)
+	publishOpen := true
+	finishPublish := func() {
+		if publishOpen {
+			publishOpen = false
+			mp.commitPublishSeq.Add(1)
+		}
+	}
+	defer finishPublish()
+
 	// P2-01/P2-16 Case A: advance SporkIndex BEFORE publishing to NomStore so
 	// concurrent lock-free readers NEVER observe a published frontier ahead of
 	// SporkIndex (readers still on curH hit recentHashes; readers on m.Height
 	// hit the new snapshot lock-free). Revert SporkIndex if NomStore.Add fails.
 	if err := mp.sporkIdx.ApplyPatch(m.Height, fullPatch); err != nil {
 		preView.Release()
+		finishPublish()
 		mp.opMu.Unlock()
 		return nil, err
 	}
@@ -890,6 +913,7 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 			rbSporkErr = mp.sporkIdx.PopulateActivatedHeightsFromCache(mp.chainCache)
 		}
 		preView.Release()
+		finishPublish()
 		mp.opMu.Unlock()
 		if rbSporkErr != nil {
 			return nil, errors.Join(ErrCanonicalStateUncertain, err, rbSporkErr)
@@ -900,6 +924,7 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 	if err := mp.delegIdx.ApplyPatchWithReader(m.Height, fullPatch, preView); err != nil {
 		preView.Release()
 		rbErr := mp.rollbackNomAndIndexesLocked()
+		finishPublish()
 		mp.opMu.Unlock()
 		return nil, joinRollbackErr(err, rbErr)
 	}
@@ -907,6 +932,7 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 
 	if err := mp.timeIdx.AppendWithHash(m.Height, m.TimestampUnix, m.Hash); err != nil {
 		rbErr := mp.rollbackNomAndIndexesLocked()
+		finishPublish()
 		mp.opMu.Unlock()
 		return nil, joinRollbackErr(err, rbErr)
 	}
@@ -915,14 +941,15 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		prunes := extractAccountAcks(tx.Detailed.AccountBlocks)
 		if err := mp.chainCache.AddWithPrunes(m.Height, m.Hash, fullPatch, prunes); err != nil {
 			rbErr := mp.rollbackNomAndIndexesLocked()
+			finishPublish()
 			mp.opMu.Unlock()
 			return nil, joinRollbackErr(err, rbErr)
 		}
 	}
 
 	mp.advanceFinalityLocked(m.Height)
-	needPrune := mp.sporkIdx.EnforcedSporksChangedBetween(curH, m.Height, hadSporkMut) ||
-		mp.accountPoolNeedsPrune.Swap(false)
+	needSporkPrune := mp.sporkIdx.EnforcedSporksChangedBetween(curH, m.Height, hadSporkMut)
+	finishPublish()
 	mp.opMu.Unlock()
 
 	var apBatches []accountDeletionBatch
@@ -930,9 +957,24 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		if len(tx.Detailed.AccountBlocks) > 0 {
 			apBatches = mp.accountPool.reconcileMomentumCommittedAt(tx.Detailed.AccountBlocks, m.Height)
 		}
-		if needPrune || mp.accountPool.consumeForceAddDirty() {
-			if pruned := mp.pruneStaleAccountPoolAfterCommit(m.Height); len(pruned) > 0 {
-				apBatches = append(apBatches, pruned...)
+		if mp.accountPool.ReorgWindowOpen() {
+			if needSporkPrune {
+				mp.accountPool.MarkPruneDirty()
+			}
+		} else {
+			hadRollback := mp.accountPoolNeedsPrune.Swap(false)
+			if mp.accountPool.consumeRollbackPruneDirty() {
+				hadRollback = true
+			}
+			if hadRollback {
+				mp.accountPool.consumeForceAddDirty()
+				if pruned := mp.pruneAccountPoolAfterRollback(); len(pruned) > 0 {
+					apBatches = append(apBatches, pruned...)
+				}
+			} else if needSporkPrune || mp.accountPool.consumeForceAddDirty() {
+				if pruned := mp.pruneStaleAccountPoolAfterCommit(m.Height); len(pruned) > 0 {
+					apBatches = append(apBatches, pruned...)
+				}
 			}
 		}
 		if expired := mp.pruneExpiredAccountPoolAfterCommit(); len(expired) > 0 {
@@ -1099,6 +1141,14 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	// cachePrep is the prepared, unwritten ChainCache batch (step 2). It holds
 	// the cache's mutation lock until it is committed or aborted.
 	var cachePrep *cache.PreparedCoalescedBatch
+	publishOpen := false
+	finishPublish := func() {
+		if publishOpen {
+			publishOpen = false
+			mp.commitPublishSeq.Add(1)
+		}
+	}
+	defer finishPublish()
 
 	// reject discards a batch that was never published. sporkApplied says
 	// whether SporkIndex (step 3) must be rolled back.
@@ -1115,6 +1165,7 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 			undoErr = mp.resyncIndexesToViewLocked(preView)
 		}
 		preView.Release()
+		finishPublish()
 		mp.opMu.Unlock()
 		if undoErr != nil {
 			return nil, errors.Join(ErrCanonicalStateUncertain, undoErr, cause)
@@ -1210,8 +1261,11 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 
 	// Step 3: advance SporkIndex before bc.Commit() so concurrent lock-free
 	// readers NEVER observe a committed frontier ahead of SporkIndex (P2-01/P2-16
-	// Case A). validateBatchSporksBeforeCommitLocked already applied the same
-	// patches to a clone, so this cannot fail on valid input.
+	// Case A). Mark commitPublishSeq odd across steps 3..5 (including any
+	// compensating rollback) so live-frontier AccountPool prunes cannot evict
+	// blocks against a provisional batch that subsequently fails.
+	mp.commitPublishSeq.Add(1)
+	publishOpen = true
 	for _, item := range items {
 		m := item.Detailed.Momentum
 		if err := mp.sporkIdx.ApplyPatch(m.Height, item.FullPatch); err != nil {
@@ -1238,13 +1292,14 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		// the rollback resyncs the cache.
 		cachePrep.Abort()
 		rbErr := mp.rollbackCoalescedBatchLocked(base.Height)
+		finishPublish()
 		mp.opMu.Unlock()
 		return nil, errors.Join(ErrCanonicalStateUncertain, postErr, rbErr)
 	}
 
 	mp.advanceFinalityLocked(lastH)
-	needPrune := mp.sporkIdx.EnforcedSporksChangedBetween(base.Height, lastH, hasSporkMut) ||
-		mp.accountPoolNeedsPrune.Swap(false)
+	needSporkPrune := mp.sporkIdx.EnforcedSporksChangedBetween(base.Height, lastH, hasSporkMut)
+	finishPublish()
 	mp.opMu.Unlock()
 
 	var apBatches []accountDeletionBatch
@@ -1252,9 +1307,24 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		if len(allBlocks) > 0 {
 			apBatches = mp.accountPool.reconcileMomentumCommittedBlocks(allBlocks)
 		}
-		if needPrune || mp.accountPool.consumeForceAddDirty() {
-			if pruned := mp.pruneStaleAccountPoolAfterCommit(lastH); len(pruned) > 0 {
-				apBatches = append(apBatches, pruned...)
+		if mp.accountPool.ReorgWindowOpen() {
+			if needSporkPrune {
+				mp.accountPool.MarkPruneDirty()
+			}
+		} else {
+			hadRollback := mp.accountPoolNeedsPrune.Swap(false)
+			if mp.accountPool.consumeRollbackPruneDirty() {
+				hadRollback = true
+			}
+			if hadRollback {
+				mp.accountPool.consumeForceAddDirty()
+				if pruned := mp.pruneAccountPoolAfterRollback(); len(pruned) > 0 {
+					apBatches = append(apBatches, pruned...)
+				}
+			} else if needSporkPrune || mp.accountPool.consumeForceAddDirty() {
+				if pruned := mp.pruneStaleAccountPoolAfterCommit(lastH); len(pruned) > 0 {
+					apBatches = append(apBatches, pruned...)
+				}
 			}
 		}
 		if expired := mp.pruneExpiredAccountPoolAfterCommit(); len(expired) > 0 {
@@ -1384,16 +1454,15 @@ func (mp *MomentumPool) pruneStaleAccountPoolAfterCommit(newFrontierH uint64) []
 	if !mp.sporkIdx.IsSporkActiveAt(newFrontierH, types.DynamicPlasmaSpork) {
 		return nil
 	}
-	ms, release := mp.GetFrontierMomentumStore()
-	if ms == nil {
+	batches, _ := mp.accountPool.pruneStaleAtLiveFrontierDeferred(mp.GetFrontierMomentumStore)
+	return batches
+}
+
+func (mp *MomentumPool) pruneAccountPoolAfterRollback() []accountDeletionBatch {
+	if mp.accountPool == nil || mp.accountPool.UncommittedBlockCount() == 0 {
 		return nil
 	}
-	defer release()
-	req, err := NewAcknowledgementRequirement(ms)
-	if err != nil || !req.Active() {
-		return nil
-	}
-	batches, _ := mp.accountPool.pruneStaleUncommittedDeferred(req)
+	batches, _ := mp.accountPool.pruneAfterRollbackAtLiveFrontierDeferred(mp.GetFrontierMomentumStore)
 	return batches
 }
 
@@ -1646,7 +1715,17 @@ func (mp *MomentumPool) Pop() error {
 	}
 	mp.opMu.Unlock()
 
+	var apBatches []accountDeletionBatch
+	if mp.accountPool != nil && !mp.accountPool.ReorgWindowOpen() {
+		mp.accountPoolNeedsPrune.Store(false)
+		mp.accountPool.consumeRollbackPruneDirty()
+		mp.accountPool.consumeForceAddDirty()
+		apBatches = mp.pruneAccountPoolAfterRollback()
+	}
 	mp.notifyDelete(popped)
+	if mp.accountPool != nil && len(apBatches) > 0 {
+		mp.accountPool.notifyDeletionBatches(apBatches)
+	}
 	return nil
 }
 
@@ -1700,9 +1779,18 @@ func (mp *MomentumPool) RollbackToDeferred(targetHeight uint64) (*DeferredChainE
 	}
 	mp.opMu.Unlock()
 
+	var apBatches []accountDeletionBatch
+	if mp.accountPool != nil && !mp.accountPool.ReorgWindowOpen() {
+		mp.accountPoolNeedsPrune.Store(false)
+		mp.accountPool.consumeRollbackPruneDirty()
+		mp.accountPool.consumeForceAddDirty()
+		apBatches = mp.pruneAccountPoolAfterRollback()
+	}
+
 	return &DeferredChainEvents{
-		mp:      mp,
-		deleted: popped,
+		mp:        mp,
+		deleted:   popped,
+		apBatches: apBatches,
 	}, nil
 }
 

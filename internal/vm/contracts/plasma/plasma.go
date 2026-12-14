@@ -407,7 +407,10 @@ func (m *CancelFuseMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom
 	}
 	info, err := GetFusionInfo(ctx, sendBlock.Address, id)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, vmerr.ErrDataNonExistent) {
+			return nil, err
+		}
+		return nil, vmerr.InternalError(err)
 	}
 	if frontier.Height < info.ExpirationHeight {
 		return nil, vmerr.RevokeNotDue
@@ -415,18 +418,20 @@ func (m *CancelFuseMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom
 
 	curFused, err := GetFusedAmount(ctx, info.Beneficiary)
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
+	// Pre-spork matches go-zenon CancelFuseMethod.ReceiveBlock + math.U256 ABI pack;
+	// post-spork rejects fused-amount underflow (#160).
 	nextFused, underflow := curFused.Sub(info.Amount)
-	if underflow {
-		return nil, errPlasmaUnderflow
+	if abi_common.IsConsensusHardeningEnforced(ctx) && underflow {
+		return nil, vmerr.ErrInsufficientBalance
 	}
 	// Deletes [0x02] || beneficiary when nextFused == 0 so ChainCache writes [] zero-marker.
 	if err := SaveFusedAmount(ctx, info.Beneficiary, nextFused); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	if err := DeleteFusionInfo(ctx, sendBlock.Address, id); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	blk := ctx.EmitContractSend(sendBlock.Address, types.QsrTokenStandard, info.Amount, nil)
 	return []*nom.AccountBlock{blk}, nil

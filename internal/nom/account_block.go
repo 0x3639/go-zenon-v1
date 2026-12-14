@@ -330,16 +330,7 @@ func rlpUint256Size(v common.Uint256) uint64 {
 	return 1 + uint64((bl+7)/8)
 }
 
-// SerializeProto serializes ab into canonical Zenon AccountBlockProto wire bytes
-// (tags 1..15, skipping tag 16, 17..23; spec/03 §3.1.2) in O(N) linear time
-// using 2-pass sizing + single-buffer iterative streaming up to MaxDescendantDepth (10,000).
-func (ab *AccountBlock) SerializeProto() ([]byte, error) {
-	nodes, err := flattenAccountBlockBFS(ab)
-	if err != nil {
-		return nil, err
-	}
-
-	// Pass 1 (bottom-up): compute exact serialized byte length of each node.
+func computeAccountBlockProtoSizes(nodes []bfsNode, includeDerivedPlasma bool) []int {
 	msgLen := make([]int, len(nodes))
 	for i := len(nodes) - 1; i >= 0; i-- {
 		node := nodes[i]
@@ -380,11 +371,13 @@ func (ab *AccountBlock) SerializeProto() ([]byte, error) {
 		if b.Difficulty != 0 {
 			sz += 2 + proto.SizeVarint(b.Difficulty)
 		}
-		if b.BasePlasma != 0 {
-			sz += 2 + proto.SizeVarint(b.BasePlasma)
-		}
-		if b.TotalPlasma != 0 {
-			sz += 2 + proto.SizeVarint(b.TotalPlasma)
+		if includeDerivedPlasma {
+			if b.BasePlasma != 0 {
+				sz += 2 + proto.SizeVarint(b.BasePlasma)
+			}
+			if b.TotalPlasma != 0 {
+				sz += 2 + proto.SizeVarint(b.TotalPlasma)
+			}
 		}
 		if len(b.PublicKey) > 0 {
 			sz += 2 + proto.SizeBytes(len(b.PublicKey))
@@ -394,6 +387,33 @@ func (ab *AccountBlock) SerializeProto() ([]byte, error) {
 		}
 		msgLen[i] = sz
 	}
+	return msgLen
+}
+
+// ProtoSizeMinExecuted computes a conservative lower bound on the canonical
+// post-execution AccountBlockProto byte length by omitting execution-derived
+// plasma fields (BasePlasma, TotalPlasma), which are excluded from ComputeHash
+// and overwritten during VM execution.
+func (ab *AccountBlock) ProtoSizeMinExecuted() (int, error) {
+	nodes, err := flattenAccountBlockBFS(ab)
+	if err != nil {
+		return 0, err
+	}
+	msgLen := computeAccountBlockProtoSizes(nodes, false)
+	return msgLen[0], nil
+}
+
+// SerializeProto serializes ab into canonical Zenon AccountBlockProto wire bytes
+// (tags 1..15, skipping tag 16, 17..23; spec/03 §3.1.2) in O(N) linear time
+// using 2-pass sizing + single-buffer iterative streaming up to MaxDescendantDepth (10,000).
+func (ab *AccountBlock) SerializeProto() ([]byte, error) {
+	nodes, err := flattenAccountBlockBFS(ab)
+	if err != nil {
+		return nil, err
+	}
+
+	// Pass 1 (bottom-up): compute exact serialized byte length of each node.
+	msgLen := computeAccountBlockProtoSizes(nodes, true)
 
 	// Pass 2 (top-down pre-order): stream directly into one pre-allocated buffer.
 	type emitFrame struct {
@@ -1015,7 +1035,7 @@ func decodeAccountBlockRLPStream(b []byte) (*AccountBlock, []byte, error) {
 		if blk.ToAddress, err = types.BytesToAddress(raw); err != nil {
 			return nil, nil, ErrInvalidAccountBlockRLP
 		}
-		if blk.Amount, rem, err = rlp.DecodeUint256Bounded(rem, 255); err != nil {
+		if blk.Amount, rem, err = rlp.DecodeUint256(rem); err != nil {
 			return nil, nil, err
 		}
 		if raw, rem, err = rlp.SplitString(rem); err != nil {
@@ -1349,8 +1369,7 @@ func (ab *AccountBlock) UnmarshalJSON(data []byte) error {
 				if !bytes.Equal(raw, []byte("null")) {
 					return jsonx.ErrInvalidJSON
 				}
-				f.blk.DescendantBlocks = append(f.blk.DescendantBlocks, nil)
-				continue
+				return errors.New("descendant block at index " + strconv.Itoa(len(f.blk.DescendantBlocks)) + " is null")
 			}
 			if err := cur.BeginObject(); err != nil {
 				return err

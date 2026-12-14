@@ -315,6 +315,7 @@ type accountPoolMomentumHelpers struct {
 	sporkIdx         *SporkIndex
 	chainCache       *cache.ChainCache
 	rollbackSeq      *atomic.Uint64
+	commitPublishSeq *atomic.Uint64
 	frontierHdrCache *atomic.Pointer[cachedMomentumHeader]
 }
 
@@ -346,8 +347,13 @@ type AccountPool struct {
 	momHelpers atomic.Pointer[accountPoolMomentumHelpers]
 	// forceAddDirty asks MomentumPool to run a recency prune on its next commit.
 	// It is set when blocks enter without the admission recency check (force-add,
-	// snapshot restore) and when a prune keeps a block it could not judge.
+	// snapshot restore) and when a recency prune keeps a block it could not judge.
 	forceAddDirty atomic.Bool
+	// rollbackPruneDirty asks MomentumPool to retry a full rollback prune on its
+	// next commit (including before DynamicPlasmaSpork activates). It is set when
+	// a rollback prune cannot judge a retained entry due to a transient read error
+	// or cannot construct an AcknowledgementRequirement.
+	rollbackPruneDirty atomic.Bool
 
 	// earliestExpiryHeight is a conservative lower bound on the earliest
 	// canonical momentum height at which any tracked non-embedded account's
@@ -387,6 +393,21 @@ func (ap *AccountPool) consumeForceAddDirty() bool {
 	return ap.forceAddDirty.Swap(false)
 }
 
+func (ap *AccountPool) consumeRollbackPruneDirty() bool {
+	if ap == nil {
+		return false
+	}
+	return ap.rollbackPruneDirty.Swap(false)
+}
+
+// MarkRollbackPruneDirty schedules a full post-rollback AccountPool prune on
+// the next momentum commit (even before DynamicPlasmaSpork is active).
+func (ap *AccountPool) MarkRollbackPruneDirty() {
+	if ap != nil {
+		ap.rollbackPruneDirty.Store(true)
+	}
+}
+
 // attachMomentumHelpers wires MomentumPool's SporkIndex and ChainCache into ap
 // so non-forced AddAccountBlockTransaction recency checks stay lock-free/O(1).
 func (ap *AccountPool) attachMomentumHelpers(sporkIdx *SporkIndex, cc *cache.ChainCache) {
@@ -398,6 +419,10 @@ func (ap *AccountPool) attachMomentumHelpersWithRollbackSeq(sporkIdx *SporkIndex
 }
 
 func (ap *AccountPool) attachMomentumHelpersWithHeaderCache(sporkIdx *SporkIndex, cc *cache.ChainCache, rollbackSeq *atomic.Uint64, frontierHdrCache *atomic.Pointer[cachedMomentumHeader]) {
+	ap.attachMomentumHelpersWithSeqs(sporkIdx, cc, rollbackSeq, nil, frontierHdrCache)
+}
+
+func (ap *AccountPool) attachMomentumHelpersWithSeqs(sporkIdx *SporkIndex, cc *cache.ChainCache, rollbackSeq, commitPublishSeq *atomic.Uint64, frontierHdrCache *atomic.Pointer[cachedMomentumHeader]) {
 	if ap == nil {
 		return
 	}
@@ -405,6 +430,7 @@ func (ap *AccountPool) attachMomentumHelpersWithHeaderCache(sporkIdx *SporkIndex
 		sporkIdx:         sporkIdx,
 		chainCache:       cc,
 		rollbackSeq:      rollbackSeq,
+		commitPublishSeq: commitPublishSeq,
 		frontierHdrCache: frontierHdrCache,
 	})
 }
@@ -737,6 +763,38 @@ func (ap *AccountPool) GetUncommittedAccountBlocksByAddress(addr types.Address) 
 	return out
 }
 
+// GetUncommittedAccountBlocksExpanded returns deep copies of all uncommitted
+// blocks for addr in ascending height order, expanding any ContractSend
+// DescendantBlocks in slice order immediately before their parent
+// ContractReceive (matching go-zenon accountPool.GetUncommittedAccountBlocksByAddress).
+func (ap *AccountPool) GetUncommittedAccountBlocksExpanded(addr types.Address) []*nom.AccountBlock {
+	ap.mu.RLock()
+	defer ap.mu.RUnlock()
+	mgr, ok := ap.managers[addr]
+	if !ok || len(mgr.entries) == 0 {
+		return nil
+	}
+	total := len(mgr.entries)
+	for _, e := range mgr.entries {
+		if e.block != nil {
+			total += len(e.block.DescendantBlocks)
+		}
+	}
+	out := make([]*nom.AccountBlock, 0, total)
+	for _, e := range mgr.entries {
+		if e.block == nil {
+			continue
+		}
+		for _, d := range e.block.DescendantBlocks {
+			if d != nil {
+				out = append(out, d.Copy())
+			}
+		}
+		out = append(out, e.block.Copy())
+	}
+	return out
+}
+
 // SnapshotUncommittedUserBlocks returns deep copies of up to maxBlocks
 // uncommitted blocks for non-embedded addr in ascending height order paired
 // with their admission momentum height. Returns nil on miss or embedded addr
@@ -1012,6 +1070,71 @@ func (ap *AccountPool) GetFrontierAccountStore(addr types.Address) (*AccountStor
 		applyPatchToOverlay(ov, entries[i].storedPatch)
 	}
 	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), ap.releaseFuncFor(view)
+}
+
+// FrontierAccountStoreOverMomentumStoreErr returns a read-only AccountStore at
+// addr's latest state (ms's committed frontier + any uncommitted AccountPool
+// blocks linking cleanly to it) WITHOUT acquiring an extra FrontierView,
+// returning an error if reading addr's committed frontier identifier fails.
+func (ap *AccountPool) FrontierAccountStoreOverMomentumStoreErr(ms *MomentumStore, addr types.Address) (*AccountStore, error) {
+	if ms == nil {
+		return nil, nil
+	}
+	if ap == nil {
+		return ms.GetAccountStore(addr), nil
+	}
+	ap.mu.RLock()
+	mgr, ok := ap.managers[addr]
+	if !ok || len(mgr.entries) == 0 {
+		ap.mu.RUnlock()
+		return ms.GetAccountStore(addr), nil
+	}
+	entries := make([]uncommittedEntry, len(mgr.entries))
+	copy(entries, mgr.entries)
+	ap.mu.RUnlock()
+
+	baseAS := ms.GetAccountStore(addr)
+	committedHH, err := baseAS.Identifier()
+	if err != nil {
+		return nil, err
+	}
+
+	startIdx := 0
+	for startIdx < len(entries) && entries[startIdx].block.Height <= committedHH.Height {
+		startIdx++
+	}
+	if startIdx < len(entries) {
+		prevH, prevHeight, _, linkErr := blockLinkInfo(entries[startIdx].block)
+		if linkErr != nil || prevH != committedHH.Hash || prevHeight != committedHH.Height {
+			startIdx = len(entries)
+		}
+	}
+	if startIdx >= len(entries) {
+		return baseAS, nil
+	}
+
+	pref := AccountStorePrefix(addr)
+	ov := storage.NewFlatOverlay(ms.KVReader(), nil, pref[:])
+	for i := startIdx; i < len(entries); i++ {
+		applyPatchToOverlay(ov, entries[i].storedPatch)
+	}
+	return NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil), nil
+}
+
+// FrontierAccountStoreOverMomentumStore returns a read-only AccountStore at
+// addr's latest state (ms's committed frontier + any uncommitted AccountPool
+// blocks linking cleanly to it) WITHOUT acquiring an extra FrontierView, so
+// ms's own lifetime governs the returned store with zero extra view releases
+// and zero allocations on uncommitted misses.
+func (ap *AccountPool) FrontierAccountStoreOverMomentumStore(ms *MomentumStore, addr types.Address) *AccountStore {
+	as, err := ap.FrontierAccountStoreOverMomentumStoreErr(ms, addr)
+	if err != nil {
+		if ms == nil {
+			return nil
+		}
+		return ms.GetAccountStore(addr)
+	}
+	return as
 }
 
 // GetAccountStore returns a read-only AccountStore positioned at exact state
@@ -2342,22 +2465,21 @@ func (ap *AccountPool) PruneStaleUncommittedDeferred(req *AcknowledgementRequire
 // prunes once more, and keeps doing so until every kept block gets a verdict.
 // Without it a block that turned stale during a transient read failure would
 // sit in the pool until an unrelated rollback or spork change.
-func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequirement) ([]accountDeletionBatch, int) {
-	if req == nil || !req.Active() {
-		return nil, 0
-	}
+type stalePruneAction struct {
+	addr    types.Address
+	mgr     *accountManager
+	keptLen int
+	evicted []*nom.AccountBlock
+}
 
-	var batches []accountDeletionBatch
-	totalEvicted := 0
+func (ap *AccountPool) planPruneStaleLocked(req *AcknowledgementRequirement) ([]stalePruneAction, bool) {
+	if req == nil || !req.Active() || len(ap.managers) == 0 {
+		return nil, false
+	}
+	var actions []stalePruneAction
 	rearm := false
-
-	ap.mu.Lock()
-	if len(ap.managers) == 0 {
-		ap.mu.Unlock()
-		return nil, 0
-	}
 	for addr, mgr := range ap.managers {
-		if len(mgr.entries) == 0 || types.IsEmbeddedAddress(addr) {
+		if mgr == nil || len(mgr.entries) == 0 || types.IsEmbeddedAddress(addr) {
 			continue
 		}
 		blocks := make([]*nom.AccountBlock, len(mgr.entries))
@@ -2375,21 +2497,462 @@ func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequire
 		for i, b := range evicted {
 			evCopy[i] = b.Copy()
 		}
-		batches = append(batches, accountDeletionBatch{addr: addr, deleted: evCopy})
-		totalEvicted += len(evicted)
+		actions = append(actions, stalePruneAction{
+			addr:    addr,
+			mgr:     mgr,
+			keptLen: len(kept),
+			evicted: evCopy,
+		})
+	}
+	return actions, rearm
+}
 
-		if len(kept) == 0 {
-			ap.removeManagerLocked(addr, mgr)
+func (ap *AccountPool) applyPruneStaleLocked(actions []stalePruneAction) ([]accountDeletionBatch, int) {
+	if len(actions) == 0 {
+		return nil, 0
+	}
+	batches := make([]accountDeletionBatch, 0, len(actions))
+	totalEvicted := 0
+	for _, act := range actions {
+		batches = append(batches, accountDeletionBatch{addr: act.addr, deleted: act.evicted})
+		totalEvicted += len(act.evicted)
+		if act.keptLen == 0 {
+			ap.removeManagerLocked(act.addr, act.mgr)
 		} else {
-			ap.addBlocksLocked(addr, -(len(mgr.entries) - len(kept)))
-			clear(mgr.entries[len(kept):])
-			mgr.entries = mgr.entries[:len(kept)]
+			ap.addBlocksLocked(act.addr, -(len(act.mgr.entries) - act.keptLen))
+			clear(act.mgr.entries[act.keptLen:])
+			act.mgr.entries = act.mgr.entries[:act.keptLen]
 		}
 	}
+	return batches, totalEvicted
+}
+
+func (ap *AccountPool) pruneStaleUncommittedDeferred(req *AcknowledgementRequirement) ([]accountDeletionBatch, int) {
+	if req == nil || !req.Active() {
+		return nil, 0
+	}
+
+	ap.mu.Lock()
+	actions, rearm := ap.planPruneStaleLocked(req)
+	batches, totalEvicted := ap.applyPruneStaleLocked(actions)
 	if rearm {
 		ap.forceAddDirty.Store(true)
 	}
 	ap.mu.Unlock()
+	return batches, totalEvicted
+}
+
+// pruneStaleAtLiveFrontierDeferred acquires the live canonical frontier
+// MomentumStore UNDER ap.mu (guarded by ReorgWindowOpen and MomentumPool's
+// rollbackSeq seqlock) and stages eviction decisions before validating
+// rollbackSeq so neither a concurrent commit+admission nor a concurrent
+// rollback can cause false eviction against a stale snapshot.
+func (ap *AccountPool) pruneStaleAtLiveFrontierDeferred(acquireMS func() (*MomentumStore, func())) ([]accountDeletionBatch, int) {
+	if acquireMS == nil {
+		return nil, 0
+	}
+	var rollbackSeq, commitPublishSeq *atomic.Uint64
+	if h := ap.momHelpers.Load(); h != nil {
+		rollbackSeq = h.rollbackSeq
+		commitPublishSeq = h.commitPublishSeq
+	}
+
+	ap.mu.Lock()
+	if ap.reorgWindows > 0 || ap.ReorgWindowOpen() {
+		ap.forceAddDirty.Store(true)
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	if len(ap.managers) == 0 {
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	var seqBefore, pubBefore uint64
+	if rollbackSeq != nil {
+		seqBefore = rollbackSeq.Load()
+		if seqBefore&1 != 0 {
+			ap.forceAddDirty.Store(true)
+			ap.mu.Unlock()
+			return nil, 0
+		}
+	}
+	if commitPublishSeq != nil {
+		pubBefore = commitPublishSeq.Load()
+		if pubBefore&1 != 0 {
+			ap.forceAddDirty.Store(true)
+			ap.mu.Unlock()
+			return nil, 0
+		}
+	}
+	ms, release := acquireMS()
+	if ms == nil {
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	req, err := NewAcknowledgementRequirement(ms)
+	if err != nil {
+		ap.forceAddDirty.Store(true)
+		release()
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	if !req.Active() {
+		release()
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	actions, rearm := ap.planPruneStaleLocked(req)
+	if (rollbackSeq != nil && rollbackSeq.Load() != seqBefore) ||
+		(commitPublishSeq != nil && commitPublishSeq.Load() != pubBefore) {
+		ap.forceAddDirty.Store(true)
+		release()
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	batches, totalEvicted := ap.applyPruneStaleLocked(actions)
+	if rearm {
+		ap.forceAddDirty.Store(true)
+	}
+	release()
+	ap.mu.Unlock()
+	return batches, totalEvicted
+}
+
+// MarkPruneDirty schedules a full AccountPool stale-block prune on the next
+// momentum commit.
+func (ap *AccountPool) MarkPruneDirty() {
+	if ap != nil {
+		ap.forceAddDirty.Store(true)
+	}
+}
+
+type rollbackPruneAction struct {
+	addr            types.Address
+	mgr             *accountManager
+	evictAll        bool
+	keepStart       int
+	confirmedHeight uint64
+	cutIdx          int
+}
+
+// PruneAfterRollbackDeferred reconciles all uncommitted user and embedded
+// accounts against the post-rollback canonical MomentumStore ms (and optional
+// AcknowledgementRequirement req), evicting confirmed prefixes, chains whose
+// predecessor or FromBlockHash or MomentumAcknowledged was orphaned by the
+// rollback, and stale acknowledgements, without invoking listeners under locks.
+func (ap *AccountPool) PruneAfterRollbackDeferred(ms *MomentumStore, req *AcknowledgementRequirement) (evicted int, notify func()) {
+	batches, evicted := ap.pruneAfterRollbackDeferred(ms, req)
+	if len(batches) == 0 {
+		return evicted, func() {}
+	}
+	return evicted, func() { ap.notifyDeletionBatches(batches) }
+}
+
+func (ap *AccountPool) pruneAfterRollbackDeferred(ms *MomentumStore, req *AcknowledgementRequirement) ([]accountDeletionBatch, int) {
+	if ms == nil {
+		return nil, 0
+	}
+
+	ap.mu.Lock()
+	actions, rearm := ap.planPruneAfterRollbackLocked(ms, req)
+	batches, totalEvicted := ap.applyPruneAfterRollbackLocked(actions)
+	if rearm {
+		ap.rollbackPruneDirty.Store(true)
+	}
+	ap.mu.Unlock()
+	return batches, totalEvicted
+}
+
+// pruneAfterRollbackAtLiveFrontierDeferred acquires the live canonical frontier
+// MomentumStore UNDER ap.mu (guarded by ReorgWindowOpen and MomentumPool's
+// rollbackSeq seqlock) and stages eviction decisions before validating
+// rollbackSeq so neither a concurrent commit+admission nor a concurrent
+// rollback (including a compensating rollback on commit publication failure)
+// can cause destructive eviction against a stale snapshot.
+func (ap *AccountPool) pruneAfterRollbackAtLiveFrontierDeferred(acquireMS func() (*MomentumStore, func())) ([]accountDeletionBatch, int) {
+	if acquireMS == nil {
+		return nil, 0
+	}
+	var rollbackSeq, commitPublishSeq *atomic.Uint64
+	if h := ap.momHelpers.Load(); h != nil {
+		rollbackSeq = h.rollbackSeq
+		commitPublishSeq = h.commitPublishSeq
+	}
+
+	ap.mu.Lock()
+	if ap.reorgWindows > 0 || ap.ReorgWindowOpen() {
+		ap.rollbackPruneDirty.Store(true)
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	if len(ap.managers) == 0 {
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	var seqBefore, pubBefore uint64
+	if rollbackSeq != nil {
+		seqBefore = rollbackSeq.Load()
+		if seqBefore&1 != 0 {
+			ap.rollbackPruneDirty.Store(true)
+			ap.mu.Unlock()
+			return nil, 0
+		}
+	}
+	if commitPublishSeq != nil {
+		pubBefore = commitPublishSeq.Load()
+		if pubBefore&1 != 0 {
+			ap.rollbackPruneDirty.Store(true)
+			ap.mu.Unlock()
+			return nil, 0
+		}
+	}
+	ms, release := acquireMS()
+	if ms == nil {
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	req, err := NewAcknowledgementRequirement(ms)
+	if err != nil {
+		ap.rollbackPruneDirty.Store(true)
+		release()
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	actions, rearm := ap.planPruneAfterRollbackLocked(ms, req)
+	if (rollbackSeq != nil && rollbackSeq.Load() != seqBefore) ||
+		(commitPublishSeq != nil && commitPublishSeq.Load() != pubBefore) {
+		ap.rollbackPruneDirty.Store(true)
+		release()
+		ap.mu.Unlock()
+		return nil, 0
+	}
+	batches, totalEvicted := ap.applyPruneAfterRollbackLocked(actions)
+	if rearm {
+		ap.rollbackPruneDirty.Store(true)
+	}
+	release()
+	ap.mu.Unlock()
+	return batches, totalEvicted
+}
+
+func (ap *AccountPool) planPruneAfterRollbackLocked(ms *MomentumStore, req *AcknowledgementRequirement) ([]rollbackPruneAction, bool) {
+	if len(ap.managers) == 0 {
+		return nil, false
+	}
+
+	var actions []rollbackPruneAction
+	rearm := false
+
+	frontierHH, fErr := ms.Identifier()
+	if fErr != nil {
+		return nil, true
+	}
+	// Resetting the chain to height 0 (genesis removed) invalidates every pending
+	// uncommitted chain regardless of its acknowledged height or spork state.
+	if frontierHH.Height == 0 {
+		for addr, mgr := range ap.managers {
+			if mgr == nil || len(mgr.entries) == 0 {
+				continue
+			}
+			actions = append(actions, rollbackPruneAction{
+				addr:     addr,
+				mgr:      mgr,
+				evictAll: true,
+			})
+		}
+		return actions, false
+	}
+
+	for addr, mgr := range ap.managers {
+		if mgr == nil || len(mgr.entries) == 0 {
+			continue
+		}
+
+		committedHH, err := ms.GetAccountStore(addr).Identifier()
+		if err != nil {
+			rearm = true
+			continue
+		}
+
+		keepStart := 0
+		for keepStart < len(mgr.entries) && mgr.entries[keepStart].block.Height <= committedHH.Height {
+			keepStart++
+		}
+		remaining := mgr.entries[keepStart:]
+		if len(remaining) == 0 {
+			actions = append(actions, rollbackPruneAction{
+				addr:     addr,
+				mgr:      mgr,
+				evictAll: true,
+			})
+			continue
+		}
+		prevHash, prevHeight, startHeight, linkErr := blockLinkInfo(remaining[0].block)
+		if linkErr != nil || startHeight <= committedHH.Height || prevHash != committedHH.Hash || prevHeight != committedHH.Height {
+			actions = append(actions, rollbackPruneAction{
+				addr:     addr,
+				mgr:      mgr,
+				evictAll: true,
+			})
+			continue
+		}
+
+		isEmb := types.IsEmbeddedAddress(addr)
+		cutIdx := -1
+		for i, e := range remaining {
+			b := e.block
+			if b == nil {
+				cutIdx = i
+				break
+			}
+			if b.MomentumAcknowledged != types.ZeroHashHeight {
+				canon, cErr := ms.IsCanonical(b.MomentumAcknowledged)
+				if cErr != nil {
+					rearm = true
+					continue
+				}
+				if !canon {
+					cutIdx = i
+					break
+				}
+			}
+			if b.IsReceiveBlock() && b.FromBlockHash != types.ZeroHash {
+				confH, ok, fErr := ms.GetBlockConfirmationHeight(b.FromBlockHash)
+				if fErr != nil {
+					rearm = true
+					continue
+				}
+				if !ok || (b.MomentumAcknowledged.Height > 0 && confH > b.MomentumAcknowledged.Height) {
+					cutIdx = i
+					break
+				}
+				if b.BlockType == nom.BlockTypeContractReceive {
+					rcvd, rErr := ms.GetAccountStore(addr).IsReceived(b.FromBlockHash)
+					if rErr != nil {
+						rearm = true
+						continue
+					}
+					if rcvd {
+						cutIdx = i
+						break
+					}
+				}
+			}
+			if !isEmb && req != nil && req.Active() {
+				chkErr := req.Check(b)
+				if IsAcknowledgementRejection(chkErr) {
+					cutIdx = i
+					break
+				}
+				if chkErr != nil {
+					rearm = true
+				}
+			}
+		}
+
+		if cutIdx == 0 {
+			actions = append(actions, rollbackPruneAction{
+				addr:     addr,
+				mgr:      mgr,
+				evictAll: true,
+			})
+			continue
+		}
+
+		if keepStart == 0 && cutIdx < 0 {
+			continue
+		}
+
+		var confirmedHeight uint64
+		if keepStart > 0 && !isEmb {
+			if committedHH.Hash != types.ZeroHash {
+				confH, ok, chErr := ms.GetBlockConfirmationHeight(committedHH.Hash)
+				if chErr != nil {
+					rearm = true
+					confirmedHeight = frontierHH.Height
+				} else if ok && confH > 0 {
+					confirmedHeight = confH
+				} else {
+					confirmedHeight = frontierHH.Height
+				}
+			} else {
+				confirmedHeight = frontierHH.Height
+			}
+		}
+
+		actions = append(actions, rollbackPruneAction{
+			addr:            addr,
+			mgr:             mgr,
+			keepStart:       keepStart,
+			confirmedHeight: confirmedHeight,
+			cutIdx:          cutIdx,
+		})
+	}
+
+	return actions, rearm
+}
+
+func (ap *AccountPool) applyPruneAfterRollbackLocked(actions []rollbackPruneAction) ([]accountDeletionBatch, int) {
+	if len(actions) == 0 {
+		return nil, 0
+	}
+	batches := make([]accountDeletionBatch, 0, len(actions))
+	totalEvicted := 0
+
+	for _, act := range actions {
+		mgr := act.mgr
+		if mgr == nil || len(mgr.entries) == 0 {
+			continue
+		}
+		var del []*nom.AccountBlock
+		if act.evictAll {
+			del = make([]*nom.AccountBlock, 0, len(mgr.entries))
+			for _, e := range mgr.entries {
+				if e.block != nil {
+					del = append(del, e.block.Copy())
+				}
+			}
+			ap.removeManagerLocked(act.addr, mgr)
+		} else {
+			if act.keepStart > 0 {
+				for i := 0; i < act.keepStart; i++ {
+					if mgr.entries[i].block != nil {
+						del = append(del, mgr.entries[i].block.Copy())
+					}
+				}
+				remaining := mgr.entries[act.keepStart:]
+				ap.addBlocksLocked(act.addr, -act.keepStart)
+				trimmed := make([]uncommittedEntry, len(remaining))
+				copy(trimmed, remaining)
+				clear(mgr.entries)
+				mgr.entries = trimmed
+				if act.confirmedHeight > 0 {
+					mgr.headSinceHeight = act.confirmedHeight
+					ap.noteHeadSinceLocked(act.addr, act.confirmedHeight)
+				}
+			}
+			if act.cutIdx >= 0 && act.cutIdx < len(mgr.entries) {
+				for j := act.cutIdx; j < len(mgr.entries); j++ {
+					if mgr.entries[j].block != nil {
+						del = append(del, mgr.entries[j].block.Copy())
+					}
+				}
+				if act.cutIdx == 0 {
+					ap.removeManagerLocked(act.addr, mgr)
+				} else {
+					ap.addBlocksLocked(act.addr, -(len(mgr.entries) - act.cutIdx))
+					clear(mgr.entries[act.cutIdx:])
+					mgr.entries = mgr.entries[:act.cutIdx]
+				}
+			}
+		}
+
+		if len(del) > 0 {
+			batches = append(batches, accountDeletionBatch{addr: act.addr, deleted: del})
+			totalEvicted += len(del)
+		}
+	}
+
 	return batches, totalEvicted
 }
 
@@ -2419,29 +2982,38 @@ func (ap *AccountPool) pruneExpiredUncommittedDeferred(currentHeight uint64) ([]
 	}
 
 	ap.mu.Lock()
-	batches, totalEvicted := ap.pruneExpiredLocked(currentHeight, nil, 0)
+	batches, totalEvicted := ap.pruneExpiredLocked(currentHeight, nil, 0, nil, 0)
 	ap.mu.Unlock()
 	return batches, totalEvicted
 }
 
 // pruneExpiredAtLiveFrontierDeferred prunes stalled user-block heads against
 // the live canonical FrontierView height read under ap.mu, validated with
-// MomentumPool's rollbackSeq seqlock so an un-fenced concurrent RollbackTo
-// cannot cause eviction at a rolled-back height.
+// MomentumPool's rollbackSeq and commitPublishSeq seqlocks so neither an
+// un-fenced concurrent RollbackTo nor a provisional commit that subsequently
+// fails can cause eviction at a non-final height.
 func (ap *AccountPool) pruneExpiredAtLiveFrontierDeferred(sporkIdx *SporkIndex) ([]accountDeletionBatch, int) {
 	if ap.uncommittedUserTTL == 0 || sporkIdx == nil {
 		return nil, 0
 	}
-	var rollbackSeq *atomic.Uint64
+	var rollbackSeq, commitPublishSeq *atomic.Uint64
 	if h := ap.momHelpers.Load(); h != nil {
 		rollbackSeq = h.rollbackSeq
+		commitPublishSeq = h.commitPublishSeq
 	}
 
 	ap.mu.Lock()
-	var seqBefore uint64
+	var seqBefore, pubBefore uint64
 	if rollbackSeq != nil {
 		seqBefore = rollbackSeq.Load()
 		if seqBefore&1 != 0 {
+			ap.mu.Unlock()
+			return nil, 0
+		}
+	}
+	if commitPublishSeq != nil {
+		pubBefore = commitPublishSeq.Load()
+		if pubBefore&1 != 0 {
 			ap.mu.Unlock()
 			return nil, 0
 		}
@@ -2462,12 +3034,12 @@ func (ap *AccountPool) pruneExpiredAtLiveFrontierDeferred(sporkIdx *SporkIndex) 
 		ap.mu.Unlock()
 		return nil, 0
 	}
-	batches, totalEvicted := ap.pruneExpiredLocked(curH, rollbackSeq, seqBefore)
+	batches, totalEvicted := ap.pruneExpiredLocked(curH, rollbackSeq, seqBefore, commitPublishSeq, pubBefore)
 	ap.mu.Unlock()
 	return batches, totalEvicted
 }
 
-func (ap *AccountPool) pruneExpiredLocked(currentHeight uint64, rollbackSeq *atomic.Uint64, seqBefore uint64) ([]accountDeletionBatch, int) {
+func (ap *AccountPool) pruneExpiredLocked(currentHeight uint64, rollbackSeq *atomic.Uint64, seqBefore uint64, commitPublishSeq *atomic.Uint64, pubBefore uint64) ([]accountDeletionBatch, int) {
 	if ap.evictOrder.Len() == 0 {
 		ap.earliestExpiryHeight.Store(0)
 		return nil, 0
@@ -2492,7 +3064,8 @@ func (ap *AccountPool) pruneExpiredLocked(currentHeight uint64, rollbackSeq *ato
 			}
 		}
 	}
-	if rollbackSeq != nil && rollbackSeq.Load() != seqBefore {
+	if (rollbackSeq != nil && rollbackSeq.Load() != seqBefore) ||
+		(commitPublishSeq != nil && commitPublishSeq.Load() != pubBefore) {
 		return nil, 0
 	}
 

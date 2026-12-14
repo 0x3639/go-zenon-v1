@@ -509,29 +509,38 @@ func (m *BurnMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Accou
 	}
 	info, err := GetTokenInfo(ctx, sendBlock.TokenStandard)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, vmerr.ErrDataNonExistent) {
+			return nil, err
+		}
+		return nil, vmerr.InternalError(err)
 	}
 	if !info.IsBurnable && info.Owner != sendBlock.Address {
 		return nil, vmerr.ErrPermissionDenied
 	}
 
-	nextSupply, underflow := info.TotalSupply.Sub(sendBlock.Amount)
-	if underflow {
-		return nil, vmerr.ErrTokenInvalidAmount
-	}
-	info.TotalSupply = nextSupply
+	// Pre-spork matches go-zenon BurnMethod.ReceiveBlock + math.U256 ABI pack
+	// (two's-complement wrap mod 2^256); post-spork rejects supply underflow (#160).
+	hardened := abi_common.IsConsensusHardeningEnforced(ctx)
 	if !info.IsMintable {
-		nextMax, maxUnderflow := info.MaxSupply.Sub(sendBlock.Amount)
-		if maxUnderflow {
+		nextMax, underflow := info.MaxSupply.Sub(sendBlock.Amount)
+		if hardened && underflow {
 			return nil, vmerr.ErrTokenInvalidAmount
 		}
 		info.MaxSupply = nextMax
 	}
+	nextTotal, underflow := info.TotalSupply.Sub(sendBlock.Amount)
+	if hardened && underflow {
+		return nil, vmerr.ErrTokenInvalidAmount
+	}
+	info.TotalSupply = nextTotal
 	if err := SaveTokenInfo(ctx, info); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	if err := ctx.SubBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
-		return nil, err
+		if errors.Is(err, vmerr.ErrInsufficientBalance) {
+			return nil, err
+		}
+		return nil, vmerr.InternalError(err)
 	}
 	return nil, nil
 }
