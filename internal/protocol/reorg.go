@@ -579,7 +579,7 @@ func (rm *ReorgManager) applyBatchInternal(
 			}
 		}
 		if len(fastBatch) <= pipeline.DefaultMaxBatchSize {
-			if ra, raErr := rm.pipe.Prefetch(ctx, fastBatch); raErr == nil {
+			if ra, raErr := rm.pipe.PrefetchPreverified(ctx, fastPre); raErr == nil {
 				readAhead = ra
 			}
 		}
