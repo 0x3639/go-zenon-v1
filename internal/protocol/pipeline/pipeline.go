@@ -183,6 +183,90 @@ func ValidateStructuralCorrespondence(dm *nom.DetailedMomentum) error {
 	return nil
 }
 
+const (
+	minParallelSingleMomentumBlocks = 64
+	// maxStageDescendantsPerRoot caps depth-1 ContractSend descendants inspected
+	// per embedded ContractReceive root in Stage-2 preverify and Stage-3 prefetch.
+	// Honest embedded contracts emit at most a small fixed set of descendants
+	// (typically 0..2, up to 20 in pre-spork Liquidity.Update); anything beyond
+	// this cap falls back seamlessly to uncached Stage-4 verification/reads with
+	// identical error precedence.
+	maxStageDescendantsPerRoot = 64
+)
+
+// isValidStageRoot reports whether a top-level block in DetailedMomentum.AccountBlocks
+// can legitimately reach account-block execution/verification in Stage 4.
+// Mirrors Stage-4 verifier rules (internal/vm/verifier/account_block.go):
+//   - UserSend / UserReceive must be non-embedded and carry zero descendants
+//     (Stage 4 rejects non-ContractReceive descendants with ErrABDescendantMustBeZero
+//     before checking hash/signature/PoW).
+//   - ContractReceive must be an embedded contract address.
+//   - Standalone top-level ContractSend is skipped by ApplyMomentum (and rejected
+//     externally with ErrABTypeInvalidExternal); invalid/genesis types fail Step 3
+//     (blockType) before reaching hash/signature/PoW.
+func isValidStageRoot(blk *nom.AccountBlock) bool {
+	if blk == nil {
+		return false
+	}
+	switch blk.BlockType {
+	case nom.BlockTypeUserSend, nom.BlockTypeUserReceive:
+		return !types.IsEmbeddedAddress(blk.Address) && len(blk.DescendantBlocks) == 0
+	case nom.BlockTypeContractReceive:
+		return types.IsEmbeddedAddress(blk.Address)
+	default:
+		return false
+	}
+}
+
+// isValidDepth1Descendant reports whether desc is a valid leaf depth-1
+// ContractSend descendant of an embedded ContractReceive root (matching
+// internal/vm/verifier/account_block.go:1238-1274).
+func isValidDepth1Descendant(root, desc *nom.AccountBlock) bool {
+	return desc != nil &&
+		desc.BlockType == nom.BlockTypeContractSend &&
+		types.IsEmbeddedAddress(desc.Address) &&
+		desc.Address == root.Address &&
+		len(desc.DescendantBlocks) == 0
+}
+
+// collectPreverifyTargets gathers the deduplicated set of blocks in blocks that
+// Stage 4 may consult in PreverifiedMomentum.Blocks without recursing past
+// depth-1 descendants of embedded ContractReceive roots (LUP-61).
+func collectPreverifyTargets(blocks []*nom.AccountBlock, contractRules bool) []*nom.AccountBlock {
+	if len(blocks) == 0 {
+		return nil
+	}
+	seen := make(map[*nom.AccountBlock]struct{}, len(blocks))
+	targets := make([]*nom.AccountBlock, 0, len(blocks))
+	addTarget := func(b *nom.AccountBlock) {
+		if _, dup := seen[b]; dup {
+			return
+		}
+		seen[b] = struct{}{}
+		targets = append(targets, b)
+	}
+
+	for _, blk := range blocks {
+		if !isValidStageRoot(blk) {
+			continue
+		}
+		addTarget(blk)
+		// Descend at most one level from top-level embedded ContractReceive
+		// roots, and only preverify depth-1 leaf embedded ContractSend
+		// descendants when post-14,567,887 contractReceiveRules enforce
+		// descendant hashes.
+		if contractRules && blk.BlockType == nom.BlockTypeContractReceive && len(blk.DescendantBlocks) > 0 {
+			limit := min(len(blk.DescendantBlocks), maxStageDescendantsPerRoot)
+			for _, desc := range blk.DescendantBlocks[:limit] {
+				if isValidDepth1Descendant(blk, desc) {
+					addTarget(desc)
+				}
+			}
+		}
+	}
+	return targets
+}
+
 // PreverifyDetailedMomentum executes Stage-2 stateless cryptographic checks on
 // dm outside all DB locks, attaching pointer-bound verdicts to Preverified.
 // Never aborts out-of-order: Stage 4 consults Preverified at the exact verifier
@@ -200,41 +284,22 @@ func PreverifyDetailedMomentum(dm *nom.DetailedMomentum, params *common.Protocol
 	}
 
 	pm := verifier.PreverifyMomentum(dm.Momentum)
-	if len(dm.AccountBlocks) > 0 {
-		pm.Blocks = make(map[*nom.AccountBlock]*verifier.PreverifiedBlock, len(dm.AccountBlocks))
-		contractRules := vmerr.ContractReceiveRulesActiveWithParams(params, dm.Momentum.Height)
-		// Iterative explicit stack guarantees O(1) Go stack depth up to MaxDescendantDepth.
-		stack := make([]*nom.AccountBlock, 0, len(dm.AccountBlocks))
-		for _, blk := range dm.AccountBlocks {
-			if blk != nil {
-				stack = append(stack, blk)
-			}
-		}
-		for len(stack) > 0 {
-			blk := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if _, seen := pm.Blocks[blk]; seen {
-				continue
-			}
-			// Pre-verify all non-ContractSend blocks, and also ContractSend descendants
-			// once post-14,567,887 contract receive rules enforce descendant hashes.
-			if blk.BlockType != nom.BlockTypeContractSend || contractRules {
-				pm.Blocks[blk] = verifier.PreverifyAccountBlock(blk)
-			}
-			if len(blk.DescendantBlocks) > 0 {
-				for _, desc := range blk.DescendantBlocks {
-					if desc != nil {
-						stack = append(stack, desc)
-					}
-				}
-			}
-		}
-	}
 	out.Preverified = pm
+	if out.StructErr != nil || !pm.HashOK || !pm.SigOK || len(dm.AccountBlocks) == 0 {
+		return out
+	}
+
+	contractRules := vmerr.ContractReceiveRulesActiveWithParams(params, dm.Momentum.Height)
+	targets := collectPreverifyTargets(dm.AccountBlocks, contractRules)
+	if len(targets) == 0 {
+		return out
+	}
+	pm.Blocks = make(map[*nom.AccountBlock]*verifier.PreverifiedBlock, len(targets))
+	for _, blk := range targets {
+		pm.Blocks[blk] = verifier.PreverifyAccountBlock(blk)
+	}
 	return out
 }
-
-const minParallelSingleMomentumBlocks = 64
 
 // preverifyDetailedMomentumParallel executes Stage-2 stateless cryptographic
 // checks on a single DetailedMomentum, fanning out per-block PreverifyAccountBlock
@@ -246,10 +311,10 @@ func preverifyDetailedMomentumParallel(
 	params *common.ProtocolParams,
 	workers int,
 ) (*PreverifiedDetailed, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if workers <= 1 || dm == nil || dm.Momentum == nil || len(dm.AccountBlocks) < minParallelSingleMomentumBlocks {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		return PreverifyDetailedMomentum(dm, params), nil
 	}
 	if params == nil {
@@ -261,31 +326,15 @@ func preverifyDetailedMomentumParallel(
 		StructErr: ValidateStructuralCorrespondence(dm),
 	}
 	pm := verifier.PreverifyMomentum(dm.Momentum)
-	contractRules := vmerr.ContractReceiveRulesActiveWithParams(params, dm.Momentum.Height)
-
-	seen := make(map[*nom.AccountBlock]struct{}, len(dm.AccountBlocks))
-	targets := make([]*nom.AccountBlock, 0, len(dm.AccountBlocks))
-	stack := make([]*nom.AccountBlock, 0, len(dm.AccountBlocks))
-	for _, blk := range dm.AccountBlocks {
-		if blk != nil {
-			stack = append(stack, blk)
-		}
+	out.Preverified = pm
+	if out.StructErr != nil || !pm.HashOK || !pm.SigOK {
+		return out, nil
 	}
-	for len(stack) > 0 {
-		blk := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if _, ok := seen[blk]; ok {
-			continue
-		}
-		seen[blk] = struct{}{}
-		if blk.BlockType != nom.BlockTypeContractSend || contractRules {
-			targets = append(targets, blk)
-		}
-		for _, desc := range blk.DescendantBlocks {
-			if desc != nil {
-				stack = append(stack, desc)
-			}
-		}
+
+	contractRules := vmerr.ContractReceiveRulesActiveWithParams(params, dm.Momentum.Height)
+	targets := collectPreverifyTargets(dm.AccountBlocks, contractRules)
+	if len(targets) == 0 {
+		return out, nil
 	}
 
 	pm.Blocks = make(map[*nom.AccountBlock]*verifier.PreverifiedBlock, len(targets))
@@ -293,7 +342,6 @@ func preverifyDetailedMomentumParallel(
 		for _, blk := range targets {
 			pm.Blocks[blk] = verifier.PreverifyAccountBlock(blk)
 		}
-		out.Preverified = pm
 		return out, nil
 	}
 
@@ -571,7 +619,8 @@ func PrefetchBatch(
 		workers = MaxPrefetchWorkers
 	}
 
-	// Collect deduplicated primary keys from all blocks and descendants in batch.
+	// Collect deduplicated primary keys from valid top-level blocks and depth-1
+	// embedded ContractSend descendants of embedded ContractReceive roots (LUP-61).
 	keySet := make(map[string][]byte, len(batch)*8)
 	addKey := func(k []byte) {
 		ks := string(k)
@@ -580,27 +629,19 @@ func PrefetchBatch(
 		}
 	}
 
-	// Always warm momentum frontier identifier and Plasma variables.
-	addKey([]byte{chain.KeyFrontierIdentifier})
-	addKey(makePlasmaVarsKey())
-
 	fromHashes := make(map[types.Hash]struct{})
 	touchedAddrs := make(map[types.Address]struct{})
+	validMomentums := 0
 
 	for _, dm := range batch {
-		if dm == nil {
+		if ValidateStructuralCorrespondence(dm) != nil {
 			continue
 		}
-		stack := make([]*nom.AccountBlock, 0, len(dm.AccountBlocks))
+		validMomentums++
 		for _, blk := range dm.AccountBlocks {
-			if blk != nil {
-				stack = append(stack, blk)
+			if !isValidStageRoot(blk) {
+				continue
 			}
-		}
-		for len(stack) > 0 {
-			blk := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-
 			if blk.Address != types.ZeroAddress {
 				touchedAddrs[blk.Address] = struct{}{}
 				addKey(makeAccountFrontierKey(blk.Address))
@@ -613,7 +654,7 @@ func PrefetchBatch(
 					addKey(makeMailboxSeqNumKey(blk.Address))
 				}
 			}
-			if blk.ToAddress != types.ZeroAddress {
+			if blk.IsSendBlock() && blk.ToAddress != types.ZeroAddress {
 				touchedAddrs[blk.ToAddress] = struct{}{}
 				addKey(makeAccountFrontierKey(blk.ToAddress))
 				addKey(makeZnnMirrorKey(blk.ToAddress))
@@ -624,7 +665,7 @@ func PrefetchBatch(
 					addKey(makeMailboxSeqNumKey(blk.ToAddress))
 				}
 			}
-			if blk.FromBlockHash != types.ZeroHash {
+			if blk.IsReceiveBlock() && blk.FromBlockHash != types.ZeroHash {
 				fromHashes[blk.FromBlockHash] = struct{}{}
 				addKey(makeHeaderByHashKey(blk.FromBlockHash))
 				addKey(makeConfHeightKey(blk.FromBlockHash))
@@ -633,13 +674,38 @@ func PrefetchBatch(
 					addKey(makeMailboxKey(blk.Address, chain.PrefixMailboxPending, blk.FromBlockHash))
 				}
 			}
-			for _, desc := range blk.DescendantBlocks {
-				if desc != nil {
-					stack = append(stack, desc)
+			// Descend at most one level from embedded ContractReceive roots;
+			// depth-1 ContractSend execution only reads the contract's own
+			// balance (same address as root) and an embedded receiver's
+			// mailbox sequencer count.
+			if blk.BlockType == nom.BlockTypeContractReceive && len(blk.DescendantBlocks) > 0 {
+				limit := min(len(blk.DescendantBlocks), maxStageDescendantsPerRoot)
+				for _, desc := range blk.DescendantBlocks[:limit] {
+					if !isValidDepth1Descendant(blk, desc) {
+						continue
+					}
+					if desc.TokenStandard != types.ZeroTokenStandard {
+						addKey(makeAccountBalanceKey(desc.Address, desc.TokenStandard))
+					}
+					if types.IsEmbeddedAddress(desc.ToAddress) {
+						addKey(makeMailboxSeqNumKey(desc.ToAddress))
+					}
 				}
 			}
 		}
 	}
+
+	if validMomentums == 0 {
+		return &ReadAheadCache{
+			anchorHeight: view.Height,
+			anchorHash:   view.Hash,
+		}, nil
+	}
+
+	// Always warm momentum frontier identifier and Plasma variables when at
+	// least one structurally valid momentum is in the batch.
+	addKey([]byte{chain.KeyFrontierIdentifier})
+	addKey(makePlasmaVarsKey())
 
 	keys := make([][]byte, 0, len(keySet))
 	for _, k := range keySet {
@@ -1017,6 +1083,30 @@ func (p *Pipeline) Preverify(ctx context.Context, batch []*nom.DetailedMomentum)
 	return PreverifyBatch(ctx, batch, p.preverifyWorkers, p.params)
 }
 
+func shouldPrefetchPreverified(it *PreverifiedDetailed) bool {
+	if it == nil || it.Detailed == nil || it.StructErr != nil {
+		return false
+	}
+	if it.Preverified != nil && (!it.Preverified.HashOK || !it.Preverified.SigOK) {
+		return false
+	}
+	return true
+}
+
+func filterPrefetchableBatch(items []*PreverifiedDetailed) []*nom.DetailedMomentum {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]*nom.DetailedMomentum, 0, len(items))
+	for _, it := range items {
+		if !shouldPrefetchPreverified(it) {
+			break
+		}
+		out = append(out, it.Detailed)
+	}
+	return out
+}
+
 // Prefetch executes Stage-3 parallel MVCC snapshot state prefetching on batch
 // outside L1 AcquireInsert() against the current committed FrontierView (P6-08).
 func (p *Pipeline) Prefetch(ctx context.Context, batch []*nom.DetailedMomentum) (*ReadAheadCache, error) {
@@ -1029,6 +1119,18 @@ func (p *Pipeline) Prefetch(ctx context.Context, batch []*nom.DetailedMomentum) 
 	}
 	defer view.Release()
 	return PrefetchBatch(ctx, view, batch, p.prefetchWorkers)
+}
+
+// PrefetchPreverified executes Stage-3 parallel MVCC snapshot state prefetching
+// over the valid Stage-2 prefix of pre outside L1 AcquireInsert(), skipping
+// momentums that already failed Stage-2 structural or hash/signature checks
+// (LUP-61).
+func (p *Pipeline) PrefetchPreverified(ctx context.Context, pre []*PreverifiedDetailed) (*ReadAheadCache, error) {
+	rawBatch := filterPrefetchableBatch(pre)
+	if len(rawBatch) == 0 {
+		return nil, nil
+	}
+	return p.Prefetch(ctx, rawBatch)
 }
 
 // ExecutePreverified runs Stages 3 and 4 over an already Stage-2 pre-verified
@@ -1318,26 +1420,24 @@ func (p *Pipeline) executeSingleChunk(
 		nowUnix = uint64(p.clock.Now().Unix())
 	}
 
-	rawBatch := make([]*nom.DetailedMomentum, len(items))
-	for i, it := range items {
-		if it != nil {
-			rawBatch[i] = it.Detailed
-		}
-	}
-
 	// Stage 3: Parallel MVCC FrontierView prefetching OUTSIDE AcquireInsert.
 	// Strictly read-only: populates ONLY ReadAheadCache (never HotStateCache).
+	// Skip items that already failed Stage-2 structural or momentum hash/sig
+	// verification so forged batches avoid wasted Pebble MVCC reads (LUP-61).
 	readAhead := opts.ReadAhead
 	if readAhead == nil && p.nomStore != nil {
-		prefView := p.nomStore.AcquireView()
-		if prefView != nil {
-			var err error
-			readAhead, err = PrefetchBatch(ctx, prefView, rawBatch, p.prefetchWorkers)
-			prefView.Release()
-			if err != nil {
-				return res, err
+		rawBatch := filterPrefetchableBatch(items)
+		if len(rawBatch) > 0 {
+			prefView := p.nomStore.AcquireView()
+			if prefView != nil {
+				var err error
+				readAhead, err = PrefetchBatch(ctx, prefView, rawBatch, p.prefetchWorkers)
+				prefView.Release()
+				if err != nil {
+					return res, err
+				}
+				res.PrefetchedKeys = readAhead.Len()
 			}
-			res.PrefetchedKeys = readAhead.Len()
 		}
 	} else if readAhead != nil {
 		res.PrefetchedKeys = readAhead.Len()
