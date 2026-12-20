@@ -9,13 +9,18 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/protocol/pipeline"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/token"
+	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
+	"github.com/0x3639/go-zenon-v1/internal/vm/verifier"
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
 
@@ -525,12 +530,19 @@ func TestLUP61_Stage2PreverifyBoundsDescendantTraversal(t *testing.T) {
 
 		runBothPreverifyPaths(t, producer, postRulesHeight, []*nom.AccountBlock{root}, func(t *testing.T, mode string, res *pipeline.PreverifiedDetailed, fillers []*nom.AccountBlock) {
 			// Cap is 64 depth-1 descendants per root (+ 1 root + fillers).
-			want := 1 + 64 + len(fillers)
+			const perRootCap = 64
+			want := 1 + perRootCap + len(fillers)
 			if len(res.Preverified.Blocks) != want {
 				t.Fatalf("%s: preverified block count = %d, want exact capped bound %d", mode, len(res.Preverified.Blocks), want)
 			}
 			if _, ok := res.Preverified.Blocks[descs[0]]; !ok {
 				t.Fatalf("%s: first valid depth-1 descendant should be preverified", mode)
+			}
+			if _, ok := res.Preverified.Blocks[descs[perRootCap-1]]; !ok {
+				t.Fatalf("%s: last in-cap depth-1 descendant (index %d) should be preverified", mode, perRootCap-1)
+			}
+			if _, ok := res.Preverified.Blocks[descs[perRootCap]]; ok {
+				t.Fatalf("%s: first excluded depth-1 descendant (index %d) must not be preverified", mode, perRootCap)
 			}
 			if _, ok := res.Preverified.Blocks[descs[wide-1]]; ok {
 				t.Fatalf("%s: descendant beyond per-root cap must not be preverified", mode)
@@ -566,23 +578,26 @@ func TestLUP61_Stage2PreverifyBoundsDescendantTraversal(t *testing.T) {
 					return res[0]
 				}
 
-				// 1. StructErr != nil (mismatched Content)
+				// 1. StructErr != nil (mismatched Content; hash & sig valid so StructErr is isolated)
 				dmStruct := makeSignedDetailedMomentum(producer, postRulesHeight, makeBlocks())
 				dmStruct.Momentum.Content = dmStruct.Momentum.Content[:1]
 				dmStruct.Momentum.Hash = dmStruct.Momentum.ComputeHash()
 				dmStruct.Momentum.Signature = ed25519.Sign(producer.priv, dmStruct.Momentum.Hash[:])
-				if res := runPreverify(dmStruct); res.StructErr == nil || len(res.Preverified.Blocks) != 0 {
-					t.Fatalf("StructErr case: StructErr=%v len(Blocks)=%d, want non-nil err and 0 blocks", res.StructErr, len(res.Preverified.Blocks))
+				if res := runPreverify(dmStruct); res.StructErr == nil || !res.Preverified.HashOK || !res.Preverified.SigOK || len(res.Preverified.Blocks) != 0 {
+					t.Fatalf("StructErr case: StructErr=%v HashOK=%v SigOK=%v len(Blocks)=%d, want non-nil err, true/true and 0 blocks",
+						res.StructErr, res.Preverified.HashOK, res.Preverified.SigOK, len(res.Preverified.Blocks))
 				}
 
-				// 2. !pm.HashOK
+				// 2. !pm.HashOK with valid signature over the altered hash (isolates HashOK guard)
 				dmBadHash := makeSignedDetailedMomentum(producer, postRulesHeight, makeBlocks())
 				dmBadHash.Momentum.Hash[0] ^= 0xff
-				if res := runPreverify(dmBadHash); res.Preverified.HashOK || len(res.Preverified.Blocks) != 0 {
-					t.Fatalf("bad Hash case: HashOK=%v len(Blocks)=%d, want false and 0 blocks", res.Preverified.HashOK, len(res.Preverified.Blocks))
+				dmBadHash.Momentum.Signature = ed25519.Sign(producer.priv, dmBadHash.Momentum.Hash[:])
+				if res := runPreverify(dmBadHash); res.Preverified.HashOK || !res.Preverified.SigOK || len(res.Preverified.Blocks) != 0 {
+					t.Fatalf("bad Hash case: HashOK=%v SigOK=%v len(Blocks)=%d, want false/true and 0 blocks",
+						res.Preverified.HashOK, res.Preverified.SigOK, len(res.Preverified.Blocks))
 				}
 
-				// 3. !pm.SigOK
+				// 3. !pm.SigOK (complementary control with HashOK=true)
 				dmBadSig := makeSignedDetailedMomentum(producer, postRulesHeight, makeBlocks())
 				dmBadSig.Momentum.Signature[0] ^= 0xff
 				if res := runPreverify(dmBadSig); !res.Preverified.HashOK || res.Preverified.SigOK || len(res.Preverified.Blocks) != 0 {
@@ -649,16 +664,30 @@ func TestLUP61_Stage3PrefetchBoundsDescendantTraversal(t *testing.T) {
 
 		dm := makeSignedDetailedMomentum(producer, 2, []*nom.AccountBlock{userRoot})
 
+		// Baseline: a structurally valid empty momentum on the same view warms
+		// only KeyFrontierIdentifier + PlasmaVars.
+		emptyDM := makeSignedDetailedMomentum(producer, 2, nil)
+		emptyBefore := nomEng.gets.Load()
+		emptyRA, err := pipeline.PrefetchBatch(context.Background(), view, []*nom.DetailedMomentum{emptyDM}, 4)
+		emptyReads := nomEng.gets.Load() - emptyBefore
+		if err != nil {
+			t.Fatalf("PrefetchBatch(empty): %v", err)
+		}
+
 		before := nomEng.gets.Load()
 		ra, err := pipeline.PrefetchBatch(context.Background(), view, []*nom.DetailedMomentum{dm}, 4)
 		reads := nomEng.gets.Load() - before
 		if err != nil {
 			t.Fatalf("PrefetchBatch: %v", err)
 		}
-		// Only the 2 baseline keys (KeyFrontierIdentifier + PlasmaVars); zero
-		// reads for the invalid UserSend root or any of its 2,000 descendants.
-		if reads > 4 || ra.Len() > 4 {
-			t.Fatalf("Stage-3 prefetch amplified reads on UserSend descendant chain: reads=%d cached=%d, want <= 4", reads, ra.Len())
+		// Must match the empty-momentum baseline: zero reads for the invalid
+		// UserSend root itself AND zero reads for any of its 2,000 descendants.
+		if reads != emptyReads || ra.Len() != emptyRA.Len() {
+			t.Fatalf("Stage-3 prefetch on invalid UserSend descendant chain: reads=%d cached=%d, want empty baseline reads=%d cached=%d",
+				reads, ra.Len(), emptyReads, emptyRA.Len())
+		}
+		if _, _, cached := ra.Get(testAccountFrontierKey(userRoot.Address)); cached {
+			t.Fatal("invalid UserSend root frontier key must not be prefetched")
 		}
 		for _, idx := range []int{0, 1, depth / 2, depth - 1} {
 			if _, _, cached := ra.Get(testAccountFrontierKey(descChain[idx].Address)); cached {
@@ -785,12 +814,29 @@ func TestLUP61_Stage3PrefetchBoundsDescendantTraversal(t *testing.T) {
 	})
 
 	t.Run("flat-wide-depth1-ContractSend-fanout-capped", func(t *testing.T) {
-		const wide = 500
+		const (
+			wide       = 500
+			perRootCap = 64
+		)
+		rootFrom := testHash(0x94, 1)
+
+		// Root-only control isolates the exact child-read budget above the
+		// baseline + ContractReceive root keys.
+		rootOnlyDM := makeSignedDetailedMomentum(producer, 2, []*nom.AccountBlock{
+			makeContractReceiveRoot(types.PillarContract, rootFrom, nil),
+		})
+		baseBefore := nomEng.gets.Load()
+		baseRA, err := pipeline.PrefetchBatch(context.Background(), view, []*nom.DetailedMomentum{rootOnlyDM}, 4)
+		baseReads := nomEng.gets.Load() - baseBefore
+		if err != nil {
+			t.Fatalf("PrefetchBatch(root-only): %v", err)
+		}
+
 		descs := make([]*nom.AccountBlock, wide)
 		for i := range descs {
 			descs[i] = makeValidContractSendDesc(types.PillarContract, testUserAddr(uint32(i+5000)), testZTS(uint32(i+5000)), uint64(i+1))
 		}
-		root := makeContractReceiveRoot(types.PillarContract, testHash(0x94, 1), descs)
+		root := makeContractReceiveRoot(types.PillarContract, rootFrom, descs)
 		dm := makeSignedDetailedMomentum(producer, 2, []*nom.AccountBlock{root})
 
 		before := nomEng.gets.Load()
@@ -799,12 +845,25 @@ func TestLUP61_Stage3PrefetchBoundsDescendantTraversal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PrefetchBatch: %v", err)
 		}
-		// At most 64 balance keys from depth-1 descendants + ~10 root/base keys.
-		if reads > 80 || ra.Len() > 80 {
-			t.Fatalf("flat wide ContractSend fanout amplified Stage-3 prefetch: reads=%d cached=%d, want <= 80", reads, ra.Len())
+		// Each of the 64 capped depth-1 ContractSend descendants has a distinct
+		// non-zero TokenStandard and a non-embedded user ToAddress, so it must
+		// add exactly perRootCap balance keys/reads over the root-only control.
+		if deltaReads := reads - baseReads; deltaReads != perRootCap {
+			t.Fatalf("Stage-3 child read delta = %d (total=%d, base=%d), want exact per-root cap %d",
+				deltaReads, reads, baseReads, perRootCap)
+		}
+		if deltaKeys := ra.Len() - baseRA.Len(); deltaKeys != perRootCap {
+			t.Fatalf("Stage-3 child cached key delta = %d (total=%d, base=%d), want exact per-root cap %d",
+				deltaKeys, ra.Len(), baseRA.Len(), perRootCap)
+		}
+		if _, _, cached := ra.Get(testAccountBalanceKey(types.PillarContract, testZTS(uint32(perRootCap-1+5000)))); !cached {
+			t.Fatalf("last in-cap depth-1 descendant (index %d) balance key must be prefetched", perRootCap-1)
+		}
+		if _, _, cached := ra.Get(testAccountBalanceKey(types.PillarContract, testZTS(uint32(perRootCap+5000)))); cached {
+			t.Fatalf("first excluded depth-1 descendant (index %d) balance key must not be prefetched", perRootCap)
 		}
 		if _, _, cached := ra.Get(testAccountBalanceKey(types.PillarContract, testZTS(uint32(wide-1+5000)))); cached {
-			t.Fatal("descendant beyond per-root cap must not be prefetched")
+			t.Fatal("last depth-1 descendant beyond per-root cap must not be prefetched")
 		}
 	})
 
@@ -824,13 +883,29 @@ func TestLUP61_Stage3PrefetchBoundsDescendantTraversal(t *testing.T) {
 			t.Fatalf("PrefetchBatch(StructErr): reads=%d cached=%d, want 0/0", reads, ra.Len())
 		}
 
-		// 2. !HashOK and !SigOK skipped by Pipeline.PrefetchPreverified with zero reads.
+		// 2. !HashOK (with SigOK=true) and !SigOK (with HashOK=true) skipped by
+		// Pipeline.PrefetchPreverified with zero reads.
 		for _, tc := range []struct {
-			name   string
-			mutate func(dm *nom.DetailedMomentum)
+			name       string
+			mutate     func(dm *nom.DetailedMomentum)
+			wantHashOK bool
+			wantSigOK  bool
 		}{
-			{"bad-hash", func(dm *nom.DetailedMomentum) { dm.Momentum.Hash[0] ^= 0xff }},
-			{"bad-sig", func(dm *nom.DetailedMomentum) { dm.Momentum.Signature[0] ^= 0xff }},
+			{
+				name: "bad-hash",
+				mutate: func(dm *nom.DetailedMomentum) {
+					dm.Momentum.Hash[0] ^= 0xff
+					dm.Momentum.Signature = ed25519.Sign(producer.priv, dm.Momentum.Hash[:])
+				},
+				wantHashOK: false,
+				wantSigOK:  true,
+			},
+			{
+				name:       "bad-sig",
+				mutate:     func(dm *nom.DetailedMomentum) { dm.Momentum.Signature[0] ^= 0xff },
+				wantHashOK: true,
+				wantSigOK:  false,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				dm := makeSignedDetailedMomentum(producer, 2, []*nom.AccountBlock{validBlk})
@@ -838,6 +913,12 @@ func TestLUP61_Stage3PrefetchBoundsDescendantTraversal(t *testing.T) {
 				pre, err := pipe.Preverify(context.Background(), []*nom.DetailedMomentum{dm})
 				if err != nil {
 					t.Fatalf("Preverify: %v", err)
+				}
+				if len(pre) != 1 || pre[0].Preverified == nil ||
+					pre[0].Preverified.HashOK != tc.wantHashOK ||
+					pre[0].Preverified.SigOK != tc.wantSigOK {
+					t.Fatalf("Preverify(%s): HashOK=%v SigOK=%v, want %v/%v",
+						tc.name, pre[0].Preverified.HashOK, pre[0].Preverified.SigOK, tc.wantHashOK, tc.wantSigOK)
 				}
 				before := nomEng.gets.Load()
 				ra, err := pipe.PrefetchPreverified(context.Background(), pre)
@@ -853,35 +934,377 @@ func TestLUP61_Stage3PrefetchBoundsDescendantTraversal(t *testing.T) {
 	})
 }
 
+// cancelAfterNErrChecksContext returns nil for the first remaining calls to
+// Err() and context.Canceled thereafter, deterministically exercising mid-stage
+// cancellation in PreverifyBatch's single-momentum early-return and serial paths.
+type cancelAfterNErrChecksContext struct {
+	context.Context
+	remaining atomic.Int32
+}
+
+func newCancelAfterContext(allow int32) *cancelAfterNErrChecksContext {
+	c := &cancelAfterNErrChecksContext{Context: context.Background()}
+	c.remaining.Store(allow)
+	return c
+}
+
+func (c *cancelAfterNErrChecksContext) Err() error {
+	if c.remaining.Add(-1) < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// TestLUP61_PreverifyBatchSingleMomentumHonorsMidCallCancellation verifies that
+// PreverifyBatch checks ctx.Err() before returning a Stage-2 verdict on every
+// single-momentum early-return and reduced-serial path (bad sig, empty targets,
+// reduced serial target set, and serial fallback).
+func TestLUP61_PreverifyBatchSingleMomentumHonorsMidCallCancellation(t *testing.T) {
+	producer := makeKey(125)
+	sender := makeKey(126)
+	params := common.AlphanetParams()
+
+	makeValid64 := func() []*nom.AccountBlock {
+		blks := make([]*nom.AccountBlock, 64)
+		for i := range blks {
+			blks[i] = makeSignedUserSend(t, sender, testUserAddr(uint32(i+1)), uint64(i+1))
+		}
+		return blks
+	}
+
+	// 1. 64-block momentum whose signature fails, canceled right after the
+	//    entry checks (2 ctx.Err checks: PreverifyBatch + preverifyDetailedMomentumParallel).
+	t.Run("parallel-bad-sig-early-return", func(t *testing.T) {
+		dm := makeSignedDetailedMomentum(producer, vmerr.ContractReceiveRulesHeight, makeValid64())
+		dm.Momentum.Signature[0] ^= 0xff
+		ctx := newCancelAfterContext(2)
+		res, err := pipeline.PreverifyBatch(ctx, []*nom.DetailedMomentum{dm}, 4, params)
+		if !errors.Is(err, context.Canceled) || res != nil {
+			t.Fatalf("PreverifyBatch(bad-sig canceled mid-call): res=%v err=%v, want nil and context.Canceled", res, err)
+		}
+	})
+
+	// 2. 64-block momentum where all 64 roots are invalid (targets == 0),
+	//    canceled after the entry checks.
+	t.Run("parallel-empty-targets-early-return", func(t *testing.T) {
+		blks := makeValid64()
+		for _, blk := range blks {
+			blk.DescendantBlocks = []*nom.AccountBlock{{Height: 1}}
+			blk.Hash = blk.ComputeHash()
+			blk.Signature = ed25519.Sign(sender.priv, blk.Hash[:])
+		}
+		dm := makeSignedDetailedMomentum(producer, vmerr.ContractReceiveRulesHeight, blks)
+		ctx := newCancelAfterContext(2)
+		res, err := pipeline.PreverifyBatch(ctx, []*nom.DetailedMomentum{dm}, 4, params)
+		if !errors.Is(err, context.Canceled) || res != nil {
+			t.Fatalf("PreverifyBatch(empty targets canceled mid-call): res=%v err=%v, want nil and context.Canceled", res, err)
+		}
+	})
+
+	// 3. 64-block momentum reduced to 4 valid targets (< 64 serial path),
+	//    canceled mid-loop.
+	t.Run("parallel-reduced-serial-targets", func(t *testing.T) {
+		blks := makeValid64()
+		for i := 4; i < len(blks); i++ {
+			blks[i].DescendantBlocks = []*nom.AccountBlock{{Height: 1}}
+			blks[i].Hash = blks[i].ComputeHash()
+			blks[i].Signature = ed25519.Sign(sender.priv, blks[i].Hash[:])
+		}
+		dm := makeSignedDetailedMomentum(producer, vmerr.ContractReceiveRulesHeight, blks)
+		ctx := newCancelAfterContext(3) // passes 2 entry checks + 1st target, cancels on 2nd
+		res, err := pipeline.PreverifyBatch(ctx, []*nom.DetailedMomentum{dm}, 4, params)
+		if !errors.Is(err, context.Canceled) || res != nil {
+			t.Fatalf("PreverifyBatch(reduced serial canceled mid-loop): res=%v err=%v, want nil and context.Canceled", res, err)
+		}
+	})
+
+	// 4. Small single momentum (< 64 blocks) falling back to PreverifyDetailedMomentum,
+	//    canceled before PreverifyBatch hands back the result.
+	t.Run("single-momentum-serial-handoff", func(t *testing.T) {
+		dm := makeSignedDetailedMomentum(producer, vmerr.ContractReceiveRulesHeight, []*nom.AccountBlock{
+			makeSignedUserSend(t, sender, testUserAddr(1), 1),
+		})
+		ctx := newCancelAfterContext(2) // passes entry checks, cancels before return
+		res, err := pipeline.PreverifyBatch(ctx, []*nom.DetailedMomentum{dm}, 4, params)
+		if !errors.Is(err, context.Canceled) || res != nil {
+			t.Fatalf("PreverifyBatch(small single canceled mid-call): res=%v err=%v, want nil and context.Canceled", res, err)
+		}
+	})
+}
+
+// newContractRulesTestNode creates a testNode whose ProtocolParams enforce
+// post-14,567,887 contractReceiveRules starting at height 2 so Stage-4 tests
+// can exercise real embedded ContractReceive descendant rules at low height.
+func newContractRulesTestNode(t *testing.T, funded []testKey) *testNode {
+	t.Helper()
+
+	prod := makeKey(1)
+	sporkK := makeKey(2)
+	baseParams := common.AlphanetParams().WithGenesis(int64(testGenesisTs), sporkK.addr)
+	params, err := baseParams.With(func(c *common.ProtocolParamsConfig) {
+		c.ContractReceiveRulesEnforcementHeight = 2
+	})
+	if err != nil {
+		t.Fatalf("params.With(ContractReceiveRulesEnforcementHeight=2): %v", err)
+	}
+
+	nomEng := storage.NewMemEngine()
+	cacheEng := storage.NewMemEngine()
+	hot := storage.NewHotStateCache(4 << 20)
+	opts := storage.DefaultVersionedOptions()
+	opts.HotCache = hot
+	nomStore, err := storage.NewVersionedStore(nomEng, opts)
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	cc, err := cache.NewChainCache(cacheEng)
+	if err != nil {
+		t.Fatalf("NewChainCache: %v", err)
+	}
+	ap := chain.NewAccountPool(nomStore)
+	mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
+		NomStore:    nomStore,
+		ChainCache:  cc,
+		AccountPool: ap,
+		Params:      params,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+
+	reg := supervisor.NewFullRegistry(params)
+	sup := supervisor.NewSupervisor(supervisor.SupervisorConfig{
+		Registry: reg,
+		Params:   params,
+	})
+	mvm := supervisor.NewMomentumVM(sup)
+
+	genPatch := storage.NewPatch()
+	plasmaPref := chain.AccountStorePrefix(types.PlasmaContract)
+	for _, k := range funded {
+		pref := chain.AccountStorePrefix(k.addr)
+		balKey := make([]byte, len(pref)+1+types.ZTSSize)
+		copy(balKey, pref[:])
+		balKey[len(pref)] = chain.PrefixAccountBalance
+		copy(balKey[len(pref)+1:], types.ZnnTokenStandard[:])
+		bal32 := common.FromUint64(1_000_000_000_000).ToBytes32()
+		genPatch.Put(balKey, bal32[:])
+
+		zKey := chain.NomZnnBalanceKey(k.addr)
+		genPatch.Put(zKey[:], bal32[:])
+
+		fusedKey := make([]byte, len(plasmaPref)+2+types.AddressSize)
+		copy(fusedKey, plasmaPref[:])
+		fusedKey[len(plasmaPref)] = chain.PrefixAccountContractStorage
+		fusedKey[len(plasmaPref)+1] = 0x02 // PlasmaContract PrefixFusedAmount
+		copy(fusedKey[len(plasmaPref)+2:], k.addr[:])
+		genPatch.Put(fusedKey, bal32[:])
+	}
+	genMom := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: params.ChainIdentifier(),
+		Height:          1,
+		TimestampUnix:   testGenesisTs,
+		ChangesHash:     genPatch.PatchHash(),
+		PublicKey:       append([]byte(nil), prod.pub...),
+	}
+	genMom.Hash = genMom.ComputeHash()
+	genMom.Signature = ed25519.Sign(prod.priv, genMom.Hash[:])
+
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: genMom},
+		Changes:  genPatch,
+	}); err != nil {
+		t.Fatalf("commit genesis: %v", err)
+	}
+
+	clk := common.NewMockClock(time.Unix(int64(testGenesisTs)+10_000, 0).UTC())
+	return &testNode{
+		nomEng:   nomEng,
+		nomStore: nomStore,
+		hotCache: hot,
+		cacheEng: cacheEng,
+		cc:       cc,
+		ap:       ap,
+		mp:       mp,
+		sup:      sup,
+		mvm:      mvm,
+		params:   params,
+		clock:    clk,
+		genesis:  genMom,
+		producer: prod,
+		sporkKey: sporkK,
+	}
+}
+
 // TestLUP61_Stage4ErrorPrecedenceParityWithInvalidDescendants verifies that
 // skipping invalid descendants in Stage 2 and Stage 3 preserves 100% identical
-// Stage-4 rejection errors between ImportBatch and ImportSerial.
+// Stage-4 rejection errors between ImportBatch and ImportSerial, and between
+// cached (Stage-2 PreverifiedMomentum) and uncached VerifyAccountBlockTransactionInMomentum,
+// under active contractReceiveRules.
 func TestLUP61_Stage4ErrorPrecedenceParityWithInvalidDescendants(t *testing.T) {
 	alice := makeKey(130)
 	bob := makeKey(131)
 	funded := []testKey{alice, bob}
 
-	base := buildSyntheticChain(t, 1, funded)
-	dmBase := base[0]
+	// Build a genuine 2-momentum prefix under active contractReceiveRules:
+	//   - Height 2: Alice sends Token.IssueToken (1 ZNN fee) to TokenContract.
+	//   - Height 3: Genuine TokenContract ContractReceive emitting 1 mint ContractSend descendant.
+	builder := newContractRulesTestNode(t, funded)
+	defer builder.close()
 
-	makeDM := func(t *testing.T, blocks []*nom.AccountBlock) *nom.DetailedMomentum {
-		t.Helper()
-		m := dmBase.Momentum.Copy()
-		m.Content = nom.NewMomentumContent(blocks)
+	nowUnix := uint64(builder.clock.Now().Unix())
+	issueData, err := token.ABI().PackMethod(
+		"IssueToken",
+		"ZenonTest", "ZTST", "test.zenon.network",
+		common.FromUint64(1_000_000), common.FromUint64(10_000_000),
+		uint8(8), true, true, true,
+	)
+	if err != nil {
+		t.Fatalf("PackMethod IssueToken: %v", err)
+	}
+	issueSend := signUserBlock(t, alice, &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      builder.params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: builder.genesis.Identifier(),
+		Address:              alice.addr,
+		ToAddress:            types.TokenContract,
+		Amount:               common.FromUint64(100_000_000),
+		TokenStandard:        types.ZnnTokenStandard,
+		Data:                 issueData,
+		FusedPlasma:          73_500,
+	})
+
+	ms1, rel1 := builder.mp.GetFrontierMomentumStore()
+	m2Cand := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: builder.params.ChainIdentifier(),
+		PreviousHash:    builder.genesis.Hash,
+		Height:          2,
+		TimestampUnix:   builder.genesis.TimestampUnix + 10,
+		Content:         nom.NewMomentumContent([]*nom.AccountBlock{issueSend}),
+		PublicKey:       append([]byte(nil), builder.producer.pub...),
+	}
+	m2Tx, err := builder.mvm.ApplyMomentum(ms1, &nom.DetailedMomentum{
+		Momentum:      m2Cand,
+		AccountBlocks: []*nom.AccountBlock{issueSend},
+	}, supervisor.ApplyMomentumOptions{
+		NowUnix:          nowUnix,
+		BuildChangesHash: true,
+		StoreLoader:      builder.mp.GetMomentumStoreAt,
+	})
+	rel1()
+	if err != nil {
+		t.Fatalf("build m2 (Token.IssueToken): %v", err)
+	}
+	m2Mom := m2Tx.Detailed.Momentum
+	m2Mom.Hash = m2Mom.ComputeHash()
+	m2Mom.Signature = ed25519.Sign(builder.producer.priv, m2Mom.Hash[:])
+	if err := builder.mp.AddMomentumTransaction(m2Tx); err != nil {
+		t.Fatalf("commit m2 on builder: %v", err)
+	}
+	dm2 := &nom.DetailedMomentum{
+		Momentum:      m2Mom.Copy(),
+		AccountBlocks: []*nom.AccountBlock{issueSend.Copy()},
+	}
+
+	// Generate the canonical ContractReceive at height 3 acknowledging m2.
+	ms2, rel2 := builder.mp.GetFrontierMomentumStore()
+	vctx2 := verifier.NewStoreContext(ms2, builder.mp, nil, builder.params).
+		WithMomentumStoreLoader(builder.mp.GetMomentumStoreAt)
+	genCRTx, rbErr, fErr := builder.sup.GenerateContractReceive(
+		vctx2,
+		types.TokenContract,
+		issueSend.Hash,
+		m2Mom.Identifier(),
+		builder.mp.GetMomentumStoreAt,
+	)
+	rel2()
+	if rbErr != nil || fErr != nil || genCRTx == nil || len(genCRTx.Block.DescendantBlocks) != 1 {
+		t.Fatalf("GenerateContractReceive(Token.IssueToken): rbErr=%v fErr=%v tx=%v", rbErr, fErr, genCRTx)
+	}
+	validCR := genCRTx.Block
+
+	signM3 := func(blocks []*nom.AccountBlock) *nom.DetailedMomentum {
+		ordered := make([]*nom.AccountBlock, len(blocks))
+		copy(ordered, blocks)
+		slices.SortFunc(ordered, func(a, b *nom.AccountBlock) int {
+			return a.Header().Cmp(b.Header())
+		})
+		m := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: builder.params.ChainIdentifier(),
+			PreviousHash:    m2Mom.Hash,
+			Height:          3,
+			TimestampUnix:   m2Mom.TimestampUnix + 10,
+			Content:         nom.NewMomentumContent(ordered),
+			PublicKey:       append([]byte(nil), builder.producer.pub...),
+		}
 		m.Hash = m.ComputeHash()
-		// Re-sign with testNode producer key (makeKey(1)).
-		prod := makeKey(1)
-		m.PublicKey = append([]byte(nil), prod.pub...)
-		m.Signature = ed25519.Sign(prod.priv, m.Hash[:])
+		m.Signature = ed25519.Sign(builder.producer.priv, m.Hash[:])
 		return &nom.DetailedMomentum{
 			Momentum:      m,
-			AccountBlocks: blocks,
+			AccountBlocks: ordered,
 		}
 	}
 
-	// 1. UserSend root carrying 500 nested user descendants -> ErrABDescendantMustBeZero.
-	// 2. ContractReceive root carrying 500 nested ContractReceive descendants -> identical rejection.
-	cases := []struct {
+	// Build a ContractReceive whose root passes all header, contiguity, MA,
+	// fromHash, sequencer, and ChangesHash checks at height 3, but whose depth-1
+	// descendant is mutated into a 500-deep ContractReceive chain.
+	makeNestedCRChainRoot := func() *nom.AccountBlock {
+		cr := validCR.Copy()
+		nested := buildNestedChain(500, func(i int) *nom.AccountBlock {
+			return &nom.AccountBlock{
+				Version:              1,
+				ChainIdentifier:      builder.params.ChainIdentifier(),
+				BlockType:            nom.BlockTypeContractReceive,
+				Height:               uint64(i + 1),
+				MomentumAcknowledged: m2Mom.Identifier(),
+				Address:              types.TokenContract,
+				FromBlockHash:        issueSend.Hash,
+			}
+		})
+		// Depth-1 descendant links cleanly at height 1 on TokenContract (PreviousHash=ZeroHash)
+		// with matching MomentumAcknowledged so VerifyMomentum/verifyPerAddressContiguity
+		// and VerifyAccountBlock both pass and Stage 4 reaches ContractReceive verification.
+		cr.DescendantBlocks = []*nom.AccountBlock{nested[0]}
+		cr.PreviousHash = nested[0].Hash
+		cr.Height = 2
+		cr.Hash = cr.ComputeHash()
+		return cr
+	}
+
+	// Build a ContractReceive whose depth-1 descendant stays a valid ContractSend
+	// for TokenContract, except it carries a depth-2 nested chain (violating
+	// account_block.go:1270 ErrABDescendantMustBeZero under active rules).
+	makeDepth2UnderContractSendRoot := func() *nom.AccountBlock {
+		cr := validCR.Copy()
+		d0 := cr.DescendantBlocks[0].Copy()
+		depth2Chain := buildNestedChain(500, func(i int) *nom.AccountBlock {
+			return &nom.AccountBlock{
+				Version:              1,
+				ChainIdentifier:      builder.params.ChainIdentifier(),
+				BlockType:            nom.BlockTypeContractSend,
+				Height:               uint64(i + 10),
+				MomentumAcknowledged: m2Mom.Identifier(),
+				Address:              types.TokenContract,
+				ToAddress:            bob.addr,
+				TokenStandard:        types.ZnnTokenStandard,
+			}
+		})
+		d0.DescendantBlocks = []*nom.AccountBlock{depth2Chain[0]}
+		d0.Hash = d0.ComputeHash()
+		cr.DescendantBlocks = []*nom.AccountBlock{d0}
+		cr.PreviousHash = d0.Hash
+		cr.Hash = cr.ComputeHash()
+		return cr
+	}
+
+	// 1. Full ImportSerial vs ImportBatch parity on height-3 momentums under
+	//    active contractReceiveRules (after committing valid m2).
+	importCases := []struct {
 		name      string
 		buildBlk  func() *nom.AccountBlock
 		wantErrIs error
@@ -902,41 +1325,51 @@ func TestLUP61_Stage4ErrorPrecedenceParityWithInvalidDescendants(t *testing.T) {
 						Signature:       make([]byte, ed25519.SignatureSize),
 					}
 				})
-				badUserRoot := dmBase.AccountBlocks[0].Copy()
-				badUserRoot.DescendantBlocks = []*nom.AccountBlock{descChain[0]}
-				badUserRoot.Hash = badUserRoot.ComputeHash()
-				badUserRoot.Signature = ed25519.Sign(alice.priv, badUserRoot.Hash[:])
+				badUserRoot := signUserBlock(t, alice, &nom.AccountBlock{
+					Version:              1,
+					ChainIdentifier:      builder.params.ChainIdentifier(),
+					BlockType:            nom.BlockTypeUserSend,
+					Height:               2,
+					PreviousHash:         issueSend.Hash,
+					MomentumAcknowledged: m2Mom.Identifier(),
+					Address:              alice.addr,
+					ToAddress:            bob.addr,
+					Amount:               common.FromUint64(1),
+					TokenStandard:        types.ZnnTokenStandard,
+					FusedPlasma:          21_000,
+					DescendantBlocks:     []*nom.AccountBlock{descChain[0]},
+				})
 				return badUserRoot
 			},
 			wantErrIs: vmerr.ErrABDescendantMustBeZero,
 		},
 		{
-			name: "ContractReceive-with-nested-ContractReceive-chain",
-			buildBlk: func() *nom.AccountBlock {
-				nestedCRs := buildNestedChain(500, func(i int) *nom.AccountBlock {
-					return &nom.AccountBlock{
-						Version:         1,
-						ChainIdentifier: 1,
-						BlockType:       nom.BlockTypeContractReceive,
-						Height:          uint64(i + 1),
-						Address:         types.PillarContract,
-						FromBlockHash:   testHash(0xaa, uint32(i)),
-					}
-				})
-				return makeContractReceiveRoot(types.PillarContract, testHash(0xaa, 9999), []*nom.AccountBlock{nestedCRs[0]})
-			},
+			name:      "ContractReceive-with-nested-ContractReceive-chain",
+			buildBlk:  makeNestedCRChainRoot,
+			wantErrIs: vmerr.ErrAutoReceiveHashMismatch,
+		},
+		{
+			name:      "ContractReceive-with-depth2-under-ContractSend",
+			buildBlk:  makeDepth2UnderContractSendRoot,
+			wantErrIs: vmerr.ErrAutoReceiveHashMismatch,
 		},
 	}
 
-	for _, tc := range cases {
+	for _, tc := range importCases {
 		t.Run(tc.name, func(t *testing.T) {
 			blk := tc.buildBlk()
-			sBatch := []*nom.DetailedMomentum{makeDM(t, []*nom.AccountBlock{blk.Copy()})}
-			pBatch := []*nom.DetailedMomentum{makeDM(t, []*nom.AccountBlock{blk.Copy()})}
+			sBatch := []*nom.DetailedMomentum{
+				{Momentum: dm2.Momentum.Copy(), AccountBlocks: []*nom.AccountBlock{dm2.AccountBlocks[0].Copy()}},
+				signM3([]*nom.AccountBlock{blk.Copy()}),
+			}
+			pBatch := []*nom.DetailedMomentum{
+				{Momentum: dm2.Momentum.Copy(), AccountBlocks: []*nom.AccountBlock{dm2.AccountBlocks[0].Copy()}},
+				signM3([]*nom.AccountBlock{blk.Copy()}),
+			}
 
-			sNode := newTestNode(t, funded)
+			sNode := newContractRulesTestNode(t, funded)
 			defer sNode.close()
-			pNode := newTestNode(t, funded)
+			pNode := newContractRulesTestNode(t, funded)
 			defer pNode.close()
 
 			sPipe, err := pipeline.New(pipeline.Config{
@@ -965,26 +1398,103 @@ func TestLUP61_Stage4ErrorPrecedenceParityWithInvalidDescendants(t *testing.T) {
 				t.Fatalf("fast pipeline.New: %v", err)
 			}
 
-			nowUnix := uint64(sNode.clock.Now().Unix())
 			sRes, sErr := sPipe.ImportSerial(context.Background(), sBatch, pipeline.ImportOptions{NowUnix: nowUnix})
 			pRes, pErr := pPipe.ImportBatch(context.Background(), pBatch, pipeline.ImportOptions{NowUnix: nowUnix})
 
-			if sErr == nil || pErr == nil {
-				t.Fatalf("expected both serial and pipeline to fail: serial=%v pipe=%v", sErr, pErr)
+			if !errors.Is(sErr, tc.wantErrIs) {
+				t.Fatalf("ImportSerial err = %v, want %v", sErr, tc.wantErrIs)
 			}
-			if tc.wantErrIs != nil {
-				if !errors.Is(sErr, tc.wantErrIs) {
-					t.Fatalf("ImportSerial err = %v, want %v", sErr, tc.wantErrIs)
-				}
-				if !errors.Is(pErr, tc.wantErrIs) {
-					t.Fatalf("ImportBatch err = %v, want %v", pErr, tc.wantErrIs)
-				}
+			if !errors.Is(pErr, tc.wantErrIs) {
+				t.Fatalf("ImportBatch err = %v, want %v (serial was %v)", pErr, tc.wantErrIs, sErr)
 			}
 			if sErr.Error() != pErr.Error() {
 				t.Fatalf("Stage-4 error mismatch: serial=%q pipe=%q", sErr.Error(), pErr.Error())
 			}
-			if sRes.Imported != 0 || pRes.Imported != 0 || sRes.FirstFailedIndex != 0 || pRes.FirstFailedIndex != 0 {
-				t.Fatalf("result mismatch: serial=%+v pipe=%+v", sRes, pRes)
+			if sRes.Imported != 1 || pRes.Imported != 1 || sRes.FirstFailedIndex != 1 || pRes.FirstFailedIndex != 1 {
+				t.Fatalf("result mismatch: serial=%+v pipe=%+v (want Imported=1, FirstFailedIndex=1)", sRes, pRes)
+			}
+		})
+	}
+
+	// 2. Direct Stage-4 descendantBlocks verification parity (with vs without
+	//    Stage-2 PreverifiedMomentum) proving active contractReceiveRules reject
+	//    the exact descendant violations (wrapped as ErrABDescendantVerify):
+	//      - nested ContractReceive chain -> nested verifyDescendantContiguity (ErrABPreviousMissing)
+	//      - leaf ContractReceive descendant -> descendant type check (ErrABTypeMustBeContract)
+	//      - depth-2 chain under depth-1 ContractSend -> depth-2 rejection (ErrABDescendantMustBeZero)
+	makeLeafCRDescendantRoot := func() *nom.AccountBlock {
+		cr := validCR.Copy()
+		leafCR := &nom.AccountBlock{
+			Version:              1,
+			ChainIdentifier:      builder.params.ChainIdentifier(),
+			BlockType:            nom.BlockTypeContractReceive,
+			Height:               1,
+			MomentumAcknowledged: m2Mom.Identifier(),
+			Address:              types.TokenContract,
+			FromBlockHash:        issueSend.Hash,
+		}
+		leafCR.Hash = leafCR.ComputeHash()
+		cr.DescendantBlocks = []*nom.AccountBlock{leafCR}
+		cr.PreviousHash = leafCR.Hash
+		cr.Height = 2
+		cr.Hash = cr.ComputeHash()
+		return cr
+	}
+
+	txCases := []struct {
+		name      string
+		buildBlk  func() *nom.AccountBlock
+		wantErrIs error
+	}{
+		{
+			name:      "VerifyAccountBlockTransaction/nested-ContractReceive-chain",
+			buildBlk:  makeNestedCRChainRoot,
+			wantErrIs: vmerr.ErrABPreviousMissing,
+		},
+		{
+			name:      "VerifyAccountBlockTransaction/leaf-ContractReceive-descendant",
+			buildBlk:  makeLeafCRDescendantRoot,
+			wantErrIs: vmerr.ErrABTypeMustBeContract,
+		},
+		{
+			name:      "VerifyAccountBlockTransaction/depth2-under-ContractSend",
+			buildBlk:  makeDepth2UnderContractSendRoot,
+			wantErrIs: vmerr.ErrABDescendantMustBeZero,
+		},
+	}
+
+	for _, tc := range txCases {
+		t.Run(tc.name, func(t *testing.T) {
+			blk := tc.buildBlk()
+			dm := signM3([]*nom.AccountBlock{blk})
+			pre := pipeline.PreverifyDetailedMomentum(dm, builder.params)
+			if pre.StructErr != nil || !pre.Preverified.HashOK || !pre.Preverified.SigOK {
+				t.Fatalf("unexpected Stage-2 header verdict: StructErr=%v HashOK=%v SigOK=%v",
+					pre.StructErr, pre.Preverified.HashOK, pre.Preverified.SigOK)
+			}
+			// Root is preverified; invalid descendants must have been skipped in Stage 2.
+			if len(pre.Preverified.Blocks) != 1 || pre.Preverified.Blocks[blk] == nil {
+				t.Fatalf("expected only root in Preverified.Blocks, got len=%d", len(pre.Preverified.Blocks))
+			}
+
+			ms, rel := builder.mp.GetFrontierMomentumStore()
+			defer rel()
+			baseCtx := verifier.NewStoreContext(ms, builder.mp, nil, builder.params).
+				WithMomentumStoreLoader(builder.mp.GetMomentumStoreAt)
+			cachedCtx := baseCtx.WithPreverifiedMomentum(pre.Preverified)
+
+			tx := &chain.AccountBlockTransaction{Block: blk}
+			uncachedErr := verifier.VerifyAccountBlockTransactionInMomentum(baseCtx, tx, 3)
+			cachedErr := verifier.VerifyAccountBlockTransactionInMomentum(cachedCtx, tx, 3)
+
+			if !errors.Is(uncachedErr, vmerr.ErrABDescendantVerify) || !errors.Is(uncachedErr, tc.wantErrIs) {
+				t.Fatalf("uncached VerifyAccountBlockTransactionInMomentum = %v, want ErrABDescendantVerify wrapping %v", uncachedErr, tc.wantErrIs)
+			}
+			if !errors.Is(cachedErr, vmerr.ErrABDescendantVerify) || !errors.Is(cachedErr, tc.wantErrIs) {
+				t.Fatalf("cached VerifyAccountBlockTransactionInMomentum = %v, want ErrABDescendantVerify wrapping %v", cachedErr, tc.wantErrIs)
+			}
+			if uncachedErr.Error() != cachedErr.Error() {
+				t.Fatalf("cached vs uncached error mismatch: uncached=%q cached=%q", uncachedErr.Error(), cachedErr.Error())
 			}
 		})
 	}

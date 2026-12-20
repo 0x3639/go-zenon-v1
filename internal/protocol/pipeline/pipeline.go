@@ -328,19 +328,31 @@ func preverifyDetailedMomentumParallel(
 	pm := verifier.PreverifyMomentum(dm.Momentum)
 	out.Preverified = pm
 	if out.StructErr != nil || !pm.HashOK || !pm.SigOK {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return out, nil
 	}
 
 	contractRules := vmerr.ContractReceiveRulesActiveWithParams(params, dm.Momentum.Height)
 	targets := collectPreverifyTargets(dm.AccountBlocks, contractRules)
 	if len(targets) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return out, nil
 	}
 
 	pm.Blocks = make(map[*nom.AccountBlock]*verifier.PreverifiedBlock, len(targets))
 	if len(targets) < minParallelSingleMomentumBlocks {
 		for _, blk := range targets {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			pm.Blocks[blk] = verifier.PreverifyAccountBlock(blk)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		return out, nil
 	}
@@ -414,6 +426,9 @@ func PreverifyBatch(
 	if len(batch) == 1 {
 		res, err := preverifyDetailedMomentumParallel(ctx, batch[0], params, workers)
 		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		return []*PreverifiedDetailed{res}, nil
