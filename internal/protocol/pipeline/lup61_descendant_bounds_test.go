@@ -932,6 +932,90 @@ func TestLUP61_Stage3PrefetchBoundsDescendantTraversal(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("PrefetchPreverified-stops-at-first-failed-momentum-in-batch", func(t *testing.T) {
+		badSigSender := makeKey(113)
+		heavySender := makeKey(114)
+
+		validBlk := makeSignedUserSend(t, attacker, testUserAddr(10_001), 1)
+		dmValid := makeSignedDetailedMomentum(producer, 2, []*nom.AccountBlock{validBlk})
+
+		badSigBlk := makeSignedUserSend(t, badSigSender, testUserAddr(20_001), 1)
+		dmBadSig := makeSignedDetailedMomentum(producer, 3, []*nom.AccountBlock{badSigBlk})
+		dmBadSig.Momentum.Signature[0] ^= 0xff
+
+		heavyBlocks := make([]*nom.AccountBlock, 32)
+		for i := range heavyBlocks {
+			blk := &nom.AccountBlock{
+				Version:              1,
+				ChainIdentifier:      common.AlphanetParams().ChainIdentifier(),
+				BlockType:            nom.BlockTypeUserSend,
+				Height:               uint64(i + 1),
+				MomentumAcknowledged: types.HashHeight{Hash: testHash(0x11, 1), Height: 1},
+				Address:              heavySender.addr,
+				ToAddress:            testUserAddr(uint32(30_000 + i)),
+				Amount:               common.FromUint64(1),
+				TokenStandard:        testZTS(uint32(30_000 + i)),
+				FusedPlasma:          21_000,
+			}
+			if i > 0 {
+				blk.PreviousHash = testHash(0x22, uint32(i+1))
+			}
+			heavyBlocks[i] = signUserBlock(t, heavySender, blk)
+		}
+		dmHeavy := makeSignedDetailedMomentum(producer, 4, heavyBlocks)
+
+		// Baseline: prefetching only the valid leading momentum.
+		validOnlyPre, err := pipe.Preverify(context.Background(), []*nom.DetailedMomentum{dmValid})
+		if err != nil {
+			t.Fatalf("Preverify(valid-only): %v", err)
+		}
+		baseBefore := nomEng.gets.Load()
+		baseRA, err := pipe.PrefetchPreverified(context.Background(), validOnlyPre)
+		baseReads := nomEng.gets.Load() - baseBefore
+		if err != nil {
+			t.Fatalf("PrefetchPreverified(valid-only): %v", err)
+		}
+
+		// Batch [valid, bad-sig, heavy]: filterPrefetchableBatch must break at
+		// bad-sig rather than continuing onto the valid heavy momentum after it.
+		pre, err := pipe.Preverify(context.Background(), []*nom.DetailedMomentum{dmValid, dmBadSig, dmHeavy})
+		if err != nil {
+			t.Fatalf("Preverify(batch): %v", err)
+		}
+		if len(pre) != 3 ||
+			!pre[0].Preverified.HashOK || !pre[0].Preverified.SigOK ||
+			!pre[1].Preverified.HashOK || pre[1].Preverified.SigOK ||
+			!pre[2].Preverified.HashOK || !pre[2].Preverified.SigOK {
+			t.Fatalf("unexpected Stage-2 verdicts for [valid, bad-sig, heavy]: [0]=(%v,%v) [1]=(%v,%v) [2]=(%v,%v)",
+				pre[0].Preverified.HashOK, pre[0].Preverified.SigOK,
+				pre[1].Preverified.HashOK, pre[1].Preverified.SigOK,
+				pre[2].Preverified.HashOK, pre[2].Preverified.SigOK)
+		}
+
+		before := nomEng.gets.Load()
+		ra, err := pipe.PrefetchPreverified(context.Background(), pre)
+		reads := nomEng.gets.Load() - before
+		if err != nil {
+			t.Fatalf("PrefetchPreverified(batch): %v", err)
+		}
+		if reads != baseReads || ra.Len() != baseRA.Len() {
+			t.Fatalf("PrefetchPreverified([valid, bad-sig, heavy]): reads=%d cached=%d, want valid-only prefix reads=%d cached=%d",
+				reads, ra.Len(), baseReads, baseRA.Len())
+		}
+		if _, _, cached := ra.Get(testAccountFrontierKey(validBlk.ToAddress)); !cached {
+			t.Fatal("leading valid momentum keys must still be prefetched")
+		}
+		if _, _, cached := ra.Get(testAccountFrontierKey(badSigBlk.ToAddress)); cached {
+			t.Fatal("failed bad-sig momentum keys must not be prefetched")
+		}
+		if _, _, cached := ra.Get(testAccountFrontierKey(heavySender.addr)); cached {
+			t.Fatal("heavy momentum after first failed momentum must not be prefetched")
+		}
+		if _, _, cached := ra.Get(testAccountFrontierKey(heavyBlocks[0].ToAddress)); cached {
+			t.Fatal("heavy momentum recipient after first failed momentum must not be prefetched")
+		}
+	})
 }
 
 // cancelAfterNErrChecksContext returns nil for the first remaining calls to
