@@ -1,11 +1,14 @@
 package libp2p
 
 import (
+	"bytes"
 	"context"
+	crand "crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -47,6 +50,8 @@ const (
 	StreamWriteTimeout            = 20 * time.Second
 	StreamPingInterval            = 15 * time.Second
 	DefaultLibp2pDialLoopInterval = 5 * time.Second
+	DialLoopJitter                = 0.20 // ±20% jitter so restarting peers do not stay phase-locked
+	simultaneousDialWindow        = 5 * time.Second
 	discWriteTimeout              = 200 * time.Millisecond
 	maxTrackedPeerDialStates      = 2048
 
@@ -318,6 +323,7 @@ type Libp2pServer struct {
 	dialHints            []dialHint
 	peers                map[p2p.NodeID]*libp2pPeer
 	inFlightHandshakes   map[peer.ID]struct{}
+	outboundHandshaking  map[p2p.NodeID]int
 	inFlightOriginCounts map[string]int
 	originCounts         map[string]int
 	dialingPeers         map[peer.ID]struct{}
@@ -393,6 +399,7 @@ func NewServer(cfg ServerConfig) (*Libp2pServer, error) {
 		bootstrapIDs:         make(map[peer.ID]struct{}),
 		peers:                make(map[p2p.NodeID]*libp2pPeer),
 		inFlightHandshakes:   make(map[peer.ID]struct{}),
+		outboundHandshaking:  make(map[p2p.NodeID]int),
 		inFlightOriginCounts: make(map[string]int),
 		originCounts:         make(map[string]int),
 		dialingPeers:         make(map[peer.ID]struct{}),
@@ -436,7 +443,11 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 		golibp2p.Identity(lp2pKey),
 		golibp2p.ListenAddrStrings(listenMA),
 		golibp2p.NoTransports,
-		golibp2p.Transport(tcp.NewTCPTransport),
+		// DisableReuseport prevents RFC 793 TCP simultaneous-open collisions when
+		// two peers listening on fixed ports (e.g. :35995) dial each other at the
+		// same instant (both sockets would otherwise share the same 4-tuple and
+		// fail Noise XX with both sides acting as client initiator).
+		golibp2p.Transport(tcp.NewTCPTransport, tcp.DisableReuseport()),
 		golibp2p.Security(noise.ID, noise.New),
 		golibp2p.Muxer("/yamux/1.0.0", yamux.DefaultTransport),
 		golibp2p.ConnectionManager(cm),
@@ -892,16 +903,50 @@ func (s *Libp2pServer) runClaimedDial(ctx context.Context, ai peer.AddrInfo, cla
 	_ = s.dialAddrInfoClaimed(ctx, ai, claim)
 }
 
+// JitteredDialInterval applies symmetric jitter (±DialLoopJitter) to base for a
+// unit sample in [-1, 1].
+func JitteredDialInterval(base time.Duration, jitterUnit float64) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	if jitterUnit < -1 {
+		jitterUnit = -1
+	}
+	if jitterUnit > 1 {
+		jitterUnit = 1
+	}
+	d := time.Duration(math.Round(float64(base) * (1.0 + DialLoopJitter*jitterUnit)))
+	if d < time.Millisecond {
+		return time.Millisecond
+	}
+	return d
+}
+
+// RandomDialLoopInterval returns base with cryptographic ±20% jitter so peers
+// started simultaneously do not stay phase-locked on a fixed redial cadence.
+func RandomDialLoopInterval(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	var b [8]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		return base
+	}
+	u := (float64(binary.BigEndian.Uint64(b[:]))/float64(math.MaxUint64))*2.0 - 1.0
+	return JitteredDialInterval(base, u)
+}
+
 func (s *Libp2pServer) maintainPeersLoop(ctx context.Context) {
-	ticker := time.NewTicker(s.cfg.DialLoopInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(RandomDialLoopInterval(s.cfg.DialLoopInterval))
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			s.maintainPeersOnce(ctx)
+			timer.Reset(RandomDialLoopInterval(s.cfg.DialLoopInterval))
 		}
 	}
 }
@@ -1250,6 +1295,18 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
+	expectedNodeID, err := NodeIDFromPeerID(ai.ID)
+	if err != nil {
+		s.recordPeerDialFailure(ai.ID)
+		return err
+	}
+	s.mu.RLock()
+	_, alreadyConnected := s.peers[expectedNodeID]
+	s.mu.RUnlock()
+	if alreadyConnected {
+		return nil
+	}
+
 	// Clear go-libp2p's internal wall-clock swarm backoff so our s.clock-driven
 	// RandomDialBackoff ([5s..5m] ±30%) and explicit AddPeer calls are authoritative.
 	if sw, ok := h.Network().(*swarm.Swarm); ok {
@@ -1258,6 +1315,14 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 	if err := h.Connect(dialCtx, ai); err != nil {
 		s.recordPeerDialFailure(ai.ID)
 		return err
+	}
+	// If the peer connected inbound while Connect ran, skip opening a duplicate
+	// stream and do not penalize a healthy peer as a dial failure.
+	s.mu.RLock()
+	_, alreadyConnected = s.peers[expectedNodeID]
+	s.mu.RUnlock()
+	if alreadyConnected {
+		return nil
 	}
 	stream, err := h.NewStream(dialCtx, ai.ID, EthStreamProtocolID)
 	if err != nil {
@@ -1272,17 +1337,7 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 	if s.cfg.EnforceLoopbackOriginCap && !isBootstrap {
 		exempt = false
 	}
-	expectedNodeID, err := NodeIDFromPeerID(ai.ID)
-	if err != nil {
-		writeStreamDisc(stream, p2p.DiscInvalidIdentity, discWriteTimeout)
-		_ = stream.Reset()
-		if conn := stream.Conn(); conn != nil {
-			_ = conn.Close()
-		}
-		s.recordPeerDialFailure(ai.ID)
-		return err
-	}
-	if !s.setupStream(stream, ai.ID, expectedNodeID, remoteMA, origin, exempt, false, claim) {
+	if s.setupStream(stream, ai.ID, expectedNodeID, remoteMA, origin, exempt, false, claim) == setupFailed {
 		s.recordPeerDialFailure(ai.ID)
 	}
 	return nil
@@ -1319,6 +1374,53 @@ func (s *Libp2pServer) closeConnIfDisconnected(stream network.Stream, id p2p.Nod
 	}
 }
 
+// outboundWinsSimultaneousDial defines a strict, antisymmetric tie-breaker for
+// simultaneous dials between two distinct peers: for any a != b, exactly one
+// side satisfies bytes.Compare(selfID[:], remoteID[:]) < 0 and keeps its
+// outbound stream, while the other yields its concurrent outbound stream to the
+// peer's inbound stream so both sides converge to the same single stream.
+func (s *Libp2pServer) outboundWinsSimultaneousDial(remoteID p2p.NodeID) bool {
+	return bytes.Compare(s.selfID[:], remoteID[:]) < 0
+}
+
+// canInboundSupersedeLocked reports whether an incoming stream from remoteID
+// may replace an existing peer entry as the winner of a simultaneous dial.
+// Restricted strictly to outbound peers admitted within simultaneousDialWindow
+// on the localID > remoteID side, so once superseded (now inbound) or after the
+// grace window expires, a remote peer can never churn the session. s.mu must be held.
+func (s *Libp2pServer) canInboundSupersedeLocked(existing *libp2pPeer, remoteID p2p.NodeID, now time.Time) bool {
+	if existing == nil || existing.inbound {
+		return false
+	}
+	if s.outboundWinsSimultaneousDial(remoteID) {
+		return false
+	}
+	age := now.Sub(existing.admittedAt)
+	return age >= 0 && age <= simultaneousDialWindow
+}
+
+// canOutboundSupersedeLocked reports whether our own outbound stream to remoteID
+// may replace an inbound peer admitted during a simultaneous dial race on the
+// localID < remoteID side. s.mu must be held.
+func (s *Libp2pServer) canOutboundSupersedeLocked(existing *libp2pPeer, remoteID p2p.NodeID, now time.Time) bool {
+	if existing == nil || !existing.inbound {
+		return false
+	}
+	if !s.outboundWinsSimultaneousDial(remoteID) {
+		return false
+	}
+	age := now.Sub(existing.admittedAt)
+	return age >= 0 && age <= simultaneousDialWindow
+}
+
+type setupOutcome uint8
+
+const (
+	setupFailed setupOutcome = iota
+	setupAdmitted
+	setupAlreadyConnected
+)
+
 func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
 	remotePeerID := stream.Conn().RemotePeer()
 	expectedNodeID, err := NodeIDFromPeerID(remotePeerID)
@@ -1340,23 +1442,33 @@ func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
 		exempt = false
 	}
 
+	now := s.clock.Now()
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
 		rejectStreamWithReason(stream, p2p.DiscQuitting)
 		return
 	}
-	if _, exists := s.peers[expectedNodeID]; exists {
+	if s.outboundWinsSimultaneousDial(expectedNodeID) && s.outboundHandshaking[expectedNodeID] > 0 {
 		s.mu.Unlock()
 		rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
 		return
+	}
+	replacingOutbound := false
+	if existing, exists := s.peers[expectedNodeID]; exists {
+		if !s.canInboundSupersedeLocked(existing, expectedNodeID, now) {
+			s.mu.Unlock()
+			rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
+			return
+		}
+		replacingOutbound = true
 	}
 	if _, inflight := s.inFlightHandshakes[remotePeerID]; inflight {
 		s.mu.Unlock()
 		rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
 		return
 	}
-	if len(s.peers) >= s.cfg.MaxPeers {
+	if !replacingOutbound && len(s.peers) >= s.cfg.MaxPeers {
 		s.mu.Unlock()
 		rejectStreamWithReason(stream, p2p.DiscTooManyPeers)
 		return
@@ -1440,7 +1552,7 @@ func (s *Libp2pServer) setupStream(
 	exempt bool,
 	inbound bool,
 	claim *dialClaim,
-) bool {
+) setupOutcome {
 	// inbound says who opened this stream; dialConfirmed says whether we dialled
 	// the connection under it. Host.Connect returns early when any connection to
 	// the peer exists, so a stream we open can ride the peer's inbound TCP
@@ -1462,10 +1574,23 @@ func (s *Libp2pServer) setupStream(
 			}
 		}
 	}
+	outHSMarked := false
+	clearOutHSLocked := func() {
+		if !outHSMarked {
+			return
+		}
+		outHSMarked = false
+		if n := s.outboundHandshaking[expectedNodeID]; n <= 1 {
+			delete(s.outboundHandshaking, expectedNodeID)
+		} else {
+			s.outboundHandshaking[expectedNodeID] = n - 1
+		}
+	}
 	defer func() {
-		if inbound {
+		if (inbound && !inFlightCleared) || outHSMarked {
 			s.mu.Lock()
 			clearInFlightLocked()
+			clearOutHSLocked()
 			s.mu.Unlock()
 		}
 	}()
@@ -1473,21 +1598,25 @@ func (s *Libp2pServer) setupStream(
 	if expectedNodeID == s.selfID {
 		writeStreamDisc(stream, p2p.DiscSelf, discWriteTimeout)
 		_ = stream.Reset()
-		return false
+		return setupFailed
 	}
 
 	// Simultaneous base P2P handshake (0x00) under pre-handshake cap (2,057B).
 	_ = stream.SetDeadline(time.Now().Add(StreamWriteTimeout))
 	ourHS := s.localProtoHandshake()
 	writeErrCh := make(chan error, 1)
-	s.mu.RLock()
+	s.mu.Lock()
 	tg := s.tg
 	h := s.host
 	stopped := s.stopped
-	s.mu.RUnlock()
+	if !inbound && !stopped && tg != nil && h != nil {
+		s.outboundHandshaking[expectedNodeID]++
+		outHSMarked = true
+	}
+	s.mu.Unlock()
 	if stopped || tg == nil || h == nil {
 		_ = stream.Reset()
-		return false
+		return setupFailed
 	}
 	if !tg.Go(func(context.Context) {
 		writeErrCh <- WriteStreamFrame(stream, p2p.Msg{
@@ -1496,50 +1625,71 @@ func (s *Libp2pServer) setupStream(
 		}, HandshakePayloadCap)
 	}) {
 		_ = stream.Reset()
-		return false
+		return setupFailed
 	}
 	firstMsg, readErr := ReadStreamFrame(stream, HandshakePayloadCap)
 	writeErr := <-writeErrCh
 	_ = stream.SetDeadline(time.Time{})
 	if readErr != nil || writeErr != nil {
 		_ = stream.Reset()
-		return false
+		if !inbound {
+			s.mu.RLock()
+			_, connected := s.peers[expectedNodeID]
+			_, inFlight := s.inFlightHandshakes[remotePeerID]
+			s.mu.RUnlock()
+			if connected || inFlight {
+				return setupAlreadyConnected
+			}
+		}
+		return setupFailed
 	}
 	if firstMsg.Code == p2p.DiscMsgCode {
 		_ = stream.Reset()
-		return false
+		if !inbound {
+			if reason, err := p2p.DecodeDiscReason(firstMsg.Payload); err == nil && reason == p2p.DiscAlreadyConnected {
+				return setupAlreadyConnected
+			}
+			s.mu.RLock()
+			_, connected := s.peers[expectedNodeID]
+			_, inFlight := s.inFlightHandshakes[remotePeerID]
+			s.mu.RUnlock()
+			if connected || inFlight {
+				return setupAlreadyConnected
+			}
+		}
+		return setupFailed
 	}
 	if firstMsg.Code != p2p.HandshakeMsgCode {
 		writeStreamDisc(stream, p2p.DiscProtocolError, discWriteTimeout)
 		_ = stream.Reset()
 		s.closeConnIfDisconnected(stream, expectedNodeID)
-		return false
+		return setupFailed
 	}
 	remoteHS, err := p2p.DecodeProtoHandshake(firstMsg.Payload)
 	if err != nil {
 		writeStreamDisc(stream, p2p.DiscProtocolError, discWriteTimeout)
 		_ = stream.Reset()
 		s.closeConnIfDisconnected(stream, expectedNodeID)
-		return false
+		return setupFailed
 	}
 
 	if remoteHS.Version != p2p.BaseProtocolVersion {
 		writeStreamDisc(stream, p2p.DiscIncompatibleVersion, discWriteTimeout)
 		_ = stream.Reset()
 		s.closeConnIfDisconnected(stream, expectedNodeID)
-		return false
+		return setupFailed
 	}
 	// Mandatory spec/08 §1.3 check: phs.ID == nodeIDFromPeerID(remotePeer) != selfID
 	if remoteHS.ID != expectedNodeID {
 		writeStreamDisc(stream, p2p.DiscUnexpectedIdentity, discWriteTimeout)
 		_ = stream.Reset()
 		s.closeConnIfDisconnected(stream, expectedNodeID)
-		return false
+		return setupFailed
 	}
 	if remoteHS.ID == s.selfID {
 		writeStreamDisc(stream, p2p.DiscSelf, discWriteTimeout)
 		_ = stream.Reset()
-		return false
+		return setupFailed
 	}
 
 	matched := s.matchProtocols(remoteHS.Caps)
@@ -1547,7 +1697,7 @@ func (s *Libp2pServer) setupStream(
 		writeStreamDisc(stream, p2p.DiscUselessPeer, discWriteTimeout)
 		_ = stream.Reset()
 		s.closeConnIfDisconnected(stream, expectedNodeID)
-		return false
+		return setupFailed
 	}
 
 	remoteAddrStr := ""
@@ -1555,35 +1705,83 @@ func (s *Libp2pServer) setupStream(
 		remoteAddrStr = remoteMA.String()
 	}
 
+	countedOrigin := inbound && !exempt
 	lp := newLibp2pPeer(tg.Context(), stream, remotePeerID, remoteHS, remoteAddrStr, inbound, origin, matched)
+	lp.countedOrigin = countedOrigin
+	lp.clock = s.clock
+	lp.canCloseConn = func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if lp.superseded.Load() {
+			return false
+		}
+		if cur, ok := s.peers[remoteHS.ID]; ok && cur != lp {
+			return false
+		}
+		if _, inFlight := s.inFlightHandshakes[remotePeerID]; inFlight {
+			return false
+		}
+		if s.outboundHandshaking[remoteHS.ID] > 0 {
+			return false
+		}
+		return true
+	}
 
-	// Admission under mu (L3): atomically transition from inFlightHandshakes -> peers!
+	now := s.clock.Now()
+	var supersededPeer *libp2pPeer
+
+	// Admission under mu (L3): atomically transition from inFlightHandshakes /
+	// outboundHandshaking -> peers, resolving simultaneous-dial races via
+	// deterministic NodeID tie-breaking.
 	s.mu.Lock()
 	clearInFlightLocked()
+	clearOutHSLocked()
 	if s.stopped {
 		s.mu.Unlock()
 		writeStreamDisc(stream, p2p.DiscQuitting, discWriteTimeout)
 		_ = stream.Reset()
-		return false
+		return setupFailed
 	}
-	if _, exists := s.peers[remoteHS.ID]; exists {
-		s.mu.Unlock()
-		writeStreamDisc(stream, p2p.DiscAlreadyConnected, discWriteTimeout)
-		_ = stream.Reset()
-		return false
-	}
-	if len(s.peers) >= s.cfg.MaxPeers {
-		s.mu.Unlock()
-		writeStreamDisc(stream, p2p.DiscTooManyPeers, discWriteTimeout)
-		_ = stream.Reset()
-		return false
-	}
-	countedOrigin := inbound && !exempt
-	if countedOrigin && s.originCounts[origin]+s.inFlightOriginCounts[origin] >= s.maxInboundPerOrigin {
-		s.mu.Unlock()
-		writeStreamDisc(stream, p2p.DiscTooManyPeers, discWriteTimeout)
-		_ = stream.Reset()
-		return false
+	if existing, exists := s.peers[remoteHS.ID]; exists {
+		canReplace := false
+		if inbound {
+			canReplace = s.canInboundSupersedeLocked(existing, remoteHS.ID, now)
+		} else {
+			canReplace = s.canOutboundSupersedeLocked(existing, remoteHS.ID, now)
+		}
+		if !canReplace {
+			s.mu.Unlock()
+			writeStreamDisc(stream, p2p.DiscAlreadyConnected, discWriteTimeout)
+			_ = stream.Reset()
+			return setupAlreadyConnected
+		}
+		if countedOrigin && s.originCounts[origin]+s.inFlightOriginCounts[origin] >= s.maxInboundPerOrigin {
+			s.mu.Unlock()
+			writeStreamDisc(stream, p2p.DiscTooManyPeers, discWriteTimeout)
+			_ = stream.Reset()
+			return setupFailed
+		}
+		if existing.countedOrigin && s.originCounts[existing.origin] > 0 {
+			s.originCounts[existing.origin]--
+			if s.originCounts[existing.origin] == 0 {
+				delete(s.originCounts, existing.origin)
+			}
+		}
+		existing.superseded.Store(true)
+		supersededPeer = existing
+	} else {
+		if len(s.peers) >= s.cfg.MaxPeers {
+			s.mu.Unlock()
+			writeStreamDisc(stream, p2p.DiscTooManyPeers, discWriteTimeout)
+			_ = stream.Reset()
+			return setupFailed
+		}
+		if countedOrigin && s.originCounts[origin]+s.inFlightOriginCounts[origin] >= s.maxInboundPerOrigin {
+			s.mu.Unlock()
+			writeStreamDisc(stream, p2p.DiscTooManyPeers, discWriteTimeout)
+			_ = stream.Reset()
+			return setupFailed
+		}
 	}
 	if countedOrigin {
 		s.originCounts[origin]++
@@ -1603,17 +1801,61 @@ func (s *Libp2pServer) setupStream(
 	// The dial that owns the dialingPeers marker is over. Any other admission
 	// (inbound, or an unclaimed AddPeer dial) leaves the owner's marker alone.
 	s.releaseDialClaimLocked(claim)
+	lp.admittedAt = now
 	s.peers[remoteHS.ID] = lp
+	// Protect under s.mu so Protect/Unprotect stay strictly serialized per peer
+	// across simultaneous-dial replacements (BasicConnMgr.Protect is a leaf map
+	// insert with no callbacks).
+	h.ConnManager().Protect(remotePeerID, PeerProtectionTag)
 	s.peerWG.Add(1)
 	peerDB := s.peerDB
 	s.mu.Unlock()
 
-	// Protect peer connection under "zenon-peer" and record in PeerDB without poisoning
-	// PeerDB with inbound ephemeral TCP client ports (OWNERSHIP.tsv line 13).
-	// A peer on a connection we did not dial only refreshes an existing record:
-	// TouchInbound keeps Addrs and FailCount and never inserts an unknown peer
-	// (LUP-176).
-	h.ConnManager().Protect(remotePeerID, PeerProtectionTag)
+	defer func() {
+		if lp.superseded.Load() {
+			_ = stream.Close()
+		} else {
+			_ = stream.Reset()
+		}
+		s.mu.Lock()
+		wasCurrent := false
+		if cur, ok := s.peers[remoteHS.ID]; ok && cur == lp {
+			wasCurrent = true
+			delete(s.peers, remoteHS.ID)
+			if countedOrigin && s.originCounts[origin] > 0 {
+				s.originCounts[origin]--
+				if s.originCounts[origin] == 0 {
+					delete(s.originCounts, origin)
+				}
+			}
+			h.ConnManager().Unprotect(remotePeerID, PeerProtectionTag)
+		}
+		s.mu.Unlock()
+		close(lp.done)
+		if wasCurrent && !lp.superseded.Load() && isBadPeerDiscReason(p2p.DiscReason(lp.discReason.Load())) {
+			_ = h.Network().ClosePeer(remotePeerID)
+			s.recordPeerDialFailure(remotePeerID)
+		}
+		s.peerWG.Done()
+	}()
+
+	if supersededPeer != nil {
+		// Retire only the losing stream (preserving any shared Yamux connection)
+		// and wait for its protocol Run callbacks to finish tearing down before
+		// starting lp.run() so upper layers never observe duplicate NodeIDs.
+		supersededPeer.closeStreamOnly(p2p.DiscAlreadyConnected)
+		<-supersededPeer.done
+	}
+
+	if lp.superseded.Load() {
+		lp.closeStreamOnly(p2p.DiscAlreadyConnected)
+		return setupAdmitted
+	}
+
+	// Record in PeerDB without poisoning PeerDB with inbound ephemeral TCP client
+	// ports (OWNERSHIP.tsv line 13). A peer on a connection we did not dial only
+	// refreshes an existing record: TouchInbound keeps Addrs and FailCount and
+	// never inserts an unknown peer (LUP-176).
 	if peerDB != nil {
 		if !dialConfirmed {
 			_, _ = peerDB.TouchInbound(remotePeerID, origin)
@@ -1622,50 +1864,35 @@ func (s *Libp2pServer) setupStream(
 		}
 	}
 
-	defer func() {
-		h.ConnManager().Unprotect(remotePeerID, PeerProtectionTag)
-		_ = stream.Reset()
-		s.mu.Lock()
-		if cur, ok := s.peers[remoteHS.ID]; ok && cur == lp {
-			delete(s.peers, remoteHS.ID)
-			if countedOrigin && s.originCounts[origin] > 0 {
-				s.originCounts[origin]--
-				if s.originCounts[origin] == 0 {
-					delete(s.originCounts, origin)
-				}
-			}
-		}
-		s.mu.Unlock()
-		if isBadPeerDiscReason(p2p.DiscReason(lp.discReason.Load())) {
-			_ = h.Network().ClosePeer(remotePeerID)
-			s.recordPeerDialFailure(remotePeerID)
-		}
-		s.peerWG.Done()
-	}()
-
 	lp.run()
-	return true
+	return setupAdmitted
 }
 
 type libp2pPeer struct {
-	stream     network.Stream
-	peerID     peer.ID
-	id         p2p.NodeID
-	name       string
-	remoteAddr string
-	listenPort uint16
-	inbound    bool
-	origin     string
-	caps       []p2p.Cap
-	protocols  []p2p.Protocol
+	stream        network.Stream
+	peerID        peer.ID
+	id            p2p.NodeID
+	name          string
+	remoteAddr    string
+	listenPort    uint16
+	inbound       bool
+	origin        string
+	countedOrigin bool
+	admittedAt    time.Time
+	clock         common.Clock
+	canCloseConn  func() bool
+	caps          []p2p.Cap
+	protocols     []p2p.Protocol
 
 	writeMu    sync.Mutex
 	tg         *common.TaskGroup
 	writeCh    chan p2p.Msg
 	readCh     chan queuedReadMsg
 	readBudget *readByteBudget
+	done       chan struct{}
 	discOnce   sync.Once
 	discReason atomic.Uint32
+	superseded atomic.Bool
 }
 
 func newLibp2pPeer(
@@ -1697,6 +1924,7 @@ func newLibp2pPeer(
 		writeCh:    make(chan p2p.Msg, libp2pWriteQueueSize),
 		readCh:     make(chan queuedReadMsg, libp2pReadQueueSize),
 		readBudget: newReadByteBudget(libp2pReadQueueByteCap),
+		done:       make(chan struct{}),
 	}
 	lp.discReason.Store(uint32(p2p.DiscRequested))
 	return lp
@@ -1729,6 +1957,45 @@ func (p *libp2pPeer) writeRaw(msg p2p.Msg) error {
 	return p.writeRawWithTimeout(msg, StreamWriteTimeout)
 }
 
+func (p *libp2pPeer) shouldCloseConn(reason p2p.DiscReason) bool {
+	if p.superseded.Load() || reason == p2p.DiscAlreadyConnected {
+		return false
+	}
+	// During the simultaneous-dial grace window, a stream-level EOF/reset
+	// (DiscNetworkError) may come from the remote retiring our losing duplicate
+	// stream while the winning stream rides the same Yamux connection; preserve
+	// the underlying connection.
+	if reason == p2p.DiscNetworkError && p.clock != nil {
+		age := p.clock.Now().Sub(p.admittedAt)
+		if age >= 0 && age <= simultaneousDialWindow {
+			return false
+		}
+	}
+	if p.canCloseConn != nil {
+		return p.canCloseConn()
+	}
+	return true
+}
+
+// closeStreamOnly tears down only this peer's stream without closing the
+// underlying libp2p connection, used when retiring the losing stream of a
+// simultaneous dial that may share a Yamux connection with the winning stream.
+// Uses CloseWrite + past read deadline (instead of Reset) so the remote reliably
+// receives the DiscAlreadyConnected frame before EOF while readLoop unblocks
+// immediately.
+func (p *libp2pPeer) closeStreamOnly(reason p2p.DiscReason) {
+	p.discOnce.Do(func() {
+		p.discReason.Store(uint32(reason))
+		if p.writeMu.TryLock() {
+			writeStreamDisc(p.stream, reason, discWriteTimeout)
+			_ = p.stream.CloseWrite()
+			p.writeMu.Unlock()
+		}
+		p.tg.Cancel()
+		_ = p.stream.SetReadDeadline(time.Unix(1, 0))
+	})
+}
+
 func (p *libp2pPeer) Disconnect(reason p2p.DiscReason) {
 	p.discOnce.Do(func() {
 		p.discReason.Store(uint32(reason))
@@ -1740,8 +2007,10 @@ func (p *libp2pPeer) Disconnect(reason p2p.DiscReason) {
 			p.writeMu.Unlock()
 		}
 		_ = p.stream.Reset()
-		if conn := p.stream.Conn(); conn != nil {
-			_ = conn.Close()
+		if p.shouldCloseConn(reason) {
+			if conn := p.stream.Conn(); conn != nil {
+				_ = conn.Close()
+			}
 		}
 	})
 }
@@ -1806,8 +2075,17 @@ func (p *libp2pPeer) run() {
 	}
 
 	<-p.tg.Context().Done()
-	_ = p.stream.Reset()
+	if p.superseded.Load() {
+		_ = p.stream.SetReadDeadline(time.Unix(1, 0))
+	} else {
+		_ = p.stream.Reset()
+	}
 	p.tg.Stop()
+	if p.superseded.Load() {
+		p.writeMu.Lock()
+		_ = p.stream.CloseWrite()
+		p.writeMu.Unlock()
+	}
 	p.drainReadQueue()
 }
 
