@@ -803,6 +803,7 @@ func TestSecp256k1AndBIP340ZeroHeapAllocs(t *testing.T) {
 		{"DecompressPubkey", func() { benchSecpPub65, _ = DecompressPubkey(compB[:]) }},
 		{"CompressPubkey", func() { benchSecp33, _ = CompressPubkey(pubB[:]) }},
 		{"BIP340Pubkey", func() { benchSecp32, _ = BIP340Pubkey(privA[:]) }},
+		{"SignBIP340", func() { benchSecp64, _ = SignBIP340(privA[:], msg[:], aux[:]) }},
 		{"VerifyBIP340", func() { benchSecpBool = VerifyBIP340(bipPK[:], msg[:], bipSig[:]) }},
 		{"VerifyBIP340Strict", func() { benchSecpBool = VerifyBIP340Strict(bipPK[:], msg[:], bipSig[:]) }},
 	}
@@ -816,6 +817,7 @@ func TestSecp256k1AndBIP340ZeroHeapAllocs(t *testing.T) {
 
 var (
 	benchSecpPub65 [65]byte
+	benchSecp64    [64]byte
 	benchSecp33    [33]byte
 	benchSecp32    [32]byte
 	benchSecpFE    fe

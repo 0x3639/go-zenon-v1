@@ -268,7 +268,7 @@ Actively attacks `go-zenon-v1` alongside reference `go-zenon` (and optionally `z
 ## CI/CD Workflows & Documentation Site
 
 - **GitHub Actions (`.github/workflows/`):** All workflows enforce full 40-char SHA-pinned actions via `harden_security`:
-  - [`test.yml`](.github/workflows/test.yml) — `gofmt`, `go vet`, acyclic DAG test, full & `c-shared` build, all 53 test packages, `-race` suite, `govulncheck`, and release version-script tests.
+  - [`test.yml`](.github/workflows/test.yml) — `gofmt`, `go vet`, acyclic DAG test, full & `c-shared` build, all 54 test packages, `-race` suite, `govulncheck`, and release version-script tests.
   - [`bend.yml`](.github/workflows/bend.yml) — Pinned Bend 2.0.40 & Lean 4.34.0 `--verdict` Docker containers running all 11 suites, 196 mutants, Go differential traces, and 48 `-overlay` faults.
   - [`docs.yml`](.github/workflows/docs.yml) — Builds and deploys the Syrius-styled Docusaurus site (`website/`) to GitHub Pages.
   - [`znn_builder.yml`](.github/workflows/znn_builder.yml) — Tag / manual cross-platform Early Beta release builder (`linux-amd64/arm64`, `darwin-amd64/arm64/universal`, `windows-amd64`) for `znnd` + `libznn` with `SHA256CHECKSUMS.txt`.

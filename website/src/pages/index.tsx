@@ -22,7 +22,7 @@ const CARDS: DocCard[] = [
   {
     index: '02 · DAG',
     title: 'L0–L9 Acyclic Package DAG',
-    desc: 'Explore the strictly acyclic modern Go 1.26 architecture with only 4 direct dependencies and hand-rolled pure-Go cryptography.',
+    desc: 'Explore the strictly acyclic modern Go 1.26 architecture with only 5 direct dependencies and hand-rolled pure-Go cryptography.',
     to: '/docs/architecture/package-dag',
     cta: 'View architecture →',
   },
@@ -70,7 +70,7 @@ export default function Home(): ReactNode {
               EARLY BETA · ALPHANET (CHAIN 1) PARITY
             </span>
             <span className="znn-chip znn-chip-wait">
-              GO 1.26 · PEBBLE V2 · 4 DIRECT DEPS
+              GO 1.26 · PEBBLE V2 · 5 DIRECT DEPS
             </span>
             <span className="znn-chip znn-chip-pink">
               163 BEND LAWS · LEAN VERIFIED

@@ -366,8 +366,8 @@ func TestGoZenonParity_MathWrapTimeChallengeBIP340AndWithGenesisZeroSpork(t *tes
 	}
 
 	// 5. BIP-340 VerifyBIP340 rejects challenge hash e >= secp256k1.N!
-	// Construct a valid point R = 1*G, P = 1*G and search a message where H_tag("BIP0340/challenge", R||P||m) >= N,
-	// or verify cmp256(eRaw, secpN) >= 0 directly via VerifyBIP340!
+	// Construct a valid point R = 1*G, P = 1*G and verify pre-spork BIP-340 signing & verification
+	// (explicit e >= N rejection is covered in internal/crypto/bip340_test.go and test/cryptodiff).
 	var skOne [32]byte
 	skOne[31] = 1
 	pub65, err := crypto.ScalarBaseMult(skOne)

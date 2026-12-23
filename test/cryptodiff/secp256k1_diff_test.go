@@ -201,6 +201,44 @@ func TestDiffScalarBaseMultAndPointEncoding(t *testing.T) {
 		t.Fatalf("Zenon must reject hybrid 0x06 pubkey, got err = %v", err)
 	}
 
+	// All 256 compressed prefix bytes on valid curve X (Gx): ONLY 0x02 and 0x03 may succeed.
+	for pfx := 0; pfx <= 0xff; pfx++ {
+		var comp [33]byte
+		comp[0] = byte(pfx)
+		copy(comp[1:], gUncomp[1:33])
+		wantOK := pfx == 0x02 || pfx == 0x03
+		_, dErr := secp256k1.ParsePubKey(comp[:])
+		_, gErr := crypto.DecompressPubkey(comp[:])
+		_, _, cErr := crypto.DecompressPubkeyCoords(comp[:])
+		_, mErr := crypto.DecompressPubkeyLegacyMinimal(comp[:])
+		if (dErr == nil) != wantOK || (gErr == nil) != wantOK || (cErr == nil) != wantOK || (mErr == nil) != wantOK {
+			t.Fatalf("prefix 0x%02x validity mismatch: wantOK=%v dcrec=%v decomp=%v coords=%v minimal=%v",
+				pfx, wantOK, dErr, gErr, cErr, mErr)
+		}
+	}
+
+	// CompressPubkeyCoords must reject off-curve, zero, and >= p coordinates.
+	var gx, gy, gyBad [32]byte
+	copy(gx[:], gUncomp[1:33])
+	copy(gy[:], gUncomp[33:65])
+	gyBad = gy
+	gyBad[31] ^= 0x01
+	var zero32 [32]byte
+	for _, tc := range []struct {
+		name string
+		x, y [32]byte
+	}{
+		{"off-curve y^1", gx, gyBad},
+		{"x=0", zero32, gy},
+		{"y=0", gx, zero32},
+		{"x=p", secpPBytes, gy},
+		{"y=p", gx, secpPBytes},
+	} {
+		if _, err := crypto.CompressPubkeyCoords(tc.x, tc.y); err != crypto.ErrInvalidSecp256k1Pubkey {
+			t.Fatalf("CompressPubkeyCoords(%s) err = %v, want ErrInvalidSecp256k1Pubkey", tc.name, err)
+		}
+	}
+
 	// Exhaustive small-x decompression differential check (x = 0..255 + p-2..p+2).
 	testXs := make([][32]byte, 0, 265)
 	for x := uint64(0); x < 256; x++ {
@@ -414,6 +452,7 @@ func TestDiffSignRecoverableAndRecoverPubkey(t *testing.T) {
 	// 4. Consensus recid v in {2, 3} (R.x = r + n < p) parity against dcrec/ecdsa.RecoverCompact.
 	msg := crypto.SHA3256([]byte("diff-v23-msg"))
 	testedV23 := 0
+	var firstValidV23R, firstValidV23S [32]byte
 	for rVal := uint64(1); rVal < 50 && testedV23 < 10; rVal++ {
 		var rBytes, sBytes [32]byte
 		binary.BigEndian.PutUint64(rBytes[24:32], rVal)
@@ -438,12 +477,71 @@ func TestDiffSignRecoverableAndRecoverPubkey(t *testing.T) {
 				if !bytes.Equal(gPub[:], dPub.SerializeUncompressed()) {
 					t.Fatalf("v=%d r=%d recovered pubkey mismatch", v, rVal)
 				}
+				if testedV23 == 0 {
+					firstValidV23R = rBytes
+					firstValidV23S = sBytes
+				}
 				testedV23++
 			}
 		}
 	}
 	if testedV23 < 10 {
 		t.Fatalf("expected >= 10 v in {2,3} differential hits, got %d", testedV23)
+	}
+
+	// 4b. Out-of-range recovery IDs (v >= 4) using a small r where r + n < p IS a valid curve X,
+	// so removing the v > 3 guard would otherwise recover a valid point via v >= 2.
+	for _, badV := range []byte{4, 5, 6, 7, 27, 28, 255} {
+		var badVSig [65]byte
+		copy(badVSig[0:32], firstValidV23R[:])
+		copy(badVSig[32:64], firstValidV23S[:])
+		badVSig[64] = badV
+		if _, err := crypto.RecoverPubkey(msg[:], badVSig[:]); err != crypto.ErrInvalidSecp256k1Signature {
+			t.Fatalf("RecoverPubkey(small-r, v=%d) err = %v, want ErrInvalidSecp256k1Signature", badV, err)
+		}
+	}
+
+	// 4c. Exact uint256 carry overflow in r + n for v in {2, 3}:
+	// Pick a valid small curve X (x >= 1) and set r = 2^256 + x - n (1 <= r < n), so
+	// (r + n) wraps mod 2^256 to the valid on-curve x with carry == 1. Removing the carry check
+	// would lift x and forge a recovered public key.
+	two256 := new(big.Int).Lsh(big.NewInt(1), 256)
+	var wrapOverflowR [32]byte
+	foundWrapX := false
+	for xVal := uint64(1); xVal < 100; xVal++ {
+		var xb [32]byte
+		binary.BigEndian.PutUint64(xb[24:32], xVal)
+		if _, _, ok := refBIP340LiftX(xb[:]); !ok {
+			continue
+		}
+		rBig := new(big.Int).Sub(new(big.Int).Add(two256, big.NewInt(int64(xVal))), secpNBig)
+		if rBig.Sign() <= 0 || rBig.Cmp(secpNBig) >= 0 {
+			continue
+		}
+		rBig.FillBytes(wrapOverflowR[:])
+		foundWrapX = true
+		break
+	}
+	if !foundWrapX {
+		t.Fatal("failed to construct r = 2^256 + x - n carry-overflow vector")
+	}
+	for _, v := range []byte{2, 3} {
+		var zSig [65]byte
+		copy(zSig[0:32], wrapOverflowR[:])
+		copy(zSig[32:64], firstValidV23S[:])
+		zSig[64] = v
+
+		dCompact := make([]byte, 65)
+		dCompact[0] = 27 + v
+		copy(dCompact[1:33], wrapOverflowR[:])
+		copy(dCompact[33:65], firstValidV23S[:])
+
+		if _, _, dErr := ecdsa.RecoverCompact(dCompact, msg[:]); dErr == nil {
+			t.Fatalf("dcrec unexpectedly accepted r+n carry-overflow vector (v=%d)", v)
+		}
+		if _, gErr := crypto.RecoverPubkey(msg[:], zSig[:]); gErr != crypto.ErrInvalidSecp256k1Signature {
+			t.Fatalf("RecoverPubkey(r+n carry-overflow, v=%d) err = %v, want ErrInvalidSecp256k1Signature", v, gErr)
+		}
 	}
 
 	// 5. Differential rejection of malformed signatures (r=0, s=0, r=n, s=n, v=2 overflow, Q==O).
@@ -740,6 +838,124 @@ func TestDiffBIP340AgainstDcrecReference(t *testing.T) {
 		}
 		if !crypto.VerifyBIP340WithChallenge(pk[:], sig[:], chal, true) {
 			t.Fatalf("overflowChallenges[%d] post-spork rejected valid e mod N", i)
+		}
+	}
+
+	// Non-canonical wrapped r + p (< 2^256), wrapped s + n (< 2^256), odd-Y R, and R == O:
+	// Pick a valid small curve point R = (rx, ry) with even ry and rx < 2^32 + 977 so rx + p < 2^256.
+	// With s = 1, solve for P with even Y and e in {1, n-1} such that s*G - e*P == R.
+	var smallR [32]byte
+	var smallRx, smallRy *secp256k1.FieldVal
+	for xVal := uint64(1); xVal < 100; xVal++ {
+		var xb [32]byte
+		binary.BigEndian.PutUint64(xb[24:32], xVal)
+		if fx, fy, ok := refBIP340LiftX(xb[:]); ok {
+			smallR = xb
+			smallRx, smallRy = fx, fy
+			break
+		}
+	}
+	if smallRx == nil {
+		t.Fatal("failed to find small on-curve X for BIP-340 r+p wrap test")
+	}
+
+	var oneScalar secp256k1.ModNScalar
+	oneScalar.SetInt(1)
+	var negOneScalar secp256k1.ModNScalar
+	negOneScalar.NegateVal(&oneScalar)
+
+	var gPt, negGPt, rPt, qPt secp256k1.JacobianPoint
+	secp256k1.ScalarBaseMultNonConst(&oneScalar, &gPt)
+	negGPt = gPt
+	negGPt.Y.Negate(1).Normalize()
+	rPt.X.Set(smallRx)
+	rPt.Y.Set(smallRy)
+	rPt.Z.SetInt(1)
+	// Q = R - G
+	secp256k1.AddNonConst(&rPt, &negGPt, &qPt)
+	qPt.ToAffine()
+
+	var pWrapPK [32]byte
+	var eWrapChal [32]byte
+	if !qPt.Y.IsOdd() {
+		// P = Q = R - G, e = n - 1 => 1*G - (n-1)*P = G + (R - G) = R (even Y).
+		qPt.X.PutBytesUnchecked(pWrapPK[:])
+		negOneScalar.PutBytes(&eWrapChal)
+	} else {
+		// P = -Q = G - R (even Y), e = 1 => 1*G - 1*P = G - (G - R) = R (even Y).
+		qPt.X.PutBytesUnchecked(pWrapPK[:])
+		oneScalar.PutBytes(&eWrapChal)
+	}
+
+	var validWrapSig [64]byte
+	copy(validWrapSig[0:32], smallR[:])
+	oneScalar.PutBytesUnchecked(validWrapSig[32:64]) // s = 1
+
+	// Baseline: valid (P, rx, s=1, e) MUST verify in both modes and in reference.
+	for _, strict := range []bool{false, true} {
+		if !crypto.VerifyBIP340WithChallenge(pWrapPK[:], validWrapSig[:], eWrapChal, strict) ||
+			!refBIP340VerifyWithChallenge(pWrapPK[:], validWrapSig[:], eWrapChal, strict) {
+			t.Fatalf("baseline small-r/s=1 BIP-340 vector failed (strict=%v)", strict)
+		}
+	}
+
+	// (a) r + p (< 2^256, reduces mod p to valid rx): MUST be rejected.
+	rPlusPBig := new(big.Int).Add(new(big.Int).SetBytes(smallR[:]), secpPBig)
+	var rPlusPBytes [32]byte
+	rPlusPBig.FillBytes(rPlusPBytes[:])
+	sigRWrap := validWrapSig
+	copy(sigRWrap[0:32], rPlusPBytes[:])
+	for _, strict := range []bool{false, true} {
+		if crypto.VerifyBIP340WithChallenge(pWrapPK[:], sigRWrap[:], eWrapChal, strict) ||
+			refBIP340VerifyWithChallenge(pWrapPK[:], sigRWrap[:], eWrapChal, strict) {
+			t.Fatalf("r+p wrapped BIP-340 signature accepted (strict=%v)", strict)
+		}
+	}
+
+	// (b) s + n (< 2^256, reduces mod n to valid s=1): MUST be rejected.
+	sPlusNBig := new(big.Int).Add(big.NewInt(1), secpNBig)
+	var sPlusNBytes [32]byte
+	sPlusNBig.FillBytes(sPlusNBytes[:])
+	sigSWrap := validWrapSig
+	copy(sigSWrap[32:64], sPlusNBytes[:])
+	for _, strict := range []bool{false, true} {
+		if crypto.VerifyBIP340WithChallenge(pWrapPK[:], sigSWrap[:], eWrapChal, strict) ||
+			refBIP340VerifyWithChallenge(pWrapPK[:], sigSWrap[:], eWrapChal, strict) {
+			t.Fatalf("s+n wrapped BIP-340 signature accepted (strict=%v)", strict)
+		}
+	}
+
+	// (c) Odd-Y R: solve for P_odd with even Y so 1*G - e_odd*P_odd == -R = (rx, p - ry).
+	negRPt := rPt
+	negRPt.Y.Negate(1).Normalize()
+	var qOddPt secp256k1.JacobianPoint
+	secp256k1.AddNonConst(&negRPt, &negGPt, &qOddPt)
+	qOddPt.ToAffine()
+	var pOddPK, eOddChal [32]byte
+	qOddPt.X.PutBytesUnchecked(pOddPK[:])
+	if !qOddPt.Y.IsOdd() {
+		negOneScalar.PutBytes(&eOddChal)
+	} else {
+		oneScalar.PutBytes(&eOddChal)
+	}
+	for _, strict := range []bool{false, true} {
+		if crypto.VerifyBIP340WithChallenge(pOddPK[:], validWrapSig[:], eOddChal, strict) ||
+			refBIP340VerifyWithChallenge(pOddPK[:], validWrapSig[:], eOddChal, strict) {
+			t.Fatalf("odd-Y R BIP-340 signature accepted (strict=%v)", strict)
+		}
+	}
+
+	// (d) R == O (infinity): P = G (even Y), s = 1, e = 1 => 1*G - 1*G == O.
+	var gPK, eOneChal [32]byte
+	gPt.ToAffine()
+	gPt.X.PutBytesUnchecked(gPK[:])
+	oneScalar.PutBytes(&eOneChal)
+	var sigInf [64]byte
+	oneScalar.PutBytesUnchecked(sigInf[32:64]) // r = 0 (or any r < p), s = 1
+	for _, strict := range []bool{false, true} {
+		if crypto.VerifyBIP340WithChallenge(gPK[:], sigInf[:], eOneChal, strict) ||
+			refBIP340VerifyWithChallenge(gPK[:], sigInf[:], eOneChal, strict) {
+			t.Fatalf("R==O BIP-340 signature accepted (strict=%v)", strict)
 		}
 	}
 
