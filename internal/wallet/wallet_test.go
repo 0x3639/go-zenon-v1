@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -522,12 +524,214 @@ func TestArgon2idReferenceAndZenonKeyFileCompatibility(t *testing.T) {
 	}
 }
 
+// scanHeapDumpForObjectSize walks a Go 1.7+ runtime/debug.WriteHeapDump stream
+// through tagEOF, failing on any short read, malformed record, or truncation,
+// and reports total heap objects scanned and how many matched targetSize bytes.
+func scanHeapDumpForObjectSize(dump []byte, targetSize uint64) (objects int, matches int, err error) {
+	const header = "go1.7 heap dump\n"
+	if len(dump) < len(header) || string(dump[:len(header)]) != header {
+		return 0, 0, fmt.Errorf("missing or truncated heap dump header (len=%d)", len(dump))
+	}
+	r := bytes.NewReader(dump[len(header):])
+	readUvarint := func() (uint64, error) {
+		v, err := binary.ReadUvarint(r)
+		if err != nil {
+			return 0, fmt.Errorf("truncated varint: %w", err)
+		}
+		return v, nil
+	}
+	skipInts := func(n int) error {
+		for i := 0; i < n; i++ {
+			if _, err := readUvarint(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	skipBytes := func() (uint64, error) {
+		n, err := readUvarint()
+		if err != nil {
+			return 0, err
+		}
+		if n > uint64(r.Len()) {
+			return 0, fmt.Errorf("truncated byte range: want %d bytes, have %d", n, r.Len())
+		}
+		if _, err := r.Seek(int64(n), io.SeekCurrent); err != nil {
+			return 0, err
+		}
+		return n, nil
+	}
+	skipFields := func() error {
+		for {
+			kind, err := readUvarint()
+			if err != nil {
+				return err
+			}
+			switch kind {
+			case 0: // fieldKindEol
+				return nil
+			case 1, 2, 3: // fieldKindPtr, fieldKindIface, fieldKindEface
+				if _, err := readUvarint(); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("unknown heap dump field kind %d", kind)
+			}
+		}
+	}
+
+	for {
+		tag, err := readUvarint()
+		if err != nil {
+			return objects, matches, fmt.Errorf("truncated before tagEOF: %w", err)
+		}
+		switch tag {
+		case 0: // tagEOF
+			if r.Len() != 0 {
+				return objects, matches, fmt.Errorf("unexpected %d trailing bytes after tagEOF", r.Len())
+			}
+			return objects, matches, nil
+		case 1: // tagObject: addr, memrange, fields
+			if err := skipInts(1); err != nil {
+				return objects, matches, err
+			}
+			size, err := skipBytes()
+			if err != nil {
+				return objects, matches, err
+			}
+			if err := skipFields(); err != nil {
+				return objects, matches, err
+			}
+			objects++
+			if size == targetSize {
+				matches++
+			}
+		case 2: // tagOtherRoot: desc, ptr
+			if _, err := skipBytes(); err != nil {
+				return objects, matches, err
+			}
+			if err := skipInts(1); err != nil {
+				return objects, matches, err
+			}
+		case 3: // tagType: addr, size, name, indirect
+			if err := skipInts(2); err != nil {
+				return objects, matches, err
+			}
+			if _, err := skipBytes(); err != nil {
+				return objects, matches, err
+			}
+			if err := skipInts(1); err != nil {
+				return objects, matches, err
+			}
+		case 4: // tagGoroutine
+			if err := skipInts(8); err != nil {
+				return objects, matches, err
+			}
+			if _, err := skipBytes(); err != nil {
+				return objects, matches, err
+			}
+			if err := skipInts(4); err != nil {
+				return objects, matches, err
+			}
+		case 5: // tagStackFrame
+			if err := skipInts(3); err != nil {
+				return objects, matches, err
+			}
+			if _, err := skipBytes(); err != nil {
+				return objects, matches, err
+			}
+			if err := skipInts(3); err != nil {
+				return objects, matches, err
+			}
+			if _, err := skipBytes(); err != nil {
+				return objects, matches, err
+			}
+			if err := skipFields(); err != nil {
+				return objects, matches, err
+			}
+		case 6: // tagParams
+			if err := skipInts(4); err != nil {
+				return objects, matches, err
+			}
+			if _, err := skipBytes(); err != nil {
+				return objects, matches, err
+			}
+			if _, err := skipBytes(); err != nil {
+				return objects, matches, err
+			}
+			if err := skipInts(1); err != nil {
+				return objects, matches, err
+			}
+		case 7, 11: // tagFinalizer, tagQueuedFinalizer
+			if err := skipInts(5); err != nil {
+				return objects, matches, err
+			}
+		case 8, 17: // tagItab, tagAllocSample
+			if err := skipInts(2); err != nil {
+				return objects, matches, err
+			}
+		case 9: // tagOSThread
+			if err := skipInts(3); err != nil {
+				return objects, matches, err
+			}
+		case 10: // tagMemStats: 24 scalar fields + 256 PauseNs + NumGC
+			if err := skipInts(281); err != nil {
+				return objects, matches, err
+			}
+		case 12, 13: // tagData, tagBSS
+			if err := skipInts(1); err != nil {
+				return objects, matches, err
+			}
+			if _, err := skipBytes(); err != nil {
+				return objects, matches, err
+			}
+			if err := skipFields(); err != nil {
+				return objects, matches, err
+			}
+		case 14: // tagDefer
+			if err := skipInts(7); err != nil {
+				return objects, matches, err
+			}
+		case 15: // tagPanic
+			if err := skipInts(6); err != nil {
+				return objects, matches, err
+			}
+		case 16: // tagMemProf
+			if err := skipInts(2); err != nil {
+				return objects, matches, err
+			}
+			nstk, err := readUvarint()
+			if err != nil {
+				return objects, matches, err
+			}
+			for i := uint64(0); i < nstk; i++ {
+				if _, err := skipBytes(); err != nil {
+					return objects, matches, err
+				}
+				if _, err := skipBytes(); err != nil {
+					return objects, matches, err
+				}
+				if err := skipInts(1); err != nil {
+					return objects, matches, err
+				}
+			}
+			if err := skipInts(2); err != nil {
+				return objects, matches, err
+			}
+		default:
+			return objects, matches, fmt.Errorf("unknown heap dump record tag %d", tag)
+		}
+	}
+}
+
 func TestArgon2idWorkAreaReleasedFromHeapDump(t *testing.T) {
 	// Not t.Parallel(): debug.WriteHeapDump inspects the whole process heap.
 	// Clear any prior test allocations before establishing our baseline.
 	debug.FreeOSMemory()
 
-	assertNoArgon2WorkAreaInHeap := func(label string) {
+	const workAreaBytes = uint64(Argon2Memory) * 1024
+
+	assertNoArgon2WorkAreaInHeap := func(label string) []byte {
 		t.Helper()
 		f, err := os.CreateTemp(t.TempDir(), "heap-*")
 		if err != nil {
@@ -543,21 +747,17 @@ func TestArgon2idWorkAreaReleasedFromHeapDump(t *testing.T) {
 			t.Fatalf("%s: read heap dump: %v", label, err)
 		}
 
-		// Go's heap dump prefixes each dumped object's byte range with its uvarint
-		// length (Argon2Memory KiB = 64 MiB for Zenon's Argon2id work area).
-		const workAreaBytes = int(Argon2Memory) * 1024
-		sizeTag := binary.AppendUvarint(nil, uint64(workAreaBytes))
-		for off := 0; ; {
-			idx := bytes.Index(dump[off:], sizeTag)
-			if idx < 0 {
-				return
-			}
-			start := off + idx + len(sizeTag)
-			off += idx + 1
-			if start+workAreaBytes <= len(dump) {
-				t.Fatalf("%s: 64 MiB Argon2id work area still present in heap dump (dump size %d bytes)", label, len(dump))
-			}
+		objects, matches, err := scanHeapDumpForObjectSize(dump, workAreaBytes)
+		if err != nil {
+			t.Fatalf("%s: incomplete or invalid heap dump: %v", label, err)
 		}
+		if objects == 0 {
+			t.Fatalf("%s: parsed 0 heap objects from dump", label)
+		}
+		if matches != 0 {
+			t.Fatalf("%s: found %d 64 MiB Argon2id work area object(s) still present in heap dump (dump size %d bytes)", label, matches, len(dump))
+		}
+		return dump
 	}
 
 	ks, err := NewKeyStoreFromEntropy(bytes.Repeat([]byte{0x5a}, 32))
@@ -569,7 +769,14 @@ func TestArgon2idWorkAreaReleasedFromHeapDump(t *testing.T) {
 		t.Fatalf("EncryptAt: %v", err)
 	}
 	ks.Zeroize()
-	assertNoArgon2WorkAreaInHeap("after EncryptAt + Zeroize")
+	dump := assertNoArgon2WorkAreaInHeap("after EncryptAt + Zeroize")
+
+	// Verify truncated dumps fail loudly instead of passing vacuously.
+	for _, cut := range []int{0, 8, len(dump) / 2, len(dump) - 1} {
+		if _, _, err := scanHeapDumpForObjectSize(dump[:cut], workAreaBytes); err == nil {
+			t.Fatalf("truncated heap dump of length %d unexpectedly parsed cleanly", cut)
+		}
+	}
 
 	got, err := kf.Decrypt("pw")
 	if err != nil {
