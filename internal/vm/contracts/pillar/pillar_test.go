@@ -914,3 +914,75 @@ func TestPillarGiveSplitVectorsThroughProductionUpdate(t *testing.T) {
 		runSplitCase(t, unitParams, 50, 50, 1, 1, 1, 1, 1, 1)
 	})
 }
+
+func TestListActivePillarsCanonicalOrderAndStoreLookup(t *testing.T) {
+	t.Parallel()
+
+	params := common.AlphanetParams()
+	ctx := newPillarTestCtx(100, 1_700_000_000, params)
+
+	names := []string{"Alpha", "Beta", "Gamma", "Delta"}
+	for i, name := range names {
+		revokeTs := int64(0)
+		if name == "Gamma" {
+			revokeTs = 1_700_000_050
+		}
+		if err := pillar.SavePillarInfo(ctx, &pillar.PillarInfo{
+			Name:                  name,
+			BlockProducingAddress: types.Address{0x00, byte(0x10 + i)},
+			RewardWithdrawAddress: types.Address{0x00, byte(0x20 + i)},
+			StakeAddress:          types.Address{0x00, byte(0x30 + i)},
+			Amount:                params.Config().PillarRegisterZnnAmount,
+			RegistrationTime:      1_700_000_000,
+			RevokeTime:            revokeTs,
+			PillarType:            pillar.PillarTypeNormal,
+		}); err != nil {
+			t.Fatalf("SavePillarInfo(%s): %v", name, err)
+		}
+	}
+
+	gotCtx, err := pillar.ListActivePillars(ctx)
+	if err != nil {
+		t.Fatalf("ListActivePillars: %v", err)
+	}
+	gotStore, err := pillar.ListActivePillarsFromStore(ctx.GetAccountStore())
+	if err != nil {
+		t.Fatalf("ListActivePillarsFromStore: %v", err)
+	}
+	if len(gotCtx) != 3 || len(gotStore) != 3 {
+		t.Fatalf("active counts = (%d, %d), want (3, 3)", len(gotCtx), len(gotStore))
+	}
+	for i := range gotCtx {
+		if gotCtx[i].Name != gotStore[i].Name {
+			t.Fatalf("idx %d mismatch: ctx=%s store=%s", i, gotCtx[i].Name, gotStore[i].Name)
+		}
+		if gotCtx[i].Name == "Gamma" {
+			t.Fatalf("revoked pillar Gamma must not appear in ListActivePillars")
+		}
+		if i > 0 {
+			prevK := pillar.PillarInfoKey(gotCtx[i-1].Name)
+			curK := pillar.PillarInfoKey(gotCtx[i].Name)
+			if bytes.Compare(prevK[:], curK[:]) >= 0 {
+				t.Fatalf("ListActivePillars not in ascending KV key order: %s (%x) >= %s (%x)",
+					gotCtx[i-1].Name, prevK, gotCtx[i].Name, curK)
+			}
+		}
+	}
+
+	// GetPillarInfoFromStore matches existing records and returns ErrDataNonExistent for absent/nil.
+	if info, err := pillar.GetPillarInfoFromStore(ctx.GetAccountStore(), "Alpha"); err != nil || info.Name != "Alpha" {
+		t.Fatalf("GetPillarInfoFromStore(Alpha) = (%+v, %v), want Alpha", info, err)
+	}
+	if _, err := pillar.GetPillarInfoFromStore(ctx.GetAccountStore(), "Missing"); !errors.Is(err, vmerr.ErrDataNonExistent) {
+		t.Fatalf("GetPillarInfoFromStore(Missing) = %v, want ErrDataNonExistent", err)
+	}
+	if _, err := pillar.GetPillarInfoFromStore(nil, "Alpha"); !errors.Is(err, vmerr.ErrDataNonExistent) {
+		t.Fatalf("GetPillarInfoFromStore(nil) = %v, want ErrDataNonExistent", err)
+	}
+	if list, err := pillar.ListActivePillarsFromStore(nil); err != nil || len(list) != 0 {
+		t.Fatalf("ListActivePillarsFromStore(nil) = (%v, %v), want (nil, nil)", list, err)
+	}
+	if _, err := pillar.ListActivePillars(nil); !vmerr.IsInternalError(err) {
+		t.Fatalf("ListActivePillars(nil) = %v, want InternalError", err)
+	}
+}

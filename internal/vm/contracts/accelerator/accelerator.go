@@ -398,39 +398,36 @@ func CheckMetaDataStatic(
 
 var errNilMomentumStore = errors.New("accelerator: nil momentum store")
 
-// listActivePillars scans PillarContract's [0x01] || SHA3_256(name) storage in
-// the current MomentumStore and returns active pillars (RevokeTime == 0) keyed by name.
-func listActivePillars(ctx abi_common.VmContext) (map[string]*pillar.PillarInfo, error) {
+// activePillarSet holds the deterministic count and O(1) name-membership index
+// derived from pillar.ListActivePillarsFromStore. names is used strictly for
+// membership checks and is never iterated.
+type activePillarSet struct {
+	count uint64
+	names map[string]struct{}
+}
+
+func newActivePillarSet(active []*pillar.PillarInfo) activePillarSet {
+	names := make(map[string]struct{}, len(active))
+	for _, info := range active {
+		names[info.Name] = struct{}{}
+	}
+	return activePillarSet{
+		count: uint64(len(active)),
+		names: names,
+	}
+}
+
+// listActivePillars returns all active pillars (RevokeTime == 0) from
+// PillarContract's [0x01] || SHA3_256(name) storage in canonical ascending KV
+// key order, matching go-zenon definition.GetPillarsList.
+func listActivePillars(ctx abi_common.VmContext) ([]*pillar.PillarInfo, error) {
 	ms := ctx.GetMomentumStore()
 	if ms == nil {
 		return nil, vmerr.InternalError(errNilMomentumStore)
 	}
-	pillarAS := ms.GetAccountStore(types.PillarContract)
-	it, err := pillarAS.NewStorageIter([]byte{pillar.PrefixPillarInfo})
+	active, err := pillar.ListActivePillarsFromStore(ms.GetAccountStore(types.PillarContract))
 	if err != nil {
 		return nil, vmerr.InternalError(err)
-	}
-	active := make(map[string]*pillar.PillarInfo)
-	for ok := it.First(); ok; ok = it.Next() {
-		if len(it.Key()) != 1+types.HashSize {
-			continue
-		}
-		info := &pillar.PillarInfo{}
-		if decErr := pillar.ABI().UnpackVariable(info, "pillarInfo", it.Value()); decErr != nil {
-			_ = it.Close()
-			return nil, vmerr.InternalError(decErr)
-		}
-		if info.IsActive() {
-			active[info.Name] = info
-		}
-	}
-	iterErr := it.Error()
-	closeErr := it.Close()
-	if iterErr != nil {
-		return nil, vmerr.InternalError(iterErr)
-	}
-	if closeErr != nil {
-		return nil, vmerr.InternalError(closeErr)
 	}
 	return active, nil
 }
@@ -442,17 +439,11 @@ func findActivePillarByName(ctx abi_common.VmContext, name string, sender types.
 	if ms == nil {
 		return nil, vmerr.InternalError(errNilMomentumStore)
 	}
-	pillarAS := ms.GetAccountStore(types.PillarContract)
-	k := pillar.PillarInfoKey(name)
-	raw, ok, err := pillarAS.GetStorage(k[:])
+	info, err := pillar.GetPillarInfoFromStore(ms.GetAccountStore(types.PillarContract), name)
 	if err != nil {
-		return nil, vmerr.InternalError(err)
-	}
-	if !ok || len(raw) == 0 {
-		return nil, vmerr.ErrForbiddenParam
-	}
-	info := &pillar.PillarInfo{}
-	if err := pillar.ABI().UnpackVariable(info, "pillarInfo", raw); err != nil {
+		if errors.Is(err, vmerr.ErrDataNonExistent) {
+			return nil, vmerr.ErrForbiddenParam
+		}
 		return nil, vmerr.InternalError(err)
 	}
 	if !info.IsActive() || info.StakeAddress != sender {
@@ -461,8 +452,9 @@ func findActivePillarByName(ctx abi_common.VmContext, name string, sender types.
 	return info, nil
 }
 
-// findActivePillarByProdAddr returns the active pillar whose current
-// BlockProducingAddress matches sender.
+// findActivePillarByProdAddr returns the first active pillar in canonical
+// ascending [0x01] || SHA3_256(name) KV key order whose current
+// BlockProducingAddress matches sender (matching go-zenon GetPillarsList scan).
 func findActivePillarByProdAddr(ctx abi_common.VmContext, sender types.Address) (*pillar.PillarInfo, error) {
 	active, err := listActivePillars(ctx)
 	if err != nil {
@@ -483,7 +475,7 @@ func findActivePillarByProdAddr(ctx abi_common.VmContext, sender types.Address) 
 func checkAcceleratorVotes(
 	ctx abi_common.VmContext,
 	id types.Hash,
-	activePillars map[string]*pillar.PillarInfo,
+	activePillars activePillarSet,
 	isDP bool,
 	quorumPct uint64,
 ) (bool, error) {
@@ -503,7 +495,7 @@ func checkAcceleratorVotes(
 			return false, decErr
 		}
 		if isDP {
-			if _, ok := activePillars[pv.Name]; !ok {
+			if _, ok := activePillars.names[pv.Name]; !ok {
 				continue
 			}
 		}
@@ -527,7 +519,7 @@ func checkAcceleratorVotes(
 		return false, closeErr
 	}
 
-	n := uint64(len(activePillars))
+	n := activePillars.count
 	return yes > no && total*100 > n*quorumPct, nil
 }
 
@@ -1259,10 +1251,11 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	if err != nil {
 		return nil, err
 	}
-	activePillars, err := listActivePillars(ctx)
+	activeList, err := listActivePillars(ctx)
 	if err != nil {
 		return nil, err
 	}
+	activePillars := newActivePillarSet(activeList)
 
 	type sortableProject struct {
 		proj         *Project
