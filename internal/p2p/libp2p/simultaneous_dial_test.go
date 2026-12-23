@@ -3,12 +3,18 @@ package libp2p
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/sec"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -1243,5 +1249,403 @@ func TestSimultaneousDialSupersededStreamUnblocksStalledWriteLoop(t *testing.T) 
 	}
 	if elapsed := time.Since(start); elapsed >= 2*time.Second {
 		t.Fatalf("contended supersede took %v, want <2s", elapsed)
+	}
+}
+
+func TestSimultaneousDialLegacyPeerInteropHighIDKeepsFirstStream(t *testing.T) {
+	t.Parallel()
+
+	t.Run("highID-v1-does-not-supersede-against-non-tiebreak-peer", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		lowKey, highKey := orderedKeyPair(t)
+		clk := common.NewMockClock(time.Unix(1_750_000_000, 0))
+
+		gotAppMsg := make(chan string, 4)
+		waitReadProto := p2p.Protocol{
+			Name:    "eth",
+			Version: 61,
+			Length:  9,
+			Run: func(pr p2p.Peer, rw p2p.MsgReadWriter) error {
+				for {
+					msg, err := rw.ReadMsg()
+					if err != nil {
+						return err
+					}
+					gotAppMsg <- fmt.Sprintf("inbound=%v:%s", pr.Inbound(), string(msg.Payload))
+				}
+			},
+		}
+
+		srvHigh := startTestServer(ctx, t, ServerConfig{
+			Key:              highKey,
+			Name:             "v1-high",
+			Protocols:        []p2p.Protocol{waitReadProto},
+			DisableDHT:       true,
+			Clock:            clk,
+			DialLoopInterval: time.Hour,
+		})
+
+		// Legacy go-zenon-style peer: does NOT advertise TieBreakProtocolID.
+		legacyLow := newLegacyRawSecp256k1Host(t, lowKey)
+		outStreamCh := make(chan network.Stream, 1)
+		legacyLow.SetStreamHandler(EthStreamProtocolID, func(s network.Stream) {
+			doRawHandshake(t, s, lowKey, "go-zenon-low")
+			outStreamCh <- s
+		})
+
+		lowAddr := fmt.Sprintf("%s/p2p/%s", legacyLow.Addrs()[0].String(), legacyLow.ID().String())
+		if err := srvHigh.AddPeer(lowAddr); err != nil {
+			t.Fatalf("AddPeer: %v", err)
+		}
+
+		var outStream network.Stream
+		select {
+		case outStream = <-outStreamCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for srvHigh outbound stream")
+		}
+		defer outStream.Reset()
+
+		waitUntilWithin(t, "srvHigh admits outbound legacy peer", 3*time.Second, func() bool {
+			peers := srvHigh.Peers()
+			return len(peers) == 1 && !peers[0].Inbound
+		})
+
+		// Legacy peer's concurrent dial now opens an inbound stream within the grace
+		// window. Because legacyLow does not advertise TieBreakProtocolID, srvHigh
+		// must reject the duplicate inbound stream and keep its outbound stream
+		// alive (matching go-zenon's first-wins duplicate handling).
+		highAI, err := peer.AddrInfoFromString(srvHigh.ListenAddr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dupIn, err := legacyLow.NewStream(ctx, highAI.ID, EthStreamProtocolID)
+		if err != nil {
+			t.Fatalf("legacyLow NewStream: %v", err)
+		}
+		defer dupIn.Reset()
+		if got := readDiscOrNextFromStream(t, dupIn); got != p2p.DiscAlreadyConnected {
+			t.Fatalf("duplicate inbound from legacy peer DiscReason = %v, want %v", got, p2p.DiscAlreadyConnected)
+		}
+
+		// The original outbound stream must remain active and deliver messages.
+		if err := WriteStreamFrame(outStream, p2p.Msg{
+			Code:    p2p.BaseProtocolLength,
+			Payload: []byte("legacy-kept-outbound"),
+		}, p2p.MaxMsgSize); err != nil {
+			t.Fatalf("write on surviving outbound stream: %v", err)
+		}
+		select {
+		case got := <-gotAppMsg:
+			if got != "inbound=false:legacy-kept-outbound" {
+				t.Fatalf("received %q, want %q", got, "inbound=false:legacy-kept-outbound")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("surviving outbound stream did not deliver message")
+		}
+		if peers := srvHigh.Peers(); len(peers) != 1 || peers[0].Inbound {
+			t.Fatalf("srvHigh peers = %+v, want 1 outbound peer", peers)
+		}
+	})
+
+	t.Run("staggered-simultaneous-dial-against-first-wins-legacy-peer", func(t *testing.T) {
+		t.Parallel()
+
+		type caseSpec struct {
+			name        string
+			v1Higher    bool
+			legacyDelay time.Duration
+		}
+		cases := []caseSpec{
+			{name: "v1-high-simultaneous", v1Higher: true, legacyDelay: 0},
+			{name: "v1-high-legacy-after-15ms", v1Higher: true, legacyDelay: 15 * time.Millisecond},
+			{name: "v1-high-legacy-after-50ms", v1Higher: true, legacyDelay: 50 * time.Millisecond},
+			{name: "v1-low-simultaneous", v1Higher: false, legacyDelay: 0},
+			{name: "v1-low-legacy-after-15ms", v1Higher: false, legacyDelay: 15 * time.Millisecond},
+		}
+
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				lowKey, highKey := orderedKeyPair(t)
+				v1Key, legacyKey := lowKey, highKey
+				if tc.v1Higher {
+					v1Key, legacyKey = highKey, lowKey
+				}
+
+				readyV1 := make(chan activeSession, 4)
+				srvV1 := startTestServer(ctx, t, ServerConfig{
+					Key:              v1Key,
+					Name:             "v1",
+					Protocols:        []p2p.Protocol{exchangeProto(readyV1)},
+					DisableDHT:       true,
+					DialLoopInterval: time.Hour,
+				})
+
+				// Emulate go-zenon's exact first-wins adoption semantics (no tie-breaker):
+				// complete ProtoHandshake, adopt the first stream, reset any later stream.
+				legacyHost := newLegacyRawSecp256k1Host(t, legacyKey)
+				var legacyMu sync.Mutex
+				var legacyAdopted network.Stream
+				legacyReady := make(chan struct{}, 1)
+				runLegacyStream := func(st network.Stream) {
+					_ = st.SetDeadline(time.Now().Add(5 * time.Second))
+					hs := p2p.ProtoHandshake{
+						Version:    p2p.BaseProtocolVersion,
+						Name:       "go-zenon",
+						Caps:       []p2p.Cap{{Name: "eth", Version: 61}},
+						ListenPort: 35995,
+						ID:         legacyKey.NodeID(),
+					}
+					wErrCh := make(chan error, 1)
+					go func() {
+						wErrCh <- WriteStreamFrame(st, p2p.Msg{
+							Code:    p2p.HandshakeMsgCode,
+							Payload: p2p.EncodeProtoHandshake(hs),
+						}, HandshakePayloadCap)
+					}()
+					msg, rErr := ReadStreamFrame(st, HandshakePayloadCap)
+					wErr := <-wErrCh
+					_ = st.SetDeadline(time.Time{})
+					if rErr != nil || wErr != nil || msg.Code != p2p.HandshakeMsgCode {
+						_ = st.Reset()
+						return
+					}
+					legacyMu.Lock()
+					if legacyAdopted != nil {
+						legacyMu.Unlock()
+						_ = st.Reset()
+						return
+					}
+					legacyAdopted = st
+					legacyMu.Unlock()
+
+					if err := WriteStreamFrame(st, p2p.Msg{
+						Code:    p2p.BaseProtocolLength,
+						Payload: []byte("hello"),
+					}, p2p.MaxMsgSize); err != nil {
+						_ = st.Reset()
+						return
+					}
+					if _, err := ReadStreamFrame(st, p2p.MaxMsgSize); err != nil {
+						_ = st.Reset()
+						return
+					}
+					select {
+					case legacyReady <- struct{}{}:
+					default:
+					}
+					for {
+						if _, err := ReadStreamFrame(st, p2p.MaxMsgSize); err != nil {
+							return
+						}
+					}
+				}
+				legacyHost.SetStreamHandler(EthStreamProtocolID, runLegacyStream)
+				t.Cleanup(func() {
+					legacyMu.Lock()
+					st := legacyAdopted
+					legacyMu.Unlock()
+					if st != nil {
+						_ = st.Reset()
+					}
+				})
+
+				v1AI, err := peer.AddrInfoFromString(srvV1.ListenAddr())
+				if err != nil {
+					t.Fatal(err)
+				}
+				legacyAI := peer.AddrInfo{ID: legacyHost.ID(), Addrs: legacyHost.Addrs()}
+
+				gate := make(chan struct{})
+				go func() {
+					<-gate
+					_ = srvV1.dialAddrInfo(ctx, legacyAI)
+				}()
+				go func() {
+					<-gate
+					if tc.legacyDelay > 0 {
+						time.Sleep(tc.legacyDelay)
+					}
+					if err := legacyHost.Connect(ctx, *v1AI); err != nil {
+						return
+					}
+					st, err := legacyHost.NewStream(ctx, v1AI.ID, EthStreamProtocolID)
+					if err != nil {
+						return
+					}
+					runLegacyStream(st)
+				}()
+				close(gate)
+
+				select {
+				case <-readyV1:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("v1 did not establish bidirectional session against legacy peer (peers=%d)", srvV1.PeerCount())
+				}
+				select {
+				case <-legacyReady:
+				case <-time.After(5 * time.Second):
+					t.Fatal("legacy peer did not establish bidirectional session")
+				}
+
+				waitUntilWithin(t, "v1 settles at 1 peer with no in-flight handshakes", 3*time.Second, func() bool {
+					srvV1.mu.RLock()
+					ok := len(srvV1.peers) == 1 && len(srvV1.inFlightHandshakes) == 0 && len(srvV1.outboundHandshaking) == 0
+					srvV1.mu.RUnlock()
+					return ok
+				})
+			})
+		}
+	})
+}
+
+func TestSimultaneousDialReuseportPreservesListenPortForNAT(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srvA := startTestServer(ctx, t, ServerConfig{
+		Key:              mustKey(t),
+		Name:             "nat-a",
+		DisableDHT:       true,
+		DialLoopInterval: time.Hour,
+	})
+	srvB := startTestServer(ctx, t, ServerConfig{
+		Key:              mustKey(t),
+		Name:             "nat-b",
+		DisableDHT:       true,
+		DialLoopInterval: time.Hour,
+	})
+
+	if err := srvA.AddPeer(srvB.ListenAddr()); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+	waitUntilWithin(t, "srvA connects to srvB", 3*time.Second, func() bool {
+		return srvA.PeerCount() == 1 && srvB.PeerCount() == 1
+	})
+
+	listenPort := ""
+	for _, a := range srvA.Host().Addrs() {
+		if p, err := a.ValueForProtocol(ma.P_TCP); err == nil {
+			listenPort = p
+			break
+		}
+	}
+	if listenPort == "" {
+		t.Fatalf("srvA missing TCP listen port in %v", srvA.Host().Addrs())
+	}
+
+	conns := srvA.Host().Network().ConnsToPeer(srvB.PeerID())
+	if len(conns) == 0 {
+		t.Fatal("expected at least one libp2p connection from srvA to srvB")
+	}
+	matchedListenPort := false
+	for _, c := range conns {
+		if c.Stat().Direction != network.DirOutbound {
+			continue
+		}
+		localPort, err := c.LocalMultiaddr().ValueForProtocol(ma.P_TCP)
+		if err == nil && localPort == listenPort {
+			matchedListenPort = true
+			break
+		}
+	}
+	if !matchedListenPort {
+		t.Fatalf("outbound connection did not reuse listen port %s (required for go-libp2p NAT observedaddrs discovery); conns=%v", listenPort, conns)
+	}
+}
+
+func TestIsSimultaneousOpenDialErrClassification(t *testing.T) {
+	t.Parallel()
+
+	wrapDialErr := func(cause error) error {
+		return fmt.Errorf("failed to dial: %w", &swarm.DialError{
+			DialErrors: []swarm.TransportError{{Cause: cause}},
+		})
+	}
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "nil",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "noise-short-message-in-dial-error",
+			err:  wrapDialErr(fmt.Errorf("failed to negotiate security protocol: error reading handshake message: noise: message is too short")),
+			want: true,
+		},
+		{
+			name: "eof-during-security-negotiation",
+			err:  wrapDialErr(fmt.Errorf("failed to negotiate security protocol: error reading handshake message: %w", io.EOF)),
+			want: true,
+		},
+		{
+			name: "unexpected-eof-during-security-negotiation",
+			err:  wrapDialErr(fmt.Errorf("failed to negotiate security protocol: %w", io.ErrUnexpectedEOF)),
+			want: true,
+		},
+		{
+			name: "econnreset-during-security-negotiation",
+			err:  wrapDialErr(fmt.Errorf("failed to negotiate security protocol: %w", syscall.ECONNRESET)),
+			want: true,
+		},
+		{
+			name: "deadline-exceeded-during-security-negotiation",
+			err:  wrapDialErr(fmt.Errorf("failed to negotiate security protocol: %w", context.DeadlineExceeded)),
+			want: false,
+		},
+		{
+			name: "canceled-during-security-negotiation",
+			err:  wrapDialErr(fmt.Errorf("failed to negotiate security protocol: %w", context.Canceled)),
+			want: false,
+		},
+		{
+			name: "peer-id-mismatch",
+			err:  wrapDialErr(fmt.Errorf("failed to negotiate security protocol: %w", sec.ErrPeerIDMismatch{Expected: "a", Actual: "b"})),
+			want: false,
+		},
+		{
+			name: "invalid-handshake-signature",
+			err:  wrapDialErr(errors.New("failed to negotiate security protocol: handshake signature invalid")),
+			want: false,
+		},
+		{
+			name: "protocols-not-supported",
+			err:  wrapDialErr(errors.New("failed to negotiate security protocol: protocols not supported")),
+			want: false,
+		},
+		{
+			name: "connection-refused",
+			err:  wrapDialErr(errors.New("dial tcp 127.0.0.1:35995: connect: connection refused")),
+			want: false,
+		},
+		{
+			name: "raw-eof-outside-security-negotiation",
+			err:  wrapDialErr(io.EOF),
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isSimultaneousOpenDialErr(tc.err); got != tc.want {
+				t.Fatalf("isSimultaneousOpenDialErr(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }

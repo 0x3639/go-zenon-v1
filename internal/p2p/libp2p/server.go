@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	golibp2p "github.com/libp2p/go-libp2p"
@@ -23,9 +24,11 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	lp2pproto "github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/core/sec"
 	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/libp2p/go-libp2p/p2p/net/connmgr"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
+	"github.com/libp2p/go-libp2p/p2p/protocol/identify"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ma "github.com/multiformats/go-multiaddr"
@@ -39,9 +42,14 @@ import (
 // Modern libp2p Zenon transport protocol identifiers and limits (spec/08 §1.3, OWNERSHIP.tsv line 13).
 const (
 	EthStreamProtocolID lp2pproto.ID = "/znn/eth/1"
-	DHTProtocolPrefix   lp2pproto.ID = "/znn" // -> /znn/kad/1.0.0
-	DHTBucketSize                    = 16
-	PeerProtectionTag                = "zenon-peer"
+	// TieBreakProtocolID is a marker protocol (never spoken): advertising it via
+	// libp2p Identify tells remote peers that this node resolves simultaneous
+	// dials using the deterministic NodeID tie-breaker. Peers without it (such as
+	// reference go-zenon or older builds) use first-wins semantics instead.
+	TieBreakProtocolID lp2pproto.ID = "/znn/eth/1/tiebreak"
+	DHTProtocolPrefix  lp2pproto.ID = "/znn" // -> /znn/kad/1.0.0
+	DHTBucketSize                   = 16
+	PeerProtectionTag               = "zenon-peer"
 
 	HandshakePayloadCap  uint32 = 2057
 	InitialStreamBufSize        = 64 * 1024
@@ -52,6 +60,9 @@ const (
 	DefaultLibp2pDialLoopInterval = 5 * time.Second
 	DialLoopJitter                = 0.20 // ±20% jitter so restarting peers do not stay phase-locked
 	simultaneousDialWindow        = 5 * time.Second
+	simultaneousOpenRetryLowDelay = 20 * time.Millisecond
+	simultaneousOpenRetryHiDelay  = 750 * time.Millisecond
+	identifyTieBreakWait          = 500 * time.Millisecond
 	discWriteTimeout              = 200 * time.Millisecond
 	maxTrackedPeerDialStates      = 2048
 
@@ -443,11 +454,14 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 		golibp2p.Identity(lp2pKey),
 		golibp2p.ListenAddrStrings(listenMA),
 		golibp2p.NoTransports,
-		// DisableReuseport prevents RFC 793 TCP simultaneous-open collisions when
-		// two peers listening on fixed ports (e.g. :35995) dial each other at the
-		// same instant (both sockets would otherwise share the same 4-tuple and
-		// fail Noise XX with both sides acting as client initiator).
-		golibp2p.Transport(tcp.NewTCPTransport, tcp.DisableReuseport()),
+		// Reuseport stays enabled: go-libp2p's observedaddrs manager only counts
+		// external address observations from connections whose local address matches
+		// a listen address, so dialing from ephemeral ports would prevent nodes
+		// behind 1:1 NAT / port-forwarded routers from discovering their public
+		// address. RFC 793 TCP simultaneous-open Noise XX collisions on a shared
+		// listen port are resolved by the bounded NodeID-ordered retry in
+		// dialAddrInfoClaimed.
+		golibp2p.Transport(tcp.NewTCPTransport),
 		golibp2p.Security(noise.ID, noise.New),
 		golibp2p.Muxer("/yamux/1.0.0", yamux.DefaultTransport),
 		golibp2p.ConnectionManager(cm),
@@ -530,6 +544,7 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 	s.mu.Unlock()
 
 	h.SetStreamHandler(EthStreamProtocolID, s.handleInboundStream)
+	h.SetStreamHandler(TieBreakProtocolID, func(st network.Stream) { _ = st.Reset() })
 
 	if kdht != nil {
 		s.tg.Go(func(bctx context.Context) {
@@ -583,6 +598,7 @@ func (s *Libp2pServer) Stop() error {
 
 	if h != nil {
 		h.RemoveStreamHandler(EthStreamProtocolID)
+		h.RemoveStreamHandler(TieBreakProtocolID)
 	}
 	for _, p := range activePeers {
 		p.Disconnect(p2p.DiscQuitting)
@@ -1312,17 +1328,63 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 	if sw, ok := h.Network().(*swarm.Swarm); ok {
 		sw.Backoff().Clear(ai.ID)
 	}
-	if err := h.Connect(dialCtx, ai); err != nil {
+	err = h.Connect(dialCtx, ai)
+	if isSimultaneousOpenDialErr(err) {
+		// RFC 793 TCP simultaneous open: both ends ran Noise XX as initiator on the
+		// shared 4-tuple. Retry once with asymmetric NodeID-ordered delay so the
+		// lower NodeID reconnects cleanly while the higher NodeID waits and avoids
+		// re-colliding.
+		delay := simultaneousOpenRetryLowDelay
+		if !s.outboundWinsSimultaneousDial(expectedNodeID) {
+			delay = simultaneousOpenRetryHiDelay
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-dialCtx.Done():
+			timer.Stop()
+			return dialCtx.Err()
+		}
+		s.mu.RLock()
+		_, alreadyConnected = s.peers[expectedNodeID]
+		_, inboundHandshaking := s.inFlightHandshakes[ai.ID]
+		s.mu.RUnlock()
+		if alreadyConnected || (!s.outboundWinsSimultaneousDial(expectedNodeID) && inboundHandshaking) {
+			return nil
+		}
+		if sw, ok := h.Network().(*swarm.Swarm); ok {
+			sw.Backoff().Clear(ai.ID)
+		}
+		err = h.Connect(dialCtx, ai)
+	}
+	if err != nil {
 		s.recordPeerDialFailure(ai.ID)
 		return err
 	}
 	// If the peer connected inbound while Connect ran, skip opening a duplicate
-	// stream and do not penalize a healthy peer as a dial failure.
+	// stream and do not penalize a healthy peer as a dial failure. When an
+	// inbound handshake is already in flight, yield unless both sides support
+	// the tie-breaker and our outbound stream is the tie-breaker winner.
 	s.mu.RLock()
 	_, alreadyConnected = s.peers[expectedNodeID]
+	_, inboundHandshaking := s.inFlightHandshakes[ai.ID]
 	s.mu.RUnlock()
 	if alreadyConnected {
 		return nil
+	}
+	if inboundHandshaking {
+		tieBreak := s.peerHasTieBreaker(ai.ID)
+		if !tieBreak {
+			s.waitIdentifyForPeer(dialCtx, ai.ID)
+			tieBreak = s.peerHasTieBreaker(ai.ID)
+		}
+		s.mu.RLock()
+		_, alreadyConnected = s.peers[expectedNodeID]
+		_, inboundHandshaking = s.inFlightHandshakes[ai.ID]
+		s.mu.RUnlock()
+		if alreadyConnected || (inboundHandshaking && (!tieBreak || !s.outboundWinsSimultaneousDial(expectedNodeID))) {
+			return nil
+		}
 	}
 	stream, err := h.NewStream(dialCtx, ai.ID, EthStreamProtocolID)
 	if err != nil {
@@ -1429,6 +1491,133 @@ const (
 	setupAlreadyConnected
 )
 
+// isSimultaneousOpenDialErr reports whether a Host.Connect error matches an
+// RFC 793 TCP simultaneous-open collision during Noise XX negotiation. With
+// SO_REUSEPORT enabled, two peers listening on fixed ports that dial each other
+// at the same instant can join on one 4-tuple with both sides acting as Noise
+// XX initiator, failing security negotiation with noise.ErrShortMessage (or
+// EOF / ECONNRESET when the remote side closes the colliding socket first).
+// Distinct security failures (timeouts, peer ID mismatch, invalid signature,
+// unsupported protocols) return false so they are not retried.
+func isSimultaneousOpenDialErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var dialErr *swarm.DialError
+	if !errors.As(err, &dialErr) {
+		return isSimultaneousOpenSecurityCause(err)
+	}
+	for i := range dialErr.DialErrors {
+		if isSimultaneousOpenSecurityCause(dialErr.DialErrors[i].Cause) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSimultaneousOpenSecurityCause(cause error) bool {
+	if cause == nil || errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return false
+	}
+	var peerMismatch sec.ErrPeerIDMismatch
+	if errors.As(cause, &peerMismatch) {
+		return false
+	}
+	msg := cause.Error()
+	if !strings.Contains(msg, "failed to negotiate security protocol") {
+		return false
+	}
+	if strings.Contains(msg, "noise: message is too short") {
+		return true
+	}
+	return errors.Is(cause, io.EOF) ||
+		errors.Is(cause, io.ErrUnexpectedEOF) ||
+		errors.Is(cause, syscall.ECONNRESET)
+}
+
+func (s *Libp2pServer) peerHasTieBreaker(pid peer.ID) bool {
+	s.mu.RLock()
+	h := s.host
+	s.mu.RUnlock()
+	if h == nil {
+		return false
+	}
+	ps, err := h.Peerstore().SupportsProtocols(pid, TieBreakProtocolID)
+	return err == nil && len(ps) > 0
+}
+
+// waitIdentifyForTieBreaker waits briefly for go-libp2p Identify to finish on
+// conn so Peerstore protocol metadata is populated before deciding whether a
+// colliding stream may use the NodeID tie-breaker. Bounded by
+// identifyTieBreakWait and ctx/server shutdown, and never called under s.mu.
+func (s *Libp2pServer) waitIdentifyForTieBreaker(ctx context.Context, conn network.Conn, pid peer.ID) {
+	if conn == nil || conn.IsClosed() || s.peerHasTieBreaker(pid) {
+		return
+	}
+	s.mu.RLock()
+	h := s.host
+	tg := s.tg
+	s.mu.RUnlock()
+	if h == nil {
+		return
+	}
+	idHost, ok := h.(interface{ IDService() identify.IDService })
+	if !ok || idHost.IDService() == nil {
+		return
+	}
+	if ctx == nil && tg != nil {
+		ctx = tg.Context()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(identifyTieBreakWait)
+	defer timer.Stop()
+	select {
+	case <-idHost.IDService().IdentifyWait(conn):
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+func (s *Libp2pServer) waitIdentifyForPeer(ctx context.Context, pid peer.ID) {
+	if s.peerHasTieBreaker(pid) {
+		return
+	}
+	s.mu.RLock()
+	h := s.host
+	tg := s.tg
+	s.mu.RUnlock()
+	if h == nil {
+		return
+	}
+	idHost, ok := h.(interface{ IDService() identify.IDService })
+	if !ok || idHost.IDService() == nil {
+		return
+	}
+	if ctx == nil && tg != nil {
+		ctx = tg.Context()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, identifyTieBreakWait)
+	defer cancel()
+	for _, c := range h.Network().ConnsToPeer(pid) {
+		if c.IsClosed() {
+			continue
+		}
+		select {
+		case <-idHost.IDService().IdentifyWait(c):
+		case <-waitCtx.Done():
+			return
+		}
+		if s.peerHasTieBreaker(pid) {
+			return
+		}
+	}
+}
+
 func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
 	remotePeerID := stream.Conn().RemotePeer()
 	expectedNodeID, err := NodeIDFromPeerID(remotePeerID)
@@ -1450,54 +1639,71 @@ func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
 		exempt = false
 	}
 
-	now := s.clock.Now()
-	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
-		rejectStreamWithReason(stream, p2p.DiscQuitting)
-		return
-	}
-	if s.outboundWinsSimultaneousDial(expectedNodeID) && s.outboundHandshaking[expectedNodeID] > 0 {
-		s.mu.Unlock()
-		rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
-		return
-	}
-	replacingOutbound := false
-	if existing, exists := s.peers[expectedNodeID]; exists {
-		if !s.canInboundSupersedeLocked(existing, expectedNodeID, now) {
+	identified := false
+	for {
+		tieBreak := s.peerHasTieBreaker(remotePeerID)
+		now := s.clock.Now()
+		s.mu.Lock()
+		if s.stopped {
+			s.mu.Unlock()
+			rejectStreamWithReason(stream, p2p.DiscQuitting)
+			return
+		}
+		// Only wait for Identify when a simultaneous-dial collision is active and
+		// knowing TieBreakProtocolID could actually allow this inbound stream.
+		tieBreakCouldAllow := (s.outboundHandshaking[expectedNodeID] > 0 && !s.outboundWinsSimultaneousDial(expectedNodeID)) ||
+			(s.peers[expectedNodeID] != nil && s.canInboundSupersedeLocked(s.peers[expectedNodeID], expectedNodeID, now))
+		if tieBreakCouldAllow && !tieBreak && !identified {
+			s.mu.Unlock()
+			s.waitIdentifyForTieBreaker(nil, stream.Conn(), remotePeerID)
+			identified = true
+			continue
+		}
+		// A peer without the tie-breaker (go-zenon, older builds) keeps whichever
+		// stream it adopts first, so our in-flight outbound handshake must win.
+		if s.outboundHandshaking[expectedNodeID] > 0 && (!tieBreak || s.outboundWinsSimultaneousDial(expectedNodeID)) {
 			s.mu.Unlock()
 			rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
 			return
 		}
-		replacingOutbound = true
-	}
-	if _, inflight := s.inFlightHandshakes[remotePeerID]; inflight {
+		replacingOutbound := false
+		if existing, exists := s.peers[expectedNodeID]; exists {
+			if !tieBreak || !s.canInboundSupersedeLocked(existing, expectedNodeID, now) {
+				s.mu.Unlock()
+				rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
+				return
+			}
+			replacingOutbound = true
+		}
+		if _, inflight := s.inFlightHandshakes[remotePeerID]; inflight {
+			s.mu.Unlock()
+			rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
+			return
+		}
+		if !replacingOutbound && len(s.peers) >= s.cfg.MaxPeers {
+			s.mu.Unlock()
+			rejectStreamWithReason(stream, p2p.DiscTooManyPeers)
+			return
+		}
+		if !exempt && s.originCounts[origin]+s.inFlightOriginCounts[origin] >= s.maxInboundPerOrigin {
+			s.mu.Unlock()
+			rejectStreamWithReason(stream, p2p.DiscTooManyPeers)
+			return
+		}
+		select {
+		case s.inboundSem <- struct{}{}:
+		default:
+			s.mu.Unlock()
+			rejectStreamWithReason(stream, p2p.DiscTooManyPeers)
+			return
+		}
+		s.inFlightHandshakes[remotePeerID] = struct{}{}
+		if !exempt {
+			s.inFlightOriginCounts[origin]++
+		}
 		s.mu.Unlock()
-		rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
-		return
+		break
 	}
-	if !replacingOutbound && len(s.peers) >= s.cfg.MaxPeers {
-		s.mu.Unlock()
-		rejectStreamWithReason(stream, p2p.DiscTooManyPeers)
-		return
-	}
-	if !exempt && s.originCounts[origin]+s.inFlightOriginCounts[origin] >= s.maxInboundPerOrigin {
-		s.mu.Unlock()
-		rejectStreamWithReason(stream, p2p.DiscTooManyPeers)
-		return
-	}
-	select {
-	case s.inboundSem <- struct{}{}:
-	default:
-		s.mu.Unlock()
-		rejectStreamWithReason(stream, p2p.DiscTooManyPeers)
-		return
-	}
-	s.inFlightHandshakes[remotePeerID] = struct{}{}
-	if !exempt {
-		s.inFlightOriginCounts[origin]++
-	}
-	s.mu.Unlock()
 
 	s.setupStreamWithInboundRelease(stream, remotePeerID, expectedNodeID, remoteMA, origin, exempt)
 }
@@ -1613,15 +1819,40 @@ func (s *Libp2pServer) setupStream(
 	_ = stream.SetDeadline(time.Now().Add(StreamWriteTimeout))
 	ourHS := s.localProtoHandshake()
 	writeErrCh := make(chan error, 1)
-	s.mu.Lock()
-	tg := s.tg
-	h := s.host
-	stopped := s.stopped
-	if !inbound && !stopped && tg != nil && h != nil {
-		s.outboundHandshaking[expectedNodeID]++
-		outHSMarked = true
+	var tg *common.TaskGroup
+	var h host.Host
+	var stopped bool
+	yield := false
+	identified := false
+	for {
+		outTieBreak := !inbound && s.peerHasTieBreaker(remotePeerID)
+		s.mu.Lock()
+		tg = s.tg
+		h = s.host
+		stopped = s.stopped
+		if !inbound && !stopped && tg != nil && h != nil {
+			_, inboundHandshaking := s.inFlightHandshakes[remotePeerID]
+			_, connected := s.peers[expectedNodeID]
+			if (inboundHandshaking || connected) && !outTieBreak && !identified {
+				s.mu.Unlock()
+				s.waitIdentifyForTieBreaker(nil, stream.Conn(), remotePeerID)
+				identified = true
+				continue
+			}
+			if !outTieBreak && (inboundHandshaking || connected) {
+				yield = true
+			} else {
+				s.outboundHandshaking[expectedNodeID]++
+				outHSMarked = true
+			}
+		}
+		s.mu.Unlock()
+		break
 	}
-	s.mu.Unlock()
+	if yield {
+		_ = stream.Reset()
+		return setupAlreadyConnected
+	}
 	if stopped || tg == nil || h == nil {
 		_ = stream.Reset()
 		return setupFailed
@@ -1732,12 +1963,30 @@ func (s *Libp2pServer) setupStream(
 		return true
 	}
 
+	if !s.peerHasTieBreaker(remotePeerID) {
+		nowCheck := s.clock.Now()
+		s.mu.RLock()
+		existing := s.peers[remoteHS.ID]
+		couldSupersede := false
+		if existing != nil {
+			if inbound {
+				couldSupersede = s.canInboundSupersedeLocked(existing, remoteHS.ID, nowCheck)
+			} else {
+				couldSupersede = s.canOutboundSupersedeLocked(existing, remoteHS.ID, nowCheck)
+			}
+		}
+		s.mu.RUnlock()
+		if couldSupersede {
+			s.waitIdentifyForTieBreaker(nil, stream.Conn(), remotePeerID)
+		}
+	}
+	tieBreak := s.peerHasTieBreaker(remotePeerID)
 	now := s.clock.Now()
 	var supersededPeer *libp2pPeer
 
 	// Admission under mu (L3): atomically transition from inFlightHandshakes /
 	// outboundHandshaking -> peers, resolving simultaneous-dial races via
-	// deterministic NodeID tie-breaking.
+	// deterministic NodeID tie-breaking when the remote advertises support.
 	s.mu.Lock()
 	clearInFlightLocked()
 	clearOutHSLocked()
@@ -1749,10 +1998,12 @@ func (s *Libp2pServer) setupStream(
 	}
 	if existing, exists := s.peers[remoteHS.ID]; exists {
 		canReplace := false
-		if inbound {
-			canReplace = s.canInboundSupersedeLocked(existing, remoteHS.ID, now)
-		} else {
-			canReplace = s.canOutboundSupersedeLocked(existing, remoteHS.ID, now)
+		if tieBreak {
+			if inbound {
+				canReplace = s.canInboundSupersedeLocked(existing, remoteHS.ID, now)
+			} else {
+				canReplace = s.canOutboundSupersedeLocked(existing, remoteHS.ID, now)
+			}
 		}
 		if !canReplace {
 			s.mu.Unlock()
