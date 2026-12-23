@@ -1980,9 +1980,11 @@ func (p *libp2pPeer) shouldCloseConn(reason p2p.DiscReason) bool {
 // closeStreamOnly tears down only this peer's stream without closing the
 // underlying libp2p connection, used when retiring the losing stream of a
 // simultaneous dial that may share a Yamux connection with the winning stream.
-// Uses CloseWrite + past read deadline (instead of Reset) so the remote reliably
-// receives the DiscAlreadyConnected frame before EOF while readLoop unblocks
-// immediately.
+// Best-effort writes the disconnect frame and closes the write half when
+// writeMu is uncontended (otherwise run() closes write after writeLoop exits).
+// Uses CloseRead (local-only, no wire RST) so readLoop exits immediately
+// without re-arming read deadlines while preserving the disconnect frame and
+// shared connection.
 func (p *libp2pPeer) closeStreamOnly(reason p2p.DiscReason) {
 	p.discOnce.Do(func() {
 		p.discReason.Store(uint32(reason))
@@ -1992,7 +1994,7 @@ func (p *libp2pPeer) closeStreamOnly(reason p2p.DiscReason) {
 			p.writeMu.Unlock()
 		}
 		p.tg.Cancel()
-		_ = p.stream.SetReadDeadline(time.Unix(1, 0))
+		_ = p.stream.CloseRead()
 	})
 }
 
@@ -2076,7 +2078,7 @@ func (p *libp2pPeer) run() {
 
 	<-p.tg.Context().Done()
 	if p.superseded.Load() {
-		_ = p.stream.SetReadDeadline(time.Unix(1, 0))
+		_ = p.stream.CloseRead()
 	} else {
 		_ = p.stream.Reset()
 	}
@@ -2091,6 +2093,9 @@ func (p *libp2pPeer) run() {
 
 func (p *libp2pPeer) readLoop(ctx context.Context) {
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		// Each frame gets StreamReadTimeout of remote-attributable time for
 		// its header and payload together.
 		deadline := time.Now().Add(StreamReadTimeout)

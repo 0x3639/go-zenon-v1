@@ -915,3 +915,124 @@ func TestJitteredDialIntervalBoundsAndDistribution(t *testing.T) {
 		t.Fatalf("RandomDialLoopInterval produced too few distinct values: %d", len(distinct))
 	}
 }
+
+func TestSimultaneousDialSupersededStreamExitsPromptlyUnderPongFlood(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	lowKey, highKey := orderedKeyPair(t)
+	clk := common.NewMockClock(time.Unix(1_750_000_000, 0))
+
+	gotAppMsg := make(chan string, 4)
+	waitReadProto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  9,
+		Run: func(pr p2p.Peer, rw p2p.MsgReadWriter) error {
+			for {
+				msg, err := rw.ReadMsg()
+				if err != nil {
+					return err
+				}
+				gotAppMsg <- fmt.Sprintf("inbound=%v:%s", pr.Inbound(), string(msg.Payload))
+			}
+		},
+	}
+
+	srvHigh := startTestServer(ctx, t, ServerConfig{
+		Key:              highKey,
+		Name:             "high",
+		Protocols:        []p2p.Protocol{waitReadProto},
+		DisableDHT:       true,
+		Clock:            clk,
+		DialLoopInterval: time.Hour,
+	})
+
+	lowHost := newRawSecp256k1Host(t, lowKey)
+	outStreamCh := make(chan network.Stream, 1)
+	lowHost.SetStreamHandler(EthStreamProtocolID, func(s network.Stream) {
+		doRawHandshake(t, s, lowKey, "low-raw")
+		outStreamCh <- s
+	})
+
+	lowAddr := fmt.Sprintf("%s/p2p/%s", lowHost.Addrs()[0].String(), lowHost.ID().String())
+	if err := srvHigh.AddPeer(lowAddr); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+
+	var outStream network.Stream
+	select {
+	case outStream = <-outStreamCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for srvHigh outbound stream")
+	}
+	defer outStream.Reset()
+
+	waitUntilWithin(t, "srvHigh admits outbound peer", 3*time.Second, func() bool {
+		peers := srvHigh.Peers()
+		return len(peers) == 1 && !peers[0].Inbound
+	})
+
+	// Continuously flood Pong control frames on the losing outbound stream so
+	// readLoop keeps looping between reads. CloseRead must still retire readLoop
+	// immediately instead of letting SetReadDeadline re-arm for 30s.
+	stopFlood := make(chan struct{})
+	floodDone := make(chan struct{})
+	go func() {
+		defer close(floodDone)
+		pong := p2p.Msg{Code: p2p.PongMsgCode, Payload: p2p.EmptyListRLP}
+		for {
+			select {
+			case <-stopFlood:
+				return
+			default:
+				_ = outStream.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+				if err := WriteStreamFrame(outStream, pong, HandshakePayloadCap); err != nil {
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	defer func() {
+		close(stopFlood)
+		<-floodDone
+	}()
+
+	// Open the winning inbound stream on the SAME shared Yamux connection.
+	highAI, err := peer.AddrInfoFromString(srvHigh.ListenAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	inStream, err := lowHost.NewStream(ctx, highAI.ID, EthStreamProtocolID)
+	if err != nil {
+		t.Fatalf("lowHost NewStream: %v", err)
+	}
+	defer inStream.Reset()
+	doRawHandshake(t, inStream, lowKey, "low-raw")
+
+	// The losing stream must receive DiscAlreadyConnected and the winning stream
+	// must become active promptly (well under StreamReadTimeout).
+	if got := readDiscOrNextFromStream(t, outStream); got != p2p.DiscAlreadyConnected {
+		t.Fatalf("superseded outbound stream DiscReason = %v, want %v", got, p2p.DiscAlreadyConnected)
+	}
+	if err := WriteStreamFrame(inStream, p2p.Msg{
+		Code:    p2p.BaseProtocolLength,
+		Payload: []byte("prompt-winner"),
+	}, p2p.MaxMsgSize); err != nil {
+		t.Fatalf("write on winning inbound stream: %v", err)
+	}
+	select {
+	case got := <-gotAppMsg:
+		if got != "inbound=true:prompt-winner" {
+			t.Fatalf("received %q, want %q", got, "inbound=true:prompt-winner")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("replacement inbound stream stalled waiting for superseded readLoop under Pong flood")
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("superseded retirement took %v, want <2s", elapsed)
+	}
+}
