@@ -1,8 +1,17 @@
 package crypto
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"sync"
+)
+
+const (
+	secpPC uint64 = 0x1000003d1 // 2^256 - p = 2^32 + 977
+
+	// 2^256 - n (129-bit constant: scNC2 == 1).
+	scNC0 uint64 = 0x402da1732fc9bebf
+	scNC1 uint64 = 0x4551231950b75fc4
 )
 
 // fe represents a canonical element of F_p (0 <= x < p) as 4 scalar uint64
@@ -28,24 +37,43 @@ type jacPt struct {
 var (
 	feOne   = fe{1, 0, 0, 0}
 	feSeven = fe{7, 0, 0, 0}
+	feP     = fe{0xfffffffefffffc2f, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff}
 	feGx    = fe{0x59f2815b16f81798, 0x029bfcdb2dce28d9, 0x55a06295ce870b07, 0x79be667ef9dcbbac}
 	feGy    = fe{0x9c47d08ffb10d4b8, 0xfd17b448a6855419, 0x5da4fbfc0e1108a8, 0x483ada7726a3c465}
-	feBeta  = fe{0xc1396c28719501ee, 0x9cf0497512f58995, 0x6e64479eac3434e9, 0x7ae96a2b657c0710}
 
-	scN      = sc{0xbfd25e8cd0364141, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff}
+	// GLV endomorphism constants for secp256k1 (y^2 = x^3 + 7):
+	// phi(x, y) = (beta * x mod p, y) == [lambda](x, y), where
+	// beta^3 ≡ 1 (mod p) and lambda^3 ≡ 1 (mod n).
+	feBeta = fe{0xc1396c28719501ee, 0x9cf0497512f58995, 0x6e64479eac3434e9, 0x7ae96a2b657c0710}
+
+	scN     = sc{0xbfd25e8cd0364141, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff}
+	scNm2   = sc{0xbfd25e8cd036413f, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff}
+	scHalfN = sc{0xdfe92f46681b20a0, 0x5d576e7357a4501d, 0xffffffffffffffff, 0x7fffffffffffffff}
+
 	scLambda = sc{0xdf02967c1b23bd72, 0x122e22ea20816678, 0xa5261c028812645a, 0x5363ad4cc05c30e0}
-	scB1Abs  = sc{0x6f547fa90abfe4c3, 0xe4437ed6010e8828, 0, 0}
-	scB2     = sc{0xe86c90e49284eb15, 0x3086d221a7d46bcd, 0, 0}
-	scG1     = sc{0xe893209a45dbb031, 0x3daa8a1471e8ca7f, 0xe86c90e49284eb15, 0x3086d221a7d46bcd}
-	scG2     = sc{0x1571b4ae8ac47f71, 0x221208ac9df506c6, 0x6f547fa90abfe4c4, 0xe4437ed6010e8828}
+	// Shortest GLV lattice basis: v1 = (a1, -b1Abs), v2 = (a2, b2) with b2 == a1,
+	// satisfying a1 - b1Abs*lambda ≡ 0 (mod n), a2 + b2*lambda ≡ 0 (mod n), and a1*b2 + b1Abs*a2 == n.
+	scB1Abs = sc{0x6f547fa90abfe4c3, 0xe4437ed6010e8828, 0, 0}
+	scB2    = sc{0xe86c90e49284eb15, 0x3086d221a7d46bcd, 0, 0}
+	// Precomputed Babai rounding constants: g1 = round(2^384 * b2 / n), g2 = round(2^384 * b1Abs / n).
+	scG1 = sc{0xe893209a45dbb031, 0x3daa8a1471e8ca7f, 0xe86c90e49284eb15, 0x3086d221a7d46bcd}
+	scG2 = sc{0x1571b4ae8ac47f71, 0x221208ac9df506c6, 0x6f547fa90abfe4c4, 0xe4437ed6010e8828}
 )
 
-func feFromArr(a feSecp) fe  { return fe{a[0], a[1], a[2], a[3]} }
-func (a fe) toArr() feSecp   { return feSecp{a.d0, a.d1, a.d2, a.d3} }
+// --- Constant-time selection & classification helpers ---
+
+// ctIsZeroU64 returns 1 if v == 0 and 0 otherwise without branching.
+func ctIsZeroU64(v uint64) uint64 {
+	return ((v | -v) >> 63) ^ 1
+}
+
+// ctEqU64 returns 1 if a == b and 0 otherwise without branching.
+func ctEqU64(a, b uint64) uint64 {
+	return ctIsZeroU64(a ^ b)
+}
+
 func (a fe) isZero() bool    { return (a.d0 | a.d1 | a.d2 | a.d3) == 0 }
 func (a fe) isOdd() bool     { return a.d0&1 == 1 }
-func scFromArr(a scSecp) sc  { return sc{a[0], a[1], a[2], a[3]} }
-func (a sc) toArr() scSecp   { return scSecp{a.d0, a.d1, a.d2, a.d3} }
 func (a sc) isZero() bool    { return (a.d0 | a.d1 | a.d2 | a.d3) == 0 }
 func (p *jacPt) isInf() bool { return (p.z.d0 | p.z.d1 | p.z.d2 | p.z.d3) == 0 }
 func ctIsZeroFE(a fe) uint64 { return ctIsZeroU64(a.d0 | a.d1 | a.d2 | a.d3) }
@@ -58,7 +86,15 @@ func feCMov(dst *fe, src fe, choice uint64) {
 	dst.d3 ^= m & (dst.d3 ^ src.d3)
 }
 
-func affPtCMov(dst *affPt, src *affPt, choice uint64) {
+func scCMov(dst *sc, src sc, choice uint64) {
+	m := -(choice & 1)
+	dst.d0 ^= m & (dst.d0 ^ src.d0)
+	dst.d1 ^= m & (dst.d1 ^ src.d1)
+	dst.d2 ^= m & (dst.d2 ^ src.d2)
+	dst.d3 ^= m & (dst.d3 ^ src.d3)
+}
+
+func affPtCMov(dst, src *affPt, choice uint64) {
 	m := -(choice & 1)
 	dst.x.d0 ^= m & (dst.x.d0 ^ src.x.d0)
 	dst.x.d1 ^= m & (dst.x.d1 ^ src.x.d1)
@@ -87,6 +123,36 @@ func jacPtCMov(dst, src *jacPt, choice uint64) {
 }
 
 // --- Register-ABI F_p arithmetic ---
+
+func feFromLimbs(d0, d1, d2, d3 uint64) (fe, bool) {
+	_, bw := bits.Sub64(d0, feP.d0, 0)
+	_, bw = bits.Sub64(d1, feP.d1, bw)
+	_, bw = bits.Sub64(d2, feP.d2, bw)
+	_, bw = bits.Sub64(d3, feP.d3, bw)
+	if bw == 0 {
+		return fe{}, false
+	}
+	return fe{d0, d1, d2, d3}, true
+}
+
+func feFromBE32(b []byte) (fe, bool) {
+	_ = b[31]
+	return feFromLimbs(
+		binary.BigEndian.Uint64(b[24:32]),
+		binary.BigEndian.Uint64(b[16:24]),
+		binary.BigEndian.Uint64(b[8:16]),
+		binary.BigEndian.Uint64(b[0:8]),
+	)
+}
+
+func (a fe) toBE32() [32]byte {
+	var out [32]byte
+	binary.BigEndian.PutUint64(out[0:8], a.d3)
+	binary.BigEndian.PutUint64(out[8:16], a.d2)
+	binary.BigEndian.PutUint64(out[16:24], a.d1)
+	binary.BigEndian.PutUint64(out[24:32], a.d0)
+	return out
+}
 
 func feAdd(a, b fe) fe {
 	r0, cf := bits.Add64(a.d0, b.d0, 0)
@@ -488,149 +554,6 @@ func feBatchInv(zs, out []fe) {
 	out[0] = acc
 }
 
-// --- Register-ABI scalar F_n arithmetic ---
-
-func scAdd(a, b sc) sc {
-	r0, cf := bits.Add64(a.d0, b.d0, 0)
-	r1, cf := bits.Add64(a.d1, b.d1, cf)
-	r2, cf := bits.Add64(a.d2, b.d2, cf)
-	r3, cf := bits.Add64(a.d3, b.d3, cf)
-
-	s0, bw := bits.Sub64(r0, scN.d0, 0)
-	s1, bw := bits.Sub64(r1, scN.d1, bw)
-	s2, bw := bits.Sub64(r2, scN.d2, bw)
-	s3, bw := bits.Sub64(r3, scN.d3, bw)
-
-	m := -(cf | (bw ^ 1))
-	return sc{
-		r0 ^ (m & (r0 ^ s0)),
-		r1 ^ (m & (r1 ^ s1)),
-		r2 ^ (m & (r2 ^ s2)),
-		r3 ^ (m & (r3 ^ s3)),
-	}
-}
-
-func scSub(a, b sc) sc {
-	d0, bw := bits.Sub64(a.d0, b.d0, 0)
-	d1, bw := bits.Sub64(a.d1, b.d1, bw)
-	d2, bw := bits.Sub64(a.d2, b.d2, bw)
-	d3, bw := bits.Sub64(a.d3, b.d3, bw)
-
-	s0, cf := bits.Add64(d0, scN.d0, 0)
-	s1, cf := bits.Add64(d1, scN.d1, cf)
-	s2, cf := bits.Add64(d2, scN.d2, cf)
-	s3, _ := bits.Add64(d3, scN.d3, cf)
-
-	m := -bw
-	return sc{
-		d0 ^ (m & (d0 ^ s0)),
-		d1 ^ (m & (d1 ^ s1)),
-		d2 ^ (m & (d2 ^ s2)),
-		d3 ^ (m & (d3 ^ s3)),
-	}
-}
-
-func scNeg(a sc) sc {
-	r0, bw := bits.Sub64(scN.d0, a.d0, 0)
-	r1, bw := bits.Sub64(scN.d1, a.d1, bw)
-	r2, bw := bits.Sub64(scN.d2, a.d2, bw)
-	r3, _ := bits.Sub64(scN.d3, a.d3, bw)
-	m := -(ctIsZeroU64(a.d0|a.d1|a.d2|a.d3) ^ 1)
-	return sc{r0 & m, r1 & m, r2 & m, r3 & m}
-}
-
-func scReduce256(a sc) sc {
-	s0, bw := bits.Sub64(a.d0, scN.d0, 0)
-	s1, bw := bits.Sub64(a.d1, scN.d1, bw)
-	s2, bw := bits.Sub64(a.d2, scN.d2, bw)
-	s3, bw := bits.Sub64(a.d3, scN.d3, bw)
-	m := -(bw ^ 1)
-	return sc{
-		a.d0 ^ (m & (a.d0 ^ s0)),
-		a.d1 ^ (m & (a.d1 ^ s1)),
-		a.d2 ^ (m & (a.d2 ^ s2)),
-		a.d3 ^ (m & (a.d3 ^ s3)),
-	}
-}
-
-// scInvPublic computes a^-1 mod n for PUBLIC non-zero scalars (RecoverPubkey)
-// using Stein's binary extended GCD (zero multiplications, zero allocations).
-func scInvPublic(a sc) sc {
-	if a.isZero() {
-		return sc{}
-	}
-	u := a
-	v := scN
-	x1 := sc{1, 0, 0, 0}
-	x2 := sc{}
-
-	for (u.d0 != 1 || (u.d1|u.d2|u.d3) != 0) && (v.d0 != 1 || (v.d1|v.d2|v.d3) != 0) {
-		for u.d0&1 == 0 {
-			u.d0 = (u.d0 >> 1) | (u.d1 << 63)
-			u.d1 = (u.d1 >> 1) | (u.d2 << 63)
-			u.d2 = (u.d2 >> 1) | (u.d3 << 63)
-			u.d3 >>= 1
-			if x1.d0&1 == 0 {
-				x1.d0 = (x1.d0 >> 1) | (x1.d1 << 63)
-				x1.d1 = (x1.d1 >> 1) | (x1.d2 << 63)
-				x1.d2 = (x1.d2 >> 1) | (x1.d3 << 63)
-				x1.d3 >>= 1
-			} else {
-				var c uint64
-				x1.d0, c = bits.Add64(x1.d0, scN.d0, 0)
-				x1.d1, c = bits.Add64(x1.d1, scN.d1, c)
-				x1.d2, c = bits.Add64(x1.d2, scN.d2, c)
-				x1.d3, c = bits.Add64(x1.d3, scN.d3, c)
-				x1.d0 = (x1.d0 >> 1) | (x1.d1 << 63)
-				x1.d1 = (x1.d1 >> 1) | (x1.d2 << 63)
-				x1.d2 = (x1.d2 >> 1) | (x1.d3 << 63)
-				x1.d3 = (x1.d3 >> 1) | (c << 63)
-			}
-		}
-		for v.d0&1 == 0 {
-			v.d0 = (v.d0 >> 1) | (v.d1 << 63)
-			v.d1 = (v.d1 >> 1) | (v.d2 << 63)
-			v.d2 = (v.d2 >> 1) | (v.d3 << 63)
-			v.d3 >>= 1
-			if x2.d0&1 == 0 {
-				x2.d0 = (x2.d0 >> 1) | (x2.d1 << 63)
-				x2.d1 = (x2.d1 >> 1) | (x2.d2 << 63)
-				x2.d2 = (x2.d2 >> 1) | (x2.d3 << 63)
-				x2.d3 >>= 1
-			} else {
-				var c uint64
-				x2.d0, c = bits.Add64(x2.d0, scN.d0, 0)
-				x2.d1, c = bits.Add64(x2.d1, scN.d1, c)
-				x2.d2, c = bits.Add64(x2.d2, scN.d2, c)
-				x2.d3, c = bits.Add64(x2.d3, scN.d3, c)
-				x2.d0 = (x2.d0 >> 1) | (x2.d1 << 63)
-				x2.d1 = (x2.d1 >> 1) | (x2.d2 << 63)
-				x2.d2 = (x2.d2 >> 1) | (x2.d3 << 63)
-				x2.d3 = (x2.d3 >> 1) | (c << 63)
-			}
-		}
-		// Compare u >= v via subtraction borrow
-		d0, bw := bits.Sub64(u.d0, v.d0, 0)
-		d1, bw := bits.Sub64(u.d1, v.d1, bw)
-		d2, bw := bits.Sub64(u.d2, v.d2, bw)
-		d3, bw := bits.Sub64(u.d3, v.d3, bw)
-		if bw == 0 {
-			u = sc{d0, d1, d2, d3}
-			x1 = scSub(x1, x2)
-		} else {
-			v.d0, bw = bits.Sub64(v.d0, u.d0, 0)
-			v.d1, bw = bits.Sub64(v.d1, u.d1, bw)
-			v.d2, bw = bits.Sub64(v.d2, u.d2, bw)
-			v.d3, _ = bits.Sub64(v.d3, u.d3, bw)
-			x2 = scSub(x2, x1)
-		}
-	}
-	if u.d0 == 1 && (u.d1|u.d2|u.d3) == 0 {
-		return x1
-	}
-	return x2
-}
-
 // feInvPublic computes a^-1 mod p for PUBLIC non-zero field elements (RecoverPubkey,
 // VerifyBIP340, public table normalization) using Stein's binary extended GCD
 // (zero multiplications, zero allocations; ~7x faster than Fermat addition chain).
@@ -713,6 +636,466 @@ func feInvPublic(a fe) fe {
 	return x2
 }
 
+// --- Register-ABI scalar F_n arithmetic ---
+
+func scFromBE32Raw(b []byte) sc {
+	_ = b[31]
+	return sc{
+		binary.BigEndian.Uint64(b[24:32]),
+		binary.BigEndian.Uint64(b[16:24]),
+		binary.BigEndian.Uint64(b[8:16]),
+		binary.BigEndian.Uint64(b[0:8]),
+	}
+}
+
+// scFromBE32 parses a canonical scalar 0 <= x < n.
+func scFromBE32(b []byte) (sc, bool) {
+	v := scFromBE32Raw(b)
+	_, bw := bits.Sub64(v.d0, scN.d0, 0)
+	_, bw = bits.Sub64(v.d1, scN.d1, bw)
+	_, bw = bits.Sub64(v.d2, scN.d2, bw)
+	_, bw = bits.Sub64(v.d3, scN.d3, bw)
+	if bw == 0 {
+		return sc{}, false
+	}
+	return v, true
+}
+
+// scFromBE32Strict parses a non-zero canonical scalar 1 <= x < n.
+func scFromBE32Strict(b []byte) (sc, bool) {
+	v, ok := scFromBE32(b)
+	if !ok || v.isZero() {
+		return sc{}, false
+	}
+	return v, true
+}
+
+func (a sc) toBE32() [32]byte {
+	var out [32]byte
+	binary.BigEndian.PutUint64(out[0:8], a.d3)
+	binary.BigEndian.PutUint64(out[8:16], a.d2)
+	binary.BigEndian.PutUint64(out[16:24], a.d1)
+	binary.BigEndian.PutUint64(out[24:32], a.d0)
+	return out
+}
+
+// scIsOverHalfN returns 1 if a > floor(n/2) and 0 otherwise without branching.
+func scIsOverHalfN(a sc) uint64 {
+	_, bw := bits.Sub64(scHalfN.d0, a.d0, 0)
+	_, bw = bits.Sub64(scHalfN.d1, a.d1, bw)
+	_, bw = bits.Sub64(scHalfN.d2, a.d2, bw)
+	_, bw = bits.Sub64(scHalfN.d3, a.d3, bw)
+	return bw
+}
+
+func scAdd(a, b sc) sc {
+	r0, cf := bits.Add64(a.d0, b.d0, 0)
+	r1, cf := bits.Add64(a.d1, b.d1, cf)
+	r2, cf := bits.Add64(a.d2, b.d2, cf)
+	r3, cf := bits.Add64(a.d3, b.d3, cf)
+
+	s0, bw := bits.Sub64(r0, scN.d0, 0)
+	s1, bw := bits.Sub64(r1, scN.d1, bw)
+	s2, bw := bits.Sub64(r2, scN.d2, bw)
+	s3, bw := bits.Sub64(r3, scN.d3, bw)
+
+	m := -(cf | (bw ^ 1))
+	return sc{
+		r0 ^ (m & (r0 ^ s0)),
+		r1 ^ (m & (r1 ^ s1)),
+		r2 ^ (m & (r2 ^ s2)),
+		r3 ^ (m & (r3 ^ s3)),
+	}
+}
+
+func scSub(a, b sc) sc {
+	d0, bw := bits.Sub64(a.d0, b.d0, 0)
+	d1, bw := bits.Sub64(a.d1, b.d1, bw)
+	d2, bw := bits.Sub64(a.d2, b.d2, bw)
+	d3, bw := bits.Sub64(a.d3, b.d3, bw)
+
+	s0, cf := bits.Add64(d0, scN.d0, 0)
+	s1, cf := bits.Add64(d1, scN.d1, cf)
+	s2, cf := bits.Add64(d2, scN.d2, cf)
+	s3, _ := bits.Add64(d3, scN.d3, cf)
+
+	m := -bw
+	return sc{
+		d0 ^ (m & (d0 ^ s0)),
+		d1 ^ (m & (d1 ^ s1)),
+		d2 ^ (m & (d2 ^ s2)),
+		d3 ^ (m & (d3 ^ s3)),
+	}
+}
+
+func scNeg(a sc) sc {
+	r0, bw := bits.Sub64(scN.d0, a.d0, 0)
+	r1, bw := bits.Sub64(scN.d1, a.d1, bw)
+	r2, bw := bits.Sub64(scN.d2, a.d2, bw)
+	r3, _ := bits.Sub64(scN.d3, a.d3, bw)
+	m := -(ctIsZeroU64(a.d0|a.d1|a.d2|a.d3) ^ 1)
+	return sc{r0 & m, r1 & m, r2 & m, r3 & m}
+}
+
+func scReduce256(a sc) sc {
+	s0, bw := bits.Sub64(a.d0, scN.d0, 0)
+	s1, bw := bits.Sub64(a.d1, scN.d1, bw)
+	s2, bw := bits.Sub64(a.d2, scN.d2, bw)
+	s3, bw := bits.Sub64(a.d3, scN.d3, bw)
+	m := -(bw ^ 1)
+	return sc{
+		a.d0 ^ (m & (a.d0 ^ s0)),
+		a.d1 ^ (m & (a.d1 ^ s1)),
+		a.d2 ^ (m & (a.d2 ^ s2)),
+		a.d3 ^ (m & (a.d3 ^ s3)),
+	}
+}
+
+func scMul512(a, b sc) [8]uint64 {
+	var t [8]uint64
+	a0, a1, a2, a3 := a.d0, a.d1, a.d2, a.d3
+	b0, b1, b2, b3 := b.d0, b.d1, b.d2, b.d3
+
+	// Row 0
+	hi, lo := bits.Mul64(a0, b0)
+	t[0] = lo
+	c := hi
+	hi, lo = bits.Mul64(a0, b1)
+	lo, c1 := bits.Add64(lo, c, 0)
+	t[1] = lo
+	c = hi + c1
+	hi, lo = bits.Mul64(a0, b2)
+	lo, c1 = bits.Add64(lo, c, 0)
+	t[2] = lo
+	c = hi + c1
+	hi, lo = bits.Mul64(a0, b3)
+	lo, c1 = bits.Add64(lo, c, 0)
+	t[3] = lo
+	t[4] = hi + c1
+
+	// Row 1
+	hi, lo = bits.Mul64(a1, b0)
+	lo, c1 = bits.Add64(lo, t[1], 0)
+	t[1] = lo
+	c = hi + c1
+	hi, lo = bits.Mul64(a1, b1)
+	lo, c1 = bits.Add64(lo, t[2], 0)
+	lo, c2 := bits.Add64(lo, c, 0)
+	t[2] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a1, b2)
+	lo, c1 = bits.Add64(lo, t[3], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[3] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a1, b3)
+	lo, c1 = bits.Add64(lo, t[4], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[4] = lo
+	t[5] = hi + c1 + c2
+
+	// Row 2
+	hi, lo = bits.Mul64(a2, b0)
+	lo, c1 = bits.Add64(lo, t[2], 0)
+	t[2] = lo
+	c = hi + c1
+	hi, lo = bits.Mul64(a2, b1)
+	lo, c1 = bits.Add64(lo, t[3], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[3] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a2, b2)
+	lo, c1 = bits.Add64(lo, t[4], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[4] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a2, b3)
+	lo, c1 = bits.Add64(lo, t[5], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[5] = lo
+	t[6] = hi + c1 + c2
+
+	// Row 3
+	hi, lo = bits.Mul64(a3, b0)
+	lo, c1 = bits.Add64(lo, t[3], 0)
+	t[3] = lo
+	c = hi + c1
+	hi, lo = bits.Mul64(a3, b1)
+	lo, c1 = bits.Add64(lo, t[4], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[4] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a3, b2)
+	lo, c1 = bits.Add64(lo, t[5], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[5] = lo
+	c = hi + c1 + c2
+	hi, lo = bits.Mul64(a3, b3)
+	lo, c1 = bits.Add64(lo, t[6], 0)
+	lo, c2 = bits.Add64(lo, c, 0)
+	t[6] = lo
+	t[7] = hi + c1 + c2
+
+	return t
+}
+
+func scSqr512(a sc) [8]uint64 {
+	a0, a1, a2, a3 := a.d0, a.d1, a.d2, a.d3
+
+	hi, t1 := bits.Mul64(a0, a1)
+	c := hi
+	hi, lo := bits.Mul64(a0, a2)
+	t2, c1 := bits.Add64(lo, c, 0)
+	c = hi + c1
+	hi, lo = bits.Mul64(a0, a3)
+	t3, c1 := bits.Add64(lo, c, 0)
+	t4 := hi + c1
+
+	hi, lo = bits.Mul64(a1, a2)
+	t3, c1 = bits.Add64(t3, lo, 0)
+	c = hi + c1
+	hi, lo = bits.Mul64(a1, a3)
+	t4, c1 = bits.Add64(t4, lo, 0)
+	t4, c2 := bits.Add64(t4, c, 0)
+	t5 := hi + c1 + c2
+
+	hi, lo = bits.Mul64(a2, a3)
+	t5, c1 = bits.Add64(t5, lo, 0)
+	t6 := hi + c1
+
+	t7 := t6 >> 63
+	t6 = (t6 << 1) | (t5 >> 63)
+	t5 = (t5 << 1) | (t4 >> 63)
+	t4 = (t4 << 1) | (t3 >> 63)
+	t3 = (t3 << 1) | (t2 >> 63)
+	t2 = (t2 << 1) | (t1 >> 63)
+	t1 = t1 << 1
+
+	h0, t0 := bits.Mul64(a0, a0)
+	h1, l1 := bits.Mul64(a1, a1)
+	h2, l2 := bits.Mul64(a2, a2)
+	h3, l3 := bits.Mul64(a3, a3)
+
+	t1, c = bits.Add64(t1, h0, 0)
+	t2, c = bits.Add64(t2, l1, c)
+	t3, c = bits.Add64(t3, h1, c)
+	t4, c = bits.Add64(t4, l2, c)
+	t5, c = bits.Add64(t5, h2, c)
+	t6, c = bits.Add64(t6, l3, c)
+	t7 += h3 + c
+
+	return [8]uint64{t0, t1, t2, t3, t4, t5, t6, t7}
+}
+
+func scReduce512(t [8]uint64) sc {
+	// Step 1: u[0..6] = t[0..3] + t[4..7] * (2^256 - n)
+	var u [7]uint64
+	copy(u[:4], t[:4])
+	for i := 0; i < 4; i++ {
+		ti := t[i+4]
+		hi, lo := bits.Mul64(ti, scNC0)
+		lo, c1 := bits.Add64(lo, u[i], 0)
+		u[i] = lo
+		carry := hi + c1
+
+		hi, lo = bits.Mul64(ti, scNC1)
+		lo, c1 = bits.Add64(lo, u[i+1], 0)
+		lo, c2 := bits.Add64(lo, carry, 0)
+		u[i+1] = lo
+		carry = hi + c1 + c2
+
+		// scNC2 == 1
+		lo, c1 = bits.Add64(u[i+2], ti, 0)
+		lo, c2 = bits.Add64(lo, carry, 0)
+		u[i+2] = lo
+		carry = c1 + c2
+
+		for k := i + 3; k < 7; k++ {
+			u[k], carry = bits.Add64(u[k], carry, 0)
+		}
+	}
+
+	// Step 2: v[0..4] = u[0..3] + u[4..6] * (2^256 - n)
+	var v [5]uint64
+	copy(v[:4], u[:4])
+	for i := 0; i < 3; i++ {
+		ui := u[i+4]
+		hi, lo := bits.Mul64(ui, scNC0)
+		lo, c1 := bits.Add64(lo, v[i], 0)
+		v[i] = lo
+		carry := hi + c1
+
+		hi, lo = bits.Mul64(ui, scNC1)
+		lo, c1 = bits.Add64(lo, v[i+1], 0)
+		lo, c2 := bits.Add64(lo, carry, 0)
+		v[i+1] = lo
+		carry = hi + c1 + c2
+
+		// scNC2 == 1
+		lo, c1 = bits.Add64(v[i+2], ui, 0)
+		lo, c2 = bits.Add64(lo, carry, 0)
+		v[i+2] = lo
+		carry = c1 + c2
+
+		for k := i + 3; k < 5; k++ {
+			v[k], carry = bits.Add64(v[k], carry, 0)
+		}
+	}
+
+	// Step 3: w + cf*2^256 = v[0..3] + v[4] * (2^256 - n) < 2*n; branchless final reduction.
+	v4 := v[4]
+	hi0, p0 := bits.Mul64(v4, scNC0)
+	hi1, lo1 := bits.Mul64(v4, scNC1)
+	p1, c1 := bits.Add64(lo1, hi0, 0)
+	p2, c2 := bits.Add64(v4, hi1+c1, 0)
+	p3 := c2
+
+	w0, cf := bits.Add64(v[0], p0, 0)
+	w1, cf := bits.Add64(v[1], p1, cf)
+	w2, cf := bits.Add64(v[2], p2, cf)
+	w3, cf := bits.Add64(v[3], p3, cf)
+
+	s0, bw := bits.Sub64(w0, scN.d0, 0)
+	s1, bw := bits.Sub64(w1, scN.d1, bw)
+	s2, bw := bits.Sub64(w2, scN.d2, bw)
+	s3, bw := bits.Sub64(w3, scN.d3, bw)
+
+	m := -(cf | (bw ^ 1))
+	return sc{
+		w0 ^ (m & (w0 ^ s0)),
+		w1 ^ (m & (w1 ^ s1)),
+		w2 ^ (m & (w2 ^ s2)),
+		w3 ^ (m & (w3 ^ s3)),
+	}
+}
+
+func scMul(a, b sc) sc {
+	return scReduce512(scMul512(a, b))
+}
+
+func scSqr(a sc) sc {
+	return scReduce512(scSqr512(a))
+}
+
+func scSqrN(a sc, n int) sc {
+	for i := 0; i < n; i++ {
+		a = scSqr(a)
+	}
+	return a
+}
+
+// scInv computes a^(n-2) mod n in constant time in a using an addition chain
+// for the top 128 bits (2^128 - 2) and a 4-bit fixed window over the public
+// bottom 128 bits of n - 2 (255 squarings + 55 multiplications).
+func scInv(a sc) sc {
+	var p [16]sc
+	p[0] = sc{1, 0, 0, 0}
+	p[1] = a
+	for i := 2; i < 16; i++ {
+		p[i] = scMul(p[i-1], a)
+	}
+
+	x3 := p[7]
+	x6 := scMul(scSqrN(x3, 3), x3)
+	x7 := scMul(scSqr(x6), a)
+	x14 := scMul(scSqrN(x7, 7), x7)
+	x28 := scMul(scSqrN(x14, 14), x14)
+	x56 := scMul(scSqrN(x28, 28), x28)
+	x63 := scMul(scSqrN(x56, 7), x7)
+	x126 := scMul(scSqrN(x63, 63), x63)
+	x127 := scMul(scSqr(x126), a)
+	t := scSqr(x127)
+
+	// Bottom 128 bits of n - 2 (public fixed nibbles, zero secret-dependent branches).
+	for _, word := range [2]uint64{scNm2.d1, scNm2.d0} {
+		for shift := 60; shift >= 0; shift -= 4 {
+			t = scSqrN(t, 4)
+			if nib := (word >> uint(shift)) & 0xf; nib != 0 {
+				t = scMul(t, p[nib])
+			}
+		}
+	}
+	return t
+}
+
+// scInvPublic computes a^-1 mod n for PUBLIC non-zero scalars (RecoverPubkey)
+// using Stein's binary extended GCD (zero multiplications, zero allocations).
+// NEVER call on secret scalars; use constant-time scInv instead.
+func scInvPublic(a sc) sc {
+	if a.isZero() {
+		return sc{}
+	}
+	u := a
+	v := scN
+	x1 := sc{1, 0, 0, 0}
+	x2 := sc{}
+
+	for (u.d0 != 1 || (u.d1|u.d2|u.d3) != 0) && (v.d0 != 1 || (v.d1|v.d2|v.d3) != 0) {
+		for u.d0&1 == 0 {
+			u.d0 = (u.d0 >> 1) | (u.d1 << 63)
+			u.d1 = (u.d1 >> 1) | (u.d2 << 63)
+			u.d2 = (u.d2 >> 1) | (u.d3 << 63)
+			u.d3 >>= 1
+			if x1.d0&1 == 0 {
+				x1.d0 = (x1.d0 >> 1) | (x1.d1 << 63)
+				x1.d1 = (x1.d1 >> 1) | (x1.d2 << 63)
+				x1.d2 = (x1.d2 >> 1) | (x1.d3 << 63)
+				x1.d3 >>= 1
+			} else {
+				var c uint64
+				x1.d0, c = bits.Add64(x1.d0, scN.d0, 0)
+				x1.d1, c = bits.Add64(x1.d1, scN.d1, c)
+				x1.d2, c = bits.Add64(x1.d2, scN.d2, c)
+				x1.d3, c = bits.Add64(x1.d3, scN.d3, c)
+				x1.d0 = (x1.d0 >> 1) | (x1.d1 << 63)
+				x1.d1 = (x1.d1 >> 1) | (x1.d2 << 63)
+				x1.d2 = (x1.d2 >> 1) | (x1.d3 << 63)
+				x1.d3 = (x1.d3 >> 1) | (c << 63)
+			}
+		}
+		for v.d0&1 == 0 {
+			v.d0 = (v.d0 >> 1) | (v.d1 << 63)
+			v.d1 = (v.d1 >> 1) | (v.d2 << 63)
+			v.d2 = (v.d2 >> 1) | (v.d3 << 63)
+			v.d3 >>= 1
+			if x2.d0&1 == 0 {
+				x2.d0 = (x2.d0 >> 1) | (x2.d1 << 63)
+				x2.d1 = (x2.d1 >> 1) | (x2.d2 << 63)
+				x2.d2 = (x2.d2 >> 1) | (x2.d3 << 63)
+				x2.d3 >>= 1
+			} else {
+				var c uint64
+				x2.d0, c = bits.Add64(x2.d0, scN.d0, 0)
+				x2.d1, c = bits.Add64(x2.d1, scN.d1, c)
+				x2.d2, c = bits.Add64(x2.d2, scN.d2, c)
+				x2.d3, c = bits.Add64(x2.d3, scN.d3, c)
+				x2.d0 = (x2.d0 >> 1) | (x2.d1 << 63)
+				x2.d1 = (x2.d1 >> 1) | (x2.d2 << 63)
+				x2.d2 = (x2.d2 >> 1) | (x2.d3 << 63)
+				x2.d3 = (x2.d3 >> 1) | (c << 63)
+			}
+		}
+		d0, bw := bits.Sub64(u.d0, v.d0, 0)
+		d1, bw := bits.Sub64(u.d1, v.d1, bw)
+		d2, bw := bits.Sub64(u.d2, v.d2, bw)
+		d3, bw := bits.Sub64(u.d3, v.d3, bw)
+		if bw == 0 {
+			u = sc{d0, d1, d2, d3}
+			x1 = scSub(x1, x2)
+		} else {
+			v.d0, bw = bits.Sub64(v.d0, u.d0, 0)
+			v.d1, bw = bits.Sub64(v.d1, u.d1, bw)
+			v.d2, bw = bits.Sub64(v.d2, u.d2, bw)
+			v.d3, _ = bits.Sub64(v.d3, u.d3, bw)
+			x2 = scSub(x2, x1)
+		}
+	}
+	if u.d0 == 1 && (u.d1|u.d2|u.d3) == 0 {
+		return x1
+	}
+	return x2
+}
+
 // --- In-place pointer-receiver Jacobian operations (zero 96-byte struct copies) ---
 
 func (p *jacPt) toAffine() (fe, fe, bool) {
@@ -755,7 +1138,7 @@ func (p *jacPt) double() {
 	p.z = z3
 }
 
-// addMixedCT computes *out = *p1 + *p2 in constant time without secret-dependent branches.
+// jacAddMixedCT computes *out = *p1 + *p2 in constant time without secret-dependent branches.
 func jacAddMixedCT(out, p1 *jacPt, p2 *affPt) {
 	z1z1 := feSqr(p1.z)
 	u2 := feMul(p2.x, z1z1)
@@ -860,7 +1243,103 @@ func (p *jacPt) addJac(q *jacPt) {
 	p.z = feMul(h, feMul(p.z, q.z))
 }
 
-// --- Precomputed generator tables (register-ABI affPt) ---
+// --- Recoding, GLV decomposition & precomputed generator tables ---
+
+// boothRecode4 recodes a 256-bit unsigned integer k into 64 signed radix-16 digits
+// in [-8, +7] plus a final carry in {0, 1} such that sum(digits[i]*16^i) + carry*2^256 == k.
+// Completely branchless and constant-time.
+func boothRecode4(k sc) (digits [64]int8, carry uint64) {
+	limbs := [4]uint64{k.d0, k.d1, k.d2, k.d3}
+	for i := 0; i < 64; i++ {
+		nib := (limbs[i>>4] >> uint((i&15)*4)) & 0xf
+		v := nib + carry
+		carry = (v + 8) >> 4
+		digits[i] = int8(int64(v) - int64(carry<<4))
+	}
+	return digits, carry
+}
+
+// boothRecode4_128 recodes a 128-bit unsigned integer into 32 signed radix-16 digits
+// in [-8, +7] plus a final carry in {0, 1} without branching (constant-time).
+func boothRecode4_128(k [2]uint64) (digits [32]int8, carry uint64) {
+	for i := 0; i < 32; i++ {
+		nib := (k[i>>4] >> uint((i&15)*4)) & 0xf
+		v := nib + carry
+		carry = (v + 8) >> 4
+		digits[i] = int8(int64(v) - int64(carry<<4))
+	}
+	return digits, carry
+}
+
+// glvSplitCT decomposes canonical scalar k < n into signed 128-bit scalars
+// (k1, neg1), (k2, neg2) such that (±k1) + (±k2)*lambda ≡ k (mod n) and k1, k2 < 2^128,
+// in constant time (no secret-dependent branches).
+func glvSplitCT(k sc) (k1 [2]uint64, neg1 uint64, k2 [2]uint64, neg2 uint64) {
+	p1 := scMul512(k, scG1)
+	c1Lo, c := bits.Add64(p1[6], p1[5]>>63, 0)
+	c1Hi := p1[7] + c
+
+	p2 := scMul512(k, scG2)
+	c2Lo, c := bits.Add64(p2[6], p2[5]>>63, 0)
+	c2Hi := p2[7] + c
+
+	c1Sc := sc{c1Lo, c1Hi, 0, 0}
+	c2Sc := sc{c2Lo, c2Hi, 0, 0}
+	k2Sc := scSub(scMul(c1Sc, scB1Abs), scMul(c2Sc, scB2))
+	k1Sc := scSub(k, scMul(k2Sc, scLambda))
+
+	neg1 = ctIsZeroU64(k1Sc.d2|k1Sc.d3) ^ 1
+	nk1 := scNeg(k1Sc)
+	m1 := -neg1
+	k1 = [2]uint64{
+		k1Sc.d0 ^ (m1 & (k1Sc.d0 ^ nk1.d0)),
+		k1Sc.d1 ^ (m1 & (k1Sc.d1 ^ nk1.d1)),
+	}
+
+	neg2 = ctIsZeroU64(k2Sc.d2|k2Sc.d3) ^ 1
+	nk2 := scNeg(k2Sc)
+	m2 := -neg2
+	k2 = [2]uint64{
+		k2Sc.d0 ^ (m2 & (k2Sc.d0 ^ nk2.d0)),
+		k2Sc.d1 ^ (m2 & (k2Sc.d1 ^ nk2.d1)),
+	}
+	return k1, neg1, k2, neg2
+}
+
+// wnaf128 computes the width-w signed non-adjacent form of a 128-bit unsigned integer,
+// returning the length up to the highest non-zero digit (0..129). Variable-time (public scalars only).
+func wnaf128(k [2]uint64, w uint, out *[129]int16) int {
+	half := uint64(1) << (w - 1)
+	mask := (uint64(1) << w) - 1
+	lo, hi := k[0], k[1]
+	var carry uint64
+	i := 0
+	highest := 0
+	for lo != 0 || hi != 0 || carry != 0 {
+		if lo&1 == 1 {
+			d := lo & mask
+			if d >= half {
+				out[i] = int16(d) - int16(uint64(1)<<w)
+				add := (uint64(1) << w) - d
+				var c uint64
+				lo, c = bits.Add64(lo, add, 0)
+				hi, c = bits.Add64(hi, 0, c)
+				carry += c
+			} else {
+				out[i] = int16(d)
+				lo -= d
+			}
+			highest = i + 1
+		} else {
+			out[i] = 0
+		}
+		lo = (lo >> 1) | (hi << 63)
+		hi = (hi >> 1) | (carry << 63)
+		carry >>= 1
+		i++
+	}
+	return highest
+}
 
 var (
 	fastTablesOnce sync.Once
@@ -936,7 +1415,7 @@ func initFastTables() {
 
 // fastScalarBaseMultCT computes [k]G in constant time using the 64x8 precomputed
 // radix-16 signed Booth table (0 doublings, 65 constant-time mixed additions).
-func fastScalarBaseMultCT(k scSecp) jacPt {
+func fastScalarBaseMultCT(k sc) jacPt {
 	fastTablesOnce.Do(initFastTables)
 
 	digits, carry := boothRecode4(k)
@@ -968,57 +1447,11 @@ func fastScalarBaseMultCT(k scSecp) jacPt {
 	return res
 }
 
-// boothRecode4_128 recodes a 128-bit unsigned integer into 32 signed radix-16 digits
-// in [-8, +7] plus a final carry in {0, 1} without branching (constant-time).
-func boothRecode4_128(k [2]uint64) (digits [32]int8, carry uint64) {
-	for i := 0; i < 32; i++ {
-		nib := (k[i>>4] >> uint((i&15)*4)) & 0xf
-		v := nib + carry
-		carry = (v + 8) >> 4
-		digits[i] = int8(int64(v) - int64(carry<<4))
-	}
-	return digits, carry
-}
-
-// glvSplitCT decomposes canonical scalar k < n into signed 128-bit scalars
-// (k1, neg1), (k2, neg2) in constant time (no secret-dependent branches).
-func glvSplitCT(k scSecp) (k1 [2]uint64, neg1 uint64, k2 [2]uint64, neg2 uint64) {
-	p1 := mul256x256(k, secpGLVG1)
-	c1Lo, c := bits.Add64(p1[6], p1[5]>>63, 0)
-	c1Hi := p1[7] + c
-
-	p2 := mul256x256(k, secpGLVG2)
-	c2Lo, c := bits.Add64(p2[6], p2[5]>>63, 0)
-	c2Hi := p2[7] + c
-
-	c1Sc := scSecp{c1Lo, c1Hi, 0, 0}
-	c2Sc := scSecp{c2Lo, c2Hi, 0, 0}
-	k2Sc := scSecpAdd(scSecpMul(c1Sc, secpGLVB1Abs), scSecpNeg(scSecpMul(c2Sc, secpGLVB2)))
-	k1Sc := scSecpAdd(k, scSecpNeg(scSecpMul(k2Sc, secpLambda)))
-
-	neg1 = ctIsZeroU64(k1Sc[2]|k1Sc[3]) ^ 1
-	nk1 := scSecpNeg(k1Sc)
-	m1 := -neg1
-	k1 = [2]uint64{
-		k1Sc[0] ^ (m1 & (k1Sc[0] ^ nk1[0])),
-		k1Sc[1] ^ (m1 & (k1Sc[1] ^ nk1[1])),
-	}
-
-	neg2 = ctIsZeroU64(k2Sc[2]|k2Sc[3]) ^ 1
-	nk2 := scSecpNeg(k2Sc)
-	m2 := -neg2
-	k2 = [2]uint64{
-		k2Sc[0] ^ (m2 & (k2Sc[0] ^ nk2[0])),
-		k2Sc[1] ^ (m2 & (k2Sc[1] ^ nk2[1])),
-	}
-	return k1, neg1, k2, neg2
-}
-
 // fastScalarMultAffineCT computes [k](px, py) in constant time using branchless GLV
 // decomposition + 2D signed 4-bit Booth recoding over batch-inverted affine tables
 // [1..8]P and [1..8]phi(P) (128 doublings + 64 CT mixed additions).
-func fastScalarMultAffineCT(k scSecp, px, py fe) jacPt {
-	k = scSecpReduce256(k)
+func fastScalarMultAffineCT(k sc, px, py fe) jacPt {
+	k = scReduce256(k)
 	k1, neg1, k2, neg2 := glvSplitCT(k)
 
 	var pTable, phiTable [8]affPt
@@ -1112,14 +1545,12 @@ func fastScalarMultAffineCT(k scSecp, px, py fe) jacPt {
 
 // buildOddMultiplesAffinePublic computes true affine [1,3,5,7,9,11,13,15]P and
 // phi([1..15]P) for a PUBLIC point P using Co-Z frame chaining + a single fast
-// feInvPublic (~350 ns), so the Shamir main loop adds both G and P in true Z=1 affine.
+// feInvPublic, so the Shamir main loop adds both G and P in true Z=1 affine.
 func buildOddMultiplesAffinePublic(px, py fe, preP, prePhiP *[8]affPt) {
-	// 1. P2 = 2P = (X2, Y2, Z2)
 	p2 := jacPt{x: px, y: py, z: feOne}
 	p2.double()
 	zGlobal := p2.z
 
-	// Rescale P into Z2's frame: P' = (px * Z2^2, py * Z2^3) with implicit Z = Z2.
 	z2_2 := feSqr(zGlobal)
 	z2_3 := feMul(z2_2, zGlobal)
 	p1x := feMul(px, z2_2)
@@ -1154,8 +1585,6 @@ func buildOddMultiplesAffinePublic(px, py fe, preP, prePhiP *[8]affPt) {
 		}
 	}
 
-	// Invert the single final zGlobal via Stein's binary GCD (~350 ns) and sweep backward
-	// so every entry in preP and prePhiP has true affine Z = 1!
 	zAcc := feInvPublic(zGlobal)
 	z2 := feSqr(zAcc)
 	z3 := feMul(z2, zAcc)
@@ -1176,14 +1605,15 @@ func buildOddMultiplesAffinePublic(px, py fe, preP, prePhiP *[8]affPt) {
 
 // fastMulAddPublic computes [u1]G + [u2]P for PUBLIC scalars u1, u2 (RecoverPubkey, VerifyBIP340)
 // using GLV endomorphism + 4-way wNAF Shamir's trick (wG=10, wP=5, max 129 doublings).
-func fastMulAddPublic(u1, u2 scSecp, px, py fe) jacPt {
+func fastMulAddPublic(u1, u2 sc, px, py fe) jacPt {
 	fastTablesOnce.Do(initFastTables)
 
-	u1 = scSecpReduce256(u1)
-	u2 = scSecpReduce256(u2)
+	u1 = scReduce256(u1)
+	u2 = scReduce256(u2)
 
-	k1, neg1, k2, neg2 := glvSplit(u1)
-	k3, neg3, k4, neg4 := glvSplit(u2)
+	k1, n1, k2, n2 := glvSplitCT(u1)
+	k3, n3, k4, n4 := glvSplitCT(u2)
+	neg1, neg2, neg3, neg4 := n1 == 1, n2 == 1, n3 == 1, n4 == 1
 
 	var naf1, naf2, naf3, naf4 [129]int16
 	l1 := wnaf128(k1, 10, &naf1)

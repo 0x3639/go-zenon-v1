@@ -20,7 +20,7 @@ A clean-room, ground-up modern Go (`Go 1.26+`) full-node and Pillar validator im
   - **CockroachDB `pebble/v2`** with multi-threaded compactions, 10-bit split-block Bloom filters, sharded block cache, lock-free MVCC `*pebble.Snapshot` readers, and **`SyncWrites: true`** crash durability on the canonical `nom` DB (verified under abrupt `SIGKILL`).
   - Zero-allocation **`FlatOverlay`** with contiguous arena + undo-log checkpoints, sharded **`HotStateCache`**, and a **4-stage concurrent sync pipeline** (`NumCPU` parallel Ed25519/PoW/hash pre-verification + concurrent snapshot state prefetching + 256-momentum coalesced group commits).
 - **Hand-Rolled Pure-Go Cryptography & Minimal Dependency Surface**
-  - Only **5 direct dependencies** in [`go.mod`](go.mod): `cockroachdb/pebble/v2`, `go-libp2p`, `go-libp2p-kad-dht`, `go-multiaddr`, and `golang.org/x/crypto` (for non-consensus wallet keyfile `argon2.IDKey`).
+  - Only **6 direct dependencies** in [`go.mod`](go.mod): `cockroachdb/pebble/v2`, `go-libp2p`, `go-libp2p-kad-dht`, `go-multiaddr`, `golang.org/x/crypto` (for non-consensus wallet keyfile `argon2.IDKey`), and `dcrec/secp256k1/v4` (already pulled in by `go-libp2p`, promoted to direct for CI differential testing in [`test/cryptodiff`](test/cryptodiff); `internal/crypto` remains 100% Go stdlib-only).
   - Zero `go-ethereum`, `btcec/v2`, `btcutil`, or sprawling third-party consensus crates — auditable pure-Go implementations of Keccak-f[1600] (`SHA3-256` & `Keccak-256`), `RIPEMD-160`, `Ed25519` / Edwards25519 torsion checks, `secp256k1` (including high-S `RecoverPubkey`), `BIP-340 Schnorr`, `Bech32`/`Bech32m`, `GoRandV1` (all 607 `RNG_COOKED` constants), and stack-safe iterative Protobuf, RLP, JSON, and Zenon ABI codecs.
 - **Pluggable Consensus Upgrade Seam (Narwhal & Tusk Ready)**
   - `LegacyDposV1` is isolated behind `ConsensusSwitcher` and explicit engine interfaces in `internal/consensus`, ready for a future spork-gated DAG/BFT upgrade without rewriting the VM, embedded contracts, storage layer, or RPC API.
@@ -212,7 +212,7 @@ Supported namespaces:
 ### Unit, DAG & Race Detector Suites
 
 ```sh
-# Format, vet, acyclic package DAG, and all 53 packages
+# Format, vet, acyclic package DAG, and all 54 packages
 test -z "$(gofmt -l .)"
 go vet ./...
 go test -count=1 ./test/dag/...

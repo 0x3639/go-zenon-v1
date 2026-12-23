@@ -1,13 +1,13 @@
 ---
 id: package-dag
 title: Acyclic Package DAG
-description: Strictly acyclic L0-L9 Go package layering enforced by test/dag/dag_test.go, with only 5 direct module dependencies and stdlib-only consensus cryptography.
+description: Strictly acyclic L0-L9 Go package layering enforced by test/dag/dag_test.go, with only 6 direct module dependencies and stdlib-only consensus cryptography.
 sidebar_position: 1
 ---
 
 # Strictly Acyclic `L0`–`L9` Package DAG
 
-`go-zenon-v1` organizes all **53 Go packages** into ten strict dependency layers (`L0`–`L9`). Upward or sideways cyclic imports are forbidden and verified automatically in CI by [`test/dag`](https://github.com/0x3639/go-zenon-v1/tree/main/test/dag).
+`go-zenon-v1` organizes all **54 Go packages** into ten strict dependency layers (`L0`–`L9`). Upward or sideways cyclic imports are forbidden and verified automatically in CI by [`test/dag`](https://github.com/0x3639/go-zenon-v1/tree/main/test/dag).
 
 ## Layer Topology
 
@@ -31,13 +31,14 @@ flowchart TD
     L7A & L7B --> L8 --> L9
 ```
 
-## Minimal Dependency Surface (5 Direct Dependencies)
+## Minimal Dependency Surface (6 Direct Dependencies)
 
-[`go.mod`](https://github.com/0x3639/go-zenon-v1/blob/main/go.mod) declares only **5 direct external dependencies**:
+[`go.mod`](https://github.com/0x3639/go-zenon-v1/blob/main/go.mod) declares only **6 direct external dependencies**:
 
 | Dependency | Purpose |
 |---|---|
 | `github.com/cockroachdb/pebble/v2` | Multi-threaded LSM storage engine with MVCC snapshots & split-block Bloom filters |
+| `github.com/decred/dcrd/dcrec/secp256k1/v4` | CI differential test oracle in `test/cryptodiff` (already present via `go-libp2p`; `internal/crypto` remains stdlib-only) |
 | `github.com/libp2p/go-libp2p` | Modern P2P transport (`/znn/eth/1`) |
 | `github.com/libp2p/go-libp2p-kad-dht` | Kademlia DHT peer discovery (`/znn/kad/1.0.0`) |
 | `github.com/multiformats/go-multiaddr` | Multiaddr parsing & dialing |
