@@ -201,8 +201,8 @@ func ValidateMnemonic(mnemonic string) bool {
 	return err == nil
 }
 
-// MnemonicBytesToSeed derives the 64-byte BIP-39 seed via PBKDF2-HMAC-SHA512 (2048 iterations),
-// scrubbing the temporary PBKDF2 salt before returning.
+// MnemonicBytesToSeed derives the 64-byte BIP-39 seed via PBKDF2-HMAC-SHA512 (2048 iterations)
+// strictly from mutable byte slices, scrubbing the temporary PBKDF2 salt before returning.
 func MnemonicBytesToSeed(mnemonic, passphrase []byte) []byte {
 	const prefix = "mnemonic"
 	salt := make([]byte, len(prefix)+len(passphrase))

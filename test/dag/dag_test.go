@@ -434,6 +434,16 @@ func TestDAGValidatorCatchesViolations(t *testing.T) {
 			want: "forbidden non-stdlib import",
 		},
 		{
+			name: "unlisted_xcrypto_sibling_in_wallet",
+			pkgs: []goListPkg{{ImportPath: mod + "/internal/wallet", Imports: []string{"golang.org/x/crypto/ssh"}}},
+			want: "forbidden non-stdlib import",
+		},
+		{
+			name: "unlisted_xcrypto_blake2b_in_wallet",
+			pkgs: []goListPkg{{ImportPath: mod + "/internal/wallet", Imports: []string{"golang.org/x/crypto/blake2b"}}},
+			want: "forbidden non-stdlib import",
+		},
+		{
 			name: "cgo_in_wallet",
 			pkgs: []goListPkg{{ImportPath: mod + "/internal/wallet", Imports: []string{"C"}}},
 			want: "forbidden non-stdlib import",

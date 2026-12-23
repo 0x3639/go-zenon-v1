@@ -226,7 +226,7 @@ Used in `Swap`, `Pillar.RegisterLegacy`, `Bridge`, and JSON `[]byte` fields:
 ### 1.6 Hand-Rolled Wallet Primitives (`internal/wallet`)
 1. **BIP-39**: Embedded 2,048-word English wordlist; 128-bit (16B + 4-bit SHA-256 checksum = 12 words) and 256-bit (32B + 8-bit SHA-256 checksum = 24 words) entropy; `Seed = PBKDF2-HMAC-SHA512(mnemonic, "mnemonic", iter=2048, outLen=64)` implemented directly over stdlib `crypto/hmac` + `crypto/sha512` (~30 lines).
 2. **SLIP-0010 Ed25519**: Master `HMAC-SHA512("ed25519 seed", seed)`; hardened child `HMAC-SHA512(chainCode, 0x00 || key32 || be_u32(index))` along `m/44'/73404'/i'` (`0x8000002c / 0x80011ebc / 0x80000000+i`).
-3. **Argon2id (`RFC 9106`)**: Hand-rolled pure-Go Argon2id (`v = 0x13`, `type = 2`, `t = 1`, `m = 65536` KiB, `p = 4` lanes, `tagLen = 32`, `saltLen = 16`) built on a ~120-line pure-Go Blake2b-512 compression primitive (`H'` variable-length hash + BlaMka $G$ permutation on 1 KiB `[128]uint64` blocks across 4 parallel slice-synchronized goroutines).
+3. **Argon2id (`RFC 9106`)**: Standard `golang.org/x/crypto/argon2.IDKey` (`v = 0x13`, `type = 2`, `t = 1`, `m = 65536` KiB, `p = 4` lanes, `tagLen = 32`, `saltLen = 16`), isolated inside non-consensus `internal/wallet`.
 4. **AES-256-GCM**: Go stdlib `crypto/aes` + `crypto/cipher.NewGCM` with 12-byte nonce and **5-byte AAD `"zenon"`** (`0x7a656e6f6e`).
 
 ---

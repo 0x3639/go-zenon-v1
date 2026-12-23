@@ -2,8 +2,11 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/pbkdf2"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
+	"math"
 	"strings"
 	"testing"
 )
@@ -11,7 +14,37 @@ import (
 func TestPBKDF2SHA512MultiBlock(t *testing.T) {
 	t.Parallel()
 
-	// Verify multi-block derivation (keyLen > 64) and deterministic output.
+	// Cross-check PBKDF2SHA512 directly against stdlib crypto/pbkdf2.Key across
+	// single-block, multi-block, empty, and >128-byte (HMAC-hashed) passwords.
+	cases := []struct {
+		name     string
+		password []byte
+		salt     []byte
+		iter     int
+		keyLen   int
+	}{
+		{"empty_pw_salt", nil, nil, 1, 32},
+		{"short_1B", []byte("pw"), []byte("salt"), 2, 1},
+		{"exact_64B", []byte("password"), []byte("salt"), 2, 64},
+		{"boundary_63B", []byte("password"), []byte("salt"), 3, 63},
+		{"boundary_65B", []byte("password"), []byte("salt"), 3, 65},
+		{"multi_100B", []byte("password"), []byte("salt"), 2, 100},
+		{"multi_129B", []byte("password"), []byte("salt"), 4, 129},
+		{"long_pw_gt_block", bytes.Repeat([]byte("a"), 200), []byte("mnemonicTREZOR"), 16, 64},
+		{"bip39_2048", []byte("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"), []byte("mnemonicTREZOR"), 2048, 64},
+	}
+	for _, tc := range cases {
+		got := PBKDF2SHA512(tc.password, tc.salt, tc.iter, tc.keyLen)
+		want, err := pbkdf2.Key(sha512.New, string(tc.password), tc.salt, tc.iter, tc.keyLen)
+		if err != nil {
+			t.Fatalf("%s: stdlib pbkdf2.Key: %v", tc.name, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s: PBKDF2SHA512 = %x, want %x", tc.name, got, want)
+		}
+	}
+
+	// Verify multi-block prefix consistency and invalid-parameter guards (no panic).
 	dk1 := PBKDF2SHA512([]byte("password"), []byte("salt"), 2, 100)
 	dk2 := PBKDF2SHA512([]byte("password"), []byte("salt"), 2, 64)
 	if len(dk1) != 100 || !bytes.Equal(dk1[:64], dk2) {
@@ -28,6 +61,9 @@ func TestPBKDF2SHA512MultiBlock(t *testing.T) {
 	}
 	if PBKDF2SHA512([]byte("p"), []byte("s"), 1, -1) != nil {
 		t.Fatal("expected nil for keyLen<0")
+	}
+	if PBKDF2SHA512([]byte("p"), []byte("s"), 1, math.MaxInt) != nil {
+		t.Fatal("expected nil for keyLen=math.MaxInt")
 	}
 }
 

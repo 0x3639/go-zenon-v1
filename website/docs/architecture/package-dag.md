@@ -1,7 +1,7 @@
 ---
 id: package-dag
 title: Acyclic Package DAG
-description: Strictly acyclic L0-L9 Go package layering enforced by test/dag/dag_test.go, with only 4 direct module dependencies and hand-rolled pure-Go cryptography.
+description: Strictly acyclic L0-L9 Go package layering enforced by test/dag/dag_test.go, with only 5 direct module dependencies and stdlib-only consensus cryptography.
 sidebar_position: 1
 ---
 
@@ -31,9 +31,9 @@ flowchart TD
     L7A & L7B --> L8 --> L9
 ```
 
-## Minimal Dependency Surface (4 Direct Dependencies)
+## Minimal Dependency Surface (5 Direct Dependencies)
 
-[`go.mod`](https://github.com/0x3639/go-zenon-v1/blob/main/go.mod) declares only **4 direct external dependencies**:
+[`go.mod`](https://github.com/0x3639/go-zenon-v1/blob/main/go.mod) declares only **5 direct external dependencies**:
 
 | Dependency | Purpose |
 |---|---|
@@ -41,10 +41,11 @@ flowchart TD
 | `github.com/libp2p/go-libp2p` | Modern P2P transport (`/znn/eth/1`) |
 | `github.com/libp2p/go-libp2p-kad-dht` | Kademlia DHT peer discovery (`/znn/kad/1.0.0`) |
 | `github.com/multiformats/go-multiaddr` | Multiaddr parsing & dialing |
+| `golang.org/x/crypto` | Standard Argon2id keyfile KDF (`argon2.IDKey`, isolated to `internal/wallet`) |
 
 Every consensus-critical cryptographic primitive and binary codec is **hand-rolled in pure Go** on the standard library:
 
-- **Crypto (`internal/crypto`):** Keccak-f[1600] (`SHA3-256` & `Keccak-256`), `RIPEMD-160`, `Ed25519` + `GF(2^255-19)` Edwards decompression & `[8]P != O` torsion check, `secp256k1` (`Compress`, `Decompress`, high-S `RecoverPubkey`, `ScalarBaseMult`), `BIP-340 Schnorr` (raw 32-byte challenge), `Bech32`/`Bech32m`, `Argon2id` + `AES-256-GCM`, and `SLIP-0010`/`BIP-39`.
+- **Crypto (`internal/crypto`):** Keccak-f[1600] (`SHA3-256` & `Keccak-256`), `RIPEMD-160`, `Ed25519` + `GF(2^255-19)` Edwards decompression & `[8]P != O` torsion check, `secp256k1` (`Compress`, `Decompress`, high-S `RecoverPubkey`, `ScalarBaseMult`), `BIP-340 Schnorr` (raw 32-byte challenge), `Bech32`/`Bech32m`, and `SLIP-0010`/`BIP-39` (`PBKDF2-HMAC-SHA512`). Wallet keyfile encryption (`internal/wallet`) uses `golang.org/x/crypto/argon2.IDKey` + stdlib `AES-256-GCM`.
 - **Codecs (`internal/codec/*`):** Stack-safe iterative Protobuf (tag `16` skip, `fixed32`), RLP (`AccountHeader` & `Nonce` nested lists), JSON (`jsonx`), and Zenon ABI (with strict canonical re-pack validation per PR #339).
 
 ## Complete Layer Breakdown
