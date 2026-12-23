@@ -11,6 +11,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/abi_common"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/accelerator"
@@ -99,8 +100,8 @@ func registerEmbeddedSwapAPI(d *Dispatcher, b *Backend) {
 		}
 		var curEpoch uint64
 		if f := vctx.FrontierMomentum(); f != nil {
-			et := abi_common.NewEpochTickerFromParams(b.params())
-			curEpoch = et.ToTickUnix(int64(f.TimestampUnix))
+			et := election.NewTickerFromParams(b.params())
+			curEpoch = et.ToEpochClamped(f.TimestampUnix)
 		}
 		znnOut, qsrOut := swap.ApplyDecay(curEpoch, entry.Znn, entry.Qsr, b.params())
 		return rpcSwapAssetByKey{
@@ -131,8 +132,8 @@ func registerEmbeddedSwapAPI(d *Dispatcher, b *Backend) {
 
 		var curEpoch uint64
 		if f := vctx.FrontierMomentum(); f != nil {
-			et := abi_common.NewEpochTickerFromParams(b.params())
-			curEpoch = et.ToTickUnix(int64(f.TimestampUnix))
+			et := election.NewTickerFromParams(b.params())
+			curEpoch = et.ToEpochClamped(f.TimestampUnix)
 		}
 		out := make(map[string]rpcSwapAssetAmounts)
 		for it.First(); it.Valid(); it.Next() {

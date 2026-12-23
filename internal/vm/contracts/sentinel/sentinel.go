@@ -453,7 +453,7 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 			return nil, err
 		}
 		epoch := uint64(lastEpoch.LastEpoch)
-		epochStart, epochEnd := ticker.ToTimeUnix(epoch)
+		epochStart, epochEnd := ticker.EpochBoundsInt64(epoch)
 
 		eligible := make([]types.Address, 0, len(sentinels))
 		for _, s := range sentinels {

@@ -5,6 +5,7 @@ package accelerator
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"regexp"
 	"slices"
 	"sync"
@@ -365,7 +366,15 @@ func IsAcceleratorRunning(ctx abi_common.VmContext, params *common.ProtocolParam
 		return false, err
 	}
 	dur := abi_common.ResolveParams(params).Config().AcceleratorDurationSec
-	return ticker.GenesisTs+dur >= int64(frontier.TimestampUnix), nil
+	if dur < 0 {
+		absDur := uint64(-(dur + 1)) + 1
+		if absDur > ticker.GenesisTs {
+			return false, nil
+		}
+		return ticker.GenesisTs-absDur >= frontier.TimestampUnix, nil
+	}
+	end, carry := bits.Add64(ticker.GenesisTs, uint64(dur), 0)
+	return carry != 0 || end >= frontier.TimestampUnix, nil
 }
 
 // CheckMetaDataStatic runs the exact ordered 4-step Accelerator metadata check

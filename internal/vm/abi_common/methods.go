@@ -1,6 +1,8 @@
 package abi_common
 
 import (
+	"math"
+
 	"github.com/0x3639/go-zenon-v1/internal/codec/abi"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
@@ -57,6 +59,9 @@ func CheckAndPerformUpdateEpochRecord(ctx VmContext, lastEpoch *LastEpochUpdate)
 	if lastEpoch == nil || lastEpoch.LastEpoch < -1 {
 		return vmerr.ErrInvalidArguments
 	}
+	if lastEpoch.LastEpoch == math.MaxInt64 {
+		return vmerr.ErrEpochUpdateTooRecent
+	}
 	frontier := ctx.FrontierMomentum()
 	if frontier == nil {
 		return vmerr.ErrEpochUpdateTooRecent
@@ -65,13 +70,12 @@ func CheckAndPerformUpdateEpochRecord(ctx VmContext, lastEpoch *LastEpochUpdate)
 	if err != nil {
 		return vmerr.InternalError(err)
 	}
-	grace := EpochUpdateGracePeriodSec
+	grace := uint64(EpochUpdateGracePeriodSec)
 	if params := ctx.Params(); params != nil && params.Config().EpochUpdateGracePeriodSec > 0 {
-		grace = params.Config().EpochUpdateGracePeriodSec
+		grace = uint64(params.Config().EpochUpdateGracePeriodSec)
 	}
 	nextEpoch := uint64(lastEpoch.LastEpoch + 1)
-	_, endUnix := ticker.ToTimeUnix(nextEpoch)
-	if int64(frontier.TimestampUnix) < endUnix+grace {
+	if !ticker.IsEpochDue(nextEpoch, grace, frontier.TimestampUnix) {
 		return vmerr.ErrEpochUpdateTooRecent
 	}
 	lastEpoch.LastEpoch++

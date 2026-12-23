@@ -14,6 +14,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -414,8 +415,8 @@ func computeAllPillarsRanked(b *Backend, ms *chain.MomentumStore, includePool bo
 	// Current epoch participation stats when Consensus provider is attached.
 	prodStats := make(map[string]rpcPillarStats)
 	if b.Consensus != nil && vctx.FrontierMomentum() != nil {
-		et := abi_common.NewEpochTickerFromParams(b.params())
-		curEpoch := et.ToTickUnix(int64(vctx.FrontierMomentum().TimestampUnix))
+		et := election.NewTickerFromParams(b.params())
+		curEpoch := et.ToEpochClamped(vctx.FrontierMomentum().TimestampUnix)
 		if es, eErr := b.Consensus.EpochStats(ms, curEpoch); eErr == nil && es != nil {
 			for name, ps := range es.Pillars {
 				if ps != nil {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/codec/abi"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
@@ -456,7 +457,7 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	return nil, nil
 }
 
-func settleStakeEpoch(ctx abi_common.VmContext, epoch uint64, ticker abi_common.EpochTicker, params *common.ProtocolParams, isDP bool) error {
+func settleStakeEpoch(ctx abi_common.VmContext, epoch uint64, ticker election.Ticker, params *common.ProtocolParams, isDP bool) error {
 	entries, err := ListStakeEntries(ctx)
 	if err != nil {
 		return err
@@ -465,7 +466,7 @@ func settleStakeEpoch(ctx abi_common.VmContext, epoch uint64, ticker abi_common.
 		return nil
 	}
 
-	epochStart, epochEnd := ticker.ToTimeUnix(epoch)
+	epochStart, epochEnd := ticker.EpochBoundsInt64(epoch)
 	weights := make([]*big.Int, len(entries))
 	sumW := new(big.Int)
 

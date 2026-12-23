@@ -1157,7 +1157,7 @@ func recordUpdatedEpochTerms(ctx abi_common.VmContext, info *PillarInfo, newGive
 		return err
 	}
 	frontier := ctx.FrontierMomentum()
-	currentEpoch := ticker.ToTickUnix(int64(frontier.TimestampUnix))
+	currentEpoch := ticker.ToEpochClamped(frontier.TimestampUnix)
 
 	existing, err := ListPillarEpochTerms(ctx, info.Name)
 	if err != nil {
