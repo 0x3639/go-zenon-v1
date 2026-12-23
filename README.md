@@ -300,4 +300,4 @@ Actively attacks `go-zenon-v1` alongside reference `go-zenon` (and optionally `z
 
 ## License
 
-MIT (`znnd license`). Protocol-compatible clean-room implementation of the Zenon Network of Momentum (`Alphanet`).
+[MIT](LICENSE) (`znnd license`). Protocol-compatible clean-room implementation of the Zenon Network of Momentum (`Alphanet`); see [Clean-Room "Chinese Wall" Protocol (`spec/10` §1)](spec/10-CLEAN-ROOM-REWRITE-PLAYBOOK.md#1-clean-room-chinese-wall-protocol) for clean-room provenance relative to the GPL-3.0 reference client (`zenon-network/go-zenon`).

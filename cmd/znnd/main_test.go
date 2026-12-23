@@ -95,6 +95,22 @@ func TestSubcommandsVersionLicenseHelp(t *testing.T) {
 	}
 }
 
+func TestLicenseCommandMatchesRootLICENSE(t *testing.T) {
+	want, err := os.ReadFile(filepath.Join("..", "..", "LICENSE"))
+	if err != nil {
+		t.Fatalf("read root LICENSE: %v", err)
+	}
+	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
+	var out, errBuf bytes.Buffer
+	rc := run(context.Background(), []string{"license"}, &out, &errBuf)
+	if rc != 0 || errBuf.Len() != 0 {
+		t.Fatalf("znnd license: rc=%d stderr=%q", rc, errBuf.String())
+	}
+	if !bytes.Equal(out.Bytes(), want) {
+		t.Fatalf("znnd license output differs from root LICENSE:\ngot:\n%s\nwant:\n%s", out.String(), string(want))
+	}
+}
+
 func TestExplicitOnlyFlagOverlayPreservesConfigJSON(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
