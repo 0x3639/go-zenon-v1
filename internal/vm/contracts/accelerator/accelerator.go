@@ -396,17 +396,19 @@ func CheckMetaDataStatic(
 	return nil
 }
 
+var errNilMomentumStore = errors.New("accelerator: nil momentum store")
+
 // listActivePillars scans PillarContract's [0x01] || SHA3_256(name) storage in
 // the current MomentumStore and returns active pillars (RevokeTime == 0) keyed by name.
 func listActivePillars(ctx abi_common.VmContext) (map[string]*pillar.PillarInfo, error) {
 	ms := ctx.GetMomentumStore()
 	if ms == nil {
-		return map[string]*pillar.PillarInfo{}, nil
+		return nil, vmerr.InternalError(errNilMomentumStore)
 	}
 	pillarAS := ms.GetAccountStore(types.PillarContract)
 	it, err := pillarAS.NewStorageIter([]byte{pillar.PrefixPillarInfo})
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	active := make(map[string]*pillar.PillarInfo)
 	for ok := it.First(); ok; ok = it.Next() {
@@ -416,7 +418,7 @@ func listActivePillars(ctx abi_common.VmContext) (map[string]*pillar.PillarInfo,
 		info := &pillar.PillarInfo{}
 		if decErr := pillar.ABI().UnpackVariable(info, "pillarInfo", it.Value()); decErr != nil {
 			_ = it.Close()
-			return nil, decErr
+			return nil, vmerr.InternalError(decErr)
 		}
 		if info.IsActive() {
 			active[info.Name] = info
@@ -425,10 +427,10 @@ func listActivePillars(ctx abi_common.VmContext) (map[string]*pillar.PillarInfo,
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return nil, iterErr
+		return nil, vmerr.InternalError(iterErr)
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return nil, vmerr.InternalError(closeErr)
 	}
 	return active, nil
 }
@@ -438,20 +440,20 @@ func listActivePillars(ctx abi_common.VmContext) (map[string]*pillar.PillarInfo,
 func findActivePillarByName(ctx abi_common.VmContext, name string, sender types.Address) (*pillar.PillarInfo, error) {
 	ms := ctx.GetMomentumStore()
 	if ms == nil {
-		return nil, vmerr.ErrForbiddenParam
+		return nil, vmerr.InternalError(errNilMomentumStore)
 	}
 	pillarAS := ms.GetAccountStore(types.PillarContract)
 	k := pillar.PillarInfoKey(name)
 	raw, ok, err := pillarAS.GetStorage(k[:])
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	if !ok || len(raw) == 0 {
 		return nil, vmerr.ErrForbiddenParam
 	}
 	info := &pillar.PillarInfo{}
 	if err := pillar.ABI().UnpackVariable(info, "pillarInfo", raw); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	if !info.IsActive() || info.StakeAddress != sender {
 		return nil, vmerr.ErrForbiddenParam

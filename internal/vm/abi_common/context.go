@@ -179,7 +179,7 @@ func CheckSporkAuthorityReceive(params *common.ProtocolParams, frontier *nom.Mom
 // in order.
 func EpochTickerFromContext(ctx VmContext) (EpochTicker, error) {
 	if ctx == nil {
-		return EpochTicker{}, errors.New("abi_common: nil vm context")
+		return EpochTicker{}, vmerr.InternalError(errors.New("abi_common: nil vm context"))
 	}
 	if provider := ctx.EpochStatsProvider(); provider != nil {
 		tk := provider.EpochTicker()
@@ -198,7 +198,7 @@ func EpochTickerFromContext(ctx VmContext) (EpochTicker, error) {
 	if ms := ctx.GetMomentumStore(); ms != nil {
 		gen, err := ms.ByHeight(1)
 		if err != nil {
-			return EpochTicker{}, err
+			return EpochTicker{}, vmerr.InternalError(err)
 		}
 		if gen != nil {
 			dur := SecsInDay

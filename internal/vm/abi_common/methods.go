@@ -149,7 +149,7 @@ func CheckAndConsumeQsr(ctx VmContext, owner types.Address, cost common.Uint256)
 func CheckSecurityInitialized(ctx VmContext) (*SecurityInfo, error) {
 	si, err := GetSecurityInfo(ctx)
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	minGuardians := 5
 	if params := ctx.Params(); params != nil && params.Config().MinGuardians > 0 {
