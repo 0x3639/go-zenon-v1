@@ -370,43 +370,59 @@ func TestPlasmaFuseOverflowPolicy(t *testing.T) {
 	fuseAmt := params.Config().FuseMinAmount
 	maxU := common.MaxUint256()
 
-	// Pre-spork: fused amount addition wraps modulo 2^256 (matching legacy math.U256).
-	ctxPre := newPlasmaTestCtx(100, params)
-	if err := plasma.SaveFusedAmount(ctxPre, beneficiary, maxU); err != nil {
-		t.Fatalf("SaveFusedAmount(pre): %v", err)
-	}
-	if _, err := fuseM.ReceiveBlock(ctxPre, &nom.AccountBlock{
-		Hash:          types.Hash{0xaa},
-		Address:       user,
-		TokenStandard: types.QsrTokenStandard,
-		Amount:        fuseAmt,
-		Data:          fuseData,
-	}); err != nil {
-		t.Fatalf("pre-spork Plasma.Fuse overflow = %v, want wrap nil", err)
-	}
-	wantWrapped, _ := maxU.Add(fuseAmt)
-	gotPre, err := plasma.GetFusedAmount(ctxPre, beneficiary)
-	if err != nil || gotPre != wantWrapped {
-		t.Fatalf("pre-spork fused amount = (%s, %v), want %s", gotPre, err, wantWrapped)
-	}
+	// Both pre- and post-DynamicPlasmaSpork, Fuse wraps mod 2^256 (matching go-zenon PR #359).
+	for _, hardened := range []bool{false, true} {
+		ctx := newPlasmaTestCtx(100, params)
+		if hardened {
+			ctx.sporks[types.DynamicPlasmaSpork] = true
+		}
+		if err := plasma.SaveFusedAmount(ctx, beneficiary, maxU); err != nil {
+			t.Fatalf("SaveFusedAmount(hardened=%v): %v", hardened, err)
+		}
+		if _, err := fuseM.ReceiveBlock(ctx, &nom.AccountBlock{
+			Hash:          types.Hash{0xaa},
+			Address:       user,
+			TokenStandard: types.QsrTokenStandard,
+			Amount:        fuseAmt,
+			Data:          fuseData,
+		}); err != nil {
+			t.Fatalf("Plasma.Fuse overflow (hardened=%v) = %v, want wrap nil", hardened, err)
+		}
+		wantWrapped, _ := maxU.Add(fuseAmt)
+		got, err := plasma.GetFusedAmount(ctx, beneficiary)
+		if err != nil || got != wantWrapped {
+			t.Fatalf("fused amount (hardened=%v) = (%s, %v), want %s", hardened, got, err, wantWrapped)
+		}
 
-	// Post-spork: fused amount overflow is rejected with ErrInvalidTokenOrAmount.
-	ctxPost := newPlasmaTestCtx(100, params)
-	ctxPost.sporks[types.DynamicPlasmaSpork] = true
-	if err := plasma.SaveFusedAmount(ctxPost, beneficiary, maxU); err != nil {
-		t.Fatalf("SaveFusedAmount(post): %v", err)
-	}
-	if _, err := fuseM.ReceiveBlock(ctxPost, &nom.AccountBlock{
-		Hash:          types.Hash{0xbb},
-		Address:       user,
-		TokenStandard: types.QsrTokenStandard,
-		Amount:        fuseAmt,
-		Data:          fuseData,
-	}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
-		t.Fatalf("post-spork Plasma.Fuse overflow = %v, want ErrInvalidTokenOrAmount", err)
-	}
-	gotPost, err := plasma.GetFusedAmount(ctxPost, beneficiary)
-	if err != nil || gotPost != maxU {
-		t.Fatalf("post-spork fused amount mutated = (%s, %v), want %s", gotPost, err, maxU)
+		// Exact 2^256 wrap: curFused + fuseAmt == 2^256 (0 mod 2^256).
+		// go-zenon Fuse ALWAYS writes [0x02]||beneficiary as 32 zero bytes (never deletes).
+		exactComplement, _ := common.ZeroUint256().Sub(fuseAmt)
+		ctxZero := newPlasmaTestCtx(100, params)
+		if hardened {
+			ctxZero.sporks[types.DynamicPlasmaSpork] = true
+		}
+		if err := plasma.SaveFusedAmount(ctxZero, beneficiary, exactComplement); err != nil {
+			t.Fatalf("SaveFusedAmount(exact2^256, hardened=%v): %v", hardened, err)
+		}
+		if _, err := fuseM.ReceiveBlock(ctxZero, &nom.AccountBlock{
+			Hash:          types.Hash{0xbb},
+			Address:       user,
+			TokenStandard: types.QsrTokenStandard,
+			Amount:        fuseAmt,
+			Data:          fuseData,
+		}); err != nil {
+			t.Fatalf("Plasma.Fuse exact 2^256 (hardened=%v) = %v, want nil", hardened, err)
+		}
+		k02 := plasma.FusedAmountKey(beneficiary)
+		raw, ok, err := ctxZero.as.GetStorage(k02[:])
+		if err != nil || !ok {
+			t.Fatalf("exact 2^256 Fuse must write [0x02]||beneficiary (not delete): ok=%v err=%v", ok, err)
+		}
+		if !bytes.Equal(raw, make([]byte, 32)) {
+			t.Fatalf("exact 2^256 Fuse stored %x, want 32 zero bytes", raw)
+		}
+		if gotZero, err := plasma.GetFusedAmount(ctxZero, beneficiary); err != nil || !gotZero.IsZero() {
+			t.Fatalf("GetFusedAmount after exact 2^256 wrap = (%s, %v), want 0", gotZero, err)
+		}
 	}
 }

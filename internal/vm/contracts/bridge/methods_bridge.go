@@ -115,11 +115,7 @@ func (m *WrapTokenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.
 	if err != nil {
 		return nil, err
 	}
-	nextFee, err := abi_common.AddUint256(ctx, fp.AccumulatedFee, fee, vmerr.ErrInvalidTokenOrAmount)
-	if err != nil {
-		return nil, err
-	}
-	fp.AccumulatedFee = nextFee
+	fp.AccumulatedFee = abi_common.WrapAddUint256(fp.AccumulatedFee, fee)
 	if err := SaveFeeTokenPair(ctx, fp); err != nil {
 		return nil, err
 	}

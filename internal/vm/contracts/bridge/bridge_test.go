@@ -1756,24 +1756,16 @@ func TestBridgeWrapTokenFeeOverflowPolicy(t *testing.T) {
 		Data:          wrapData,
 	}
 
-	// Pre-spork: AccumulatedFee wraps mod 2^256 (matching legacy math.U256).
-	ctxPre := setupCtx(false)
-	if _, err := execMethod(t, c, ctxPre, SelectorWrapToken, blk); err != nil {
-		t.Fatalf("pre-spork WrapToken fee overflow = %v, want wrap nil", err)
-	}
-	fpPre, err := GetFeeTokenPair(ctxPre, zts)
-	wantPre, _ := maxU.Add(common.FromUint64(10))
-	if err != nil || fpPre.AccumulatedFee != wantPre {
-		t.Fatalf("pre-spork AccumulatedFee = (%s, %v), want %s", fpPre.AccumulatedFee, err, wantPre)
-	}
-
-	// Post-spork: AccumulatedFee overflow is rejected with ErrInvalidTokenOrAmount.
-	ctxPost := setupCtx(true)
-	if _, err := execMethod(t, c, ctxPost, SelectorWrapToken, blk); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
-		t.Fatalf("post-spork WrapToken fee overflow = %v, want ErrInvalidTokenOrAmount", err)
-	}
-	fpPost, err := GetFeeTokenPair(ctxPost, zts)
-	if err != nil || fpPost.AccumulatedFee != maxU {
-		t.Fatalf("post-spork AccumulatedFee mutated = (%s, %v), want %s", fpPost.AccumulatedFee, err, maxU)
+	// Both pre- and post-DynamicPlasmaSpork, AccumulatedFee wraps mod 2^256 (matching go-zenon PR #359).
+	wantWrapped, _ := maxU.Add(common.FromUint64(10))
+	for _, hardened := range []bool{false, true} {
+		ctx := setupCtx(hardened)
+		if _, err := execMethod(t, c, ctx, SelectorWrapToken, blk); err != nil {
+			t.Fatalf("WrapToken fee overflow (hardened=%v) = %v, want wrap nil", hardened, err)
+		}
+		fp, err := GetFeeTokenPair(ctx, zts)
+		if err != nil || fp.AccumulatedFee != wantWrapped {
+			t.Fatalf("AccumulatedFee (hardened=%v) = (%s, %v), want %s", hardened, fp.AccumulatedFee, err, wantWrapped)
+		}
 	}
 }

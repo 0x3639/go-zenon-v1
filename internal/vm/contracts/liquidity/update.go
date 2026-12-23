@@ -307,11 +307,13 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 			distributedZnn.Add(distributedZnn, zShareBig)
 			distributedQsr.Add(distributedQsr, qShareBig)
 
-			zShare, err := abi_common.FromBigIntUint256(ctx, zShareBig, vmerr.ErrInvalidRewards)
+			// Passed to AddReward, which wraps pre-spork and rejects >= 2^256
+			// with ErrInvalidTokenOrAmount post-spork (matching go-zenon PR #359).
+			zShare, err := abi_common.FromBigIntUint256(ctx, zShareBig, vmerr.ErrInvalidTokenOrAmount)
 			if err != nil {
 				return nil, err
 			}
-			qShare, err := abi_common.FromBigIntUint256(ctx, qShareBig, vmerr.ErrInvalidRewards)
+			qShare, err := abi_common.FromBigIntUint256(ctx, qShareBig, vmerr.ErrInvalidTokenOrAmount)
 			if err != nil {
 				return nil, err
 			}
@@ -347,13 +349,15 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 		return nil, vmerr.ErrInvalidRewards
 	}
 
+	// Remainder mints ABI-pack via math.U256 in go-zenon (both pre- and
+	// post-DynamicPlasmaSpork), while emission still gates on Sign() > 0.
 	remZnnBig := new(big.Int).Sub(totalZnnBig, distributedZnn)
 	remQsrBig := new(big.Int).Sub(totalQsrBig, distributedQsr)
-	remZnn, err := abi_common.FromBigIntUint256(ctx, remZnnBig, vmerr.ErrInvalidRewards)
+	remZnn, err := abi_common.WrapFromBigIntUint256(remZnnBig)
 	if err != nil {
 		return nil, err
 	}
-	remQsr, err := abi_common.FromBigIntUint256(ctx, remQsrBig, vmerr.ErrInvalidRewards)
+	remQsr, err := abi_common.WrapFromBigIntUint256(remQsrBig)
 	if err != nil {
 		return nil, err
 	}

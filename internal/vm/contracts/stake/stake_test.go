@@ -435,20 +435,21 @@ func TestStakeWeightedAmountOverflowPolicy(t *testing.T) {
 		Data:          data12,
 	}
 
-	// Pre-spork: weighted amount wraps mod 2^256 (matching legacy math.U256).
-	ctxPre := newStakeTestCtx(100, 1_700_000_000, params)
-	if _, err := stakeM.ReceiveBlock(ctxPre, blk); err != nil {
-		t.Fatalf("pre-spork Stake weighted overflow = %v, want wrap nil", err)
+	// Both pre- and post-DynamicPlasmaSpork, Stake weighted amount wraps mod 2^256 (matching go-zenon PR #359).
+	if gotFn, err := stake.ComputeWeightedAmount(max255, 12); err != nil || gotFn != wantWrapped {
+		t.Fatalf("ComputeWeightedAmount(2^255-1, 12) = (%s, %v), want (%s, nil)", gotFn, err, wantWrapped)
 	}
-	infoPre, err := stake.GetStakeInfo(ctxPre, user, types.Hash{0x91})
-	if err != nil || infoPre.WeightedAmount != wantWrapped {
-		t.Fatalf("pre-spork WeightedAmount = (%s, %v), want %s", infoPre.WeightedAmount, err, wantWrapped)
-	}
-
-	// Post-spork: weighted amount overflow rejects with ErrInvalidTokenOrAmount.
-	ctxPost := newStakeTestCtx(100, 1_700_000_000, params)
-	ctxPost.sporks[types.DynamicPlasmaSpork] = true
-	if _, err := stakeM.ReceiveBlock(ctxPost, blk); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
-		t.Fatalf("post-spork Stake weighted overflow = %v, want ErrInvalidTokenOrAmount", err)
+	for _, hardened := range []bool{false, true} {
+		ctx := newStakeTestCtx(100, 1_700_000_000, params)
+		if hardened {
+			ctx.sporks[types.DynamicPlasmaSpork] = true
+		}
+		if _, err := stakeM.ReceiveBlock(ctx, blk); err != nil {
+			t.Fatalf("Stake weighted overflow (hardened=%v) = %v, want wrap nil", hardened, err)
+		}
+		info, err := stake.GetStakeInfo(ctx, user, types.Hash{0x91})
+		if err != nil || info.WeightedAmount != wantWrapped {
+			t.Fatalf("WeightedAmount (hardened=%v) = (%s, %v), want %s", hardened, info.WeightedAmount, err, wantWrapped)
+		}
 	}
 }
