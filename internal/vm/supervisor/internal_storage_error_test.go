@@ -971,3 +971,272 @@ func TestAcceleratorNilMomentumStoreFailsClosed(t *testing.T) {
 		t.Fatalf("VoteByProdAddress(nil ms): got %v, want InternalError", err)
 	}
 }
+
+// TestGenerateEmbeddedReceivePreflightAndFinalizeWrapsInternalError covers every
+// storage-read fault path inside GenerateEmbeddedReceive and finalizeEmbedded
+// (before and after method.ReceiveBlock) so local DB errors always satisfy
+// vmerr.IsInternalError(fatalErr) == true and vmerr.IsValidationError == false.
+func TestGenerateEmbeddedReceivePreflightAndFinalizeWrapsInternalError(t *testing.T) {
+	t.Parallel()
+
+	const t0 uint64 = 1_700_000_000
+	ioErr := errors.New("injected preflight/finalize pebble fault")
+	alice := newKP(0x96)
+	params := common.AlphanetParams().WithGenesis(int64(t0), [20]byte(newKP(0x97).addr))
+	vm := NewVM(NewFullRegistry(params))
+
+	// 1. Nil context and nil MomentumStore -> InternalError(chain.ErrNilStore).
+	if tx, _, fErr := vm.GenerateEmbeddedReceive(nil, types.Hash{0x01}, types.ZeroHashHeight); tx != nil || !vmerr.IsInternalError(fErr) || !errors.Is(fErr, chain.ErrNilStore) {
+		t.Fatalf("nil ctx: got tx=%v fErr=%v, want InternalError(ErrNilStore)", tx, fErr)
+	}
+	nilMSCtx := NewAccountVmContext(AccountVmContextConfig{
+		Address: types.PlasmaContract,
+		Overlay: storage.NewFlatOverlay(nil, nil, nil),
+		Params:  params,
+	})
+	if tx, _, fErr := vm.GenerateEmbeddedReceive(nilMSCtx, types.Hash{0x01}, types.ZeroHashHeight); tx != nil || !vmerr.IsInternalError(fErr) || !errors.Is(fErr, chain.ErrNilStore) {
+		t.Fatalf("nil ms: got tx=%v fErr=%v, want InternalError(ErrNilStore)", tx, fErr)
+	}
+
+	// Build a chain with two momentums after genesis:
+	// - m2 confirms a user Plasma.Fuse send AND an embedded-to-Token Burn send
+	//   (to exercise the pre-EmbeddedRefundSpork recovery check on TokenContract).
+	// - m3 advances the frontier so m2 != frontier (exercising HeaderByHeight).
+	h := newSupHarness(t, params)
+	h.commitGenesis(func(ms *chain.MomentumStore) {
+		seedBalance(t, ms, types.PillarContract, types.QsrTokenStandard, common.FromUint64(100))
+	})
+
+	fuseData, _ := plasma.ABI().PackMethod("Fuse", alice.addr)
+	sendFuse := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Address: alice.addr, ToAddress: types.PlasmaContract, Height: 1,
+		TokenStandard: types.QsrTokenStandard, Amount: params.Config().FuseMinAmount, Data: fuseData,
+	}
+	signAB(sendFuse, alice)
+
+	sendContractBurn := &nom.AccountBlock{
+		Version: 1, ChainIdentifier: 1, BlockType: nom.BlockTypeContractSend,
+		Address: types.PillarContract, ToAddress: types.TokenContract, Height: 1,
+		TokenStandard: types.QsrTokenStandard, Amount: common.FromUint64(10), Data: abi_common.PackTokenBurn(),
+	}
+	sendContractBurn.Hash = sendContractBurn.ComputeHash()
+
+	m2 := h.commitCustomMomentum(t0+10, 1, 0, 0, func(ms *chain.MomentumStore) {
+		for _, sb := range []*nom.AccountBlock{sendFuse, sendContractBurn} {
+			ovTmp := storage.NewFlatOverlay(nil, nil, nil)
+			asTmp := chain.NewAccountStoreOverlay(sb.Address, ovTmp)
+			if err := asTmp.SetFrontier(sb); err != nil {
+				t.Fatalf("SetFrontier: %v", err)
+			}
+			if err := ms.ApplyAccountBlockCommit(sb, ovTmp.Changes(), 2); err != nil {
+				t.Fatalf("ApplyAccountBlockCommit: %v", err)
+			}
+		}
+	})
+	m3 := h.commitCustomMomentum(t0+20, 1, 0, 0, nil)
+
+	// Build a second harness committed only up to m2 (frontier == confHeight == 2)
+	// so isSporkActiveAtHeight(ms, 2, refundSporkID) succeeds (false, nil) on its
+	// 1st KeyFrontierIdentifier read, allowing EmbeddedRefundRecoveryHeightWithParams
+	// to hit the 2nd KeyFrontierIdentifier read and fail with ioErr.
+	h2 := newSupHarness(t, params)
+	h2.commitGenesis(func(ms *chain.MomentumStore) {
+		seedBalance(t, ms, types.PillarContract, types.QsrTokenStandard, common.FromUint64(100))
+	})
+	m2Only := h2.commitCustomMomentum(t0+10, 1, 0, 0, func(ms *chain.MomentumStore) {
+		ovTmp := storage.NewFlatOverlay(nil, nil, nil)
+		asTmp := chain.NewAccountStoreOverlay(sendContractBurn.Address, ovTmp)
+		if err := asTmp.SetFrontier(sendContractBurn); err != nil {
+			t.Fatalf("SetFrontier: %v", err)
+		}
+		if err := ms.ApplyAccountBlockCommit(sendContractBurn, ovTmp.Changes(), 2); err != nil {
+			t.Fatalf("ApplyAccountBlockCommit: %v", err)
+		}
+	})
+
+	cases := []struct {
+		name      string
+		harness   *supHarness
+		frontier  *nom.Momentum
+		contract  types.Address
+		sendHash  types.Hash
+		targetMA  types.HashHeight
+		wantCause error
+		momFault  func(view storage.KVReader) storage.KVReader
+		acctFault func(base storage.KVReader) storage.KVReader
+	}{
+		{
+			name:      "GetAccountBlockByHash",
+			contract:  types.PlasmaContract,
+			sendHash:  sendFuse.Hash,
+			targetMA:  m2.Identifier(),
+			wantCause: ioErr,
+			momFault: func(view storage.KVReader) storage.KVReader {
+				return &faultInjectKVReader{
+					KVReader: view,
+					matchGet: func(key []byte) bool {
+						return len(key) > 0 && key[0] == chain.PrefixMomentumAccountHeaderByHash
+					},
+					getErr: ioErr,
+				}
+			},
+		},
+		{
+			name:      "GetBlockConfirmationHeight",
+			contract:  types.PlasmaContract,
+			sendHash:  sendFuse.Hash,
+			targetMA:  m2.Identifier(),
+			wantCause: ioErr,
+			momFault: func(view storage.KVReader) storage.KVReader {
+				return &faultInjectKVReader{
+					KVReader: view,
+					matchGet: func(key []byte) bool {
+						return len(key) > 0 && key[0] == chain.PrefixMomentumBlockConfHeight
+					},
+					getErr: ioErr,
+				}
+			},
+		},
+		{
+			name:      "IsSporkActiveAtHeight_BurnRecovery",
+			contract:  types.TokenContract,
+			sendHash:  sendContractBurn.Hash,
+			targetMA:  types.ZeroHashHeight,
+			wantCause: chain.ErrHistoricalSporkStateUnavailable,
+		},
+		{
+			name:      "EmbeddedRefundRecoveryHeight",
+			harness:   h2,
+			frontier:  m2Only,
+			contract:  types.TokenContract,
+			sendHash:  sendContractBurn.Hash,
+			targetMA:  types.ZeroHashHeight,
+			wantCause: ioErr,
+			momFault: func(view storage.KVReader) storage.KVReader {
+				var idReads int
+				return &faultInjectKVReader{
+					KVReader: view,
+					matchGet: func(key []byte) bool {
+						if len(key) == 1 && key[0] == chain.KeyFrontierIdentifier {
+							idReads++
+							return idReads == 2
+						}
+						return false
+					},
+					getErr: ioErr,
+				}
+			},
+		},
+		{
+			name:      "HeaderByHeight_ZeroTargetMA",
+			contract:  types.PlasmaContract,
+			sendHash:  sendFuse.Hash,
+			targetMA:  types.ZeroHashHeight,
+			wantCause: ioErr,
+			momFault: func(view storage.KVReader) storage.KVReader {
+				return &faultInjectKVReader{
+					KVReader: view,
+					matchGet: func(key []byte) bool {
+						return len(key) == 9 && key[0] == chain.PrefixEntryByHeight &&
+							binary.BigEndian.Uint64(key[1:9]) == m2.Height
+					},
+					getErr: ioErr,
+				}
+			},
+		},
+		{
+			name:      "HeaderByHeight_ExplicitTargetMA",
+			contract:  types.PlasmaContract,
+			sendHash:  sendFuse.Hash,
+			targetMA:  m2.Identifier(),
+			wantCause: ioErr,
+			momFault: func(view storage.KVReader) storage.KVReader {
+				return &faultInjectKVReader{
+					KVReader: view,
+					matchGet: func(key []byte) bool {
+						return len(key) == 9 && key[0] == chain.PrefixEntryByHeight &&
+							binary.BigEndian.Uint64(key[1:9]) == m2.Height
+					},
+					getErr: ioErr,
+				}
+			},
+		},
+		{
+			name:      "SequencerPopFront",
+			contract:  types.PlasmaContract,
+			sendHash:  sendFuse.Hash,
+			targetMA:  m3.Identifier(),
+			wantCause: ioErr,
+			acctFault: func(base storage.KVReader) storage.KVReader {
+				return &faultInjectKVReader{
+					KVReader: base,
+					matchGet: func(key []byte) bool {
+						return len(key) == 1 && key[0] == chain.KeyAccountSequencerCursor
+					},
+					getErr: ioErr,
+				}
+			},
+		},
+		{
+			name:      "FinalizeEmbedded_AccountIdentifier",
+			contract:  types.PlasmaContract,
+			sendHash:  sendFuse.Hash,
+			targetMA:  m3.Identifier(),
+			wantCause: ioErr,
+			acctFault: func(base storage.KVReader) storage.KVReader {
+				return &faultInjectKVReader{
+					KVReader: base,
+					matchGet: func(key []byte) bool {
+						return len(key) == 1 && key[0] == chain.KeyFrontierIdentifier
+					},
+					getErr: ioErr,
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			useH := h
+			if tc.harness != nil {
+				useH = tc.harness
+			}
+			useFrontier := m3
+			if tc.frontier != nil {
+				useFrontier = tc.frontier
+			}
+			view := useH.nomStore.AcquireView()
+			defer view.Release()
+
+			var msReader storage.KVReader = view
+			if tc.momFault != nil {
+				msReader = tc.momFault(view)
+			}
+			ms := chain.NewMomentumStoreReader(msReader, nil, nil, nil)
+			acctReader := ms.GetAccountStore(tc.contract).KVReader()
+			if tc.acctFault != nil {
+				acctReader = tc.acctFault(acctReader)
+			}
+			ov := storage.NewFlatOverlay(acctReader, nil, nil)
+			ctx := NewAccountVmContext(AccountVmContextConfig{
+				Address:          tc.contract,
+				Overlay:          ov,
+				MomentumStore:    ms,
+				FrontierMomentum: useFrontier,
+				Params:           params,
+			})
+			tx, _, fErr := vm.GenerateEmbeddedReceive(ctx, tc.sendHash, tc.targetMA)
+			if tx != nil {
+				t.Fatalf("%s: got non-nil tx (data=%x), want nil", tc.name, tx.Block.Data)
+			}
+			if !vmerr.IsInternalError(fErr) || !errors.Is(fErr, tc.wantCause) {
+				t.Fatalf("%s: fErr = %v, want InternalError(%v)", tc.name, fErr, tc.wantCause)
+			}
+			if vmerr.IsValidationError(fErr) {
+				t.Fatalf("%s: IsValidationError = true, want false", tc.name)
+			}
+		})
+	}
+}

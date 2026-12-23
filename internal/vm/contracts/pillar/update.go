@@ -102,12 +102,13 @@ func settlePillarEpoch(ctx abi_common.VmContext, epoch uint64, params *common.Pr
 	}
 	ms := ctx.GetMomentumStore()
 
-	// EpochStats errors propagate as returned (matching go-zenon pillars.go:655-658,
-	// which returns context.EpochStats errors via rollback rather than DealWithErr),
-	// whereas GetPillarDelegationsByEpoch uses common.DealWithErr (fatal InternalError).
+	// Both EpochStats and GetPillarDelegationsByEpoch read local consensus/storage
+	// state (momentum store, points DB, historical snapshots). Any returned error
+	// is a local storage/provider fault and must abort as vmerr.InternalError rather
+	// than emitting a status-2 rollback block that healthy nodes would reject (#187).
 	stats, err := provider.EpochStats(ms, epoch)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	if stats == nil {
 		if abi_common.IsConsensusHardeningEnforced(ctx) {

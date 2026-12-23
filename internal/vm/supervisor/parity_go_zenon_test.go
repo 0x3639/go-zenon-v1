@@ -1329,27 +1329,13 @@ func TestSupervisorGenerateEmbeddedReceiveStorageFaultAborts(t *testing.T) {
 			// 2b. Pillar.Update -> nil EpochStatsProvider (local wiring error -> fatal InternalError).
 			runFaultedReceive("Pillar.Update/NilProvider", types.PillarContract, sendPillarUpdate, nil, nil, nil)
 
-			// 2c. Pillar.Update -> EpochStats error returns ordinary rollback (status-2 receive,
-			//     matching go-zenon pillars.go:655-658 which returns context.EpochStats errors).
-			{
-				statsErr := errors.New("epoch stats not ready")
-				ov := storage.NewFlatOverlay(ms.GetAccountStore(types.PillarContract).KVReader(), nil, nil)
-				ctxStatsErr := NewAccountVmContext(AccountVmContextConfig{
-					Address:          types.PillarContract,
-					Overlay:          ov,
-					MomentumStore:    ms,
-					FrontierMomentum: m2,
-					Params:           tightUpdateParams,
-					EpochStats: &errDelegationsProvider{
-						stubEpochStatsProvider: *baseStats,
-						statsErr:               statsErr,
-					},
-				})
-				txStats, rbStats, fatalStats := vm.GenerateEmbeddedReceive(ctxStatsErr, sendPillarUpdate.Hash, m2.Identifier())
-				if fatalStats != nil || txStats == nil || !errors.Is(rbStats, statsErr) {
-					t.Fatalf("Pillar.Update/EpochStatsErr (%s): tx=%v rb=%v fatal=%v, want status-2 rollback with statsErr", mode, txStats, rbStats, fatalStats)
-				}
-			}
+			// 2c. Pillar.Update -> EpochStats provider error aborts as fatal InternalError
+			//     (never emitting a status-2 rollback block on local storage/points-DB faults; #187).
+			statsErr := errors.New("epoch stats storage fault")
+			runFaultedReceive("Pillar.Update/EpochStatsErr", types.PillarContract, sendPillarUpdate, &errDelegationsProvider{
+				stubEpochStatsProvider: *baseStats,
+				statsErr:               statsErr,
+			}, statsErr, nil)
 
 			// 3. Token.Burn -> GetTokenInfo storage read I/O fault ([0x04][0x01]...).
 			runFaultedReceive("Token.Burn/GetTokenInfoIO", types.TokenContract, sendTokenBurn, nil, ioErr, func(key []byte) bool {
