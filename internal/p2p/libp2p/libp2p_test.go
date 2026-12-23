@@ -615,6 +615,31 @@ func newRawSecp256k1Host(t *testing.T, k *p2p.PrivateKey) host.Host {
 	if err != nil {
 		t.Fatalf("golibp2p.New: %v", err)
 	}
+	h.SetStreamHandler(TieBreakProtocolID, func(st network.Stream) { _ = st.Reset() })
+	t.Cleanup(func() { _ = h.Close() })
+	return h
+}
+
+// newLegacyRawSecp256k1Host creates a raw secp256k1 libp2p host without
+// TieBreakProtocolID, modeling reference go-zenon or pre-tie-breaker builds.
+func newLegacyRawSecp256k1Host(t *testing.T, k *p2p.PrivateKey) host.Host {
+	t.Helper()
+	lpKey, err := Secp256k1PrivKeyToLibp2p(k)
+	if err != nil {
+		t.Fatalf("Secp256k1PrivKeyToLibp2p: %v", err)
+	}
+	h, err := golibp2p.New(
+		golibp2p.Identity(lpKey),
+		golibp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+		golibp2p.NoTransports,
+		golibp2p.Transport(tcp.NewTCPTransport),
+		golibp2p.Security(noise.ID, noise.New),
+		golibp2p.Muxer("/yamux/1.0.0", yamux.DefaultTransport),
+		golibp2p.DisableRelay(),
+	)
+	if err != nil {
+		t.Fatalf("golibp2p.New: %v", err)
+	}
 	t.Cleanup(func() { _ = h.Close() })
 	return h
 }
