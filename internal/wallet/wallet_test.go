@@ -2,11 +2,13 @@ package wallet
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"testing"
 	"time"
@@ -518,4 +520,61 @@ func TestArgon2idReferenceAndZenonKeyFileCompatibility(t *testing.T) {
 		gotKS.BaseAddress != wantKS.BaseAddress {
 		t.Fatalf("golden keyfile decrypted keystore mismatch")
 	}
+}
+
+func TestArgon2idWorkAreaReleasedFromHeapDump(t *testing.T) {
+	// Not t.Parallel(): debug.WriteHeapDump inspects the whole process heap.
+	// Clear any prior test allocations before establishing our baseline.
+	debug.FreeOSMemory()
+
+	assertNoArgon2WorkAreaInHeap := func(label string) {
+		t.Helper()
+		f, err := os.CreateTemp(t.TempDir(), "heap-*")
+		if err != nil {
+			t.Fatalf("%s: CreateTemp: %v", label, err)
+		}
+		path := f.Name()
+		debug.WriteHeapDump(f.Fd())
+		if err := f.Close(); err != nil {
+			t.Fatalf("%s: close heap dump: %v", label, err)
+		}
+		dump, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s: read heap dump: %v", label, err)
+		}
+
+		// Go's heap dump prefixes each dumped object's byte range with its uvarint
+		// length (Argon2Memory KiB = 64 MiB for Zenon's Argon2id work area).
+		const workAreaBytes = int(Argon2Memory) * 1024
+		sizeTag := binary.AppendUvarint(nil, uint64(workAreaBytes))
+		for off := 0; ; {
+			idx := bytes.Index(dump[off:], sizeTag)
+			if idx < 0 {
+				return
+			}
+			start := off + idx + len(sizeTag)
+			off += idx + 1
+			if start+workAreaBytes <= len(dump) {
+				t.Fatalf("%s: 64 MiB Argon2id work area still present in heap dump (dump size %d bytes)", label, len(dump))
+			}
+		}
+	}
+
+	ks, err := NewKeyStoreFromEntropy(bytes.Repeat([]byte{0x5a}, 32))
+	if err != nil {
+		t.Fatalf("NewKeyStoreFromEntropy: %v", err)
+	}
+	kf, err := ks.EncryptAt("pw", 1)
+	if err != nil {
+		t.Fatalf("EncryptAt: %v", err)
+	}
+	ks.Zeroize()
+	assertNoArgon2WorkAreaInHeap("after EncryptAt + Zeroize")
+
+	got, err := kf.Decrypt("pw")
+	if err != nil {
+		t.Fatalf("Decrypt: %v", err)
+	}
+	got.Zeroize()
+	assertNoArgon2WorkAreaInHeap("after Decrypt + Zeroize")
 }
