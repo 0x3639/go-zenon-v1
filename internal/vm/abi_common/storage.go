@@ -145,7 +145,11 @@ func PackTokenBurn() []byte {
 // PackTokenMint packs a canonical Token.Mint(tokenStandard, uint256, address) call
 // (selector 0xcd70f9bc + 96 bytes of ABI-encoded arguments).
 func PackTokenMint(zts types.ZenonTokenStandard, amount common.Uint256, receiveAddr types.Address) ([]byte, error) {
-	return CommonABI().PackMethod("Mint", zts, amount, receiveAddr)
+	packed, err := CommonABI().PackMethod("Mint", zts, amount, receiveAddr)
+	if err != nil {
+		return nil, vmerr.InternalError(err)
+	}
+	return packed, nil
 }
 
 // -----------------------------------------------------------------------------

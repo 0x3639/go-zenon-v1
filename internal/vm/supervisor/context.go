@@ -260,30 +260,86 @@ func (c *AccountVmContext) SporkMask() uint8 {
 	return mask
 }
 
-// GetStorage reads embedded contract storage key [0x04] || key.
-// Returns (nil, nil) when the key is absent.
+// internalErrKVIterator wraps a storage.KVIterator so any underlying iteration
+// or close error is classified as vmerr.InternalError instead of a normal
+// contract rollback error.
+type internalErrKVIterator struct {
+	storage.KVIterator
+}
+
+func (it internalErrKVIterator) Error() error {
+	if err := it.KVIterator.Error(); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
+}
+
+func (it internalErrKVIterator) Close() error {
+	if err := it.KVIterator.Close(); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
+}
+
+// GetStorage reads embedded contract storage key [0x04] || key, wrapping
+// underlying storage errors as vmerr.InternalError. Returns (nil, nil) when
+// the key is absent.
 func (c *AccountVmContext) GetStorage(key []byte) ([]byte, error) {
+	if c == nil || c.accountStore == nil {
+		return nil, vmerr.InternalError(chain.ErrNilStore)
+	}
 	raw, ok, err := c.accountStore.GetStorage(key)
-	if err != nil || !ok {
-		return nil, err
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, vmerr.InternalError(err)
+	}
+	if !ok {
+		return nil, nil
 	}
 	return raw, nil
 }
 
-// SetStorage writes embedded contract storage key [0x04] || key -> val.
+// SetStorage writes embedded contract storage key [0x04] || key -> val,
+// wrapping underlying storage errors as vmerr.InternalError.
 func (c *AccountVmContext) SetStorage(key, val []byte) error {
-	return c.accountStore.SetStorage(key, val)
+	if c == nil || c.accountStore == nil {
+		return vmerr.InternalError(chain.ErrNilStore)
+	}
+	if err := c.accountStore.SetStorage(key, val); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
 }
 
-// DeleteStorage deletes embedded contract storage key [0x04] || key.
+// DeleteStorage deletes embedded contract storage key [0x04] || key,
+// wrapping underlying storage errors as vmerr.InternalError.
 func (c *AccountVmContext) DeleteStorage(key []byte) error {
-	return c.accountStore.DeleteStorage(key)
+	if c == nil || c.accountStore == nil {
+		return vmerr.InternalError(chain.ErrNilStore)
+	}
+	if err := c.accountStore.DeleteStorage(key); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
 }
 
 // NewStorageIter iterates over all contract storage keys beginning with prefix,
-// seamlessly merging staged overlay writes and tombstones over base storage.
+// seamlessly merging staged overlay writes and tombstones over base storage,
+// and wrapping open, iteration, and close errors as vmerr.InternalError.
 func (c *AccountVmContext) NewStorageIter(prefix []byte) (storage.KVIterator, error) {
-	return c.accountStore.NewStorageIter(prefix)
+	if c == nil || c.accountStore == nil {
+		return nil, vmerr.InternalError(chain.ErrNilStore)
+	}
+	it, err := c.accountStore.NewStorageIter(prefix)
+	if err != nil {
+		return nil, vmerr.InternalError(err)
+	}
+	if it == nil {
+		return nil, nil
+	}
+	return internalErrKVIterator{KVIterator: it}, nil
 }
 
 // Balance returns the account's current token balance for zts, wrapping

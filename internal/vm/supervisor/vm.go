@@ -606,12 +606,12 @@ func (vm *VM) GenerateEmbeddedReceive(
 	targetMA types.HashHeight,
 ) (tx *chain.AccountBlockTransaction, rollbackCause error, fatalErr error) {
 	if ctx == nil || ctx.GetMomentumStore() == nil {
-		return nil, nil, chain.ErrNilStore
+		return nil, nil, vmerr.InternalError(chain.ErrNilStore)
 	}
 	ms := ctx.GetMomentumStore()
 	sendBlock, err := ms.GetAccountBlockByHash(fromBlockHash)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, vmerr.InternalError(err)
 	}
 	if sendBlock == nil {
 		return nil, nil, vmerr.ErrABFromBlockMissing
@@ -619,7 +619,7 @@ func (vm *VM) GenerateEmbeddedReceive(
 
 	confHeight, ok, err := ms.GetBlockConfirmationHeight(fromBlockHash)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, vmerr.InternalError(err)
 	}
 	if !ok {
 		return nil, nil, vmerr.ErrABFromBlockMissing
@@ -636,11 +636,11 @@ func (vm *VM) GenerateEmbeddedReceive(
 			bytes.Equal(sendBlock.Data, vmerr.TokenBurnSelector[:]) {
 			activeAtSend, err := isSporkActiveAtHeight(ms, confHeight, refundSporkID)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, vmerr.InternalError(err)
 			}
 			if !activeAtSend {
 				if recH, found, recErr := verifier.EmbeddedRefundRecoveryHeightWithParams(ms, confHeight, ctx.Params()); recErr != nil {
-					return nil, nil, recErr
+					return nil, nil, vmerr.InternalError(recErr)
 				} else if found {
 					maHeight = recH
 				}
@@ -653,7 +653,7 @@ func (vm *VM) GenerateEmbeddedReceive(
 		} else {
 			maMom, err = ms.HeaderByHeight(maHeight)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, vmerr.InternalError(err)
 			}
 			if maMom == nil {
 				return nil, nil, vmerr.ErrABMAMissing
@@ -671,7 +671,7 @@ func (vm *VM) GenerateEmbeddedReceive(
 		} else {
 			maMom, err = ms.HeaderByHeight(targetMA.Height)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, vmerr.InternalError(err)
 			}
 			if maMom == nil || maMom.Hash != targetMA.Hash {
 				return nil, nil, vmerr.ErrABMAMissing
@@ -714,7 +714,7 @@ func (vm *VM) GenerateEmbeddedReceive(
 	mailbox := ms.GetAccountMailbox(ctx.address)
 	frontHdr, err := ctx.GetAccountStore().SequencerPopFront(mailbox)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, vmerr.InternalError(err)
 	}
 	if frontHdr == nil {
 		return nil, nil, vmerr.ErrABSequencerNothing
@@ -871,7 +871,7 @@ func (vm *VM) finalizeEmbedded(
 ) (*chain.AccountBlockTransaction, error) {
 	prevHH, err := ctx.GetAccountStore().Identifier()
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 
 	version := ctx.Params().Config().AccountBlockVersion
@@ -943,7 +943,9 @@ func isInternalReceiveErr(err error) bool {
 		errors.Is(err, chain.ErrMomentumNotFound) ||
 		errors.Is(err, chain.ErrMomentumPoolClosed) ||
 		errors.Is(err, chain.ErrNilStore) ||
-		errors.Is(err, storage.ErrClosed)
+		errors.Is(err, storage.ErrClosed) ||
+		errors.Is(err, abi.ErrInvalidVariableData) ||
+		errors.Is(err, abi.ErrVariableNotFound)
 }
 
 func resolveChainID(ctx *AccountVmContext) uint64 {

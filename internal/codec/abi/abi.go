@@ -195,7 +195,11 @@ func (a ABI) PackVariable(name string, args ...any) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrVariableNotFound, name)
 	}
-	return v.Inputs.Pack(args...)
+	packed, err := v.Inputs.Pack(args...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: variable %s: %w", ErrInvalidVariableData, name, err)
+	}
+	return packed, nil
 }
 
 // UnpackMethod unpacks a non-empty method call (requiring len(data) > 4 and matching selector).
@@ -243,7 +247,10 @@ func (a ABI) UnpackVariable(dst any, name string, data []byte) error {
 	if len(data) == 0 {
 		return fmt.Errorf("%w: empty data for variable %s", ErrInvalidVariableData, name)
 	}
-	return v.Inputs.Unpack(dst, data)
+	if err := v.Inputs.Unpack(dst, data); err != nil {
+		return fmt.Errorf("%w: variable %s: %w", ErrInvalidVariableData, name, err)
+	}
+	return nil
 }
 
 // HasTrailingBytes implements Quirk 6 (PL-8 / PR #339): unpacks data[4:] using method's
