@@ -24,6 +24,7 @@ type plasmaTestCtx struct {
 	as       *chain.AccountStore
 	frontier *nom.Momentum
 	params   *common.ProtocolParams
+	sporks   map[types.Hash]bool
 }
 
 func newPlasmaTestCtx(height uint64, params *common.ProtocolParams) *plasmaTestCtx {
@@ -33,6 +34,7 @@ func newPlasmaTestCtx(height uint64, params *common.ProtocolParams) *plasmaTestC
 		as:       chain.NewAccountStoreOverlay(types.PlasmaContract, ov),
 		frontier: &nom.Momentum{ChainIdentifier: 1, Height: height, TimestampUnix: 1_700_000_000},
 		params:   params,
+		sporks:   make(map[types.Hash]bool),
 	}
 }
 
@@ -42,7 +44,7 @@ func (c *plasmaTestCtx) FrontierMomentum() *nom.Momentum               { return 
 func (c *plasmaTestCtx) GetBlock() *nom.AccountBlock                   { return nil }
 func (c *plasmaTestCtx) Params() *common.ProtocolParams                { return c.params }
 func (c *plasmaTestCtx) EpochStatsProvider() engine.EpochStatsProvider { return nil }
-func (c *plasmaTestCtx) IsSporkActive(types.Hash) bool                 { return false }
+func (c *plasmaTestCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
 func (c *plasmaTestCtx) SporkMask() uint8                              { return 0 }
 func (c *plasmaTestCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
@@ -350,5 +352,61 @@ func TestPlasmaSetVariablesOrderBoundsAndAuthority(t *testing.T) {
 	gotVars, err := plasma.GetPlasmaVariables(ctx)
 	if err != nil || gotVars != wantVars {
 		t.Fatalf("GetPlasmaVariables = (%+v, %v), want %+v", gotVars, err, wantVars)
+	}
+}
+
+func TestPlasmaFuseOverflowPolicy(t *testing.T) {
+	t.Parallel()
+
+	params := common.AlphanetParams()
+	c := plasma.NewContract(params, true)
+	fuseM, _ := c.GetMethod(plasma.SelectorFuse)
+	user := types.Address{0x00, 0x51}
+	beneficiary := types.Address{0x00, 0x52}
+	fuseData, err := plasma.ABI().PackMethod("Fuse", beneficiary)
+	if err != nil {
+		t.Fatalf("PackMethod Fuse: %v", err)
+	}
+	fuseAmt := params.Config().FuseMinAmount
+	maxU := common.MaxUint256()
+
+	// Pre-spork: fused amount addition wraps modulo 2^256 (matching legacy math.U256).
+	ctxPre := newPlasmaTestCtx(100, params)
+	if err := plasma.SaveFusedAmount(ctxPre, beneficiary, maxU); err != nil {
+		t.Fatalf("SaveFusedAmount(pre): %v", err)
+	}
+	if _, err := fuseM.ReceiveBlock(ctxPre, &nom.AccountBlock{
+		Hash:          types.Hash{0xaa},
+		Address:       user,
+		TokenStandard: types.QsrTokenStandard,
+		Amount:        fuseAmt,
+		Data:          fuseData,
+	}); err != nil {
+		t.Fatalf("pre-spork Plasma.Fuse overflow = %v, want wrap nil", err)
+	}
+	wantWrapped, _ := maxU.Add(fuseAmt)
+	gotPre, err := plasma.GetFusedAmount(ctxPre, beneficiary)
+	if err != nil || gotPre != wantWrapped {
+		t.Fatalf("pre-spork fused amount = (%s, %v), want %s", gotPre, err, wantWrapped)
+	}
+
+	// Post-spork: fused amount overflow is rejected with ErrInvalidTokenOrAmount.
+	ctxPost := newPlasmaTestCtx(100, params)
+	ctxPost.sporks[types.DynamicPlasmaSpork] = true
+	if err := plasma.SaveFusedAmount(ctxPost, beneficiary, maxU); err != nil {
+		t.Fatalf("SaveFusedAmount(post): %v", err)
+	}
+	if _, err := fuseM.ReceiveBlock(ctxPost, &nom.AccountBlock{
+		Hash:          types.Hash{0xbb},
+		Address:       user,
+		TokenStandard: types.QsrTokenStandard,
+		Amount:        fuseAmt,
+		Data:          fuseData,
+	}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("post-spork Plasma.Fuse overflow = %v, want ErrInvalidTokenOrAmount", err)
+	}
+	gotPost, err := plasma.GetFusedAmount(ctxPost, beneficiary)
+	if err != nil || gotPost != maxU {
+		t.Fatalf("post-spork fused amount mutated = (%s, %v), want %s", gotPost, err, maxU)
 	}
 }

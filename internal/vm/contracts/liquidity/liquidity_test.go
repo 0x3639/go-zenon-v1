@@ -1326,3 +1326,122 @@ func TestP5_20_SetTokenTuplePreservesRawZTSAndUpdateExactStringMatch(t *testing.
 		t.Fatalf("post-DP revoked entry on mismatched-case tuple should be pruned, got err=%v", err)
 	}
 }
+
+func TestLiquidityStakeAndUpdateOverflowPolicy(t *testing.T) {
+	t.Parallel()
+
+	const t0 uint64 = 1_700_000_000
+	full := NewFullContract(nil)
+	admin := types.InitialBridgeAdministrator
+	user := liqAddr(201)
+	lpToken := liqZTS(0xc1)
+	cfg := common.AlphanetParams().Config()
+	dur12 := 12 * cfg.StakeTimeUnitSec
+	stkData, err := ABI().PackMethod("LiquidityStake", dur12)
+	if err != nil {
+		t.Fatalf("PackMethod LiquidityStake: %v", err)
+	}
+
+	// Valid amount < 2^255-1 whose 12x weighted product overflows 2^256 (3 * 2^256).
+	amt254 := common.Uint256{0, 0, 0, uint64(1) << 62}
+	wantWrapped, ov := amt254.Mul(common.FromUint64(12))
+	if !ov {
+		t.Fatal("expected 12 * 2^254 to overflow Uint256")
+	}
+
+	setupStakeCtx := func(hardened bool) *liqVmCtx {
+		ctx := newLiqVmCtx(500, t0+1000, nil)
+		if hardened {
+			ctx.sporks[types.DynamicPlasmaSpork] = true
+		}
+		if err := SaveLiquidityInfo(ctx, &LiquidityInfo{
+			Administrator: admin,
+			TokenTuples: []TokenTuple{{
+				TokenStandard: lpToken.String(),
+				ZnnPercentage: 10_000,
+				QsrPercentage: 10_000,
+				MinAmount:     common.FromUint64(1),
+			}},
+		}); err != nil {
+			t.Fatalf("SaveLiquidityInfo: %v", err)
+		}
+		return ctx
+	}
+
+	stakeBlk := &nom.AccountBlock{
+		Hash:          liqHash(201),
+		Address:       user,
+		TokenStandard: lpToken,
+		Amount:        amt254,
+		Data:          stkData,
+	}
+
+	// Pre-spork: LiquidityStake wraps WeightedAmount mod 2^256 (matching legacy math.U256).
+	ctxPre := setupStakeCtx(false)
+	if _, err := execLiq(t, full, ctxPre, SelectorLiquidityStake, stakeBlk); err != nil {
+		t.Fatalf("pre-spork LiquidityStake weighted overflow = %v, want wrap nil", err)
+	}
+	gotEntry, err := GetLiquidityStakeEntry(ctxPre, user, liqHash(201))
+	if err != nil || gotEntry.WeightedAmount != wantWrapped {
+		t.Fatalf("pre-spork WeightedAmount = (%s, %v), want %s", gotEntry.WeightedAmount, err, wantWrapped)
+	}
+
+	// Post-spork: LiquidityStake weighted overflow rejects with ErrInvalidTokenOrAmount.
+	ctxPost := setupStakeCtx(true)
+	if _, err := execLiq(t, full, ctxPost, SelectorLiquidityStake, stakeBlk); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("post-spork LiquidityStake weighted overflow = %v, want ErrInvalidTokenOrAmount", err)
+	}
+
+	// Liquidity.Update with li.ZnnReward = MaxUint256 (totalZnnBig > 2^256-1, 0 stakers -> remainder mint).
+	maxU := common.MaxUint256()
+	setupUpdateCtx := func(hardened bool) *liqVmCtx {
+		ctx := newLiqVmCtx(10_000, t0+abi_common.SecsInDay+uint64(abi_common.EpochUpdateGracePeriodSec), nil)
+		if hardened {
+			ctx.sporks[types.DynamicPlasmaSpork] = true
+		}
+		if err := SaveLiquidityInfo(ctx, &LiquidityInfo{
+			Administrator: admin,
+			ZnnReward:     maxU,
+			QsrReward:     common.ZeroUint256(),
+		}); err != nil {
+			t.Fatalf("SaveLiquidityInfo: %v", err)
+		}
+		if err := ctx.AddBalance(types.ZnnTokenStandard, maxU); err != nil {
+			t.Fatalf("AddBalance: %v", err)
+		}
+		return ctx
+	}
+
+	// Pre-spork: Update wraps remainder mod 2^256 (matching legacy math.U256 PackTokenMint).
+	updPre := setupUpdateCtx(false)
+	emitted, err := execLiq(t, full, updPre, SelectorUpdate, &nom.AccountBlock{
+		Address: admin, Data: abi_common.PackUpdate(),
+	})
+	if err != nil {
+		t.Fatalf("pre-spork Liquidity.Update overflow = %v, want wrap nil", err)
+	}
+	e0Z, _ := updPre.params.LiquidityRewardForEpoch(0)
+	wantRemZnn, _ := e0Z.Add(maxU)
+	var mintZ token.MintParam
+	foundZnnMint := false
+	for _, blk := range emitted {
+		if blk.ToAddress == types.TokenContract && len(blk.Data) >= 4 {
+			var mp token.MintParam
+			if err := token.ABI().UnpackMethod(&mp, "Mint", blk.Data); err == nil && mp.TokenStandard == types.ZnnTokenStandard {
+				mintZ = mp
+				foundZnnMint = true
+			}
+		}
+	}
+	if !foundZnnMint || mintZ.Amount != wantRemZnn {
+		t.Fatalf("pre-spork remainder ZNN mint = (found=%v, amt=%s), want %s", foundZnnMint, mintZ.Amount, wantRemZnn)
+	}
+
+	// Post-spork: Update rejects out-of-range remainder with ErrInvalidRewards.
+	updPost := setupUpdateCtx(true)
+	if _, err := execLiq(t, full, updPost, SelectorUpdate, &nom.AccountBlock{
+		Address: admin, Data: abi_common.PackUpdate(),
+	}); !errors.Is(err, vmerr.ErrInvalidRewards) {
+		t.Fatalf("post-spork Liquidity.Update overflow = %v, want ErrInvalidRewards", err)
+	}
+}

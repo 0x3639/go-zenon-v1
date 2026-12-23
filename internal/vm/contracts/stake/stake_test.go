@@ -406,3 +406,49 @@ func TestListStakeEntriesByAddressBoundedPrefix(t *testing.T) {
 		t.Fatalf("unseenAddr: empty=%d visited=%d err=%v, want 0/0/nil", len(empty), len(spy.visitedKeys), err)
 	}
 }
+
+func TestStakeWeightedAmountOverflowPolicy(t *testing.T) {
+	t.Parallel()
+
+	params := common.AlphanetParams()
+	c := stake.NewContract(params)
+	stakeM, _ := c.GetMethod(stake.SelectorStake)
+	user := types.Address{0x00, 0x91}
+	dur12 := 12 * params.Config().StakeTimeUnitSec
+	data12, err := stake.ABI().PackMethod("Stake", dur12)
+	if err != nil {
+		t.Fatalf("PackMethod Stake: %v", err)
+	}
+
+	// 2^255 - 1 is within signed-255 max amount, while (21 * (2^255 - 1)) / 10 >= 2^256.
+	max255 := common.Uint256{^uint64(0), ^uint64(0), ^uint64(0), (uint64(1) << 63) - 1}
+	wantWrapped, ov, err := max255.MulDivWrap(common.FromUint64(21), common.FromUint64(10))
+	if err != nil || !ov {
+		t.Fatalf("expected (21 * (2^255-1)) / 10 to overflow Uint256, got ov=%v err=%v", ov, err)
+	}
+
+	blk := &nom.AccountBlock{
+		Hash:          types.Hash{0x91},
+		Address:       user,
+		TokenStandard: types.ZnnTokenStandard,
+		Amount:        max255,
+		Data:          data12,
+	}
+
+	// Pre-spork: weighted amount wraps mod 2^256 (matching legacy math.U256).
+	ctxPre := newStakeTestCtx(100, 1_700_000_000, params)
+	if _, err := stakeM.ReceiveBlock(ctxPre, blk); err != nil {
+		t.Fatalf("pre-spork Stake weighted overflow = %v, want wrap nil", err)
+	}
+	infoPre, err := stake.GetStakeInfo(ctxPre, user, types.Hash{0x91})
+	if err != nil || infoPre.WeightedAmount != wantWrapped {
+		t.Fatalf("pre-spork WeightedAmount = (%s, %v), want %s", infoPre.WeightedAmount, err, wantWrapped)
+	}
+
+	// Post-spork: weighted amount overflow rejects with ErrInvalidTokenOrAmount.
+	ctxPost := newStakeTestCtx(100, 1_700_000_000, params)
+	ctxPost.sporks[types.DynamicPlasmaSpork] = true
+	if _, err := stakeM.ReceiveBlock(ctxPost, blk); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+		t.Fatalf("post-spork Stake weighted overflow = %v, want ErrInvalidTokenOrAmount", err)
+	}
+}

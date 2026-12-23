@@ -908,3 +908,56 @@ func BenchmarkFloorDivInt64(b *testing.B) {
 		benchSinkInt64, _ = FloorDivInt64(-int64(i)-1, 20)
 	}
 }
+
+func TestUint256FromBigIntWrapAndMulDivWrap(t *testing.T) {
+	t.Parallel()
+
+	two256 := new(big.Int).Lsh(big.NewInt(1), 256)
+	maxU := MaxUint256()
+
+	// nil and 0
+	if got, out := FromBigIntWrap(nil); got != ZeroUint256() || out {
+		t.Fatalf("FromBigIntWrap(nil) = (%s, %v), want (0, false)", got, out)
+	}
+	if got, out := FromBigIntWrap(big.NewInt(0)); got != ZeroUint256() || out {
+		t.Fatalf("FromBigIntWrap(0) = (%s, %v), want (0, false)", got, out)
+	}
+	// Exact upper bound 2^256 - 1
+	if got, out := FromBigIntWrap(maxU.ToBigInt()); got != maxU || out {
+		t.Fatalf("FromBigIntWrap(MaxUint256) = (%s, %v), want (MaxUint256, false)", got, out)
+	}
+	// Overflow 2^256 -> 0, outOfRange=true
+	if got, out := FromBigIntWrap(two256); got != ZeroUint256() || !out {
+		t.Fatalf("FromBigIntWrap(2^256) = (%s, %v), want (0, true)", got, out)
+	}
+	// Overflow 2^256 + 42 -> 42, outOfRange=true
+	if got, out := FromBigIntWrap(new(big.Int).Add(two256, big.NewInt(42))); got != FromUint64(42) || !out {
+		t.Fatalf("FromBigIntWrap(2^256+42) = (%s, %v), want (42, true)", got, out)
+	}
+	// Negative -1 -> MaxUint256, outOfRange=true (two's-complement math.U256)
+	if got, out := FromBigIntWrap(big.NewInt(-1)); got != maxU || !out {
+		t.Fatalf("FromBigIntWrap(-1) = (%s, %v), want (MaxUint256, true)", got, out)
+	}
+	// Negative -5 -> 2^256 - 5, outOfRange=true
+	wantNeg5, _ := maxU.Sub(FromUint64(4))
+	if got, out := FromBigIntWrap(big.NewInt(-5)); got != wantNeg5 || !out {
+		t.Fatalf("FromBigIntWrap(-5) = (%s, %v), want (%s, true)", got, out, wantNeg5)
+	}
+
+	// MulDivWrap: division by zero
+	if _, _, err := OneUint256().MulDivWrap(OneUint256(), ZeroUint256()); !errors.Is(err, ErrDivisionByZero) {
+		t.Fatalf("MulDivWrap(/0) err = %v, want ErrDivisionByZero", err)
+	}
+	// MulDivWrap: exact quotient overflow wraps mod 2^256.
+	// ((2^255 - 1) * 21) / 10 exceeds 2^256 - 1.
+	max255 := Uint256{^uint64(0), ^uint64(0), ^uint64(0), (uint64(1) << 63) - 1}
+	gotQ, ov, err := max255.MulDivWrap(FromUint64(21), FromUint64(10))
+	if err != nil || !ov {
+		t.Fatalf("MulDivWrap overflow = (%s, ov=%v, err=%v), want ov=true, err=nil", gotQ, ov, err)
+	}
+	exactQ := new(big.Int).Quo(new(big.Int).Mul(max255.ToBigInt(), big.NewInt(21)), big.NewInt(10))
+	wantQ, wantOut := FromBigIntWrap(exactQ)
+	if !wantOut || gotQ != wantQ {
+		t.Fatalf("MulDivWrap wrapped quotient = %s, want %s", gotQ, wantQ)
+	}
+}

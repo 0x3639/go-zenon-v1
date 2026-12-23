@@ -287,7 +287,13 @@ func (m *StakeMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acco
 
 	cfg := abi_common.ResolveParams(params).Config()
 	months := uint64(durationInSec / cfg.StakeTimeUnitSec)
-	weighted, err := ComputeWeightedAmount(sendBlock.Amount, months)
+	weighted, err := abi_common.MulDivUint256(
+		ctx,
+		sendBlock.Amount,
+		common.FromUint64(9+months),
+		common.FromUint64(10),
+		vmerr.ErrInvalidTokenOrAmount,
+	)
 	if err != nil {
 		return nil, err
 	}

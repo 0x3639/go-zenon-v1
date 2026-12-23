@@ -453,9 +453,9 @@ func (m *LiquidityStakeMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 
 	cfg := abi_common.ResolveParams(params).Config()
 	units := uint64(dur / cfg.StakeTimeUnitSec) // 1..12 linear multiplier
-	weighted, ov := sendBlock.Amount.Mul(common.FromUint64(units))
-	if ov {
-		return nil, errUint256Overflow
+	weighted, err := abi_common.MulUint256(ctx, sendBlock.Amount, common.FromUint64(units), vmerr.ErrInvalidTokenOrAmount)
+	if err != nil {
+		return nil, err
 	}
 
 	now := int64(frontier.TimestampUnix)

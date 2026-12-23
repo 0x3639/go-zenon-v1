@@ -118,8 +118,6 @@ func ABI() abi.ABI {
 	return liquidityABIOnce()
 }
 
-var errUint256Overflow = errors.New("liquidity: uint256 arithmetic overflow")
-
 // -----------------------------------------------------------------------------
 // Storage Key Builders & CRUD Helpers (spec/07 §6)
 // -----------------------------------------------------------------------------

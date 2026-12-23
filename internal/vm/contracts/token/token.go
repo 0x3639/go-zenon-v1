@@ -518,20 +518,19 @@ func (m *BurnMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Accou
 		return nil, vmerr.ErrPermissionDenied
 	}
 
-	// Pre-spork matches go-zenon BurnMethod.ReceiveBlock + math.U256 ABI pack
-	// (two's-complement wrap mod 2^256); post-spork rejects supply underflow (#160).
-	hardened := abi_common.IsConsensusHardeningEnforced(ctx)
+	nextMax := info.MaxSupply
 	if !info.IsMintable {
-		nextMax, underflow := info.MaxSupply.Sub(sendBlock.Amount)
-		if hardened && underflow {
-			return nil, vmerr.ErrTokenInvalidAmount
+		var subErr error
+		nextMax, subErr = abi_common.SubUint256(ctx, info.MaxSupply, sendBlock.Amount, vmerr.ErrTokenInvalidAmount)
+		if subErr != nil {
+			return nil, subErr
 		}
-		info.MaxSupply = nextMax
 	}
-	nextTotal, underflow := info.TotalSupply.Sub(sendBlock.Amount)
-	if hardened && underflow {
-		return nil, vmerr.ErrTokenInvalidAmount
+	nextTotal, err := abi_common.SubUint256(ctx, info.TotalSupply, sendBlock.Amount, vmerr.ErrTokenInvalidAmount)
+	if err != nil {
+		return nil, err
 	}
+	info.MaxSupply = nextMax
 	info.TotalSupply = nextTotal
 	if err := SaveTokenInfo(ctx, info); err != nil {
 		return nil, vmerr.InternalError(err)

@@ -1,16 +1,12 @@
 package abi_common
 
 import (
-	"errors"
-
 	"github.com/0x3639/go-zenon-v1/internal/codec/abi"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
 )
-
-var errUint256Overflow = errors.New("abi_common: uint256 arithmetic overflow")
 
 // CheckAndPerformUpdate enforces lastUpdate.Height + minHeightGap <= frontier.Height
 // (returning vmerr.ErrUpdateTooRecent otherwise) and records frontier.Height at [0x81].
@@ -97,15 +93,23 @@ func AddReward(ctx VmContext, epoch uint64, addr types.Address, znn, qsr common.
 	if err != nil {
 		return vmerr.InternalError(err)
 	}
-	hardened := IsConsensusHardeningEnforced(ctx)
-	// Pre-spork matches go-zenon addReward + math.U256 ABI pack (mod 2^256 wrap);
-	// post-spork checks all four sums before writing either record (#160).
-	nextDepZnn, ovDepZnn := dep.Znn.Add(znn)
-	nextDepQsr, ovDepQsr := dep.Qsr.Add(qsr)
-	nextHistZnn, ovHistZnn := hist.Znn.Add(znn)
-	nextHistQsr, ovHistQsr := hist.Qsr.Add(qsr)
-	if hardened && (ovDepZnn || ovDepQsr || ovHistZnn || ovHistQsr) {
-		return vmerr.ErrInvalidTokenOrAmount
+	// Compute all four sums before writing either record so post-spork overflow
+	// leaves both records untouched.
+	nextDepZnn, err := AddUint256(ctx, dep.Znn, znn, vmerr.ErrInvalidTokenOrAmount)
+	if err != nil {
+		return err
+	}
+	nextDepQsr, err := AddUint256(ctx, dep.Qsr, qsr, vmerr.ErrInvalidTokenOrAmount)
+	if err != nil {
+		return err
+	}
+	nextHistZnn, err := AddUint256(ctx, hist.Znn, znn, vmerr.ErrInvalidTokenOrAmount)
+	if err != nil {
+		return err
+	}
+	nextHistQsr, err := AddUint256(ctx, hist.Qsr, qsr, vmerr.ErrInvalidTokenOrAmount)
+	if err != nil {
+		return err
 	}
 	dep.Znn = nextDepZnn
 	dep.Qsr = nextDepQsr
@@ -323,9 +327,9 @@ func (m DepositQsrMethod) ReceiveBlock(ctx VmContext, sendBlock *nom.AccountBloc
 	if err != nil {
 		return nil, vmerr.InternalError(err)
 	}
-	next, ov := dep.Qsr.Add(sendBlock.Amount)
-	if IsConsensusHardeningEnforced(ctx) && ov {
-		return nil, vmerr.ErrInvalidTokenOrAmount
+	next, err := AddUint256(ctx, dep.Qsr, sendBlock.Amount, vmerr.ErrInvalidTokenOrAmount)
+	if err != nil {
+		return nil, err
 	}
 	if err := SaveQsrDeposit(ctx, sendBlock.Address, next); err != nil {
 		return nil, vmerr.InternalError(err)

@@ -31,11 +31,6 @@ var (
 	SelectorSetVariables = [4]byte{0x15, 0xdb, 0x38, 0x94} // SetVariables(uint64,uint64,uint64,uint8,uint8)
 )
 
-var (
-	errPlasmaOverflow  = errors.New("plasma: fused amount uint256 overflow")
-	errPlasmaUnderflow = errors.New("plasma: fused amount uint256 underflow")
-)
-
 const plasmaABISchemaJSON = `[
 	{"type":"function","name":"Fuse","inputs":[
 		{"name":"address","type":"address"}
@@ -350,9 +345,9 @@ func (m *FuseMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Accou
 	if err != nil {
 		return nil, err
 	}
-	nextFused, overflow := curFused.Add(sendBlock.Amount)
-	if overflow {
-		return nil, errPlasmaOverflow
+	nextFused, err := abi_common.AddUint256(ctx, curFused, sendBlock.Amount, vmerr.ErrInvalidTokenOrAmount)
+	if err != nil {
+		return nil, err
 	}
 	if err := SaveFusedAmount(ctx, beneficiary, nextFused); err != nil {
 		return nil, err
@@ -420,11 +415,9 @@ func (m *CancelFuseMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom
 	if err != nil {
 		return nil, vmerr.InternalError(err)
 	}
-	// Pre-spork matches go-zenon CancelFuseMethod.ReceiveBlock + math.U256 ABI pack;
-	// post-spork rejects fused-amount underflow (#160).
-	nextFused, underflow := curFused.Sub(info.Amount)
-	if abi_common.IsConsensusHardeningEnforced(ctx) && underflow {
-		return nil, vmerr.ErrInsufficientBalance
+	nextFused, err := abi_common.SubUint256(ctx, curFused, info.Amount, vmerr.ErrInsufficientBalance)
+	if err != nil {
+		return nil, err
 	}
 	// Deletes [0x02] || beneficiary when nextFused == 0 so ChainCache writes [] zero-marker.
 	if err := SaveFusedAmount(ctx, info.Beneficiary, nextFused); err != nil {
