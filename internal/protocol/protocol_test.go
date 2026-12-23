@@ -2169,8 +2169,7 @@ func TestDownloaderGenesisHashStallResistance(t *testing.T) {
 
 	var droppedPeer p2p.NodeID
 	var droppedReason p2p.DiscReason
-	var dl *protocol.Downloader
-	dl = protocol.NewDownloader(protocol.DownloaderConfig{
+	dl := protocol.NewDownloader(protocol.DownloaderConfig{
 		CurrentHead: func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
 		HasMomentum: func(h types.Hash) bool { return h == env.genesis.Hash },
 		OnDropPeer: func(peerID p2p.NodeID, reason p2p.DiscReason) {
@@ -2216,8 +2215,7 @@ func TestDownloaderGenesisHashStallResistance(t *testing.T) {
 		localH.Store(5)
 		genH := makeHash(1)
 
-		var dlOverlap *protocol.Downloader
-		dlOverlap = protocol.NewDownloader(protocol.DownloaderConfig{
+		dlOverlap := protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead: func() (types.Hash, uint64) { return genH, localH.Load() },
 			HasMomentum: func(h types.Hash) bool { return h == genH },
 			ImportBatch: func(_ context.Context, _ protocol.BatchAttribution, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
@@ -2285,8 +2283,7 @@ func TestDownloaderUnverifiedFakeHashFanoutProtectionAndVerifiedParallelism(t *t
 		clk := common.NewMockClock(time.Unix(int64(protoTestGenesisTs+1000), 0).UTC())
 		genHash := makeHash(1)
 
-		var dl *protocol.Downloader
-		dl = protocol.NewDownloader(protocol.DownloaderConfig{
+		dl := protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead: func() (types.Hash, uint64) { return genHash, 1 },
 			HasMomentum: func(h types.Hash) bool { return h == genHash },
 			ImportBatch: func(_ context.Context, _ protocol.BatchAttribution, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
@@ -2382,8 +2379,7 @@ func TestDownloaderUnverifiedFakeHashFanoutProtectionAndVerifiedParallelism(t *t
 			t.Fatalf("NewReorgManager: %v", err)
 		}
 
-		var dl *protocol.Downloader
-		dl = protocol.NewDownloader(protocol.DownloaderConfig{
+		dl := protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead: func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
 			HasMomentum: func(h types.Hash) bool {
 				ms, rel := env.mp.GetFrontierMomentumStore()
@@ -2684,8 +2680,7 @@ func TestProtocolOnFatalErrorPropagation(t *testing.T) {
 		dm2 := authenticHeader(2, genHash)
 		h2 := dm2.Momentum.Hash
 
-		var dl *protocol.Downloader
-		dl = protocol.NewDownloader(protocol.DownloaderConfig{
+		dl := protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead: func() (types.Hash, uint64) { return genHash, 1 },
 			HasMomentum: func(h types.Hash) bool { return h == genHash },
 			ImportBatch: func(_ context.Context, _ protocol.BatchAttribution, _ []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
@@ -2791,7 +2786,7 @@ func TestProtocolOnFatalErrorPropagation(t *testing.T) {
 	}
 	defer pm.Stop()
 
-	// Craft a height-2 momentum whose state patch activates an unimplemented spork enforced at height 2!
+	// Craft a height-2 momentum whose state patch activates an unimplemented spork enforced at height 3!
 	var unknownSporkID types.Hash
 	unknownSporkID[0] = 0xde
 	unknownSporkID[31] = 0xad
@@ -2800,15 +2795,9 @@ func TestProtocolOnFatalErrorPropagation(t *testing.T) {
 		Name:              "unknown-future-spork",
 		Description:       "unimplemented",
 		Activated:         true,
-		EnforcementHeight: 2,
+		EnforcementHeight: 3,
 	}
 	encSpork, err := sporkRec.EncodeABI()
-	if err != nil {
-		t.Fatalf("SporkRecord.EncodeABI: %v", err)
-	}
-	// Commit unknown spork at height 2 with enforcementHeight=3 on a separate builder env so ChangesHash is valid!
-	sporkRec.EnforcementHeight = 3
-	encSpork, err = sporkRec.EncodeABI()
 	if err != nil {
 		t.Fatalf("SporkRecord.EncodeABI(3): %v", err)
 	}
@@ -2882,8 +2871,7 @@ func TestDownloaderOversizedNewestFirstTailTruncation(t *testing.T) {
 		t.Fatalf("NewReorgManager: %v", err)
 	}
 
-	var dl *protocol.Downloader
-	dl = protocol.NewDownloader(protocol.DownloaderConfig{
+	dl := protocol.NewDownloader(protocol.DownloaderConfig{
 		CurrentHead: func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
 		HasMomentum: func(h types.Hash) bool {
 			ms, rel := env.mp.GetFrontierMomentumStore()

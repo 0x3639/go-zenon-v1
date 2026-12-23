@@ -163,11 +163,11 @@ func TestStakeWeightingAndPreVsPostDPCancel(t *testing.T) {
 		}
 	}
 
-	// Early Cancel -> RevokeNotDue.
+	// Early Cancel -> ErrRevokeNotDue.
 	cancel1Data, _ := stake.ABI().PackMethod("Cancel", id1)
 	ctx.frontier.TimestampUnix = t0 + uint64(month) - 1
-	if _, err := cancelM.ReceiveBlock(ctx, &nom.AccountBlock{Address: user, Data: cancel1Data}); !errors.Is(err, vmerr.RevokeNotDue) {
-		t.Fatalf("early Cancel = %v, want RevokeNotDue", err)
+	if _, err := cancelM.ReceiveBlock(ctx, &nom.AccountBlock{Address: user, Data: cancel1Data}); !errors.Is(err, vmerr.ErrRevokeNotDue) {
+		t.Fatalf("early Cancel = %v, want ErrRevokeNotDue", err)
 	}
 
 	// Cancel at exact ExpirationTime -> succeeds, refunds 10 ZNN, sets Amount=0, RevokeTime=now (entry NOT deleted!).

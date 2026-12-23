@@ -394,9 +394,7 @@ func SelectCandidates(ctx context.Context, req SelectionRequest) *SelectionResul
 			}
 
 			// All checks passed: commit the entire atomic batch together.
-			for _, b := range batch {
-				res.Selected = append(res.Selected, b)
-			}
+			res.Selected = append(res.Selected, batch...)
 			res.UsedWireBytes += batchWire
 			res.UsedProtoBytes += batchProto
 			res.UsedContractBlocks += uint64(len(batch))

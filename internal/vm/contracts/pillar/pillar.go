@@ -1023,7 +1023,7 @@ func (m *RevokeMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	}
 	now := int64(frontier.TimestampUnix)
 	if !PillarCanRevoke(info.RegistrationTime, now, params) {
-		return nil, vmerr.RevokeNotDue
+		return nil, vmerr.ErrRevokeNotDue
 	}
 
 	refundAmt := abi_common.ResolveParams(params).Config().PillarRegisterZnnAmount

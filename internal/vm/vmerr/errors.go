@@ -18,7 +18,8 @@ import (
 var TokenBurnSelector = [4]byte{0x33, 0x95, 0xab, 0x94}
 
 // VM & Embedded Contract error sentinels (spec/05 §2.1, JSON-RPC code -32000).
-// Names and exact strings are verbatim from spec/05 §2.1.
+// Error strings are verbatim from spec/05 §2.1 (ErrReclaimNotDue and
+// ErrRevokeNotDue carry the Err prefix per Go convention).
 var (
 	ErrVmRunPanic                           = errors.New("supervisor - VM panic")
 	ErrAutoReceiveChangesHashMismatch       = errors.New("auto-received block has different changes-hash")
@@ -37,7 +38,7 @@ var (
 	ErrInvalidB64Decode                     = errors.New("invalid b64 decode")
 	ErrForbiddenParam                       = errors.New("forbidden parameter")
 	ErrNotEnoughSlots                       = errors.New("not enough slots left")
-	ReclaimNotDue                           = errors.New("entry is not expired")
+	ErrReclaimNotDue                        = errors.New("entry is not expired")
 	ErrInvalidExpirationTime                = errors.New("invalid expiration time")
 	ErrExpired                              = errors.New("expired")
 	ErrUpdateTooRecent                      = errors.New("last update was too recent")
@@ -51,7 +52,7 @@ var (
 	ErrIDNotUnique                          = errors.New("there is another token with the same id")
 	ErrTokenInvalidText                     = errors.New("invalid token name/symbol/domain/decimals")
 	ErrTokenInvalidAmount                   = errors.New("invalid token total/max supply")
-	RevokeNotDue                            = errors.New("staking period still active")
+	ErrRevokeNotDue                         = errors.New("staking period still active")
 	ErrStakeAlreadyRevoked                  = errors.New("stake entry is already revoked")
 	ErrInvalidStakingPeriod                 = errors.New("invalid staking period")
 	ErrBlockPlasmaLimitReached              = errors.New("plasma limit for account-block reached")

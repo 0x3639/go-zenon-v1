@@ -726,16 +726,16 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
             replacements=(
                 (
                     "\tif frontier.Height < info.ExpirationHeight {\n"
-                    "\t\treturn nil, vmerr.RevokeNotDue\n"
+                    "\t\treturn nil, vmerr.ErrRevokeNotDue\n"
                     "\t}",
                     "\tif false && frontier.Height < info.ExpirationHeight {\n"
-                    "\t\treturn nil, vmerr.RevokeNotDue\n"
+                    "\t\treturn nil, vmerr.ErrRevokeNotDue\n"
                     "\t}",
                 ),
             ),
             go_pkg="./test/bend/...",
             test_regex="^TestBendEscrow$",
-            description="Bypass frontier.Height < info.ExpirationHeight (RevokeNotDue) guard in Plasma.CancelFuseMethod.ReceiveBlock",
+            description="Bypass frontier.Height < info.ExpirationHeight (ErrRevokeNotDue) guard in Plasma.CancelFuseMethod.ReceiveBlock",
         ),
     ],
     "bridge_swap": [

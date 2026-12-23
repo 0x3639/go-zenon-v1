@@ -208,7 +208,7 @@ func (m *UpdateWrapRequestMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlo
 	if err != nil {
 		return nil, err
 	}
-	if abi_common.IsConsensusHardeningEnforced(ctx) && len(p.Signature) > 88 {
+	if abi_common.IsConsensusHardeningEnforced(ctx) && len(p.Signature) > maxECDSASigBase64Len {
 		return nil, vmerr.ErrInvalidECDSASignature
 	}
 	bi, err := CanPerformAction(ctx)
@@ -323,7 +323,7 @@ func (m *UnwrapTokenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *no
 	if err != nil {
 		return nil, err
 	}
-	if abi_common.IsConsensusHardeningEnforced(ctx) && len(p.Signature) > 88 {
+	if abi_common.IsConsensusHardeningEnforced(ctx) && len(p.Signature) > maxECDSASigBase64Len {
 		return nil, vmerr.ErrInvalidECDSASignature
 	}
 	bi, err := CanPerformAction(ctx)

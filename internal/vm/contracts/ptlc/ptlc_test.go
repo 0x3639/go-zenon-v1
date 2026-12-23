@@ -540,16 +540,16 @@ func TestP5_15_ReclaimChecksLockPresenceBeforeExpiry(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateWithReclaimLock: %v", err)
 	}
-	// Plain Reclaim MUST return ErrReclaimSignatureRequired BEFORE ReclaimNotDue!
+	// Plain Reclaim MUST return ErrReclaimSignatureRequired BEFORE ErrReclaimNotDue!
 	reclaimData, _ := ptlc.ABI().PackMethod("Reclaim", idWithLock)
 	if _, err := reclaimM.ReceiveBlock(ctx, &nom.AccountBlock{Address: alice, Data: reclaimData}); !errors.Is(err, vmerr.ErrReclaimSignatureRequired) {
 		t.Fatalf("P5-15 Reclaim(unexpired, hasLock): got %v, want ErrReclaimSignatureRequired", err)
 	}
-	// ReclaimWithSignature on unexpired PTLC with lock passes lock presence and returns ReclaimNotDue!
+	// ReclaimWithSignature on unexpired PTLC with lock passes lock presence and returns ErrReclaimNotDue!
 	dummySig := make([]byte, 64)
 	reclaimSigData, _ := ptlc.ABI().PackMethod("ReclaimWithSignature", idWithLock, dummySig)
-	if _, err := reclaimSigM.ReceiveBlock(ctx, &nom.AccountBlock{Address: alice, Data: reclaimSigData}); !errors.Is(err, vmerr.ReclaimNotDue) {
-		t.Fatalf("P5-15 ReclaimWithSignature(unexpired, hasLock): got %v, want ReclaimNotDue", err)
+	if _, err := reclaimSigM.ReceiveBlock(ctx, &nom.AccountBlock{Address: alice, Data: reclaimSigData}); !errors.Is(err, vmerr.ErrReclaimNotDue) {
+		t.Fatalf("P5-15 ReclaimWithSignature(unexpired, hasLock): got %v, want ErrReclaimNotDue", err)
 	}
 
 	// 2. PTLC WITHOUT reclaim lock, unexpired:
@@ -560,15 +560,15 @@ func TestP5_15_ReclaimChecksLockPresenceBeforeExpiry(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	// ReclaimWithSignature MUST return ErrNoReclaimLock BEFORE ReclaimNotDue!
+	// ReclaimWithSignature MUST return ErrNoReclaimLock BEFORE ErrReclaimNotDue!
 	reclaimSigNoLock, _ := ptlc.ABI().PackMethod("ReclaimWithSignature", idNoLock, dummySig)
 	if _, err := reclaimSigM.ReceiveBlock(ctx, &nom.AccountBlock{Address: alice, Data: reclaimSigNoLock}); !errors.Is(err, vmerr.ErrNoReclaimLock) {
 		t.Fatalf("P5-15 ReclaimWithSignature(unexpired, noLock): got %v, want ErrNoReclaimLock", err)
 	}
-	// Plain Reclaim on unexpired PTLC without lock passes lock presence and returns ReclaimNotDue!
+	// Plain Reclaim on unexpired PTLC without lock passes lock presence and returns ErrReclaimNotDue!
 	reclaimNoLock, _ := ptlc.ABI().PackMethod("Reclaim", idNoLock)
-	if _, err := reclaimM.ReceiveBlock(ctx, &nom.AccountBlock{Address: alice, Data: reclaimNoLock}); !errors.Is(err, vmerr.ReclaimNotDue) {
-		t.Fatalf("P5-15 Reclaim(unexpired, noLock): got %v, want ReclaimNotDue", err)
+	if _, err := reclaimM.ReceiveBlock(ctx, &nom.AccountBlock{Address: alice, Data: reclaimNoLock}); !errors.Is(err, vmerr.ErrReclaimNotDue) {
+		t.Fatalf("P5-15 Reclaim(unexpired, noLock): got %v, want ErrReclaimNotDue", err)
 	}
 }
 

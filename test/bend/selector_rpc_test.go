@@ -845,7 +845,7 @@ func (st *selRPCNodeState) evalSelectRun(args []string) (string, error) {
 
 	lastVisitIdx := make(map[types.Address]int, len(phase2VisitOrder))
 	for i, v := range phase2VisitOrder {
-		if selectedSet[addrHeight{addr: v.addr, height: v.height}] {
+		if selectedSet[addrHeight(v)] {
 			continue
 		}
 		lastVisitIdx[v.addr] = i

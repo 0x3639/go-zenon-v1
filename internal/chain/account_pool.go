@@ -984,14 +984,6 @@ func (ap *AccountPool) releaseFuncFor(view *storage.FrontierView) func() {
 	return fn
 }
 
-func (ap *AccountPool) acquireStableView() (*storage.FrontierView, func()) {
-	view := ap.acquireRawStableView()
-	if view == nil {
-		return nil, noopRelease
-	}
-	return view, ap.releaseFuncFor(view)
-}
-
 var accountFrontierKeyPool = sync.Pool{
 	New: func() any {
 		var buf [1 + types.AddressSize + 1]byte

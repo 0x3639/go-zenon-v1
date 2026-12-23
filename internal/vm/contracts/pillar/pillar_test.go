@@ -262,15 +262,15 @@ func TestPillarRegisterRevokeDelegateAndChainParity(t *testing.T) {
 		t.Fatalf("delegationInfo ABI bytes differ from chain.EncodeDelegationInfo")
 	}
 
-	// Revoke window boundaries: 7_171_199 -> RevokeNotDue; 7_171_200 -> OK; 7_776_000 -> RevokeNotDue!
+	// Revoke window boundaries: 7_171_199 -> ErrRevokeNotDue; 7_171_200 -> OK; 7_776_000 -> ErrRevokeNotDue!
 	revAlphaData, _ := pillar.ABI().PackMethod("Revoke", "Alpha")
 	ctx.frontier.TimestampUnix = t0 + 7_171_199
-	if _, err := revM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner1, Data: revAlphaData}); !errors.Is(err, vmerr.RevokeNotDue) {
-		t.Fatalf("Revoke at +7171199 = %v, want RevokeNotDue", err)
+	if _, err := revM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner1, Data: revAlphaData}); !errors.Is(err, vmerr.ErrRevokeNotDue) {
+		t.Fatalf("Revoke at +7171199 = %v, want ErrRevokeNotDue", err)
 	}
 	ctx.frontier.TimestampUnix = t0 + 7_776_000
-	if _, err := revM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner1, Data: revAlphaData}); !errors.Is(err, vmerr.RevokeNotDue) {
-		t.Fatalf("Revoke at +7776000 (new cycle) = %v, want RevokeNotDue", err)
+	if _, err := revM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner1, Data: revAlphaData}); !errors.Is(err, vmerr.ErrRevokeNotDue) {
+		t.Fatalf("Revoke at +7776000 (new cycle) = %v, want ErrRevokeNotDue", err)
 	}
 	ctx.frontier.TimestampUnix = t0 + 7_171_200
 	revOut, err := revM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner1, Data: revAlphaData})

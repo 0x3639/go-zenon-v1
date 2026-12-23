@@ -1753,7 +1753,6 @@ type sessionImporter struct {
 	tg      *common.TaskGroup
 	readyCh chan asyncReadyChunk
 	resCh   chan asyncImportResult
-	closed  bool
 }
 
 func (d *Downloader) startSessionImporter(parentCtx context.Context) *sessionImporter {

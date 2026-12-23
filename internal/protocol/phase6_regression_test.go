@@ -44,8 +44,7 @@ func TestPhase6_P6_01_02_03_CapacityReservationNoOrphansAndHoLNoDeadlock(t *test
 		canon         = map[types.Hash]bool{genHash: true}
 	)
 
-	var dl *protocol.Downloader
-	dl = protocol.NewDownloader(protocol.DownloaderConfig{
+	dl := protocol.NewDownloader(protocol.DownloaderConfig{
 		CurrentHead: func() (types.Hash, uint64) {
 			headMu.Lock()
 			defer headMu.Unlock()
@@ -175,8 +174,7 @@ func TestPhase6_P6_04_PartialBlocksReplyImmediateTailRequeueAndSoftTTLAllHashes(
 		curHsh := genHash
 		canon := map[types.Hash]bool{genHash: true}
 
-		var dl *protocol.Downloader
-		dl = protocol.NewDownloader(protocol.DownloaderConfig{
+		dl := protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead: func() (types.Hash, uint64) {
 				headMu.Lock()
 				defer headMu.Unlock()
@@ -263,8 +261,7 @@ func TestPhase6_P6_04_PartialBlocksReplyImmediateTailRequeueAndSoftTTLAllHashes(
 		curHsh := genHash
 		canon := map[types.Hash]bool{genHash: true}
 
-		var dl *protocol.Downloader
-		dl = protocol.NewDownloader(protocol.DownloaderConfig{
+		dl := protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead: func() (types.Hash, uint64) {
 				headMu.Lock()
 				defer headMu.Unlock()
@@ -389,8 +386,7 @@ func TestPhase6_P6_05_DuplicateHashesDoNotDropHonestOrigin(t *testing.T) {
 
 	var sentDupOnce atomic.Bool
 
-	var dl *protocol.Downloader
-	dl = protocol.NewDownloader(protocol.DownloaderConfig{
+	dl := protocol.NewDownloader(protocol.DownloaderConfig{
 		CurrentHead: func() (types.Hash, uint64) {
 			headMu.Lock()
 			defer headMu.Unlock()
@@ -547,8 +543,7 @@ func TestPhase6_P6_08_AsyncPipelineOverlapOutsideInsertLock(t *testing.T) {
 	var preverifyCalls atomic.Int32
 	var importPreCalls atomic.Int32
 
-	var dl *protocol.Downloader
-	dl = protocol.NewDownloader(protocol.DownloaderConfig{
+	dl := protocol.NewDownloader(protocol.DownloaderConfig{
 		CurrentHead: func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
 		HasMomentum: func(h types.Hash) bool {
 			ms, rel := env.mp.GetFrontierMomentumStore()

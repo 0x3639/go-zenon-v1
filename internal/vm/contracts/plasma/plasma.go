@@ -415,7 +415,7 @@ func (m *CancelFuseMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom
 		return nil, vmerr.InternalError(err)
 	}
 	if frontier.Height < info.ExpirationHeight {
-		return nil, vmerr.RevokeNotDue
+		return nil, vmerr.ErrRevokeNotDue
 	}
 
 	curFused, err := GetFusedAmount(ctx, info.Beneficiary)

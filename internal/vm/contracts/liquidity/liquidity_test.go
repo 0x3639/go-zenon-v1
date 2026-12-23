@@ -469,8 +469,8 @@ func TestLiquidityPostSporkStakeUpdateAndCancelLifecycle(t *testing.T) {
 
 	// UnlockLiquidityStakeEntries unlocks lp1 early so Alice can cancel immediately!
 	cancelData, _ := ABI().PackMethod("CancelLiquidityStake", liqHash(1))
-	if _, err := execLiq(t, full, ctx, SelectorCancelLiquidityStake, &nom.AccountBlock{Address: alice, Data: cancelData}); !errors.Is(err, vmerr.RevokeNotDue) {
-		t.Fatalf("Cancel before unlock err = %v, want RevokeNotDue", err)
+	if _, err := execLiq(t, full, ctx, SelectorCancelLiquidityStake, &nom.AccountBlock{Address: alice, Data: cancelData}); !errors.Is(err, vmerr.ErrRevokeNotDue) {
+		t.Fatalf("Cancel before unlock err = %v, want ErrRevokeNotDue", err)
 	}
 	if _, err := execLiq(t, full, ctx, SelectorUnlockLiquidityStakeEntries, &nom.AccountBlock{
 		Address:       admin,

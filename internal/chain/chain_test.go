@@ -2116,20 +2116,6 @@ func (r *maskHeightRecordReader) NewIter(lower, upper []byte) (storage.KVIterato
 	return r.inner.NewIter(lower, upper)
 }
 
-type countingGetReader struct {
-	inner storage.KVReader
-	gets  int
-}
-
-func (r *countingGetReader) Get(key []byte) ([]byte, io.Closer, error) {
-	r.gets++
-	return r.inner.Get(key)
-}
-
-func (r *countingGetReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
-	return r.inner.NewIter(lower, upper)
-}
-
 func TestMomentumStoreFrontierParentPricesCacheAndHeaderByHash(t *testing.T) {
 	eng := storage.NewMemEngine()
 	defer eng.Close()
