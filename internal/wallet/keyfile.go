@@ -13,7 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/0x3639/go-zenon-v1/internal/crypto"
+	"golang.org/x/crypto/argon2"
+
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
 
@@ -138,7 +139,7 @@ func (ks *KeyStore) EncryptAt(password string, timestamp int64) (*KeyFile, error
 
 	pwBytes := []byte(password)
 	defer clear(pwBytes)
-	key := crypto.Argon2idKey(pwBytes, salt, Argon2Time, Argon2Memory, Argon2Threads, Argon2KeyLen)
+	key := argon2.IDKey(pwBytes, salt, Argon2Time, Argon2Memory, Argon2Threads, Argon2KeyLen)
 	clear(pwBytes)
 	defer clear(key)
 
@@ -203,7 +204,7 @@ func (kf *KeyFile) Decrypt(password string) (*KeyStore, error) {
 
 	pwBytes := []byte(password)
 	defer clear(pwBytes)
-	key := crypto.Argon2idKey(
+	key := argon2.IDKey(
 		pwBytes,
 		kf.Crypto.Argon2Params.Salt,
 		Argon2Time,

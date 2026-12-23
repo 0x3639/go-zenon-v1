@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/argon2"
 
 	"github.com/0x3639/go-zenon-v1/internal/types"
 )
@@ -453,5 +456,66 @@ func TestManagerLifecycleConcurrencyAndStopZeroize(t *testing.T) {
 	// Opening after Stop returns ErrManagerStopped
 	if _, err := mgr.Open("validator.json", "secret-pass"); !errors.Is(err, ErrManagerStopped) {
 		t.Fatalf("Open after Stop err = %v, want %v", err, ErrManagerStopped)
+	}
+}
+
+func TestArgon2idReferenceAndZenonKeyFileCompatibility(t *testing.T) {
+	t.Parallel()
+
+	// Official PHC reference Argon2id vector with m=65536.
+	gotPHC := argon2.IDKey([]byte("password"), []byte("somesalt"), 2, 65536, 1, 32)
+	const wantPHC = "09316115d5cf24ed5a15a31a3ba326e5cf32edc24702987c02b6566f61913cf7"
+	if hex.EncodeToString(gotPHC) != wantPHC {
+		t.Fatalf("argon2.IDKey PHC vector = %x, want %s", gotPHC, wantPHC)
+	}
+
+	// Zenon wallet parameters (t=1, m=65536, p=4, keyLen=32) golden vector matching
+	// pre-refactor keyfiles and legacy go-zenon.
+	gotZenon := argon2.IDKey([]byte("devnet"), []byte("0123456789abcdef"), Argon2Time, Argon2Memory, Argon2Threads, Argon2KeyLen)
+	const wantZenon = "c41dc16d259b78164dc85532c3bf6415cfe443e309fdad1c269de028ba452c7a"
+	if hex.EncodeToString(gotZenon) != wantZenon {
+		t.Fatalf("argon2.IDKey Zenon vector = %x, want %s", gotZenon, wantZenon)
+	}
+
+	// Decrypt a fixed golden Zenon KeyFile JSON fixture generated before switching
+	// to golang.org/x/crypto/argon2, verifying byte-for-byte on-disk compatibility.
+	wantKS, err := NewKeyStoreFromMnemonic(devnetMnemonic)
+	if err != nil {
+		t.Fatalf("NewKeyStoreFromMnemonic: %v", err)
+	}
+	defer wantKS.Zeroize()
+
+	const goldenKeyFileJSON = `{
+		"Path": "",
+		"baseAddress": "z1qq9n7fpaqd8lpcljandzmx4xtku9w4ftwyg0mq",
+		"crypto": {
+			"cipherName": "aes-256-gcm",
+			"kdf": "argon2.IDKey",
+			"cipherData": "0x96afe4566ca2eeed97903ee8a58f0fab9b6914fbf2469fab1a9818d62e73efb4b8faf51a029dfe1de92368d67819341d",
+			"nonce": "0x000102030405060708090a0b",
+			"argon2Params": {
+				"salt": "0x30313233343536373839616263646566"
+			}
+		},
+		"version": 1,
+		"timestamp": 1700000000
+	}`
+	var kf KeyFile
+	if err := json.Unmarshal([]byte(goldenKeyFileJSON), &kf); err != nil {
+		t.Fatalf("json.Unmarshal golden keyfile: %v", err)
+	}
+	if kf.BaseAddress != wantKS.BaseAddress {
+		t.Fatalf("golden baseAddress = %s, want %s", kf.BaseAddress, wantKS.BaseAddress)
+	}
+	gotKS, err := kf.Decrypt("devnet")
+	if err != nil {
+		t.Fatalf("Decrypt golden keyfile: %v", err)
+	}
+	defer gotKS.Zeroize()
+	if !bytes.Equal(gotKS.Entropy, wantKS.Entropy) ||
+		!bytes.Equal(gotKS.Seed, wantKS.Seed) ||
+		gotKS.Mnemonic() != devnetMnemonic ||
+		gotKS.BaseAddress != wantKS.BaseAddress {
+		t.Fatalf("golden keyfile decrypted keystore mismatch")
 	}
 }
