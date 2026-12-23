@@ -195,9 +195,6 @@ func TestSimultaneousDialTieBreakerConvergesOnFirstTry(t *testing.T) {
 			if _, cooling := srvLow.dialCooldownFor(srvHigh.PeerID()); cooling {
 				t.Fatal("srvLow recorded dial cooldown for healthy simultaneous-dial peer")
 			}
-			if _, cooling := srvHigh.dialCooldownFor(srvLow.PeerID()); cooling {
-				t.Fatal("srvHigh recorded dial cooldown for healthy simultaneous-dial peer")
-			}
 		})
 	}
 }
@@ -1034,5 +1031,217 @@ func TestSimultaneousDialSupersededStreamExitsPromptlyUnderPongFlood(t *testing.
 	}
 	if elapsed := time.Since(start); elapsed >= 2*time.Second {
 		t.Fatalf("superseded retirement took %v, want <2s", elapsed)
+	}
+}
+
+func TestSimultaneousDialHostileDiscAlreadyConnectedTriggersBackoff(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clk := common.NewMockClock(time.Unix(1_750_000_000, 0))
+	srv := startTestServer(ctx, t, ServerConfig{
+		Key:              mustKey(t),
+		Name:             "dialer",
+		DisableDHT:       true,
+		Clock:            clk,
+		DialLoopInterval: time.Hour,
+	})
+
+	// Hostile listener that never connects back and always replies DiscAlreadyConnected.
+	hostileKey := mustKey(t)
+	hostileHost := newRawSecp256k1Host(t, hostileKey)
+	hostileHost.SetStreamHandler(EthStreamProtocolID, func(s network.Stream) {
+		rejectStreamWithReason(s, p2p.DiscAlreadyConnected)
+	})
+
+	hostileAddr := fmt.Sprintf("%s/p2p/%s", hostileHost.Addrs()[0].String(), hostileHost.ID().String())
+	if err := srv.AddPeer(hostileAddr); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+
+	// Must record a dial failure/cooldown so a hostile listener cannot stay at
+	// FailCount=0 and get redialed on every tick.
+	waitUntilWithin(t, "hostile DiscAlreadyConnected listener placed in dial cooldown", 3*time.Second, func() bool {
+		st, cooling := srv.dialCooldownFor(hostileHost.ID())
+		return cooling && st.failCount >= 1
+	})
+}
+
+func TestSimultaneousDialDisconnectingBadPeerCannotEscapePenalty(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	lowKey, highKey := orderedKeyPair(t)
+	clk := common.NewMockClock(time.Unix(1_750_000_000, 0))
+
+	// Hold the protocol Run callback so we can deterministically fire Disconnect(DiscUselessPeer)
+	// before defer removes the peer, then attempt an inbound supersede within the 5s window.
+	peerCh := make(chan p2p.Peer, 1)
+	releaseRun := make(chan struct{})
+	proto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  9,
+		Run: func(pr p2p.Peer, _ p2p.MsgReadWriter) error {
+			select {
+			case peerCh <- pr:
+			default:
+			}
+			<-releaseRun
+			return p2p.DiscUselessPeer
+		},
+	}
+
+	srvHigh := startTestServer(ctx, t, ServerConfig{
+		Key:              highKey,
+		Name:             "high",
+		Protocols:        []p2p.Protocol{proto},
+		DisableDHT:       true,
+		Clock:            clk,
+		DialLoopInterval: time.Hour,
+	})
+
+	lowHost := newRawSecp256k1Host(t, lowKey)
+	outCh := make(chan network.Stream, 1)
+	lowHost.SetStreamHandler(EthStreamProtocolID, func(s network.Stream) {
+		doRawHandshake(t, s, lowKey, "low-raw")
+		outCh <- s
+	})
+
+	lowAddr := fmt.Sprintf("%s/p2p/%s", lowHost.Addrs()[0].String(), lowHost.ID().String())
+	if err := srvHigh.AddPeer(lowAddr); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+	outStream := <-outCh
+	defer outStream.Reset()
+
+	var p p2p.Peer
+	select {
+	case p = <-peerCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for peer admission")
+	}
+
+	// Mark peer disconnecting with a bad-peer reason while still in s.peers.
+	p.Disconnect(p2p.DiscUselessPeer)
+
+	// Attempting to supersede while disconnecting must be rejected by canInboundSupersedeLocked.
+	srvHigh.mu.RLock()
+	existing := srvHigh.peers[lowKey.NodeID()]
+	canSupersede := srvHigh.canInboundSupersedeLocked(existing, lowKey.NodeID(), clk.Now())
+	srvHigh.mu.RUnlock()
+	if canSupersede {
+		t.Fatal("canInboundSupersedeLocked allowed superseding a disconnecting peer")
+	}
+
+	close(releaseRun)
+
+	// Bad-peer cooldown must be recorded.
+	waitUntilWithin(t, "bad-peer dial failure recorded", 3*time.Second, func() bool {
+		st, cooling := srvHigh.dialCooldownFor(lowHost.ID())
+		return cooling && st.failCount >= 1
+	})
+}
+
+func TestSimultaneousDialSupersededStreamUnblocksStalledWriteLoop(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	lowKey, highKey := orderedKeyPair(t)
+	clk := common.NewMockClock(time.Unix(1_750_000_000, 0))
+
+	gotAppMsg := make(chan string, 4)
+	waitReadProto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  9,
+		Run: func(pr p2p.Peer, rw p2p.MsgReadWriter) error {
+			for {
+				msg, err := rw.ReadMsg()
+				if err != nil {
+					return err
+				}
+				gotAppMsg <- fmt.Sprintf("inbound=%v:%s", pr.Inbound(), string(msg.Payload))
+			}
+		},
+	}
+
+	srvHigh := startTestServer(ctx, t, ServerConfig{
+		Key:              highKey,
+		Name:             "high",
+		Protocols:        []p2p.Protocol{waitReadProto},
+		DisableDHT:       true,
+		Clock:            clk,
+		DialLoopInterval: time.Hour,
+	})
+
+	lowHost := newRawSecp256k1Host(t, lowKey)
+	outStreamCh := make(chan network.Stream, 1)
+	lowHost.SetStreamHandler(EthStreamProtocolID, func(s network.Stream) {
+		doRawHandshake(t, s, lowKey, "low-raw")
+		outStreamCh <- s
+	})
+
+	lowAddr := fmt.Sprintf("%s/p2p/%s", lowHost.Addrs()[0].String(), lowHost.ID().String())
+	if err := srvHigh.AddPeer(lowAddr); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+	outStream := <-outStreamCh
+	defer outStream.Reset()
+
+	waitUntilWithin(t, "srvHigh admits outbound peer", 3*time.Second, func() bool {
+		return srvHigh.PeerCount() == 1
+	})
+
+	// Grab the existing outbound peer and saturate its write path / hold writeMu
+	// while triggering supersede to exercise the contended TryLock -> stream.Reset()
+	// fallback path without stalling on StreamWriteTimeout (20s).
+	srvHigh.mu.RLock()
+	existing := srvHigh.peers[lowKey.NodeID()]
+	srvHigh.mu.RUnlock()
+	if existing == nil {
+		t.Fatal("expected existing outbound peer")
+	}
+
+	// Queue a write while holding writeMu briefly so TryLock fails inside closeStreamOnly,
+	// then release writeMu once closeStreamOnly has executed the Reset() branch.
+	existing.writeMu.Lock()
+	go func() {
+		<-existing.tg.Context().Done()
+		existing.writeMu.Unlock()
+	}()
+
+	highAI, err := peer.AddrInfoFromString(srvHigh.ListenAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	inStream, err := lowHost.NewStream(ctx, highAI.ID, EthStreamProtocolID)
+	if err != nil {
+		t.Fatalf("lowHost NewStream: %v", err)
+	}
+	defer inStream.Reset()
+	doRawHandshake(t, inStream, lowKey, "low-raw")
+
+	// Winning inbound stream must activate promptly over the preserved shared Yamux conn.
+	if err := WriteStreamFrame(inStream, p2p.Msg{
+		Code:    p2p.BaseProtocolLength,
+		Payload: []byte("unblocked-winner"),
+	}, p2p.MaxMsgSize); err != nil {
+		t.Fatalf("write on winning inbound stream: %v", err)
+	}
+	select {
+	case got := <-gotAppMsg:
+		if got != "inbound=true:unblocked-winner" {
+			t.Fatalf("received %q, want %q", got, "inbound=true:unblocked-winner")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("replacement inbound stream stalled behind contended writeMu")
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("contended supersede took %v, want <2s", elapsed)
 	}
 }

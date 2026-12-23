@@ -1378,18 +1378,25 @@ func (s *Libp2pServer) closeConnIfDisconnected(stream network.Stream, id p2p.Nod
 // simultaneous dials between two distinct peers: for any a != b, exactly one
 // side satisfies bytes.Compare(selfID[:], remoteID[:]) < 0 and keeps its
 // outbound stream, while the other yields its concurrent outbound stream to the
-// peer's inbound stream so both sides converge to the same single stream.
+// peer's inbound stream so both sides converge to the same single stream within
+// simultaneousDialWindow.
 func (s *Libp2pServer) outboundWinsSimultaneousDial(remoteID p2p.NodeID) bool {
 	return bytes.Compare(s.selfID[:], remoteID[:]) < 0
+}
+
+func (p *libp2pPeer) isDisconnectingBadPeer() bool {
+	return p.disconnecting.Load() && isBadPeerDiscReason(p2p.DiscReason(p.discReason.Load()))
 }
 
 // canInboundSupersedeLocked reports whether an incoming stream from remoteID
 // may replace an existing peer entry as the winner of a simultaneous dial.
 // Restricted strictly to outbound peers admitted within simultaneousDialWindow
-// on the localID > remoteID side, so once superseded (now inbound) or after the
-// grace window expires, a remote peer can never churn the session. s.mu must be held.
+// on the localID > remoteID side that are not disconnecting for a bad-peer
+// reason, so once superseded (now inbound), failing as a bad peer, or after
+// the grace window expires, a remote peer can never churn the session or escape
+// a disconnect penalty. s.mu must be held.
 func (s *Libp2pServer) canInboundSupersedeLocked(existing *libp2pPeer, remoteID p2p.NodeID, now time.Time) bool {
-	if existing == nil || existing.inbound {
+	if existing == nil || existing.inbound || existing.isDisconnectingBadPeer() {
 		return false
 	}
 	if s.outboundWinsSimultaneousDial(remoteID) {
@@ -1401,9 +1408,10 @@ func (s *Libp2pServer) canInboundSupersedeLocked(existing *libp2pPeer, remoteID 
 
 // canOutboundSupersedeLocked reports whether our own outbound stream to remoteID
 // may replace an inbound peer admitted during a simultaneous dial race on the
-// localID < remoteID side. s.mu must be held.
+// localID < remoteID side (unless already disconnecting as a bad peer).
+// s.mu must be held.
 func (s *Libp2pServer) canOutboundSupersedeLocked(existing *libp2pPeer, remoteID p2p.NodeID, now time.Time) bool {
-	if existing == nil || !existing.inbound {
+	if existing == nil || !existing.inbound || existing.isDisconnectingBadPeer() {
 		return false
 	}
 	if !s.outboundWinsSimultaneousDial(remoteID) {
@@ -1646,9 +1654,6 @@ func (s *Libp2pServer) setupStream(
 	if firstMsg.Code == p2p.DiscMsgCode {
 		_ = stream.Reset()
 		if !inbound {
-			if reason, err := p2p.DecodeDiscReason(firstMsg.Payload); err == nil && reason == p2p.DiscAlreadyConnected {
-				return setupAlreadyConnected
-			}
 			s.mu.RLock()
 			_, connected := s.peers[expectedNodeID]
 			_, inFlight := s.inFlightHandshakes[remotePeerID]
@@ -1818,9 +1823,7 @@ func (s *Libp2pServer) setupStream(
 			_ = stream.Reset()
 		}
 		s.mu.Lock()
-		wasCurrent := false
 		if cur, ok := s.peers[remoteHS.ID]; ok && cur == lp {
-			wasCurrent = true
 			delete(s.peers, remoteHS.ID)
 			if countedOrigin && s.originCounts[origin] > 0 {
 				s.originCounts[origin]--
@@ -1832,7 +1835,7 @@ func (s *Libp2pServer) setupStream(
 		}
 		s.mu.Unlock()
 		close(lp.done)
-		if wasCurrent && !lp.superseded.Load() && isBadPeerDiscReason(p2p.DiscReason(lp.discReason.Load())) {
+		if isBadPeerDiscReason(p2p.DiscReason(lp.discReason.Load())) {
 			_ = h.Network().ClosePeer(remotePeerID)
 			s.recordPeerDialFailure(remotePeerID)
 		}
@@ -1884,15 +1887,16 @@ type libp2pPeer struct {
 	caps          []p2p.Cap
 	protocols     []p2p.Protocol
 
-	writeMu    sync.Mutex
-	tg         *common.TaskGroup
-	writeCh    chan p2p.Msg
-	readCh     chan queuedReadMsg
-	readBudget *readByteBudget
-	done       chan struct{}
-	discOnce   sync.Once
-	discReason atomic.Uint32
-	superseded atomic.Bool
+	writeMu       sync.Mutex
+	tg            *common.TaskGroup
+	writeCh       chan p2p.Msg
+	readCh        chan queuedReadMsg
+	readBudget    *readByteBudget
+	done          chan struct{}
+	discOnce      sync.Once
+	discReason    atomic.Uint32
+	disconnecting atomic.Bool
+	superseded    atomic.Bool
 }
 
 func newLibp2pPeer(
@@ -1981,26 +1985,31 @@ func (p *libp2pPeer) shouldCloseConn(reason p2p.DiscReason) bool {
 // underlying libp2p connection, used when retiring the losing stream of a
 // simultaneous dial that may share a Yamux connection with the winning stream.
 // Best-effort writes the disconnect frame and closes the write half when
-// writeMu is uncontended (otherwise run() closes write after writeLoop exits).
-// Uses CloseRead (local-only, no wire RST) so readLoop exits immediately
-// without re-arming read deadlines while preserving the disconnect frame and
-// shared connection.
+// writeMu is uncontended, then calls CloseRead (local-only, no wire RST) so
+// readLoop exits promptly while preserving the disconnect frame and shared
+// connection. When writeMu is held by an in-flight write, falls back to a
+// stream-only Reset so writeLoop cannot stall replacement admission.
 func (p *libp2pPeer) closeStreamOnly(reason p2p.DiscReason) {
 	p.discOnce.Do(func() {
 		p.discReason.Store(uint32(reason))
+		p.disconnecting.Store(true)
 		if p.writeMu.TryLock() {
 			writeStreamDisc(p.stream, reason, discWriteTimeout)
 			_ = p.stream.CloseWrite()
 			p.writeMu.Unlock()
+			p.tg.Cancel()
+			_ = p.stream.CloseRead()
+		} else {
+			p.tg.Cancel()
+			_ = p.stream.Reset()
 		}
-		p.tg.Cancel()
-		_ = p.stream.CloseRead()
 	})
 }
 
 func (p *libp2pPeer) Disconnect(reason p2p.DiscReason) {
 	p.discOnce.Do(func() {
 		p.discReason.Store(uint32(reason))
+		p.disconnecting.Store(true)
 		p.tg.Cancel()
 		// Non-blocking best-effort disconnect frame: skips if writeLoop is already blocked
 		// holding writeMu so Disconnect/Stop never stalls behind a 20s stream write.
@@ -2170,6 +2179,7 @@ func (p *libp2pPeer) handleControlFrame(ctx context.Context, code uint64, plen u
 		}
 		p.discOnce.Do(func() {
 			p.discReason.Store(uint32(reason))
+			p.disconnecting.Store(true)
 			p.tg.Cancel()
 			_ = p.stream.Reset()
 		})
