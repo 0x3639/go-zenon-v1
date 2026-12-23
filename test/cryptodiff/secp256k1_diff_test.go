@@ -217,13 +217,27 @@ func TestDiffScalarBaseMultAndPointEncoding(t *testing.T) {
 		}
 	}
 
-	// CompressPubkeyCoords must reject off-curve, zero, and >= p coordinates.
+	// CompressPubkeyCoords & ValidateNodeID64 must reject off-curve, zero, and >= p coordinates
+	// (including x = p + 1 and y = p + 1 for valid curve points (1, y1) and (x1, 1), which catch
+	// any mutant that reduces coordinates mod p instead of rejecting >= p).
 	var gx, gy, gyBad [32]byte
 	copy(gx[:], gUncomp[1:33])
 	copy(gy[:], gUncomp[33:65])
 	gyBad = gy
 	gyBad[31] ^= 0x01
 	var zero32 [32]byte
+	pPlus1 := secpPBytes
+	pPlus1[31] += 1
+	xOne := mustHex32("0000000000000000000000000000000000000000000000000000000000000001")
+	yForXOne := mustHex32("4218f20ae6c646b363db68605822fb14264ca8d2587fdd6fbc750d587e76a7ee")
+	xForYOne := mustHex32("1fe1e5ef3fceb5c135ab7741333ce5a6e80d68167653f6b2b24bcbcfaaaff507")
+	// Sanity-check that both base points (1, yForXOne) and (xForYOne, 1) are valid on secp256k1.
+	if _, err := crypto.CompressPubkeyCoords(xOne, yForXOne); err != nil {
+		t.Fatalf("CompressPubkeyCoords(1, yForXOne) failed: %v", err)
+	}
+	if _, err := crypto.CompressPubkeyCoords(xForYOne, xOne); err != nil {
+		t.Fatalf("CompressPubkeyCoords(xForYOne, 1) failed: %v", err)
+	}
 	for _, tc := range []struct {
 		name string
 		x, y [32]byte
@@ -233,9 +247,17 @@ func TestDiffScalarBaseMultAndPointEncoding(t *testing.T) {
 		{"y=0", gx, zero32},
 		{"x=p", secpPBytes, gy},
 		{"y=p", gx, secpPBytes},
+		{"x=p+1 (mod p valid)", pPlus1, yForXOne},
+		{"y=p+1 (mod p valid)", xForYOne, pPlus1},
 	} {
 		if _, err := crypto.CompressPubkeyCoords(tc.x, tc.y); err != crypto.ErrInvalidSecp256k1Pubkey {
 			t.Fatalf("CompressPubkeyCoords(%s) err = %v, want ErrInvalidSecp256k1Pubkey", tc.name, err)
+		}
+		var raw64 [64]byte
+		copy(raw64[0:32], tc.x[:])
+		copy(raw64[32:64], tc.y[:])
+		if err := crypto.ValidateNodeID64(raw64[:]); err != crypto.ErrInvalidSecp256k1Pubkey {
+			t.Fatalf("ValidateNodeID64(%s) err = %v, want ErrInvalidSecp256k1Pubkey", tc.name, err)
 		}
 	}
 

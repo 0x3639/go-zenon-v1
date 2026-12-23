@@ -180,7 +180,7 @@ export default function Home(): ReactNode {
           </div>
           <div className={styles.stat}>
             <span className={styles.statLabel}>Direct Deps</span>
-            <span className={`${styles.statValue} ${styles.statPink}`}>4</span>
+            <span className={`${styles.statValue} ${styles.statPink}`}>5</span>
           </div>
         </section>
 
