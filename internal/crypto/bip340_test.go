@@ -229,7 +229,7 @@ func TestBIP340RawDigestNoDoubleHashAndLiftX(t *testing.T) {
 	if _, _, err := LiftX(zero[:]); err != ErrInvalidBIP340Pubkey {
 		t.Fatalf("LiftX(0) err = %v", err)
 	}
-	pBytes := toBE32(secpP)
+	pBytes := feP.toBE32()
 	if _, _, err := LiftX(pBytes[:]); err != ErrInvalidBIP340Pubkey {
 		t.Fatalf("LiftX(p) err = %v", err)
 	}
@@ -248,21 +248,25 @@ func TestBIP340ChallengeModNParity(t *testing.T) {
 	// (so challenge >= N, and challenge mod N == 1).
 	var dBytes [32]byte
 	dBytes[31] = 3
-	d, _ := scSecpFromBE32Strict(dBytes[:])
-	px, py, _ := jacScalarBaseMult(d).toAffine()
+	d, _ := scFromBE32Strict(dBytes[:])
+	ptP := fastScalarBaseMultCT(d)
+	px, py, _ := ptP.toAffine()
 	if py.isOdd() {
-		d = scSecpNeg(d)
-		px, _, _ = jacScalarBaseMult(d).toAffine()
+		d = scNeg(d)
+		ptP = fastScalarBaseMultCT(d)
+		px, _, _ = ptP.toAffine()
 	}
-	pk := toBE32(px)
+	pk := px.toBE32()
 
 	var kBytes [32]byte
 	kBytes[31] = 7
-	k, _ := scSecpFromBE32Strict(kBytes[:])
-	rx, ry, _ := jacScalarBaseMult(k).toAffine()
+	k, _ := scFromBE32Strict(kBytes[:])
+	ptR := fastScalarBaseMultCT(k)
+	rx, ry, _ := ptR.toAffine()
 	if ry.isOdd() {
-		k = scSecpNeg(k)
-		rx, _, _ = jacScalarBaseMult(k).toAffine()
+		k = scNeg(k)
+		ptR = fastScalarBaseMultCT(k)
+		rx, _, _ = ptR.toAffine()
 	}
 
 	nPlusOneBytes, err := hex.DecodeString("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364142")
@@ -271,10 +275,10 @@ func TestBIP340ChallengeModNParity(t *testing.T) {
 	}
 	var chalHash [32]byte
 	copy(chalHash[:], nPlusOneBytes)
-	e := scSecpReduce256(fromBE32(chalHash[:]))
-	s := scSecpAdd(k, scSecpMul(e, d))
-	sBytes := toBE32(s)
-	rBytes := toBE32(rx)
+	e := scReduce256(scFromBE32Raw(chalHash[:]))
+	s := scAdd(k, scMul(e, d))
+	sBytes := s.toBE32()
+	rBytes := rx.toBE32()
 
 	var sig [64]byte
 	copy(sig[0:32], rBytes[:])

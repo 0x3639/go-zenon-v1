@@ -20,7 +20,7 @@ A clean-room, ground-up modern Go (`Go 1.26+`) full-node and Pillar validator im
   - **CockroachDB `pebble/v2`** with multi-threaded compactions, 10-bit split-block Bloom filters, sharded block cache, lock-free MVCC `*pebble.Snapshot` readers, and **`SyncWrites: true`** crash durability on the canonical `nom` DB (verified under abrupt `SIGKILL`).
   - Zero-allocation **`FlatOverlay`** with contiguous arena + undo-log checkpoints, sharded **`HotStateCache`**, and a **4-stage concurrent sync pipeline** (`NumCPU` parallel Ed25519/PoW/hash pre-verification + concurrent snapshot state prefetching + 256-momentum coalesced group commits).
 - **Hand-Rolled Pure-Go Cryptography & Minimal Dependency Surface**
-  - Only **5 direct dependencies** in [`go.mod`](go.mod): `cockroachdb/pebble/v2`, `go-libp2p`, `go-libp2p-kad-dht`, `go-multiaddr`, and `golang.org/x/crypto` (for non-consensus wallet keyfile `argon2.IDKey`).
+  - Only **6 direct dependencies** in [`go.mod`](go.mod): `cockroachdb/pebble/v2`, `go-libp2p`, `go-libp2p-kad-dht`, `go-multiaddr`, `golang.org/x/crypto` (for non-consensus wallet keyfile `argon2.IDKey`), and `dcrec/secp256k1/v4` (already pulled in by `go-libp2p`, promoted to direct for CI differential testing in [`test/cryptodiff`](test/cryptodiff); `internal/crypto` remains 100% Go stdlib-only).
   - Zero `go-ethereum`, `btcec/v2`, `btcutil`, or sprawling third-party consensus crates — auditable pure-Go implementations of Keccak-f[1600] (`SHA3-256` & `Keccak-256`), `RIPEMD-160`, `Ed25519` / Edwards25519 torsion checks, `secp256k1` (including high-S `RecoverPubkey`), `BIP-340 Schnorr`, `Bech32`/`Bech32m`, `GoRandV1` (all 607 `RNG_COOKED` constants), and stack-safe iterative Protobuf, RLP, JSON, and Zenon ABI codecs.
 - **Pluggable Consensus Upgrade Seam (Narwhal & Tusk Ready)**
   - `LegacyDposV1` is isolated behind `ConsensusSwitcher` and explicit engine interfaces in `internal/consensus`, ready for a future spork-gated DAG/BFT upgrade without rewriting the VM, embedded contracts, storage layer, or RPC API.
@@ -212,7 +212,7 @@ Supported namespaces:
 ### Unit, DAG & Race Detector Suites
 
 ```sh
-# Format, vet, acyclic package DAG, and all 53 packages
+# Format, vet, acyclic package DAG, and all 54 packages
 test -z "$(gofmt -l .)"
 go vet ./...
 go test -count=1 ./test/dag/...
@@ -268,7 +268,7 @@ Actively attacks `go-zenon-v1` alongside reference `go-zenon` (and optionally `z
 ## CI/CD Workflows & Documentation Site
 
 - **GitHub Actions (`.github/workflows/`):** All workflows enforce full 40-char SHA-pinned actions via `harden_security`:
-  - [`test.yml`](.github/workflows/test.yml) — `gofmt`, `go vet`, acyclic DAG test, full & `c-shared` build, all 53 test packages, `-race` suite, `govulncheck`, and release version-script tests.
+  - [`test.yml`](.github/workflows/test.yml) — `gofmt`, `go vet`, acyclic DAG test, full & `c-shared` build, all 54 test packages, `-race` suite, `govulncheck`, and release version-script tests.
   - [`bend.yml`](.github/workflows/bend.yml) — Pinned Bend 2.0.40 & Lean 4.34.0 `--verdict` Docker containers running all 11 suites, 196 mutants, Go differential traces, and 48 `-overlay` faults.
   - [`docs.yml`](.github/workflows/docs.yml) — Builds and deploys the Syrius-styled Docusaurus site (`website/`) to GitHub Pages.
   - [`znn_builder.yml`](.github/workflows/znn_builder.yml) — Tag / manual cross-platform Early Beta release builder (`linux-amd64/arm64`, `darwin-amd64/arm64/universal`, `windows-amd64`) for `znnd` + `libznn` with `SHA256CHECKSUMS.txt`.
