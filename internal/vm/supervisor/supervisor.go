@@ -357,7 +357,7 @@ func (s *Supervisor) VerifyAndApplyContractReceive(
 	defer releaseFrontier()
 
 	// Anchor contract AccountStore strictly at d_0.Previous() when descendants
-	// are attached, else external.Previous() (matching verifier/account_block.go).
+	// are attached, else external.Previous() (matching verifier/context.go).
 	linkPrevHH := external.Previous()
 	if len(external.DescendantBlocks) > 0 {
 		first := external.DescendantBlocks[0]

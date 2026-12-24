@@ -1213,7 +1213,7 @@ def h_epoch_terms_eval(spork_on: Bool, settled_terms: Nat, live_terms: Nat) -> N
       settled_terms
 
 # Active Bridge.Redeem strict (TokenStandard, TokenAddress) + Redeemable validation
-# (internal/vm/contracts/bridge/methods.go:543-556) — independent of method availability.
+# (internal/vm/contracts/bridge/methods.go:541-559) — independent of method availability.
 def h_bridge_redeem_pair_ok(zts_match: Bool, addr_match: Bool, redeemable: Bool) -> Bool:
   Bool.and(zts_match, Bool.and(addr_match, redeemable))
 
@@ -1338,12 +1338,12 @@ def verify_pow_ok(pow_req: Bool, pow_target: Nat, pow_val: Nat) -> Bool:
     case True{}:
       verify_pow_cmp(pow_target, pow_val)
 
-# Step 7 (internal/vm/verifier/account_block.go:335-342): canonical MA is ALWAYS
+# Step 7 (internal/vm/verifier/account_block.go:337-345): canonical MA is ALWAYS
 # required regardless of DynamicPlasmaSpork or whether the block is embedded.
 def verify_canon_ok(canon_ok: Bool) -> Bool:
   canon_ok
 
-# Step 9 (internal/vm/verifier/account_block.go:454-472, internal/chain/recency.go:132-189):
+# Step 9 (internal/vm/verifier/account_block.go:451-470, internal/chain/recency.go:132-189):
 # post-DP user acknowledgement recency check (exempts pre-DP and embedded blocks).
 def verify_recency_user_ok(canon_ok: Bool, ma_recent: Bool) -> Bool:
   Bool.and(canon_ok, ma_recent)

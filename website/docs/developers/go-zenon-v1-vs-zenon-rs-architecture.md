@@ -213,7 +213,7 @@ flowchart LR
 2. **Eliminate Defensive Clones:** Pass `Arc<DetailedMomentum>` (or owned `DetailedMomentum` unwrapped via `Arc::try_unwrap`) through Stages 1–4 without deep-copying `account_blocks` on every momentum.
 3. **Stack-Only Hashing:** Rewrite `AccountBlock::compute_hash()` and `Momentum::compute_hash()` to write into stack arrays (`let mut preimage = [0u8; 306];` / `[0u8; 176];`) and hash in one call with **0 heap allocations**.
 
-**Reference in `go-zenon-v1`:** `internal/nom/account_block.go:118-159` (`ComputeHash` 0 allocs/op), `internal/nom/momentum.go:132-175`, `internal/chain/account_pool.go`.
+**Reference in `go-zenon-v1`:** `internal/nom/account_block.go:118-159` (`ComputeHash` 0 allocs/op), `internal/nom/momentum.go:132-167`, `internal/chain/account_pool.go`.
 
 ---
 
