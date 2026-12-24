@@ -369,7 +369,7 @@ func (m *CancelMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	}
 	now := int64(frontier.TimestampUnix)
 	if now < info.ExpirationTime {
-		return nil, vmerr.RevokeNotDue
+		return nil, vmerr.ErrRevokeNotDue
 	}
 
 	refundAmt := info.Amount

@@ -872,60 +872,6 @@ func queryUsedChainPlasmaDelta(b *Backend, ms *chain.MomentumStore, addr types.A
 	return delta, nil
 }
 
-func uint256ToUint64Sat(u common.Uint256) uint64 {
-	if u[1] != 0 || u[2] != 0 || u[3] != 0 {
-		return math.MaxUint64
-	}
-	return u[0]
-}
-
-// ceilMulDivSat computes ceil(a * b / d) with exact Uint256 intermediates,
-// saturating at math.MaxUint64 so extreme Dynamic Plasma prices never wrap.
-func ceilMulDivSat(a, b, d uint64) uint64 {
-	if a == 0 || b == 0 {
-		return 0
-	}
-	if d == 0 {
-		return math.MaxUint64
-	}
-	prod, overflow := common.FromUint64(a).Mul(common.FromUint64(b))
-	if overflow {
-		return math.MaxUint64
-	}
-	q, rem, err := prod.DivMod(common.FromUint64(d))
-	if err != nil {
-		return math.MaxUint64
-	}
-	if !rem.IsZero() {
-		var addOv bool
-		q, addOv = q.Add(common.FromUint64(1))
-		if addOv {
-			return math.MaxUint64
-		}
-	}
-	return uint256ToUint64Sat(q)
-}
-
-// floorMulDivSat computes floor(a * b / d) with exact Uint256 intermediates,
-// saturating at math.MaxUint64.
-func floorMulDivSat(a, b, d uint64) uint64 {
-	if a == 0 || b == 0 {
-		return 0
-	}
-	if d == 0 {
-		return math.MaxUint64
-	}
-	prod, overflow := common.FromUint64(a).Mul(common.FromUint64(b))
-	if overflow {
-		return math.MaxUint64
-	}
-	q, _, err := prod.DivMod(common.FromUint64(d))
-	if err != nil {
-		return math.MaxUint64
-	}
-	return uint256ToUint64Sat(q)
-}
-
 func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 	d.RegisterModule("embedded.plasma")
 

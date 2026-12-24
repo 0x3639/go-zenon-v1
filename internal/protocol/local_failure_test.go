@@ -162,8 +162,7 @@ func TestDownloaderLocalImportFailureKeepsHonestOrigin(t *testing.T) {
 
 		var fatal error
 		var dropped bool
-		var dl *protocol.Downloader
-		dl = protocol.NewDownloader(protocol.DownloaderConfig{
+		dl := protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead: func() (types.Hash, uint64) { return genHash, 1 },
 			HasMomentum: func(h types.Hash) bool { return h == genHash },
 			ImportBatch: func(context.Context, protocol.BatchAttribution, []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
@@ -207,8 +206,7 @@ func TestDownloaderLocalImportFailureKeepsHonestOrigin(t *testing.T) {
 
 		var fatal error
 		var dropped bool
-		var dl *protocol.Downloader
-		dl = protocol.NewDownloader(protocol.DownloaderConfig{
+		dl := protocol.NewDownloader(protocol.DownloaderConfig{
 			CurrentHead:  func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
 			HasMomentum:  func(h types.Hash) bool { return h == env.genesis.Hash },
 			ImportBatch:  rm.ApplyAttributedBatch,

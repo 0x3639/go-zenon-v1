@@ -502,9 +502,6 @@ func TestGoZenonParity_AccountPoolPruneAfterRollbackEvictsEmbeddedReceive(t *tes
 	if got := h.ap.GetUncommittedAccountBlocksByAddress(types.StakeContract); len(got) != 0 {
 		t.Fatalf("stale embedded ContractReceive survived rollback: %+v", got)
 	}
-	if errors.Is(vmerr.ErrInvalidArguments, nil) {
-		t.Fatal("unreachable")
-	}
 }
 
 type stubEpochStatsProvider struct {

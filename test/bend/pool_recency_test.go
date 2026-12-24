@@ -2040,7 +2040,7 @@ func randomPoolRecencyScenarios(count int, seed int64) []poolRecencyScenario {
 		}
 		lines = append(lines,
 			fmt.Sprintf("rec_init %d 303 %d %s %s", dpInt, fHt, canonCSV, sporkCSV),
-			fmt.Sprintf("rec_check 0 101 1"),
+			"rec_check 0 101 1",
 			fmt.Sprintf("rec_check 0 202 %d", midHt),
 			fmt.Sprintf("rec_check 0 303 %d", fHt),
 			fmt.Sprintf("rec_check 0 999 %d", midHt),

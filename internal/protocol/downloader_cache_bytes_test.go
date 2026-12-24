@@ -413,9 +413,8 @@ func TestLUP189_EstimateChargesSpareCapacityOfGrownSlices(t *testing.T) {
 			dm.Momentum.Content = append(dm.Momentum.Content, types.AccountHeader{})
 			parent.DescendantBlocks = append(parent.DescendantBlocks, &nom.AccountBlock{})
 		}
-		for _, blk := range []*nom.AccountBlock{parent, nil, nil} {
-			dm.AccountBlocks = append(dm.AccountBlocks, blk)
-		}
+		dm.AccountBlocks = make([]*nom.AccountBlock, 0, 4)
+		dm.AccountBlocks = append(dm.AccountBlocks, parent, nil, nil)
 		spareContent := cap(dm.Momentum.Content) - len(dm.Momentum.Content)
 		spareBlocks := cap(dm.AccountBlocks) - len(dm.AccountBlocks)
 		spareDesc := cap(parent.DescendantBlocks) - len(parent.DescendantBlocks)

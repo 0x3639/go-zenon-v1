@@ -166,13 +166,6 @@ type cacheExtractor struct {
 	onPrefixPut  func(pref [22]byte, height uint64)
 }
 
-func newCacheExtractor(height uint64) *cacheExtractor {
-	return &cacheExtractor{
-		height: height,
-		out:    storage.NewPatch(),
-	}
-}
-
 // classifyNomKeyInto writes the translated cache key into caller-owned dst
 // without heap-escaping a local array.
 func (e *cacheExtractor) classifyNomKeyInto(nomKey []byte, dst *[cacheKeyLenSporkHeight]byte) (n int, addr types.Address, kind nomKeyKind) {

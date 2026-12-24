@@ -170,9 +170,9 @@ func escrowErrName(err error) string {
 		return "ErrPermissionDenied"
 	case errors.Is(err, vmerr.ErrExpired):
 		return "ErrExpired"
-	case errors.Is(err, vmerr.ReclaimNotDue):
+	case errors.Is(err, vmerr.ErrReclaimNotDue):
 		return "ErrReclaimNotDue"
-	case errors.Is(err, vmerr.RevokeNotDue):
+	case errors.Is(err, vmerr.ErrRevokeNotDue):
 		return "ErrRevokeNotDue"
 	case errors.Is(err, vmerr.ErrInvalidPreimage):
 		return "ErrInvalidPreimage"
@@ -2009,7 +2009,7 @@ func escrowWrittenScenarios() []escrowScenario {
 				"plasma_fuse 1 10 30 20 10 10 5 36",
 				"plasma_fuse 2 10 30 30 10 10 10 36",
 				"ben_info 30",
-				// Early CancelFuse at expiry-1 (40 < 41) MUST fail RevokeNotDue (catches plasma-cancel-fuse-skips-expiry!).
+				// Early CancelFuse at expiry-1 (40 < 41) MUST fail ErrRevokeNotDue (catches plasma-cancel-fuse-skips-expiry!).
 				"plasma_cancel 10 1 40",
 				"plasma_cancel 20 1 50",
 				// Cancel #1 at 41 -> partial remaining 30 (present=True).

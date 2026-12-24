@@ -402,7 +402,7 @@ func (m *ReclaimMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Ac
 	}
 	now := int64(frontier.TimestampUnix)
 	if now < info.ExpirationTime {
-		return nil, vmerr.ReclaimNotDue
+		return nil, vmerr.ErrReclaimNotDue
 	}
 	if err := DeleteHtlcInfo(ctx, id); err != nil {
 		return nil, err

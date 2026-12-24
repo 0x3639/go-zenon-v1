@@ -193,7 +193,7 @@ func TestPlasmaFuseAndCancelFuseLifecycle(t *testing.T) {
 		t.Fatalf("ChainCache ExtractPatch rejected fusedAmount encoding: %v", err)
 	}
 
-	// CancelFuse validation & early cancel -> RevokeNotDue; wrong owner -> ErrDataNonExistent.
+	// CancelFuse validation & early cancel -> ErrRevokeNotDue; wrong owner -> ErrDataNonExistent.
 	cancelData, err := plasma.ABI().PackMethod("CancelFuse", id1)
 	if err != nil {
 		t.Fatalf("pack CancelFuse: %v", err)
@@ -205,8 +205,8 @@ func TestPlasmaFuseAndCancelFuseLifecycle(t *testing.T) {
 		t.Fatalf("non-owner CancelFuse = %v, want ErrDataNonExistent", err)
 	}
 	ctx.frontier.Height = 3699
-	if _, err := cancelM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner, Data: cancelData}); !errors.Is(err, vmerr.RevokeNotDue) {
-		t.Fatalf("early CancelFuse at 3699 = %v, want RevokeNotDue", err)
+	if _, err := cancelM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner, Data: cancelData}); !errors.Is(err, vmerr.ErrRevokeNotDue) {
+		t.Fatalf("early CancelFuse at 3699 = %v, want ErrRevokeNotDue", err)
 	}
 
 	// CancelFuse at exact expiration height 3700 -> succeeds, deletes [0x01] AND [0x02], emits 15 QSR refund!

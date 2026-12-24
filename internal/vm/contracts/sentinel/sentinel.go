@@ -364,7 +364,7 @@ func (m *RevokeMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	}
 	now := int64(frontier.TimestampUnix)
 	if !SentinelCanRevoke(info.RegistrationTimestamp, now, params) {
-		return nil, vmerr.RevokeNotDue
+		return nil, vmerr.ErrRevokeNotDue
 	}
 
 	znnRefund := info.ZnnAmount

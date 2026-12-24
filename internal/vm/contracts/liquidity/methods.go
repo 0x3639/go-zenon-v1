@@ -533,7 +533,7 @@ func (m *CancelLiquidityStakeMethod) ReceiveBlock(ctx abi_common.VmContext, send
 	}
 	now := int64(frontier.TimestampUnix)
 	if now < entry.ExpirationTime {
-		return nil, vmerr.RevokeNotDue
+		return nil, vmerr.ErrRevokeNotDue
 	}
 
 	refundAmt := entry.Amount

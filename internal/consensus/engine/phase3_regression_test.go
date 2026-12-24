@@ -307,12 +307,12 @@ func TestPhase3_P301_EpochDelegationsDifferentialOracle(t *testing.T) {
 // performance gating.
 func build95Pillar10kBackerFixture(tb testing.TB, undoWindow uint64) (*chain.MomentumPool, *LegacyDposV1, func()) {
 	tb.Helper()
+	const T0 uint64 = 1_700_000_000
 	const (
-		T0          uint64 = 1_700_000_000
-		numPillars         = 95
-		numBackers         = 10_000
-		numTicks           = 288
-		momsPerTick        = 2 // 576 momentums spanning all 288 ticks + closing tick 288
+		numPillars  = 95
+		numBackers  = 10_000
+		numTicks    = 288
+		momsPerTick = 2 // 576 momentums spanning all 288 ticks + closing tick 288
 	)
 	tk := election.NewTicker(T0)
 

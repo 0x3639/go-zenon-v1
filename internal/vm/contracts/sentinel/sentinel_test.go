@@ -150,14 +150,14 @@ func TestSentinelRegisterRevokeAndNoReRegister(t *testing.T) {
 		t.Fatalf("duplicate Register = %v, want ErrAlreadyRegistered", err)
 	}
 
-	// Revoke window boundaries: 2_332_799 -> RevokeNotDue; 2_592_000 -> RevokeNotDue; 2_332_800 -> OK!
+	// Revoke window boundaries: 2_332_799 -> ErrRevokeNotDue; 2_592_000 -> ErrRevokeNotDue; 2_332_800 -> OK!
 	ctx.frontier.TimestampUnix = t0 + 2_332_799
-	if _, err := revM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner, Data: revData[:]}); !errors.Is(err, vmerr.RevokeNotDue) {
-		t.Fatalf("Revoke at +2332799 = %v, want RevokeNotDue", err)
+	if _, err := revM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner, Data: revData[:]}); !errors.Is(err, vmerr.ErrRevokeNotDue) {
+		t.Fatalf("Revoke at +2332799 = %v, want ErrRevokeNotDue", err)
 	}
 	ctx.frontier.TimestampUnix = t0 + 2_592_000
-	if _, err := revM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner, Data: revData[:]}); !errors.Is(err, vmerr.RevokeNotDue) {
-		t.Fatalf("Revoke at +2592000 = %v, want RevokeNotDue", err)
+	if _, err := revM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner, Data: revData[:]}); !errors.Is(err, vmerr.ErrRevokeNotDue) {
+		t.Fatalf("Revoke at +2592000 = %v, want ErrRevokeNotDue", err)
 	}
 	ctx.frontier.TimestampUnix = t0 + 2_332_800
 	revOut, err := revM.ReceiveBlock(ctx, &nom.AccountBlock{Address: owner, Data: revData[:]})

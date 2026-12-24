@@ -227,8 +227,7 @@ func TestReorgDeferredDownloaderRetainsSuffixAcrossCooldown(t *testing.T) {
 						return observe(h.rm.ApplyAttributedBatch(ctx, attr, batch))
 					}
 				}
-				var dl *protocol.Downloader
-				dl = protocol.NewDownloader(cfg)
+				dl := protocol.NewDownloader(cfg)
 				peer := newCountingSyncPeer(makeNodeID(5620), func() *protocol.Downloader { return dl },
 					func(height uint64) (types.Hash, bool) { hh, ok := byHeight[height]; return hh, ok },
 					func(hh types.Hash) (*nom.DetailedMomentum, bool) { dm, ok := byHash[hh]; return dm, ok },

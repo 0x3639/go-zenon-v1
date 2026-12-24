@@ -3249,6 +3249,7 @@ func TestHandlerPanicValuesAndLoggerFailures(t *testing.T) {
 		{"error value", func(context.Context, json.RawMessage) (any, error) { panic(fmt.Errorf("boom %d", 7)) }, "boom 7"},
 		{"runtime error", func(context.Context, json.RawMessage) (any, error) {
 			var m map[string]int
+			//lint:ignore SA5000 intentional nil-map write to trigger runtime error panic
 			m["x"] = 1
 			return nil, nil
 		}, "assignment to entry in nil map"},

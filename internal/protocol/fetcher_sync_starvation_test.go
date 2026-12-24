@@ -384,8 +384,7 @@ func TestDownloaderClaimsSessionMomentums(t *testing.T) {
 	chain := buildForkChain(t, env.producer, env.params.ChainIdentifier(), env.genesis, 8, 10)
 	stray := buildForkChain(t, env.producer, env.params.ChainIdentifier(), env.genesis, 2, 7)
 
-	var dl *protocol.Downloader
-	dl = protocol.NewDownloader(protocol.DownloaderConfig{
+	dl := protocol.NewDownloader(protocol.DownloaderConfig{
 		CurrentHead: func() (types.Hash, uint64) { return env.mp.Hash(), env.mp.Height() },
 		HasMomentum: func(h types.Hash) bool { return h == env.genesis.Hash },
 		Clock:       env.clock,

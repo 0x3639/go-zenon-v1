@@ -394,7 +394,7 @@ func assignValue(dst reflect.Value, src any) error {
 			dst.Set(reflect.ValueOf(u))
 			return nil
 		}
-		if dst.Type() == reflect.PtrTo(reflectUint256) {
+		if dst.Type() == reflect.PointerTo(reflectUint256) {
 			u, err := common.FromBigInt(bi)
 			if err != nil {
 				return err
