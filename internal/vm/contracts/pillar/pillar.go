@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sync"
 
+	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/codec/abi"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
@@ -294,6 +295,76 @@ func GetPillarInfo(ctx abi_common.VmContext, name string) (*PillarInfo, error) {
 	return info, nil
 }
 
+// GetPillarInfoFromStore loads [0x01] || SHA3_256(name) from a PillarContract
+// AccountStore, returning vmerr.ErrDataNonExistent if absent.
+func GetPillarInfoFromStore(pillarAS *chain.AccountStore, name string) (*PillarInfo, error) {
+	if pillarAS == nil {
+		return nil, vmerr.ErrDataNonExistent
+	}
+	k := PillarInfoKey(name)
+	raw, ok, err := pillarAS.GetStorage(k[:])
+	if err != nil {
+		return nil, err
+	}
+	if !ok || len(raw) == 0 {
+		return nil, vmerr.ErrDataNonExistent
+	}
+	info := &PillarInfo{}
+	if err := ABI().UnpackVariable(info, "pillarInfo", raw); err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
+func listActivePillars(newIter func(prefix []byte) (storage.KVIterator, error)) ([]*PillarInfo, error) {
+	it, err := newIter([]byte{PrefixPillarInfo})
+	if err != nil {
+		return nil, err
+	}
+	var active []*PillarInfo
+	for ok := it.First(); ok; ok = it.Next() {
+		if len(it.Key()) != 1+types.HashSize {
+			continue
+		}
+		info := &PillarInfo{}
+		if decErr := ABI().UnpackVariable(info, "pillarInfo", it.Value()); decErr != nil {
+			_ = it.Close()
+			return nil, decErr
+		}
+		if info.IsActive() {
+			active = append(active, info)
+		}
+	}
+	iterErr := it.Error()
+	closeErr := it.Close()
+	if iterErr != nil {
+		return nil, iterErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return active, nil
+}
+
+// ListActivePillars scans [0x01] || SHA3_256(name) in ctx in ascending KV key
+// order and returns all active (RevokeTime == 0) pillars.
+func ListActivePillars(ctx abi_common.VmContext) ([]*PillarInfo, error) {
+	if ctx == nil {
+		return nil, vmerr.InternalError(errors.New("pillar: nil vm context"))
+	}
+	return listActivePillars(ctx.NewStorageIter)
+}
+
+// ListActivePillarsFromStore scans [0x01] || SHA3_256(name) from a PillarContract
+// AccountStore in ascending KV key order and returns all active (RevokeTime == 0)
+// pillars, matching go-zenon definition.GetPillarsList iteration order.
+func ListActivePillarsFromStore(pillarAS *chain.AccountStore) ([]*PillarInfo, error) {
+	if pillarAS == nil {
+		return nil, nil
+	}
+	return listActivePillars(pillarAS.NewStorageIter)
+}
+
 // SavePillarInfo encodes and writes [0x01] || SHA3_256(info.Name).
 func SavePillarInfo(ctx abi_common.VmContext, info *PillarInfo) error {
 	packed, err := ABI().PackVariable(
@@ -511,31 +582,15 @@ func CheckRewardPercentages(giveBlock, giveDelegate uint8) error {
 // new normal pillar: 150,000*10^8 + N_active_normal * 10,000*10^8 (spec/06 §3.2).
 func GetPillarQsrCost(ctx abi_common.VmContext, params *common.ProtocolParams) (common.Uint256, error) {
 	cfg := abi_common.ResolveParams(params).Config()
-	it, err := ctx.NewStorageIter([]byte{PrefixPillarInfo})
+	active, err := ListActivePillars(ctx)
 	if err != nil {
 		return common.ZeroUint256(), err
 	}
 	var activeNormal uint64
-	for ok := it.First(); ok; ok = it.Next() {
-		if len(it.Key()) != 1+types.HashSize {
-			continue
-		}
-		var info PillarInfo
-		if decErr := ABI().UnpackVariable(&info, "pillarInfo", it.Value()); decErr != nil {
-			_ = it.Close()
-			return common.ZeroUint256(), decErr
-		}
-		if info.RevokeTime == 0 && info.PillarType == PillarTypeNormal {
+	for _, info := range active {
+		if info.PillarType == PillarTypeNormal {
 			activeNormal++
 		}
-	}
-	iterErr := it.Error()
-	closeErr := it.Close()
-	if iterErr != nil {
-		return common.ZeroUint256(), iterErr
-	}
-	if closeErr != nil {
-		return common.ZeroUint256(), closeErr
 	}
 
 	stepTotal, ov1 := cfg.PillarRegisterQsrStepAmount.Mul(common.FromUint64(activeNormal))

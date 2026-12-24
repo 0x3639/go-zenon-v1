@@ -763,3 +763,98 @@ func TestP5_16_UpdatePhaseDoesNotRequireProjectStatusActive(t *testing.T) {
 		t.Fatalf("updated project phases = %+v, want [%s]", gotProj, newPhaseID)
 	}
 }
+
+func TestVoteByProdAddressDeterministicSelectionOrder(t *testing.T) {
+	t.Parallel()
+
+	const genesisTs = int64(1_700_000_000)
+	params := common.AlphanetParams().WithGenesis(genesisTs, types.DefaultSporkAddress)
+	c := accelerator.NewContract(params, true)
+	voteProdM, _ := c.GetMethod(accelerator.SelectorVoteByProdAddress)
+	voteNameM, _ := c.GetMethod(accelerator.SelectorVoteByName)
+
+	sharedProd := testAddr(0x88)
+	candidates := []string{"PillarA", "PillarB", "PillarC", "PillarD", "PillarE"}
+
+	// Identify which candidate has the smallest [0x01] || SHA3_256(name) key,
+	// and mark that one revoked so the runner-up active pillar must always win.
+	type keyNamed struct {
+		name string
+		key  [1 + types.HashSize]byte
+	}
+	ordered := make([]keyNamed, len(candidates))
+	for i, nm := range candidates {
+		ordered[i] = keyNamed{name: nm, key: pillar.PillarInfoKey(nm)}
+	}
+	for i := 0; i < len(ordered); i++ {
+		for j := i + 1; j < len(ordered); j++ {
+			if bytes.Compare(ordered[j].key[:], ordered[i].key[:]) < 0 {
+				ordered[i], ordered[j] = ordered[j], ordered[i]
+			}
+		}
+	}
+	revokedFirst := ordered[0].name
+	wantWinner := ordered[1].name
+
+	// Run 50 fresh iterations to verify zero Go-map iteration nondeterminism.
+	for iter := 0; iter < 50; iter++ {
+		ctx := newAccelTestCtx(100, uint64(genesisTs+500), params)
+		projID := types.Hash{0x77, byte(iter)}
+		if err := abi_common.SaveVotableHash(ctx, projID); err != nil {
+			t.Fatalf("SaveVotableHash: %v", err)
+		}
+		for i, nm := range candidates {
+			revokeTs := int64(0)
+			if nm == revokedFirst {
+				revokeTs = genesisTs + 10
+			}
+			seedPillar(t, ctx, &pillar.PillarInfo{
+				Name:                  nm,
+				BlockProducingAddress: sharedProd,
+				RewardWithdrawAddress: testAddr(byte(0x90 + i)),
+				StakeAddress:          testAddr(byte(0xa0 + i)),
+				Amount:                params.Config().PillarRegisterZnnAmount,
+				RegistrationTime:      genesisTs,
+				RevokeTime:            revokeTs,
+				PillarType:            pillar.PillarTypeNormal,
+			})
+		}
+
+		voteData, err := accelerator.ABI().PackMethod("VoteByProdAddress", projID, accelerator.VoteYes)
+		if err != nil {
+			t.Fatalf("PackMethod VoteByProdAddress: %v", err)
+		}
+		if _, err := voteProdM.ReceiveBlock(ctx, &nom.AccountBlock{
+			Address: sharedProd,
+			Data:    voteData,
+		}); err != nil {
+			t.Fatalf("iter %d VoteByProdAddress: %v", iter, err)
+		}
+		gotVote, err := abi_common.GetPillarVote(ctx, projID, wantWinner)
+		if err != nil || gotVote == nil || gotVote.Name != wantWinner || gotVote.Vote != accelerator.VoteYes {
+			t.Fatalf("iter %d vote for winner %s = (%+v, %v), want deterministic selection of smallest-key active pillar", iter, wantWinner, gotVote, err)
+		}
+		for _, other := range ordered[2:] {
+			if v, err := abi_common.GetPillarVote(ctx, projID, other.name); err == nil && v != nil {
+				t.Fatalf("iter %d unexpectedly recorded vote under non-winning pillar %s", iter, other.name)
+			}
+		}
+	}
+
+	// Corrupt PillarContract record surfaces as vmerr.InternalError (not a contract error).
+	ctxCorrupt := newAccelTestCtx(100, uint64(genesisTs+500), params)
+	projID := types.Hash{0x78}
+	_ = abi_common.SaveVotableHash(ctxCorrupt, projID)
+	badKey := pillar.PillarInfoKey("Corrupt")
+	if err := ctxCorrupt.ms.GetAccountStore(types.PillarContract).SetStorage(badKey[:], []byte("not-valid-abi")); err != nil {
+		t.Fatalf("SetStorage corrupt pillar: %v", err)
+	}
+	voteProdData, _ := accelerator.ABI().PackMethod("VoteByProdAddress", projID, accelerator.VoteYes)
+	if _, err := voteProdM.ReceiveBlock(ctxCorrupt, &nom.AccountBlock{Address: sharedProd, Data: voteProdData}); !vmerr.IsInternalError(err) {
+		t.Fatalf("VoteByProdAddress on corrupt PillarContract = %v, want InternalError", err)
+	}
+	voteNameData, _ := accelerator.ABI().PackMethod("VoteByName", projID, "Corrupt", accelerator.VoteYes)
+	if _, err := voteNameM.ReceiveBlock(ctxCorrupt, &nom.AccountBlock{Address: sharedProd, Data: voteNameData}); !vmerr.IsInternalError(err) {
+		t.Fatalf("VoteByName on corrupt PillarContract = %v, want InternalError", err)
+	}
+}
