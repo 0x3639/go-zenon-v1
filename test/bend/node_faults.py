@@ -530,7 +530,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
         NodeFault(
             name="sentinel-uptime-allows-exact-90pct",
             suite="rewards",
-            file_rel="internal/vm/contracts/sentinel/sentinel.go",
+            file_rel="internal/vm/contracts/sentinel/storage.go",
             replacements=(
                 (
                     "\treturn epochDur*minUptimePct < activeDur*100",
@@ -560,7 +560,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
         NodeFault(
             name="pillar-epoch-terms-overwrites-unsettled",
             suite="rewards",
-            file_rel="internal/vm/contracts/pillar/pillar.go",
+            file_rel="internal/vm/contracts/pillar/methods.go",
             replacements=(
                 (
                     "\treturn SavePillarEpochTerms(ctx, &PillarEpochTerms{\n"
@@ -600,7 +600,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
         NodeFault(
             name="stake-update-ignores-50-cap",
             suite="rewards",
-            file_rel="internal/vm/contracts/stake/stake.go",
+            file_rel="internal/vm/contracts/stake/update.go",
             replacements=(
                 (
                     "\tmaxEpochs := math.MaxInt32\n"
@@ -622,7 +622,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
         NodeFault(
             name="htlc-unlock-allows-at-expiry",
             suite="escrow",
-            file_rel="internal/vm/contracts/htlc/htlc.go",
+            file_rel="internal/vm/contracts/htlc/methods.go",
             replacements=(
                 (
                     "\t// Step 3: strict now < ExpirationTime window.\n"
@@ -644,7 +644,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
         NodeFault(
             name="htlc-proxy-unlock-ignores-deny",
             suite="escrow",
-            file_rel="internal/vm/contracts/htlc/htlc.go",
+            file_rel="internal/vm/contracts/htlc/methods.go",
             replacements=(
                 (
                     "\tif !allowProxy && sendBlock.Address != info.HashLocked {\n"
@@ -662,7 +662,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
         NodeFault(
             name="ptlc-reclaim-ignores-reclaim-lock",
             suite="escrow",
-            file_rel="internal/vm/contracts/ptlc/ptlc.go",
+            file_rel="internal/vm/contracts/ptlc/methods.go",
             replacements=(
                 (
                     "\tif _, hasReclaim, err := GetPtlcReclaimLock(ctx, id); err != nil {\n"
@@ -684,7 +684,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
         NodeFault(
             name="ptlc-allows-secp256k1-reclaim-lock",
             suite="escrow",
-            file_rel="internal/vm/contracts/ptlc/ptlc.go",
+            file_rel="internal/vm/contracts/ptlc/methods.go",
             replacements=(
                 (
                     "\t// Secp256k1Point is FORBIDDEN as a reclaim lock (allowSecp256k1 = false -> ErrInvalidPointType).\n"
@@ -704,7 +704,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
         NodeFault(
             name="stake-post-dp-cancel-allows-double-revoke",
             suite="escrow",
-            file_rel="internal/vm/contracts/stake/stake.go",
+            file_rel="internal/vm/contracts/stake/methods.go",
             replacements=(
                 (
                     "\tif ctx.IsSporkActive(abi_common.DynamicPlasmaSporkID(ctx, m.params)) && info.RevokeTime != 0 {\n"
@@ -722,7 +722,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
         NodeFault(
             name="plasma-cancel-fuse-skips-expiry",
             suite="escrow",
-            file_rel="internal/vm/contracts/plasma/plasma.go",
+            file_rel="internal/vm/contracts/plasma/methods.go",
             replacements=(
                 (
                     "\tif frontier.Height < info.ExpirationHeight {\n"
@@ -742,7 +742,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
         NodeFault(
             name="swap-decay-wrong-epoch-offset",
             suite="bridge_swap",
-            file_rel="internal/vm/contracts/swap/swap.go",
+            file_rel="internal/vm/contracts/swap/storage.go",
             replacements=(
                 (
                     "\tnumTicks := delta / tick\n"
@@ -762,7 +762,7 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
         NodeFault(
             name="bridge-redeem-skips-delay-check",
             suite="bridge_swap",
-            file_rel="internal/vm/contracts/bridge/methods_bridge.go",
+            file_rel="internal/vm/contracts/bridge/methods.go",
             replacements=(
                 (
                     "\tif frontier.Height-req.RegistrationMomentumHeight < uint64(pair.RedeemDelay) {\n"
