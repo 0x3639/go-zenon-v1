@@ -15,6 +15,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/sec"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
+	"github.com/libp2p/go-libp2p/p2p/protocol/identify"
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/0x3639/go-zenon-v1/internal/common"
@@ -1648,4 +1649,185 @@ func TestIsSimultaneousOpenDialErrClassification(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWaitIdentifyWaitsForDelayedTieBreakPushAndFastPathsLegacyPeer(t *testing.T) {
+	t.Parallel()
+
+	t.Run("delayed-tiebreak-push-after-stale-initial-identify", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		srv := startTestServer(ctx, t, ServerConfig{
+			Key:              mustKey(t),
+			Name:             "receiver",
+			DisableDHT:       true,
+			DialLoopInterval: time.Hour,
+		})
+
+		// Start a remote host with neither TieBreakProtocolID nor EthStreamProtocolID
+		// registered yet, so initial Identify completes with a stale startup snapshot.
+		remoteKey := mustKey(t)
+		remoteHost := newLegacyRawSecp256k1Host(t, remoteKey)
+
+		srvAI, err := peer.AddrInfoFromString(srv.ListenAddr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := remoteHost.Connect(ctx, *srvAI); err != nil {
+			t.Fatalf("remoteHost.Connect: %v", err)
+		}
+
+		var conn network.Conn
+		waitUntilWithin(t, "srv sees remote conn", 3*time.Second, func() bool {
+			conns := srv.Host().Network().ConnsToPeer(remoteHost.ID())
+			if len(conns) > 0 {
+				conn = conns[0]
+				return true
+			}
+			return false
+		})
+
+		// Wait until initial Identify finishes so Peerstore holds the stale
+		// snapshot (no TieBreakProtocolID and no EthStreamProtocolID).
+		idHost, ok := srv.Host().(interface{ IDService() identify.IDService })
+		if !ok || idHost.IDService() == nil {
+			t.Fatal("host missing IDService")
+		}
+		select {
+		case <-idHost.IDService().IdentifyWait(conn):
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for initial IdentifyWait")
+		}
+		if srv.peerHasTieBreaker(remoteHost.ID()) {
+			t.Fatal("precondition: remoteHost should not advertise TieBreakProtocolID yet")
+		}
+
+		// Start waitIdentifyForTieBreaker, then register TieBreakProtocolID on
+		// remoteHost so it emits IdentifyPush while waitIdentifyForTieBreaker
+		// is waiting.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.waitIdentifyForTieBreaker(conn, remoteHost.ID())
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+		remoteHost.SetStreamHandler(TieBreakProtocolID, func(st network.Stream) { _ = st.Reset() })
+		remoteHost.SetStreamHandler(EthStreamProtocolID, func(st network.Stream) { _ = st.Reset() })
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitIdentifyForTieBreaker did not return after IdentifyPush")
+		}
+		if !srv.peerHasTieBreaker(remoteHost.ID()) {
+			t.Fatal("waitIdentifyForTieBreaker returned without observing delayed TieBreakProtocolID IdentifyPush")
+		}
+	})
+
+	t.Run("delayed-tiebreak-push-via-waitIdentifyForPeer", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		srv := startTestServer(ctx, t, ServerConfig{
+			Key:              mustKey(t),
+			Name:             "receiver-peer",
+			DisableDHT:       true,
+			DialLoopInterval: time.Hour,
+		})
+
+		remoteKey := mustKey(t)
+		remoteHost := newLegacyRawSecp256k1Host(t, remoteKey)
+
+		srvAI, err := peer.AddrInfoFromString(srv.ListenAddr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := remoteHost.Connect(ctx, *srvAI); err != nil {
+			t.Fatalf("remoteHost.Connect: %v", err)
+		}
+
+		var conn network.Conn
+		waitUntilWithin(t, "srv sees remote conn", 3*time.Second, func() bool {
+			conns := srv.Host().Network().ConnsToPeer(remoteHost.ID())
+			if len(conns) > 0 {
+				conn = conns[0]
+				return true
+			}
+			return false
+		})
+		idHost := srv.Host().(interface{ IDService() identify.IDService })
+		select {
+		case <-idHost.IDService().IdentifyWait(conn):
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for initial IdentifyWait")
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.waitIdentifyForPeer(ctx, remoteHost.ID())
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+		remoteHost.SetStreamHandler(TieBreakProtocolID, func(st network.Stream) { _ = st.Reset() })
+		remoteHost.SetStreamHandler(EthStreamProtocolID, func(st network.Stream) { _ = st.Reset() })
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitIdentifyForPeer did not return after IdentifyPush")
+		}
+		if !srv.peerHasTieBreaker(remoteHost.ID()) {
+			t.Fatal("waitIdentifyForPeer returned without observing delayed TieBreakProtocolID IdentifyPush")
+		}
+	})
+
+	t.Run("legacy-peer-with-eth-protocol-fast-paths-without-timeout", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		srv := startTestServer(ctx, t, ServerConfig{
+			Key:              mustKey(t),
+			Name:             "receiver-legacy",
+			DisableDHT:       true,
+			DialLoopInterval: time.Hour,
+		})
+
+		legacyKey := mustKey(t)
+		legacyHost := newLegacyRawSecp256k1Host(t, legacyKey)
+		legacyHost.SetStreamHandler(EthStreamProtocolID, func(st network.Stream) { _ = st.Reset() })
+
+		srvAI, err := peer.AddrInfoFromString(srv.ListenAddr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := legacyHost.Connect(ctx, *srvAI); err != nil {
+			t.Fatalf("legacyHost.Connect: %v", err)
+		}
+
+		var conn network.Conn
+		waitUntilWithin(t, "srv sees legacy conn and EthStreamProtocolID", 3*time.Second, func() bool {
+			conns := srv.Host().Network().ConnsToPeer(legacyHost.ID())
+			if len(conns) == 0 {
+				return false
+			}
+			conn = conns[0]
+			return peerIdentifyProtocolsReady(srv.Host(), legacyHost.ID())
+		})
+
+		start := time.Now()
+		srv.waitIdentifyForTieBreaker(conn, legacyHost.ID())
+		elapsed := time.Since(start)
+		if elapsed >= identifyTieBreakWait/2 {
+			t.Fatalf("legacy peer waitIdentifyForTieBreaker took %v, want fast path (<%v)", elapsed, identifyTieBreakWait/2)
+		}
+		if srv.peerHasTieBreaker(legacyHost.ID()) {
+			t.Fatal("legacyHost should not report TieBreakProtocolID")
+		}
+	})
 }
