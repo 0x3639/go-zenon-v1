@@ -521,7 +521,7 @@ func TestPhase6_P6_08_AsyncPipelineOverlapOutsideInsertLock(t *testing.T) {
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New: %v", err)
@@ -534,7 +534,7 @@ func TestPhase6_P6_08_AsyncPipelineOverlapOutsideInsertLock(t *testing.T) {
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)
@@ -654,7 +654,7 @@ func TestPhase6_P4_04_NonVerdictBodyMismatchDoesNotBlacklistCanonicalHash(t *tes
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)
@@ -750,7 +750,7 @@ func TestPhase6_P4_04_TamperedBodyQuarantinesPeerWithoutBlacklistingHash(t *test
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)

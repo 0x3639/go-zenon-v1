@@ -11,6 +11,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
@@ -172,15 +173,15 @@ func newHighTPSNode(t testing.TB, producer *wallet.KeyPair, funded []*wallet.Key
 
 	clk := common.NewMockClock(time.Unix(int64(genTs)+100_000, 0).UTC())
 	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
-		MomentumPool:                           mp,
-		NomStore:                               nomStore,
-		AccountPool:                            ap,
-		Supervisor:                             sup,
-		MomentumVM:                             mvm,
-		Params:                                 params,
-		Clock:                                  clk,
-		MinPeers:                               1,
-		InsecureSkipSealVerificationForTesting: true,
+		MomentumPool: mp,
+		NomStore:     nomStore,
+		AccountPool:  ap,
+		Supervisor:   sup,
+		MomentumVM:   mvm,
+		Params:       params,
+		Clock:        clk,
+		MinPeers:     1,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -846,4 +847,14 @@ func TestHighTPS_DeepBacklog5000BlocksParallelPreverify(t *testing.T) {
 		t.Fatalf("deep backlog (5,000 queued) build+commit took %s, exceeds %s budget", dur, highTPSBuildBudget)
 	}
 	t.Logf("Deep backlog (5,000 queued -> 1,200 selected): build+commit=%s, preverified=%d", dur.Round(time.Millisecond), len(pre))
+}
+
+// nopSealVerifier is a test-only engine.SealVerifier that accepts any producer
+// seal for synthetic fixtures not produced by an elected pillar, while still
+// enforcing momentum hash and Ed25519 signature verification in MomentumVM.
+type nopSealVerifier struct{}
+
+func (nopSealVerifier) VerifySeal(_ *chain.MomentumStore, _ *nom.Momentum) error { return nil }
+func (nopSealVerifier) MaxReorgDepth(frontier, finalized uint64) uint64 {
+	return engine.EffectiveMaxReorgDepth(frontier, finalized)
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p"
@@ -420,7 +421,7 @@ func newSRChainNode(fundedTxIDs []uint64, canonNewestFirst []uint64, finalized u
 		PreverifyWorkers: max(2, runtime.GOMAXPROCS(0)),
 		PrefetchWorkers:  pipeline.MinPrefetchWorkers,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		_ = mp.Close()
@@ -439,7 +440,7 @@ func newSRChainNode(fundedTxIDs []uint64, canonNewestFirst []uint64, finalized u
 		Params:       params,
 		Clock:        clk,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		_ = mp.Close()
@@ -1510,7 +1511,7 @@ func (st *syncReorgNodeState) evalQuarantineSet(args []string) (string, error) {
 			Params:       st.chain.params,
 			Clock:        st.chain.clock,
 
-			InsecureSkipSealVerificationForTesting: true,
+			SealVerifier: nopSealVerifier{},
 		})
 		if err != nil {
 			return "", err
@@ -2404,4 +2405,14 @@ func TestBendSyncReorgExhaustive(t *testing.T) {
 
 	fmt.Printf("exhaustive: test=%s shard=%d/%d depth=%d steps=%d compared=%d names=%s different=%d\n",
 		t.Name(), shard, totalShards, depth, steps, len(scenarios), namesDigest, diff)
+}
+
+// nopSealVerifier is a test-only engine.SealVerifier that accepts any producer
+// seal for synthetic fixtures not produced by an elected pillar, while still
+// enforcing momentum hash and Ed25519 signature verification in MomentumVM.
+type nopSealVerifier struct{}
+
+func (nopSealVerifier) VerifySeal(_ *chain.MomentumStore, _ *nom.Momentum) error { return nil }
+func (nopSealVerifier) MaxReorgDepth(frontier, finalized uint64) uint64 {
+	return engine.EffectiveMaxReorgDepth(frontier, finalized)
 }

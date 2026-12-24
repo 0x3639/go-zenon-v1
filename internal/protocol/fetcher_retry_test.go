@@ -710,7 +710,7 @@ func startRetryManager(t *testing.T, env *protoTestEnv, minPeers int) *protocol.
 		MinPeers:     minPeers,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)

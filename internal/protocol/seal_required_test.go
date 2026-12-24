@@ -51,7 +51,6 @@ const (
 type sealCase struct {
 	name      string
 	seal      engine.SealVerifier
-	insecure  bool
 	wantErr   error
 	wantDepth uint64 // EffectiveMaxReorgDepth(sealTestFrontier, 0) on success
 }
@@ -60,14 +59,10 @@ func sealConstructorCases() []sealCase {
 	var typedNil *depthSealVerifier
 	defaultDepth := engine.EffectiveMaxReorgDepth(sealTestFrontier, 0)
 	return []sealCase{
-		{name: "nil verifier, no opt-out", seal: nil, wantErr: engine.ErrSealVerifierRequired},
-		{name: "typed-nil verifier, no opt-out", seal: typedNil, wantErr: engine.ErrSealVerifierRequired},
-		// typed-nil + opt-out must be normalized to an untyped nil: the
-		// EffectiveMaxReorgDepth probe below would panic otherwise.
-		{name: "nil verifier, opt-out", seal: nil, insecure: true, wantDepth: defaultDepth},
-		{name: "typed-nil verifier, opt-out", seal: typedNil, insecure: true, wantDepth: defaultDepth},
-		{name: "verifier", seal: &depthSealVerifier{depth: sealTestDepth}, wantDepth: sealTestDepth},
-		{name: "verifier plus opt-out", seal: &depthSealVerifier{depth: sealTestDepth}, insecure: true, wantErr: engine.ErrSealVerifierConflict},
+		{name: "nil verifier", seal: nil, wantErr: engine.ErrSealVerifierRequired},
+		{name: "typed-nil verifier", seal: typedNil, wantErr: engine.ErrSealVerifierRequired},
+		{name: "value verifier", seal: nopSealVerifier{}, wantDepth: defaultDepth},
+		{name: "pointer verifier", seal: &depthSealVerifier{depth: sealTestDepth}, wantDepth: sealTestDepth},
 	}
 }
 
@@ -84,8 +79,6 @@ func TestNewReorgManagerRequiresSealVerifier(t *testing.T) {
 				SealVerifier: tc.seal,
 				Params:       env.params,
 				Clock:        env.clock,
-
-				InsecureSkipSealVerificationForTesting: tc.insecure,
 			})
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
@@ -132,7 +125,7 @@ func TestNewReorgManagerRequiresPipelineSealPolicyMatch(t *testing.T) {
 	env := newProtoTestEnv(t, nil)
 	defer env.close()
 
-	newPipe := func(t *testing.T, seal engine.SealVerifier, insecure bool) *pipeline.Pipeline {
+	newPipe := func(t *testing.T, seal engine.SealVerifier) *pipeline.Pipeline {
 		t.Helper()
 		p, err := pipeline.New(pipeline.Config{
 			MomentumPool: env.mp,
@@ -141,8 +134,6 @@ func TestNewReorgManagerRequiresPipelineSealPolicyMatch(t *testing.T) {
 			SealVerifier: seal,
 			Params:       env.params,
 			Clock:        env.clock,
-
-			InsecureSkipSealVerificationForTesting: insecure,
 		})
 		if err != nil {
 			t.Fatalf("pipeline.New: %v", err)
@@ -158,25 +149,19 @@ func TestNewReorgManagerRequiresPipelineSealPolicyMatch(t *testing.T) {
 	mapV := mapSealVerifier{1: {}}
 	mapOther := mapSealVerifier{1: {}}
 
-	securePipe := newPipe(t, verifier, false)
-	insecurePipe := newPipe(t, nil, true)
-	rejectPipe := newPipe(t, rejecter, false)
-	funcPipe := newPipe(t, fnV, false)
-	mapPipe := newPipe(t, mapV, false)
+	securePipe := newPipe(t, verifier)
+	zeroPipe := &pipeline.Pipeline{} // uninitialized pipeline with nil sealVerifier
+	rejectPipe := newPipe(t, rejecter)
+	funcPipe := newPipe(t, fnV)
+	mapPipe := newPipe(t, mapV)
 
 	cases := []struct {
-		name     string
-		seal     engine.SealVerifier
-		insecure bool
-		pipe     *pipeline.Pipeline
-		wantErr  error // nil: accepted
+		name    string
+		seal    engine.SealVerifier
+		pipe    *pipeline.Pipeline
+		wantErr error // nil: accepted
 	}{
-		{name: "verifying reorg, opt-out pipeline", seal: verifier, pipe: insecurePipe, wantErr: protocol.ErrPipelineSealVerificationDisabled},
-		// Previously accepted: the ReorgManager skipped side-chain pre-rollback
-		// seal checks and used the default reorg depth while the Pipeline verified.
-		{name: "opt-out reorg, verifying pipeline", insecure: true, pipe: securePipe, wantErr: protocol.ErrPipelineSealVerifierMismatch},
-		// Previously accepted: frontier extensions were committed under the
-		// Pipeline's verifier even though ReorgConfig.SealVerifier differs.
+		{name: "verifying reorg, zero-value pipeline with nil verifier", seal: verifier, pipe: zeroPipe, wantErr: protocol.ErrPipelineSealVerifierMismatch},
 		{name: "distinct verifier instance of the same type", seal: twin, pipe: securePipe, wantErr: protocol.ErrPipelineSealVerifierMismatch},
 		{name: "rejecting reorg verifier, accepting pipeline verifier", seal: rejecter, pipe: securePipe, wantErr: protocol.ErrPipelineSealVerifierMismatch},
 		{name: "accepting reorg verifier, rejecting pipeline verifier", seal: verifier, pipe: rejectPipe, wantErr: protocol.ErrPipelineSealVerifierMismatch},
@@ -189,7 +174,6 @@ func TestNewReorgManagerRequiresPipelineSealPolicyMatch(t *testing.T) {
 		{name: "shared pointer verifier", seal: verifier, pipe: securePipe},
 		{name: "equal value verifier", seal: countingRejectSealVerifier{calls: &calls}, pipe: rejectPipe},
 		{name: "shared map verifier", seal: mapV, pipe: mapPipe},
-		{name: "opt-out reorg, opt-out pipeline", insecure: true, pipe: insecurePipe},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -201,16 +185,10 @@ func TestNewReorgManagerRequiresPipelineSealPolicyMatch(t *testing.T) {
 				Pipeline:     tc.pipe,
 				Params:       env.params,
 				Clock:        env.clock,
-
-				InsecureSkipSealVerificationForTesting: tc.insecure,
 			})
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) || rm != nil {
 					t.Fatalf("NewReorgManager = (%v, %v), want (nil, %v)", rm, err, tc.wantErr)
-				}
-				// Every policy disagreement is reported as a mismatch.
-				if !errors.Is(err, protocol.ErrPipelineSealVerifierMismatch) {
-					t.Fatalf("NewReorgManager err = %v, want it to wrap ErrPipelineSealVerifierMismatch", err)
 				}
 				return
 			}
@@ -344,8 +322,6 @@ func TestNewProtocolManagerRequiresSealVerifier(t *testing.T) {
 				SealVerifier: tc.seal,
 				Params:       env.params,
 				Clock:        env.clock,
-
-				InsecureSkipSealVerificationForTesting: tc.insecure,
 			})
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
@@ -358,10 +334,6 @@ func TestNewProtocolManagerRequiresSealVerifier(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("NewProtocolManager: %v", err)
-			}
-			wantEnabled := !tc.insecure
-			if got := pm.Pipeline().SealVerificationEnabled(); got != wantEnabled {
-				t.Fatalf("Pipeline().SealVerificationEnabled = %v, want %v", got, wantEnabled)
 			}
 			// The Pipeline and the ReorgManager share one verifier policy.
 			if !engine.SameSealVerifier(pm.Pipeline().SealVerifier(), tc.seal) {
@@ -379,10 +351,9 @@ func TestNewProtocolManagerRequiresSealVerifier(t *testing.T) {
 }
 
 // TestProtocolManagerImportEnforcesSealVerifier proves the SealVerifier given
-// to NewProtocolManager is consulted when a peer's batch is imported, and that
-// the test-only opt-out really disables the check.
+// to NewProtocolManager is consulted when a peer's batch is imported.
 func TestProtocolManagerImportEnforcesSealVerifier(t *testing.T) {
-	newPM := func(t *testing.T, env *protoTestEnv, seal engine.SealVerifier, insecure bool) *protocol.ProtocolManager {
+	newPM := func(t *testing.T, env *protoTestEnv, seal engine.SealVerifier) *protocol.ProtocolManager {
 		t.Helper()
 		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
 			MomentumPool: env.mp,
@@ -394,8 +365,6 @@ func TestProtocolManagerImportEnforcesSealVerifier(t *testing.T) {
 			SealVerifier: seal,
 			Params:       env.params,
 			Clock:        env.clock,
-
-			InsecureSkipSealVerificationForTesting: insecure,
 		})
 		if err != nil {
 			t.Fatalf("NewProtocolManager: %v", err)
@@ -407,7 +376,7 @@ func TestProtocolManagerImportEnforcesSealVerifier(t *testing.T) {
 		env := newProtoTestEnv(t, nil)
 		defer env.close()
 		var calls atomic.Int32
-		pm := newPM(t, env, countingRejectSealVerifier{calls: &calls}, false)
+		pm := newPM(t, env, countingRejectSealVerifier{calls: &calls})
 
 		batch := buildForkChain(t, env.producer, env.params.ChainIdentifier(), env.genesis, 2, 10)
 		peer := makeNodeID(5101)
@@ -426,18 +395,18 @@ func TestProtocolManagerImportEnforcesSealVerifier(t *testing.T) {
 		}
 	})
 
-	t.Run("opt-out control", func(t *testing.T) {
+	t.Run("accepting test verifier control", func(t *testing.T) {
 		env := newProtoTestEnv(t, nil)
 		defer env.close()
-		pm := newPM(t, env, nil, true)
+		pm := newPM(t, env, nopSealVerifier{})
 
 		batch := buildForkChain(t, env.producer, env.params.ChainIdentifier(), env.genesis, 2, 10)
 		out, err := pm.ReorgManager().ApplyBatch(context.Background(), makeNodeID(5102), batch)
 		if err != nil {
-			t.Fatalf("ApplyBatch with opt-out: %v", err)
+			t.Fatalf("ApplyBatch with nopSealVerifier: %v", err)
 		}
 		if out.Imported != len(batch) || env.mp.Height() != 3 {
-			t.Fatalf("opt-out import: Imported=%d height=%d, want %d/3", out.Imported, env.mp.Height(), len(batch))
+			t.Fatalf("nopSealVerifier import: Imported=%d height=%d, want %d/3", out.Imported, env.mp.Height(), len(batch))
 		}
 	})
 }

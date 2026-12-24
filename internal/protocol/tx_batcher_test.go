@@ -168,15 +168,15 @@ func TestTxBroadcastCoalescingPreventsQueueOverflowOn2000TxBurst(t *testing.T) {
 		defer env.close()
 
 		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
-			MomentumPool:                           env.mp,
-			NomStore:                               env.nomStore,
-			AccountPool:                            env.ap,
-			Supervisor:                             env.sup,
-			MomentumVM:                             env.mvm,
-			Params:                                 env.params,
-			Clock:                                  env.clock,
-			TxBroadcastFlushWindow:                 flushWindow,
-			InsecureSkipSealVerificationForTesting: true,
+			MomentumPool:           env.mp,
+			NomStore:               env.nomStore,
+			AccountPool:            env.ap,
+			Supervisor:             env.sup,
+			MomentumVM:             env.mvm,
+			Params:                 env.params,
+			Clock:                  env.clock,
+			TxBroadcastFlushWindow: flushWindow,
+			SealVerifier:           nopSealVerifier{},
 		})
 		if err != nil {
 			t.Fatalf("NewProtocolManager: %v", err)
@@ -302,15 +302,15 @@ func TestTxBroadcastCoalescingSingleTxPromptFlushAndDedup(t *testing.T) {
 	defer env.close()
 
 	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
-		MomentumPool:                           env.mp,
-		NomStore:                               env.nomStore,
-		AccountPool:                            env.ap,
-		Supervisor:                             env.sup,
-		MomentumVM:                             env.mvm,
-		Params:                                 env.params,
-		Clock:                                  env.clock,
-		TxBroadcastFlushWindow:                 20 * time.Millisecond,
-		InsecureSkipSealVerificationForTesting: true,
+		MomentumPool:           env.mp,
+		NomStore:               env.nomStore,
+		AccountPool:            env.ap,
+		Supervisor:             env.sup,
+		MomentumVM:             env.mvm,
+		Params:                 env.params,
+		Clock:                  env.clock,
+		TxBroadcastFlushWindow: 20 * time.Millisecond,
+		SealVerifier:           nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -413,15 +413,15 @@ func TestTxBroadcastBulkEnqueueEnforcesPendingLimitAndFIFOOrder(t *testing.T) {
 		defer env.close()
 
 		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
-			MomentumPool:                           env.mp,
-			NomStore:                               env.nomStore,
-			AccountPool:                            env.ap,
-			Supervisor:                             env.sup,
-			MomentumVM:                             env.mvm,
-			Params:                                 env.params,
-			Clock:                                  env.clock,
-			TxBroadcastFlushWindow:                 25 * time.Millisecond,
-			InsecureSkipSealVerificationForTesting: true,
+			MomentumPool:           env.mp,
+			NomStore:               env.nomStore,
+			AccountPool:            env.ap,
+			Supervisor:             env.sup,
+			MomentumVM:             env.mvm,
+			Params:                 env.params,
+			Clock:                  env.clock,
+			TxBroadcastFlushWindow: 25 * time.Millisecond,
+			SealVerifier:           nopSealVerifier{},
 		})
 		if err != nil {
 			t.Fatalf("NewProtocolManager: %v", err)
@@ -531,15 +531,15 @@ func TestTxBroadcastBulkEnqueueEnforcesPendingLimitAndFIFOOrder(t *testing.T) {
 		defer env.close()
 
 		pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
-			MomentumPool:                           env.mp,
-			NomStore:                               env.nomStore,
-			AccountPool:                            env.ap,
-			Supervisor:                             env.sup,
-			MomentumVM:                             env.mvm,
-			Params:                                 env.params,
-			Clock:                                  env.clock,
-			TxBroadcastFlushWindow:                 1 * time.Millisecond,
-			InsecureSkipSealVerificationForTesting: true,
+			MomentumPool:           env.mp,
+			NomStore:               env.nomStore,
+			AccountPool:            env.ap,
+			Supervisor:             env.sup,
+			MomentumVM:             env.mvm,
+			Params:                 env.params,
+			Clock:                  env.clock,
+			TxBroadcastFlushWindow: 1 * time.Millisecond,
+			SealVerifier:           nopSealVerifier{},
 		})
 		if err != nil {
 			t.Fatalf("NewProtocolManager: %v", err)
@@ -655,15 +655,15 @@ func TestTxBroadcastPreDPBypassesCoalescerForLegacyInterop(t *testing.T) {
 	defer env.close()
 
 	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
-		MomentumPool:                           env.mp,
-		NomStore:                               env.nomStore,
-		AccountPool:                            env.ap,
-		Supervisor:                             env.sup,
-		MomentumVM:                             env.mvm,
-		Params:                                 env.params,
-		Clock:                                  env.clock,
-		TxBroadcastFlushWindow:                 250 * time.Millisecond, // deliberately long to prove immediate bypass
-		InsecureSkipSealVerificationForTesting: true,
+		MomentumPool:           env.mp,
+		NomStore:               env.nomStore,
+		AccountPool:            env.ap,
+		Supervisor:             env.sup,
+		MomentumVM:             env.mvm,
+		Params:                 env.params,
+		Clock:                  env.clock,
+		TxBroadcastFlushWindow: 250 * time.Millisecond, // deliberately long to prove immediate bypass
+		SealVerifier:           nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -754,14 +754,14 @@ func TestTxBroadcastPreDPBulkRelayDoesNotDisconnectHealthyPeer(t *testing.T) {
 	defer env.close()
 
 	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
-		MomentumPool:                           env.mp,
-		NomStore:                               env.nomStore,
-		AccountPool:                            env.ap,
-		Supervisor:                             env.sup,
-		MomentumVM:                             env.mvm,
-		Params:                                 env.params,
-		Clock:                                  env.clock,
-		InsecureSkipSealVerificationForTesting: true,
+		MomentumPool: env.mp,
+		NomStore:     env.nomStore,
+		AccountPool:  env.ap,
+		Supervisor:   env.sup,
+		MomentumVM:   env.mvm,
+		Params:       env.params,
+		Clock:        env.clock,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -877,15 +877,15 @@ func TestTxBroadcastMultiBlockOverflowDoesNotEnqueueEmptyFrame(t *testing.T) {
 	defer env.close()
 
 	pm, err := protocol.NewProtocolManager(protocol.ManagerConfig{
-		MomentumPool:                           env.mp,
-		NomStore:                               env.nomStore,
-		AccountPool:                            env.ap,
-		Supervisor:                             env.sup,
-		MomentumVM:                             env.mvm,
-		Params:                                 env.params,
-		Clock:                                  env.clock,
-		TxBroadcastFlushWindow:                 -1, // immediate broadcastTxsNow multi-block path
-		InsecureSkipSealVerificationForTesting: true,
+		MomentumPool:           env.mp,
+		NomStore:               env.nomStore,
+		AccountPool:            env.ap,
+		Supervisor:             env.sup,
+		MomentumVM:             env.mvm,
+		Params:                 env.params,
+		Clock:                  env.clock,
+		TxBroadcastFlushWindow: -1, // immediate broadcastTxsNow multi-block path
+		SealVerifier:           nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)

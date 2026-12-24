@@ -164,41 +164,25 @@ func SameSealVerifier(a, b SealVerifier) bool {
 }
 
 // Seal-authentication configuration errors returned (wrapped) by
-// ResolveSealVerifier and therefore by pipeline.New,
+// RequireSealVerifier and therefore by pipeline.New,
 // protocol.NewReorgManager and protocol.NewProtocolManager.
 var (
-	// ErrSealVerifierRequired reports a nil or typed-nil SealVerifier without
-	// the InsecureSkipSealVerificationForTesting opt-out. Without a
-	// SealVerifier, momentum import would skip
+	// ErrSealVerifierRequired reports a nil or typed-nil SealVerifier. Without
+	// a SealVerifier, momentum import would skip
 	// verifier.VerifyMomentumTransaction and so never check that a momentum's
 	// producer was elected for its slot.
-	ErrSealVerifierRequired = errors.New("consensus: SealVerifier is required to authenticate momentum producers (a nil or typed-nil SealVerifier is permitted only with InsecureSkipSealVerificationForTesting)")
-	// ErrSealVerifierConflict reports InsecureSkipSealVerificationForTesting
-	// set together with a non-nil SealVerifier, which is ambiguous about
-	// whether seals are checked.
-	ErrSealVerifierConflict = errors.New("consensus: InsecureSkipSealVerificationForTesting must not be combined with a non-nil SealVerifier")
+	ErrSealVerifierRequired = errors.New("consensus: SealVerifier is required to authenticate momentum producers")
 )
 
-// ResolveSealVerifier validates a constructor's (SealVerifier,
-// InsecureSkipSealVerificationForTesting) pair and returns the verifier the
-// constructed component must use:
-//   - usable verifier, insecureSkip false: returns v.
-//   - nil or typed-nil verifier, insecureSkip false: ErrSealVerifierRequired.
-//   - nil or typed-nil verifier, insecureSkip true: returns an untyped nil, so
-//     downstream `!= nil` guards never invoke methods on a typed-nil value.
-//   - usable verifier, insecureSkip true: ErrSealVerifierConflict.
-func ResolveSealVerifier(v SealVerifier, insecureSkip bool) (SealVerifier, error) {
-	isNil := IsNilSealVerifier(v)
-	switch {
-	case !isNil && insecureSkip:
-		return nil, ErrSealVerifierConflict
-	case isNil && !insecureSkip:
+// RequireSealVerifier validates that a constructor's SealVerifier is neither
+// untyped nil nor a typed-nil value (pointer, map, slice, func, chan,
+// interface, or unsafe.Pointer) and returns v unchanged, or
+// ErrSealVerifierRequired when absent.
+func RequireSealVerifier(v SealVerifier) (SealVerifier, error) {
+	if IsNilSealVerifier(v) {
 		return nil, ErrSealVerifierRequired
-	case isNil:
-		return nil, nil
-	default:
-		return v, nil
 	}
+	return v, nil
 }
 
 // PillarEpochStat summarizes a single pillar's momentum participation and

@@ -569,7 +569,7 @@ func TestDownloaderKeepsOriginWhenBatchBecameCanonical(t *testing.T) {
 			Params:       env.params,
 			Clock:        env.clock,
 
-			InsecureSkipSealVerificationForTesting: true,
+			SealVerifier: nopSealVerifier{},
 		})
 		if err != nil {
 			t.Fatalf("NewReorgManager: %v", err)

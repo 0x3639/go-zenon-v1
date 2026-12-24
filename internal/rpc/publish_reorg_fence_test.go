@@ -12,6 +12,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/protocol"
 	"github.com/0x3639/go-zenon-v1/internal/rpc"
@@ -164,7 +165,7 @@ func TestPublishRawTransactionReorgFenceRetriesStateDependentChecks(t *testing.T
 					Params:       env.params,
 					Clock:        env.clock,
 
-					InsecureSkipSealVerificationForTesting: true,
+					SealVerifier: nopSealVerifier{},
 				})
 				if err != nil {
 					t.Fatalf("NewProtocolManager: %v", err)
@@ -361,7 +362,7 @@ func TestPublishRawTransactionSubmitTxJoinsEnclosingTicket(t *testing.T) {
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -433,4 +434,14 @@ func TestPublishRawTransactionSubmitTxJoinsEnclosingTicket(t *testing.T) {
 	if n != 2 || !uncommittedContains(env.ap, send) {
 		t.Fatalf("submits=%d inPool=%v, want the fenced first submit re-run once and admitted", n, uncommittedContains(env.ap, send))
 	}
+}
+
+// nopSealVerifier is a test-only engine.SealVerifier that accepts any producer
+// seal for synthetic fixtures not produced by an elected pillar, while still
+// enforcing momentum hash and Ed25519 signature verification in MomentumVM.
+type nopSealVerifier struct{}
+
+func (nopSealVerifier) VerifySeal(_ *chain.MomentumStore, _ *nom.Momentum) error { return nil }
+func (nopSealVerifier) MaxReorgDepth(frontier, finalized uint64) uint64 {
+	return engine.EffectiveMaxReorgDepth(frontier, finalized)
 }

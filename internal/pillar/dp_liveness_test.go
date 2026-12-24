@@ -215,7 +215,7 @@ func newDPNodeHarness(t *testing.T, producer *wallet.KeyPair, funded []*wallet.K
 		Clock:        clk,
 		MinPeers:     1,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
