@@ -161,7 +161,7 @@ func (m *UpdateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Acc
 	}
 
 	epoch := uint64(lastEpoch.LastEpoch)
-	epochStart, epochEnd := ticker.ToTimeUnix(epoch)
+	epochStart, epochEnd := ticker.EpochBoundsInt64(epoch)
 	totalZnn, totalQsr := resolved.LiquidityRewardForEpoch(epoch)
 
 	li, err := GetLiquidityInfo(ctx)

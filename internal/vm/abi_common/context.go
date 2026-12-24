@@ -8,6 +8,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
@@ -174,44 +175,38 @@ func CheckSporkAuthorityReceive(params *common.ProtocolParams, frontier *nom.Mom
 	return nil
 }
 
-// EpochTickerFromContext resolves the active daily EpochTicker from ctx,
+// EpochTickerFromContext resolves the canonical election.Ticker from ctx,
 // checking EpochStatsProvider, ProtocolParams, and genesis momentum (height 1)
 // in order.
-func EpochTickerFromContext(ctx VmContext) (EpochTicker, error) {
+func EpochTickerFromContext(ctx VmContext) (election.Ticker, error) {
 	if ctx == nil {
-		return EpochTicker{}, vmerr.InternalError(errors.New("abi_common: nil vm context"))
+		return election.Ticker{}, vmerr.InternalError(errors.New("abi_common: nil vm context"))
 	}
 	if provider := ctx.EpochStatsProvider(); provider != nil {
 		tk := provider.EpochTicker()
-		dur := tk.EpochDuration
-		if dur == 0 {
-			dur = SecsInDay
+		if tk.EpochDuration == 0 {
+			tk.EpochDuration = SecsInDay
 		}
-		return EpochTicker{
-			GenesisTs:       int64(tk.GenesisTs),
-			TickDurationSec: dur,
-		}, nil
+		return tk, nil
 	}
 	if params := ctx.Params(); params != nil && params.GenesisTimestampSec() > 0 {
-		return NewEpochTickerFromParams(params), nil
+		return election.NewTickerFromParams(params), nil
 	}
 	if ms := ctx.GetMomentumStore(); ms != nil {
 		gen, err := ms.ByHeight(1)
 		if err != nil {
-			return EpochTicker{}, vmerr.InternalError(err)
+			return election.Ticker{}, vmerr.InternalError(err)
 		}
 		if gen != nil {
-			dur := SecsInDay
-			if params := ctx.Params(); params != nil && params.Config().EpochDurationSec > 0 {
-				dur = params.Config().EpochDurationSec
-			}
-			return EpochTicker{
-				GenesisTs:       int64(gen.TimestampUnix),
-				TickDurationSec: dur,
-			}, nil
+			tk := election.NewTickerFromParams(ctx.Params())
+			tk.GenesisTs = gen.TimestampUnix
+			return tk, nil
 		}
 	}
-	return NewEpochTicker(0), nil
+	if params := ctx.Params(); params != nil {
+		return election.NewTickerFromParams(params), nil
+	}
+	return election.NewTicker(0), nil
 }
 
 // getStorageRaw reads key from ctx and normalizes absent / storage.ErrNotFound

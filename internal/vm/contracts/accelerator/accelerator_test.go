@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -856,5 +857,31 @@ func TestVoteByProdAddressDeterministicSelectionOrder(t *testing.T) {
 	voteNameData, _ := accelerator.ABI().PackMethod("VoteByName", projID, "Corrupt", accelerator.VoteYes)
 	if _, err := voteNameM.ReceiveBlock(ctxCorrupt, &nom.AccountBlock{Address: sharedProd, Data: voteNameData}); !vmerr.IsInternalError(err) {
 		t.Fatalf("VoteByName on corrupt PillarContract = %v, want InternalError", err)
+	}
+}
+
+func TestIsAcceleratorRunningExtremeTimestamps(t *testing.T) {
+	t.Parallel()
+
+	const genesisTs = int64(1_700_000_000)
+	params := common.AlphanetParams().WithGenesis(genesisTs, types.DefaultSporkAddress)
+	dur := uint64(params.Config().AcceleratorDurationSec)
+
+	// Exact end boundary is inclusive; +1 is ended.
+	ctxAtEnd := newAccelTestCtx(100, uint64(genesisTs)+dur, params)
+	if ok, err := accelerator.IsAcceleratorRunning(ctxAtEnd, params); err != nil || !ok {
+		t.Fatalf("IsAcceleratorRunning(at end) = (%v, %v), want (true, nil)", ok, err)
+	}
+	ctxAfterEnd := newAccelTestCtx(100, uint64(genesisTs)+dur+1, params)
+	if ok, err := accelerator.IsAcceleratorRunning(ctxAfterEnd, params); err != nil || ok {
+		t.Fatalf("IsAcceleratorRunning(after end) = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// Timestamps >= 2^63 must NOT wrap negative and falsely report running.
+	for _, ts := range []uint64{1 << 63, math.MaxUint64} {
+		ctxHigh := newAccelTestCtx(100, ts, params)
+		if ok, err := accelerator.IsAcceleratorRunning(ctxHigh, params); err != nil || ok {
+			t.Fatalf("IsAcceleratorRunning(ts=%d) = (%v, %v), want (false, nil)", ts, ok, err)
+		}
 	}
 }

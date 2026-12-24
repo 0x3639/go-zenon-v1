@@ -6,10 +6,10 @@ import (
 	"errors"
 	"math"
 	"testing"
-	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/election"
 	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
@@ -117,25 +117,54 @@ func TestCommonSelectorsMatchSHA3(t *testing.T) {
 func TestEpochTickerAndEmissionsTable(t *testing.T) {
 	t.Parallel()
 
-	const t0 int64 = 1_637_755_200
-	tk := abi_common.NewEpochTicker(t0)
+	const t0 uint64 = 1_637_755_200
+	tk := election.NewTicker(t0)
 
-	// ToTick(t): <= T0 returns 0; else floor((t - T0)/86400).
-	if got := tk.ToTick(time.Unix(t0-100, 0)); got != 0 {
-		t.Fatalf("ToTick(t0-100) = %d, want 0", got)
+	// ToEpochClamped: <= T0 returns 0; else floor((t - T0)/86400).
+	if got := tk.ToEpochClamped(t0 - 100); got != 0 {
+		t.Fatalf("ToEpochClamped(t0-100) = %d, want 0", got)
 	}
-	if got := tk.ToTick(time.Unix(t0, 0)); got != 0 {
-		t.Fatalf("ToTick(t0) = %d, want 0", got)
+	if got := tk.ToEpochClamped(t0); got != 0 {
+		t.Fatalf("ToEpochClamped(t0) = %d, want 0", got)
 	}
-	if got := tk.ToTick(time.Unix(t0+86_399, 0)); got != 0 {
-		t.Fatalf("ToTick(t0+86399) = %d, want 0", got)
+	if got := tk.ToEpochClamped(t0 + 86_399); got != 0 {
+		t.Fatalf("ToEpochClamped(t0+86399) = %d, want 0", got)
 	}
-	if got := tk.ToTick(time.Unix(t0+86_400, 0)); got != 1 {
-		t.Fatalf("ToTick(t0+86400) = %d, want 1", got)
+	if got := tk.ToEpochClamped(t0 + 86_400); got != 1 {
+		t.Fatalf("ToEpochClamped(t0+86400) = %d, want 1", got)
 	}
-	start, end := tk.ToTime(3)
-	if start.Unix() != t0+3*86_400 || end.Unix() != t0+4*86_400 {
-		t.Fatalf("ToTime(3) = [%d, %d), want [%d, %d)", start.Unix(), end.Unix(), t0+3*86_400, t0+4*86_400)
+	start, end := tk.EpochBoundsInt64(3)
+	if start != int64(t0+3*86_400) || end != int64(t0+4*86_400) {
+		t.Fatalf("EpochBoundsInt64(3) = [%d, %d), want [%d, %d)", start, end, t0+3*86_400, t0+4*86_400)
+	}
+
+	// Extreme-epoch CheckAndPerformUpdateEpochRecord never wraps negative or overflows.
+	paramsExtreme := common.AlphanetParams().WithGenesis(int64(t0), types.DefaultSporkAddress)
+	ctxExtreme := newMockVmContext(types.StakeContract, &nom.Momentum{Height: 500, TimestampUnix: math.MaxUint64}, paramsExtreme)
+	leMax := &abi_common.LastEpochUpdate{LastEpoch: math.MaxInt64}
+	if err := abi_common.CheckAndPerformUpdateEpochRecord(ctxExtreme, leMax); !errors.Is(err, vmerr.ErrEpochUpdateTooRecent) {
+		t.Fatalf("CheckAndPerformUpdateEpochRecord(MaxInt64) = %v, want ErrEpochUpdateTooRecent", err)
+	}
+	// Epoch whose end timestamp exceeds MaxUint64 must NOT appear due even at now=MaxUint64.
+	leHuge := &abi_common.LastEpochUpdate{LastEpoch: math.MaxInt64 / 100}
+	if err := abi_common.CheckAndPerformUpdateEpochRecord(ctxExtreme, leHuge); !errors.Is(err, vmerr.ErrEpochUpdateTooRecent) {
+		t.Fatalf("CheckAndPerformUpdateEpochRecord(huge epoch) = %v, want ErrEpochUpdateTooRecent", err)
+	}
+
+	// EpochTickerFromContext preserves custom EpochDurationSec even when GenesisTimestampSec == 0.
+	customDurParams, err := common.AlphanetParams().With(func(c *common.ProtocolParamsConfig) {
+		c.GenesisTimestampSec = 0
+		c.EpochDurationSec = 7_200
+		c.TicksPerEpoch = 24
+		c.MomentumsPerEpoch = 720
+	})
+	if err != nil {
+		t.Fatalf("params.With: %v", err)
+	}
+	ctxZeroGen := newMockVmContext(types.StakeContract, &nom.Momentum{Height: 1, TimestampUnix: 10_000}, customDurParams)
+	resolvedTk, err := abi_common.EpochTickerFromContext(ctxZeroGen)
+	if err != nil || resolvedTk.GenesisTs != 0 || resolvedTk.EpochDuration != 7_200 {
+		t.Fatalf("EpochTickerFromContext(zero genesis, custom dur) = (%+v, %v), want GenesisTs=0 EpochDuration=7200", resolvedTk, err)
 	}
 
 	// Spot-check exact ZNN & QSR emissions across all schedule boundaries (spec/06 §1.1).

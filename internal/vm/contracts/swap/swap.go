@@ -343,7 +343,7 @@ func (m *RetrieveAssetsMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 	if err != nil {
 		return nil, err
 	}
-	epoch := ticker.ToTickUnix(int64(frontier.TimestampUnix))
+	epoch := ticker.ToEpochClamped(frontier.TimestampUnix)
 	znnOut, qsrOut := ApplyDecay(epoch, deposit.Znn, deposit.Qsr, params)
 
 	var blocks []*nom.AccountBlock
