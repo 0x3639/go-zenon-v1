@@ -1326,3 +1326,211 @@ func TestP5_20_SetTokenTuplePreservesRawZTSAndUpdateExactStringMatch(t *testing.
 		t.Fatalf("post-DP revoked entry on mismatched-case tuple should be pruned, got err=%v", err)
 	}
 }
+
+func TestLiquidityStakeAndUpdateOverflowPolicy(t *testing.T) {
+	t.Parallel()
+
+	const t0 uint64 = 1_700_000_000
+	full := NewFullContract(nil)
+	admin := types.InitialBridgeAdministrator
+	user := liqAddr(201)
+	lpToken := liqZTS(0xc1)
+	cfg := common.AlphanetParams().Config()
+	dur12 := 12 * cfg.StakeTimeUnitSec
+	stkData, err := ABI().PackMethod("LiquidityStake", dur12)
+	if err != nil {
+		t.Fatalf("PackMethod LiquidityStake: %v", err)
+	}
+
+	// Valid amount < 2^255-1 whose 12x weighted product overflows 2^256 (3 * 2^256).
+	amt254 := common.Uint256{0, 0, 0, uint64(1) << 62}
+	wantWrapped, ov := amt254.Mul(common.FromUint64(12))
+	if !ov {
+		t.Fatal("expected 12 * 2^254 to overflow Uint256")
+	}
+
+	setupStakeCtx := func(hardened bool) *liqVmCtx {
+		ctx := newLiqVmCtx(500, t0+1000, nil)
+		if hardened {
+			ctx.sporks[types.DynamicPlasmaSpork] = true
+		}
+		if err := SaveLiquidityInfo(ctx, &LiquidityInfo{
+			Administrator: admin,
+			TokenTuples: []TokenTuple{{
+				TokenStandard: lpToken.String(),
+				ZnnPercentage: 10_000,
+				QsrPercentage: 10_000,
+				MinAmount:     common.FromUint64(1),
+			}},
+		}); err != nil {
+			t.Fatalf("SaveLiquidityInfo: %v", err)
+		}
+		return ctx
+	}
+
+	stakeBlk := &nom.AccountBlock{
+		Hash:          liqHash(201),
+		Address:       user,
+		TokenStandard: lpToken,
+		Amount:        amt254,
+		Data:          stkData,
+	}
+
+	// 1. LiquidityStake wraps WeightedAmount mod 2^256 both pre- and post-DynamicPlasmaSpork
+	//    (matching go-zenon PR #359).
+	for _, hardened := range []bool{false, true} {
+		ctx := setupStakeCtx(hardened)
+		if _, err := execLiq(t, full, ctx, SelectorLiquidityStake, stakeBlk); err != nil {
+			t.Fatalf("LiquidityStake weighted overflow (hardened=%v) = %v, want wrap nil", hardened, err)
+		}
+		gotEntry, err := GetLiquidityStakeEntry(ctx, user, liqHash(201))
+		if err != nil || gotEntry.WeightedAmount != wantWrapped {
+			t.Fatalf("WeightedAmount (hardened=%v) = (%s, %v), want %s", hardened, gotEntry.WeightedAmount, err, wantWrapped)
+		}
+	}
+
+	findMint := func(emitted []*nom.AccountBlock, zts types.ZenonTokenStandard) (token.MintParam, bool) {
+		for _, blk := range emitted {
+			if blk.ToAddress == types.TokenContract && len(blk.Data) >= 4 {
+				var mp token.MintParam
+				if err := token.ABI().UnpackMethod(&mp, "Mint", blk.Data); err == nil && mp.TokenStandard == zts {
+					return mp, true
+				}
+			}
+		}
+		return token.MintParam{}, false
+	}
+
+	maxU := common.MaxUint256()
+	e0Z, e0Q := common.AlphanetParams().LiquidityRewardForEpoch(0)
+	updateTs := t0 + abi_common.SecsInDay + uint64(abi_common.EpochUpdateGracePeriodSec)
+
+	setupUpdateCtx := func(hardened bool, znnRew, qsrRew common.Uint256, withStaker bool) *liqVmCtx {
+		ctx := newLiqVmCtx(10_000, updateTs, nil)
+		if hardened {
+			ctx.sporks[types.DynamicPlasmaSpork] = true
+		}
+		var tuples []TokenTuple
+		if withStaker {
+			tuples = []TokenTuple{{
+				TokenStandard: lpToken.String(),
+				ZnnPercentage: 10_000,
+				QsrPercentage: 10_000,
+				MinAmount:     common.FromUint64(1),
+			}}
+		}
+		if err := SaveLiquidityInfo(ctx, &LiquidityInfo{
+			Administrator: admin,
+			ZnnReward:     znnRew,
+			QsrReward:     qsrRew,
+			TokenTuples:   tuples,
+		}); err != nil {
+			t.Fatalf("SaveLiquidityInfo: %v", err)
+		}
+		if !znnRew.IsZero() {
+			if err := ctx.AddBalance(types.ZnnTokenStandard, znnRew); err != nil {
+				t.Fatalf("AddBalance(ZNN): %v", err)
+			}
+		}
+		if !qsrRew.IsZero() {
+			if err := ctx.AddBalance(types.QsrTokenStandard, qsrRew); err != nil {
+				t.Fatalf("AddBalance(QSR): %v", err)
+			}
+		}
+		if withStaker {
+			if err := SaveLiquidityStakeEntry(ctx, &LiquidityStakeEntry{
+				StakeAddress:   user,
+				Id:             liqHash(202),
+				Amount:         common.FromUint64(100),
+				TokenStandard:  lpToken,
+				WeightedAmount: common.FromUint64(100),
+				StartTime:      int64(t0),
+				ExpirationTime: int64(t0 + 2*abi_common.SecsInDay),
+			}); err != nil {
+				t.Fatalf("SaveLiquidityStakeEntry: %v", err)
+			}
+		}
+		return ctx
+	}
+
+	// 2. Staker share overflow (zShareBig >= 2^256 and qShareBig >= 2^256 independently):
+	//    pre-spork wraps mod 2^256 via AddReward; post-spork rejects with ErrInvalidTokenOrAmount
+	//    (matching go-zenon PR #359 addReward).
+	shareCases := []struct {
+		name           string
+		znnRew, qsrRew common.Uint256
+		wantZ, wantQ   common.Uint256
+	}{
+		{
+			name:   "ZNN share overflow",
+			znnRew: maxU, qsrRew: common.ZeroUint256(),
+			wantZ: func() common.Uint256 { v, _ := e0Z.Add(maxU); return v }(),
+			wantQ: e0Q,
+		},
+		{
+			name:   "QSR share overflow",
+			znnRew: common.ZeroUint256(), qsrRew: maxU,
+			wantZ: e0Z,
+			wantQ: func() common.Uint256 { v, _ := e0Q.Add(maxU); return v }(),
+		},
+	}
+	for _, tc := range shareCases {
+		ctxPre := setupUpdateCtx(false, tc.znnRew, tc.qsrRew, true)
+		if _, err := execLiq(t, full, ctxPre, SelectorUpdate, &nom.AccountBlock{
+			Address: admin, Data: abi_common.PackUpdate(),
+		}); err != nil {
+			t.Fatalf("pre-spork %s = %v, want wrap nil", tc.name, err)
+		}
+		dep, err := abi_common.GetRewardDeposit(ctxPre, user)
+		if err != nil || dep.Znn != tc.wantZ || dep.Qsr != tc.wantQ {
+			t.Fatalf("pre-spork %s deposit = (%+v, %v), want (%s, %s)", tc.name, dep, err, tc.wantZ, tc.wantQ)
+		}
+
+		ctxPost := setupUpdateCtx(true, tc.znnRew, tc.qsrRew, true)
+		if _, err := execLiq(t, full, ctxPost, SelectorUpdate, &nom.AccountBlock{
+			Address: admin, Data: abi_common.PackUpdate(),
+		}); !errors.Is(err, vmerr.ErrInvalidTokenOrAmount) {
+			t.Fatalf("post-spork %s = %v, want ErrInvalidTokenOrAmount", tc.name, err)
+		}
+	}
+
+	// 3. Remainder mint overflow (0 stakers, ZNN & QSR both overflow 2^256):
+	//    wraps mod 2^256 BOTH pre- and post-spork (matching go-zenon PR #359).
+	wantRemZnn, _ := e0Z.Add(maxU)
+	wantRemQsr, _ := e0Q.Add(maxU)
+	for _, hardened := range []bool{false, true} {
+		updCtx := setupUpdateCtx(hardened, maxU, maxU, false)
+		emitted, err := execLiq(t, full, updCtx, SelectorUpdate, &nom.AccountBlock{
+			Address: admin, Data: abi_common.PackUpdate(),
+		})
+		if err != nil {
+			t.Fatalf("Liquidity.Update remainder overflow (hardened=%v) = %v, want wrap nil", hardened, err)
+		}
+		if mz, ok := findMint(emitted, types.ZnnTokenStandard); !ok || mz.Amount != wantRemZnn {
+			t.Fatalf("remainder ZNN mint (hardened=%v) = (ok=%v, amt=%s), want %s", hardened, ok, mz.Amount, wantRemZnn)
+		}
+		if mq, ok := findMint(emitted, types.QsrTokenStandard); !ok || mq.Amount != wantRemQsr {
+			t.Fatalf("remainder QSR mint (hardened=%v) = (ok=%v, amt=%s), want %s", hardened, ok, mq.Amount, wantRemQsr)
+		}
+	}
+
+	// 4. Exact 2^256 remainder (0 stakers, remZnnBig == 2^256 and remQsrBig == 2^256):
+	//    wrapped uint256 is 0, but Sign() > 0 MUST still emit zero-amount Token.Mint descendants.
+	exactCompZ, _ := common.ZeroUint256().Sub(e0Z)
+	exactCompQ, _ := common.ZeroUint256().Sub(e0Q)
+	for _, hardened := range []bool{false, true} {
+		updCtx := setupUpdateCtx(hardened, exactCompZ, exactCompQ, false)
+		emitted, err := execLiq(t, full, updCtx, SelectorUpdate, &nom.AccountBlock{
+			Address: admin, Data: abi_common.PackUpdate(),
+		})
+		if err != nil {
+			t.Fatalf("Liquidity.Update exact 2^256 remainder (hardened=%v) = %v, want nil", hardened, err)
+		}
+		if mz, ok := findMint(emitted, types.ZnnTokenStandard); !ok || !mz.Amount.IsZero() {
+			t.Fatalf("exact 2^256 ZNN mint (hardened=%v) = (ok=%v, amt=%s), want emitted zero mint", hardened, ok, mz.Amount)
+		}
+		if mq, ok := findMint(emitted, types.QsrTokenStandard); !ok || !mq.Amount.IsZero() {
+			t.Fatalf("exact 2^256 QSR mint (hardened=%v) = (ok=%v, amt=%s), want emitted zero mint", hardened, ok, mq.Amount)
+		}
+	}
+}

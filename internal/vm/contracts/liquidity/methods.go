@@ -453,10 +453,7 @@ func (m *LiquidityStakeMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 
 	cfg := abi_common.ResolveParams(params).Config()
 	units := uint64(dur / cfg.StakeTimeUnitSec) // 1..12 linear multiplier
-	weighted, ov := sendBlock.Amount.Mul(common.FromUint64(units))
-	if ov {
-		return nil, errUint256Overflow
-	}
+	weighted := abi_common.WrapMulUint256(sendBlock.Amount, common.FromUint64(units))
 
 	now := int64(frontier.TimestampUnix)
 	entry := &LiquidityStakeEntry{

@@ -260,8 +260,6 @@ func ABI() abi.ABI {
 	return bridgeABIOnce()
 }
 
-var errUint256Overflow = errors.New("bridge: uint256 arithmetic overflow")
-
 // -----------------------------------------------------------------------------
 // Storage Key Builders (spec/07 §5.1)
 // -----------------------------------------------------------------------------

@@ -31,11 +31,6 @@ var (
 	SelectorSetVariables = [4]byte{0x15, 0xdb, 0x38, 0x94} // SetVariables(uint64,uint64,uint64,uint8,uint8)
 )
 
-var (
-	errPlasmaOverflow  = errors.New("plasma: fused amount uint256 overflow")
-	errPlasmaUnderflow = errors.New("plasma: fused amount uint256 underflow")
-)
-
 const plasmaABISchemaJSON = `[
 	{"type":"function","name":"Fuse","inputs":[
 		{"name":"address","type":"address"}
@@ -191,18 +186,25 @@ func GetFusedAmount(ctx abi_common.VmContext, beneficiary types.Address) (common
 	return fa.Amount, nil
 }
 
-// SaveFusedAmount encodes and writes [0x02] || beneficiary (32-byte BE ABI uint256),
-// or deletes [0x02] || beneficiary when amount == 0 (spec/06 §2.1, §2.2).
-func SaveFusedAmount(ctx abi_common.VmContext, beneficiary types.Address, amount common.Uint256) error {
+// putFusedAmount encodes and unconditionally writes [0x02] || beneficiary
+// (32-byte BE ABI uint256), even when amount == 0, matching go-zenon Fuse.
+func putFusedAmount(ctx abi_common.VmContext, beneficiary types.Address, amount common.Uint256) error {
 	k := FusedAmountKey(beneficiary)
-	if amount.IsZero() {
-		return ctx.DeleteStorage(k[:])
-	}
 	packed, err := ABI().PackVariable("fusedAmount", amount)
 	if err != nil {
 		return err
 	}
 	return ctx.SetStorage(k[:], packed)
+}
+
+// SaveFusedAmount encodes and writes [0x02] || beneficiary (32-byte BE ABI uint256),
+// or deletes [0x02] || beneficiary when amount == 0 (spec/06 §2.1, §2.2).
+func SaveFusedAmount(ctx abi_common.VmContext, beneficiary types.Address, amount common.Uint256) error {
+	if amount.IsZero() {
+		k := FusedAmountKey(beneficiary)
+		return ctx.DeleteStorage(k[:])
+	}
+	return putFusedAmount(ctx, beneficiary, amount)
 }
 
 // GetPlasmaVariables loads [0x03] plasmaVariables, returning the configured
@@ -335,6 +337,12 @@ func (m *FuseMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Accou
 	}
 	expOffset := abi_common.ResolveParams(params).Config().FuseExpirationMomentums
 
+	curFused, err := GetFusedAmount(ctx, beneficiary)
+	if err != nil {
+		return nil, err
+	}
+	nextFused := abi_common.WrapAddUint256(curFused, sendBlock.Amount)
+
 	info := &FusionInfo{
 		Owner:            sendBlock.Address,
 		Id:               sendBlock.Hash,
@@ -345,16 +353,10 @@ func (m *FuseMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.Accou
 	if err := SaveFusionInfo(ctx, info); err != nil {
 		return nil, err
 	}
-
-	curFused, err := GetFusedAmount(ctx, beneficiary)
-	if err != nil {
-		return nil, err
-	}
-	nextFused, overflow := curFused.Add(sendBlock.Amount)
-	if overflow {
-		return nil, errPlasmaOverflow
-	}
-	if err := SaveFusedAmount(ctx, beneficiary, nextFused); err != nil {
+	// Match go-zenon Fuse: always write the ABI-packed fusedAmount (32 zero
+	// bytes if curFused+amount wraps to exactly 0 mod 2^256); only CancelFuse
+	// deletes [0x02] || beneficiary when the balance reaches 0.
+	if err := putFusedAmount(ctx, beneficiary, nextFused); err != nil {
 		return nil, err
 	}
 	return nil, nil
@@ -420,11 +422,9 @@ func (m *CancelFuseMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom
 	if err != nil {
 		return nil, vmerr.InternalError(err)
 	}
-	// Pre-spork matches go-zenon CancelFuseMethod.ReceiveBlock + math.U256 ABI pack;
-	// post-spork rejects fused-amount underflow (#160).
-	nextFused, underflow := curFused.Sub(info.Amount)
-	if abi_common.IsConsensusHardeningEnforced(ctx) && underflow {
-		return nil, vmerr.ErrInsufficientBalance
+	nextFused, err := abi_common.SubUint256(ctx, curFused, info.Amount, vmerr.ErrInsufficientBalance)
+	if err != nil {
+		return nil, err
 	}
 	// Deletes [0x02] || beneficiary when nextFused == 0 so ChainCache writes [] zero-marker.
 	if err := SaveFusedAmount(ctx, info.Beneficiary, nextFused); err != nil {

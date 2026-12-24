@@ -187,10 +187,11 @@ func listStakeEntriesWithPrefix(ctx abi_common.VmContext, prefix []byte) ([]*Sta
 	return out, nil
 }
 
-// ComputeWeightedAmount computes ((9 + months) * amount) / 10 using exact
-// 512-bit intermediate arithmetic (TruncDiv; spec/06 §6).
+// ComputeWeightedAmount computes ((9 + months) * amount) / 10 mod 2^256 using
+// exact 512-bit intermediate arithmetic (TruncDiv + legacy math.U256 ABI pack;
+// spec/06 §6).
 func ComputeWeightedAmount(amount common.Uint256, months uint64) (common.Uint256, error) {
-	return amount.MulDiv(common.FromUint64(9+months), common.FromUint64(10))
+	return abi_common.WrapMulDivUint256(amount, common.FromUint64(9+months), common.FromUint64(10))
 }
 
 // -----------------------------------------------------------------------------

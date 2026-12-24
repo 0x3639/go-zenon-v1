@@ -406,3 +406,50 @@ func TestListStakeEntriesByAddressBoundedPrefix(t *testing.T) {
 		t.Fatalf("unseenAddr: empty=%d visited=%d err=%v, want 0/0/nil", len(empty), len(spy.visitedKeys), err)
 	}
 }
+
+func TestStakeWeightedAmountOverflowPolicy(t *testing.T) {
+	t.Parallel()
+
+	params := common.AlphanetParams()
+	c := stake.NewContract(params)
+	stakeM, _ := c.GetMethod(stake.SelectorStake)
+	user := types.Address{0x00, 0x91}
+	dur12 := 12 * params.Config().StakeTimeUnitSec
+	data12, err := stake.ABI().PackMethod("Stake", dur12)
+	if err != nil {
+		t.Fatalf("PackMethod Stake: %v", err)
+	}
+
+	// 2^255 - 1 is within signed-255 max amount, while (21 * (2^255 - 1)) / 10 >= 2^256.
+	max255 := common.Uint256{^uint64(0), ^uint64(0), ^uint64(0), (uint64(1) << 63) - 1}
+	wantWrapped, ov, err := max255.MulDivWrap(common.FromUint64(21), common.FromUint64(10))
+	if err != nil || !ov {
+		t.Fatalf("expected (21 * (2^255-1)) / 10 to overflow Uint256, got ov=%v err=%v", ov, err)
+	}
+
+	blk := &nom.AccountBlock{
+		Hash:          types.Hash{0x91},
+		Address:       user,
+		TokenStandard: types.ZnnTokenStandard,
+		Amount:        max255,
+		Data:          data12,
+	}
+
+	// Both pre- and post-DynamicPlasmaSpork, Stake weighted amount wraps mod 2^256 (matching go-zenon PR #359).
+	if gotFn, err := stake.ComputeWeightedAmount(max255, 12); err != nil || gotFn != wantWrapped {
+		t.Fatalf("ComputeWeightedAmount(2^255-1, 12) = (%s, %v), want (%s, nil)", gotFn, err, wantWrapped)
+	}
+	for _, hardened := range []bool{false, true} {
+		ctx := newStakeTestCtx(100, 1_700_000_000, params)
+		if hardened {
+			ctx.sporks[types.DynamicPlasmaSpork] = true
+		}
+		if _, err := stakeM.ReceiveBlock(ctx, blk); err != nil {
+			t.Fatalf("Stake weighted overflow (hardened=%v) = %v, want wrap nil", hardened, err)
+		}
+		info, err := stake.GetStakeInfo(ctx, user, types.Hash{0x91})
+		if err != nil || info.WeightedAmount != wantWrapped {
+			t.Fatalf("WeightedAmount (hardened=%v) = (%s, %v), want %s", hardened, info.WeightedAmount, err, wantWrapped)
+		}
+	}
+}

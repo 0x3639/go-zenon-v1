@@ -1683,3 +1683,89 @@ func TestBridgeRemoveTokenPairZeroZTSParity(t *testing.T) {
 		t.Fatalf("SetTokenPair(ZeroZTS) ValidateSendBlock = %v, want ErrForbiddenParam", err)
 	}
 }
+
+func TestBridgeWrapTokenFeeOverflowPolicy(t *testing.T) {
+	t.Parallel()
+
+	c := NewContract(nil)
+	user := makeAddr(77)
+	zts := makeZTS(77)
+	maxU := common.MaxUint256()
+
+	setupCtx := func(hardened bool) *testVmCtx {
+		ctx := newTestVmCtx(10_000, 1_700_000_000, nil)
+		if hardened {
+			ctx.sporks[types.DynamicPlasmaSpork] = true
+		}
+		bi := DefaultBridgeInfo(ctx.Params())
+		bi.Halted = false
+		bi.CompressedTssECDSAPubKey = "02" + "1111111111111111111111111111111111111111111111111111111111111111"
+		if err := SaveBridgeInfo(ctx, bi); err != nil {
+			t.Fatalf("SaveBridgeInfo: %v", err)
+		}
+		si := abi_common.DefaultSecurityInfo(ctx.Params())
+		si.Guardians = []types.Address{makeAddr(1), makeAddr(2), makeAddr(3), makeAddr(4), makeAddr(5)}
+		si.GuardiansVotes = make([]types.Address, 5)
+		if err := abi_common.SaveSecurityInfo(ctx, si); err != nil {
+			t.Fatalf("SaveSecurityInfo: %v", err)
+		}
+		if err := SaveOrchestratorInfo(ctx, &OrchestratorInfo{
+			WindowSize:              10,
+			KeyGenThreshold:         1,
+			ConfirmationsToFinality: 1,
+			EstimatedMomentumTime:   10,
+		}); err != nil {
+			t.Fatalf("SaveOrchestratorInfo: %v", err)
+		}
+		if err := SaveNetworkInfo(ctx, &NetworkInfo{
+			NetworkClass: NetworkClassEVM,
+			Id:           1,
+			Name:         "eth",
+			TokenPairs: []TokenPair{{
+				TokenStandard: zts,
+				TokenAddress:  "0x1111111111111111111111111111111111111111",
+				Bridgeable:    true,
+				Redeemable:    true,
+				Owned:         false,
+				MinAmount:     common.FromUint64(1),
+				FeePercentage: 1_000, // 10%
+				RedeemDelay:   5,
+			}},
+		}); err != nil {
+			t.Fatalf("SaveNetworkInfo: %v", err)
+		}
+		if err := SaveFeeTokenPair(ctx, &FeeTokenPair{
+			TokenStandard:  zts,
+			AccumulatedFee: maxU,
+		}); err != nil {
+			t.Fatalf("SaveFeeTokenPair: %v", err)
+		}
+		return ctx
+	}
+
+	wrapData, err := ABI().PackMethod("WrapToken", NetworkClassEVM, uint32(1), "0x2222222222222222222222222222222222222222")
+	if err != nil {
+		t.Fatalf("PackMethod WrapToken: %v", err)
+	}
+	blk := &nom.AccountBlock{
+		Hash:          types.NewHash([]byte("wrap-overflow")),
+		Address:       user,
+		ToAddress:     types.BridgeContract,
+		TokenStandard: zts,
+		Amount:        common.FromUint64(100), // fee = 10
+		Data:          wrapData,
+	}
+
+	// Both pre- and post-DynamicPlasmaSpork, AccumulatedFee wraps mod 2^256 (matching go-zenon PR #359).
+	wantWrapped, _ := maxU.Add(common.FromUint64(10))
+	for _, hardened := range []bool{false, true} {
+		ctx := setupCtx(hardened)
+		if _, err := execMethod(t, c, ctx, SelectorWrapToken, blk); err != nil {
+			t.Fatalf("WrapToken fee overflow (hardened=%v) = %v, want wrap nil", hardened, err)
+		}
+		fp, err := GetFeeTokenPair(ctx, zts)
+		if err != nil || fp.AccumulatedFee != wantWrapped {
+			t.Fatalf("AccumulatedFee (hardened=%v) = (%s, %v), want %s", hardened, fp.AccumulatedFee, err, wantWrapped)
+		}
+	}
+}
