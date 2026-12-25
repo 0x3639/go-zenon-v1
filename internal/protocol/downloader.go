@@ -173,15 +173,14 @@ type Downloader struct {
 	// its hash names (verifyDeliveredMomentum; replaceable in tests).
 	verifyDelivered func(*nom.DetailedMomentum) error
 
-	mu                    sync.Mutex
-	peers                 map[p2p.NodeID]*peerRecord
-	peerOrder             []p2p.NodeID
-	turn                  int
-	syncing               bool
-	everSynced            bool
-	targetHeight          uint64
-	lastCanonicalProgress time.Time
-	lastCanonicalHeight   uint64
+	mu               sync.Mutex
+	peers            map[p2p.NodeID]*peerRecord
+	peerOrder        []p2p.NodeID
+	turn             int
+	syncing          bool
+	everSynced       bool
+	targetHeight     uint64
+	lastSyncProgress time.Time
 
 	// Active sync session state (guarded by mu).
 	sessionGen               uint64 // bumped whenever the session's queues are reset
@@ -200,14 +199,18 @@ type Downloader struct {
 	blockOrder               []queuedHash          // strictly ascending by height; drives all fetches (P6-01..P6-03)
 	hashQueueSet             map[types.Hash]uint64 // hash -> queued height; exactly the hashes in blockOrder
 	inFlightImportSet        map[types.Hash]struct{}
-	pendingBlocks            map[types.Hash]*blockReq
-	peerBlockReqs            map[p2p.NodeID][]*blockReq // per-peer FIFO GetBlocks tracking (P6-04)
-	softRetryExclude         map[types.Hash]p2p.NodeID  // hedged duplicate dispatch excluding slow peer (P6-04)
-	retryOnOrigin            map[types.Hash]struct{}
-	blockCache               map[types.Hash]cachedBlock
-	blockCacheBytes          int64                // always the sum of blockCache[*].bytes, saturating at math.MaxInt64
-	uncachedSize             map[types.Hash]int64 // queued, uncached hash -> size of its last refused or evicted delivery
-	deliverNotify            chan struct{}
+	// activeImportChunks counts chunks actually handed to the session importer
+	// (excluding blocks only staged in reorgStage), so a peer dripping unsigned
+	// blocks into reorgStage cannot pin ReadyToProduce() after ProducerStallWindow.
+	activeImportChunks int
+	pendingBlocks      map[types.Hash]*blockReq
+	peerBlockReqs      map[p2p.NodeID][]*blockReq // per-peer FIFO GetBlocks tracking (P6-04)
+	softRetryExclude   map[types.Hash]p2p.NodeID  // hedged duplicate dispatch excluding slow peer (P6-04)
+	retryOnOrigin      map[types.Hash]struct{}
+	blockCache         map[types.Hash]cachedBlock
+	blockCacheBytes    int64                // always the sum of blockCache[*].bytes, saturating at math.MaxInt64
+	uncachedSize       map[types.Hash]int64 // queued, uncached hash -> size of its last refused or evicted delivery
+	deliverNotify      chan struct{}
 	// blockBytes estimates a block's cache charge. It is always
 	// estimateDetailedMomentumBytes outside tests.
 	blockBytes func(*nom.DetailedMomentum) int64
@@ -223,27 +226,22 @@ func NewDownloader(cfg DownloaderConfig) *Downloader {
 		clk = common.RealClock{}
 	}
 	now := clk.Now()
-	var initH uint64
-	if cfg.CurrentHead != nil {
-		_, initH = cfg.CurrentHead()
-	}
 	return &Downloader{
-		cfg:                   cfg,
-		clock:                 clk,
-		verifyDelivered:       verifyDeliveredMomentum,
-		peers:                 make(map[p2p.NodeID]*peerRecord, 16),
-		lastCanonicalProgress: now,
-		lastCanonicalHeight:   initH,
-		hashQueueSet:          make(map[types.Hash]uint64),
-		inFlightImportSet:     make(map[types.Hash]struct{}),
-		pendingBlocks:         make(map[types.Hash]*blockReq),
-		peerBlockReqs:         make(map[p2p.NodeID][]*blockReq),
-		softRetryExclude:      make(map[types.Hash]p2p.NodeID),
-		retryOnOrigin:         make(map[types.Hash]struct{}),
-		blockCache:            make(map[types.Hash]cachedBlock),
-		uncachedSize:          make(map[types.Hash]int64),
-		deliverNotify:         make(chan struct{}, 1),
-		blockBytes:            estimateDetailedMomentumBytes,
+		cfg:               cfg,
+		clock:             clk,
+		verifyDelivered:   verifyDeliveredMomentum,
+		peers:             make(map[p2p.NodeID]*peerRecord, 16),
+		lastSyncProgress:  now,
+		hashQueueSet:      make(map[types.Hash]uint64),
+		inFlightImportSet: make(map[types.Hash]struct{}),
+		pendingBlocks:     make(map[types.Hash]*blockReq),
+		peerBlockReqs:     make(map[p2p.NodeID][]*blockReq),
+		softRetryExclude:  make(map[types.Hash]p2p.NodeID),
+		retryOnOrigin:     make(map[types.Hash]struct{}),
+		blockCache:        make(map[types.Hash]cachedBlock),
+		uncachedSize:      make(map[types.Hash]int64),
+		deliverNotify:     make(chan struct{}, 1),
+		blockBytes:        estimateDetailedMomentumBytes,
 	}
 }
 
@@ -282,6 +280,7 @@ func (d *Downloader) RegisterPeer(p SyncPeer) {
 	}
 	id := p.ID()
 	d.mu.Lock()
+	prevCount := len(d.peers)
 	if _, exists := d.peers[id]; !exists {
 		d.peerOrder = append(d.peerOrder, id)
 	}
@@ -291,6 +290,13 @@ func (d *Downloader) RegisterPeer(p SyncPeer) {
 		rateEwma:    256.0,
 		batchCap:    MaxBlocksResponse,
 		maxInflight: DefaultPeerMaxInflight,
+	}
+	// When transitioning from below MinPeers to at least MinPeers, start a
+	// fresh ProducerStallWindow so the downloader has a full window to catch up
+	// before ReadyToProduce() falls back on stall. While peer count stays at or
+	// above MinPeers, further peer arrivals never reset the stall timer.
+	if d.cfg.MinPeers > 0 && prevCount < d.cfg.MinPeers && len(d.peers) >= d.cfg.MinPeers {
+		d.lastSyncProgress = d.clock.Now()
 	}
 	d.mu.Unlock()
 	d.signalDeliver()
@@ -324,33 +330,22 @@ func (d *Downloader) PeerCount() int {
 	return n
 }
 
-// MarkCanonicalProgress records that the canonical frontier advanced (from sync
-// or gossip), resetting the 60s ReadyToProduce() stall timer.
-func (d *Downloader) MarkCanonicalProgress(newHeight uint64) {
+// recordSyncProgress records that the Downloader actually imported canonical
+// momentum(s), resetting the 60s ReadyToProduce() stall window. Called
+// immediately inside the importer goroutine when an import commits so progress
+// is never lost if the session exits before draining resCh.
+func (d *Downloader) recordSyncProgress() {
 	d.mu.Lock()
-	if newHeight > d.lastCanonicalHeight {
-		d.lastCanonicalHeight = newHeight
-		d.lastCanonicalProgress = d.clock.Now()
-	}
+	d.lastSyncProgress = d.clock.Now()
 	d.mu.Unlock()
 }
 
-// SyncInfo returns the current SyncState, CurrentHeight, and TargetHeight
-// matching spec/08 §3.2 stats.syncInfo.
-func (d *Downloader) SyncInfo() SyncInfo {
-	var curH uint64
-	if d.cfg.CurrentHead != nil {
-		_, curH = d.cfg.CurrentHead()
-	}
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if curH > d.lastCanonicalHeight {
-		d.lastCanonicalHeight = curH
-		d.lastCanonicalProgress = d.clock.Now()
-	}
-
+// syncInfoLocked computes the current SyncInfo without mutating sync progress
+// state. Caller must hold d.mu. Quarantined peers are excluded from
+// TargetHeight; transiently backed-off peers remain included (matching
+// go-zenon's BestPeer() semantics) so a brief link stall on honest peers while
+// far behind never collapses SyncInfo to SyncDone or skips ProducerStallWindow.
+func (d *Downloader) syncInfoLocked(curH uint64) SyncInfo {
 	bestH := curH
 	for id, rec := range d.peers {
 		if d.cfg.Quarantine != nil && d.cfg.Quarantine.IsQuarantined(id) {
@@ -386,20 +381,46 @@ func (d *Downloader) SyncInfo() SyncInfo {
 	}
 }
 
+// SyncInfo returns the current SyncState, CurrentHeight, and TargetHeight
+// matching spec/08 §3.2 stats.syncInfo.
+func (d *Downloader) SyncInfo() SyncInfo {
+	var curH uint64
+	if d.cfg.CurrentHead != nil {
+		_, curH = d.cfg.CurrentHead()
+	}
+
+	d.mu.Lock()
+	info := d.syncInfoLocked(curH)
+	d.mu.Unlock()
+	return info
+}
+
 // ReadyToProduce reports whether the local Pillar producer may build momentums
-// (spec/08 §2.2): true when synced OR when zero canonical import progress has
-// occurred for >= ProducerStallWindow (60s) even if peers advertise higher TD.
+// (spec/08 §2.2): true when synced OR when zero downloader import progress has
+// occurred for >= ProducerStallWindow (60s) with no active importer chunks even
+// if peers advertise higher TD. Gossip and local frontier advances do NOT reset
+// the stall window, preventing a peer advertising an unreachable height from
+// keeping a live pillar blocked. Note: like go-zenon, a long-synced node whose
+// lastSyncProgress is already >= 60s old when it falls behind will only block
+// once an importer chunk is in flight or after its first downloader import.
 func (d *Downloader) ReadyToProduce() bool {
-	info := d.SyncInfo()
+	var curH uint64
+	if d.cfg.CurrentHead != nil {
+		_, curH = d.cfg.CurrentHead()
+	}
+
+	d.mu.Lock()
+	info := d.syncInfoLocked(curH)
 	if info.State == SyncStateSyncDone {
+		d.mu.Unlock()
 		return true
 	}
 	if info.State == SyncStateNotEnoughPeers {
+		d.mu.Unlock()
 		return false
 	}
-	d.mu.Lock()
-	inFlight := len(d.inFlightImportSet) > 0
-	stalled := !inFlight && d.clock.Now().Sub(d.lastCanonicalProgress) >= ProducerStallWindow
+	inFlight := d.activeImportChunks > 0
+	stalled := !inFlight && d.clock.Now().Sub(d.lastSyncProgress) >= ProducerStallWindow
 	d.mu.Unlock()
 	return stalled
 }
@@ -1651,6 +1672,7 @@ func (d *Downloader) clearSessionQueuesLocked() {
 	d.blockOrder = nil
 	clear(d.hashQueueSet)
 	clear(d.inFlightImportSet)
+	d.activeImportChunks = 0
 	clear(d.pendingBlocks)
 	clear(d.peerBlockReqs)
 	clear(d.softRetryExclude)
@@ -1799,6 +1821,9 @@ func (d *Downloader) startSessionImporter(parentCtx context.Context) *sessionImp
 					return
 				}
 				outcome, err := settleImport(d.cfg.ImportPreverified(sctx, item.attr, item.pre))
+				if outcome.Imported > 0 {
+					d.recordSyncProgress()
+				}
 				select {
 				case imp.resCh <- asyncImportResult{outcome: outcome, hashes: item.hashes, err: err}:
 				case <-sctx.Done():
@@ -1822,6 +1847,9 @@ func (d *Downloader) startSessionImporter(parentCtx context.Context) *sessionImp
 						return
 					}
 					outcome, err := settleImport(d.cfg.ImportBatch(sctx, item.attr, item.batch))
+					if outcome.Imported > 0 {
+						d.recordSyncProgress()
+					}
 					select {
 					case imp.resCh <- asyncImportResult{outcome: outcome, hashes: item.hashes, err: err}:
 					case <-sctx.Done():
@@ -2004,6 +2032,7 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 
 		now := d.clock.Now()
 		d.mu.Lock()
+		d.activeImportChunks = 0
 		// The committed prefix already left inFlightImportSet with res.hashes;
 		// requeueDeferredLocked releases every retained hash.
 		d.requeueDeferredLocked(retained)
@@ -2033,6 +2062,9 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 			case res := <-imp.resCh:
 				inFlightChunks--
 				d.mu.Lock()
+				if d.activeImportChunks > 0 {
+					d.activeImportChunks--
+				}
 				for _, h := range res.hashes {
 					delete(d.inFlightImportSet, h)
 				}
@@ -2044,9 +2076,6 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 					d.sessionProgress = d.clock.Now()
 				}
 				d.mu.Unlock()
-				if res.outcome.Imported > 0 {
-					d.MarkCanonicalProgress(res.outcome.NewHeight)
-				}
 				var deferred *ImportDeferredError
 				if !errors.As(res.err, &deferred) && len(res.hashes) > 0 {
 					submitted = slices.DeleteFunc(submitted, func(c submittedChunk) bool {
@@ -2452,6 +2481,9 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 				chunk.hashes[i] = rb.hash
 				chunk.attr.Deliverers[i] = rb.deliverer
 			}
+			d.mu.Lock()
+			d.activeImportChunks++
+			d.mu.Unlock()
 			select {
 			case imp.readyCh <- chunk:
 				inFlightChunks++
@@ -2459,6 +2491,11 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 				// Immediately loop back so Stage-1 keeps fetching while Stage-2/3/4 run!
 				continue
 			case <-ctx.Done():
+				d.mu.Lock()
+				if d.activeImportChunks > 0 {
+					d.activeImportChunks--
+				}
+				d.mu.Unlock()
 				return ErrSyncCancelled
 			}
 		}

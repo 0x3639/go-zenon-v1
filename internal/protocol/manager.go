@@ -297,10 +297,7 @@ func NewProtocolManager(cfg ManagerConfig) (*ProtocolManager, error) {
 			return p.RequestBlocks(hashes)
 		},
 		ImportBlock: func(ctx context.Context, origin p2p.NodeID, dm *nom.DetailedMomentum) error {
-			outcome, err := reorg.ApplyBatch(ctx, origin, []*nom.DetailedMomentum{dm})
-			if outcome.Imported > 0 {
-				pm.downloader.MarkCanonicalProgress(outcome.NewHeight)
-			}
+			_, err := reorg.ApplyBatch(ctx, origin, []*nom.DetailedMomentum{dm})
 			return err
 		},
 		DropPeer: pm.dropPeer,

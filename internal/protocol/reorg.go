@@ -597,6 +597,19 @@ func (rm *ReorgManager) applyBatchInternal(
 		sideHead := sideChain[0]
 		forkHH := sideHead.Momentum.Previous()
 
+		// After trimming an already-canonical lead, if the remaining suffix
+		// directly extends the live canonical frontier (rollbackDepth == 0),
+		// route it through the non-atomic frontier-extension path rather than
+		// the atomic side-chain reorg path so valid leading blocks are kept
+		// even if a later momentum in the batch fails or defers.
+		if sideHead.Momentum.Height == ourHeight+1 && sideHead.Momentum.PreviousHash == ourHash {
+			var sidePre []*pipeline.PreverifiedDetailed
+			if len(pre) == len(batch) {
+				sidePre = pre[divIdx:]
+			}
+			return rm.applyFastPathLocked(ctx, attr.from(divIdx), sideChain, sidePre, nil, ourHeight, nowUnix)
+		}
+
 		if forkHH.Height > ourHeight {
 			return ReorgOutcome{}, nil, ErrBatchMisplaced
 		}
@@ -657,6 +670,19 @@ func (rm *ReorgManager) applyBatchInternal(
 			apSnap = rm.ap.BeginReorgWindow()
 			windowOpen = true
 		}
+
+		// Defer finality watermark advancement across the speculative
+		// side-chain import so a failed batch that temporarily exceeds the
+		// finality rollback window can always roll back to forkHH.Height.
+		rm.mp.BeginTentativeImport()
+		tentativeOpen := true
+		endTentative := func(commit bool) {
+			if tentativeOpen {
+				tentativeOpen = false
+				rm.mp.EndTentativeImport(commit)
+			}
+		}
+
 		// Safety net: runs BEFORE the deferred ReleaseInsert (LIFO), so the
 		// window is always strictly nested in L1. A panic inside the window
 		// (after the canonical chain may already be rolled back) poisons the
@@ -665,8 +691,10 @@ func (rm *ReorgManager) applyBatchInternal(
 		defer func() {
 			if r := recover(); r != nil {
 				failWindow(fmt.Errorf("%w: panic inside momentum reorg window: %v", chain.ErrCanonicalStateUncertain, r))
+				endTentative(false)
 				panic(r)
 			}
+			endTentative(false)
 			endWindow(nil)
 		}()
 
@@ -682,18 +710,23 @@ func (rm *ReorgManager) applyBatchInternal(
 
 		// Import candidate side-chain sequentially (Stage 2/3/4 or direct),
 		// deferring InsertMomentum/OnMomentumCommitted callbacks until after L1!
-		imported, failedIdx, insNotify, importErr := rm.importContiguousLocked(ctx, sideChain, nowUnix, true)
-		if importErr != nil || rm.mp.Height() <= ourHeight {
-			if errors.Is(importErr, chain.ErrCanonicalStateUncertain) {
-				// Fail-stop (spec/02 §7): canonical state is uncertain, so perform
-				// zero further canonical writes. Do NOT restore the old canonical
-				// branch on top of possibly corrupt indexes; the caller halts the node.
-				// Poison the admission fence rather than letting the deferred
-				// endWindow reopen it: nothing may be admitted on top of
-				// uncertain state (LUP-196).
-				failWindow(importErr)
-				return ReorgOutcome{}, nil, importErr
-			}
+		// Non-atomic chunking preserves any valid side-chain prefix that
+		// strictly surpasses ourHeight even if a later momentum fails; if the
+		// imported prefix does not surpass ourHeight, the rollback below
+		// restores canonical state and AccountPool bit-for-bit.
+		imported, failedIdx, insNotify, importErr := rm.importContiguousLocked(ctx, sideChain, nowUnix, false)
+		if errors.Is(importErr, chain.ErrCanonicalStateUncertain) {
+			// Fail-stop (spec/02 §7): canonical state is uncertain, so perform
+			// zero further canonical writes. Do NOT restore the old canonical
+			// branch on top of possibly corrupt indexes; the caller halts the node.
+			// Poison the admission fence rather than letting the deferred
+			// endWindow reopen it: nothing may be admitted on top of
+			// uncertain state (LUP-196).
+			endTentative(false)
+			failWindow(importErr)
+			return ReorgOutcome{}, nil, importErr
+		}
+		if rm.mp.Height() <= ourHeight {
 			if importErr == nil {
 				importErr = ErrBatchInconclusive
 			}
@@ -706,16 +739,22 @@ func (rm *ReorgManager) applyBatchInternal(
 			// canonical restore fails the chain is partially restored: poison
 			// the fence (never reopen admission) and fail-stop upstream.
 			if restoreErr := rm.restoreCanonicalLocked(forkHH.Height, canonicalSnap, nowUnix); restoreErr != nil {
+				endTentative(false)
 				fatalErr := errors.Join(chain.ErrCanonicalStateUncertain, restoreErr, importErr)
 				failWindow(fatalErr)
 				return ReorgOutcome{}, nil, fatalErr
 			}
+			endTentative(false)
 			endWindow(apSnap)
 			return ReorgOutcome{}, nil, rm.classifyImportError(attr.from(divIdx), sideChain, failedIdx, ourHeight, importErr)
 		}
 
-		// Side-chain succeeded and strictly surpassed old frontier height: the
-		// new canonical state is final, so lift the admission fence.
+		// Side-chain (or its valid prefix) strictly surpassed old frontier
+		// height: the new canonical state is final, so advance finality and
+		// lift the admission fence.
+		newHeight := rm.mp.Height()
+		newHash := rm.mp.Hash()
+		endTentative(true)
 		endWindow(nil)
 
 		// Evict stale uncommitted AccountPool blocks NOW, while L1 still pins
@@ -731,13 +770,17 @@ func (rm *ReorgManager) applyBatchInternal(
 			}
 			pruneNotify()
 		}
+		var retErr error
+		if importErr != nil {
+			retErr = rm.classifyImportError(attr.from(divIdx), sideChain, failedIdx, newHeight, importErr)
+		}
 		return ReorgOutcome{
 			Imported:   imported,
 			Reorged:    rollbackDepth > 0,
 			RolledBack: rollbackDepth,
-			NewHeight:  rm.mp.Height(),
-			NewHash:    rm.mp.Hash(),
-		}, notifyFn, nil
+			NewHeight:  newHeight,
+			NewHash:    newHash,
+		}, notifyFn, retErr
 	}
 
 	outcome, notifyFn, err := applyLocked()
@@ -952,23 +995,27 @@ func (rm *ReorgManager) prevalidateSideChainLocked(
 			ErrBatchInconclusive, batchTail.Height, ourHeight)
 	}
 
-	// Side-chain import is all-or-nothing, so a cooled-down candidate
-	// anywhere in sideChain dooms the attempt. Defer right after the cheap
-	// structural checks and BEFORE any cryptographic pre-validation
-	// (VerifyMomentumStatic / VerifyMomentum / VerifySeal), canonical
-	// snapshot or rollback, so a redelivered side chain costs zero crypto
-	// and zero rollback/restore churn during the cooldown (LUP-193). The
+	// A cooled-down candidate anywhere in sideChain defers before rollback so a
+	// redelivered side chain does not churn rollback/restore during the local
+	// cooldown. Defer right after the cheap structural checks and BEFORE any
+	// cryptographic pre-validation (VerifyMomentumStatic / VerifyMomentum /
+	// VerifySeal), canonical snapshot or rollback (LUP-193). The
 	// already-canonical lead is never re-executed and is deliberately not
 	// consulted: the caller passes only the non-canonical side chain.
 	if _, sideDeferErr := rm.firstDeferredCandidate(sideChain); sideDeferErr != nil {
 		return sideDeferErr
 	}
 
-	// Pre-validate static hashes/Ed25519 across the entire sideChain AND
-	// validate sideHead against forkTarget (header verifier + seal verifier).
+	// Pre-validate static hashes/Ed25519 across sideChain AND validate sideHead
+	// against forkTarget (header verifier + seal verifier). If a static failure
+	// occurs only AFTER a statically valid prefix has already strictly surpassed
+	// ourHeight, defer that failure to execution so the winning prefix can commit.
 	for i, dm := range sideChain {
 		if err := verifier.VerifyMomentumStatic(dm.Momentum); err != nil {
-			return rm.rejectOrigin(attr.culprit(sideChain, i, err), dm.Momentum, err)
+			if i == 0 || sideChain[i-1].Momentum.Height <= ourHeight {
+				return rm.rejectOrigin(attr.culprit(sideChain, i, err), dm.Momentum, err)
+			}
+			break
 		}
 	}
 	sideHead := sideChain[0]
