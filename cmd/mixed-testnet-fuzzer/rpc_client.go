@@ -441,7 +441,7 @@ func (c *RPCClient) SubscribeMomentums(minCount int, timeout time.Duration) ([]s
 	for time.Now().Before(deadline) && len(hashes) < minCount {
 		payload, err := wsReadMessage(conn, br)
 		if err != nil {
-			if len(hashes) > 0 {
+			if len(hashes) > 0 && !errors.Is(err, errWSProtocolError) && !errors.Is(err, errWSFrameTooBig) {
 				break
 			}
 			return hashes, err
@@ -536,6 +536,10 @@ func wsReadMessageWithLimit(conn io.Writer, br *bufio.Reader, maxSize uint64) ([
 		if rsv != 0 {
 			return nil, fmt.Errorf("%w: non-zero RSV bits 0x%x", errWSProtocolError, rsv)
 		}
+		// RFC 6455 §5.1: server-to-client frames MUST NOT be masked.
+		if masked {
+			return nil, fmt.Errorf("%w: masked frame from server", errWSProtocolError)
+		}
 		length := uint64(h[1] & 0x7F)
 		if length == 126 {
 			var b [2]byte
@@ -583,24 +587,15 @@ func wsReadMessageWithLimit(conn io.Writer, br *bufio.Reader, maxSize uint64) ([
 			}
 		}
 
-		var mask [4]byte
-		if masked {
-			if _, err := io.ReadFull(br, mask[:]); err != nil {
-				return nil, err
-			}
-		}
-
 		if isControl {
 			var ctrl [wsMaxControlPayload]byte
 			buf := ctrl[:length]
 			if length > 0 {
 				if _, err := io.ReadFull(br, buf); err != nil {
-					return nil, err
-				}
-				if masked {
-					for i := range buf {
-						buf[i] ^= mask[i&3]
+					if errors.Is(err, io.EOF) {
+						return nil, io.ErrUnexpectedEOF
 					}
+					return nil, err
 				}
 			}
 			switch opcode {
@@ -627,12 +622,10 @@ func wsReadMessageWithLimit(conn io.Writer, br *bufio.Reader, maxSize uint64) ([
 				step := min(length-readSoFar, uint64(len(chunk)))
 				buf := chunk[:step]
 				if _, err := io.ReadFull(br, buf); err != nil {
-					return nil, err
-				}
-				if masked {
-					for i := range buf {
-						buf[i] ^= mask[(readSoFar+uint64(i))&3]
+					if errors.Is(err, io.EOF) {
+						return nil, io.ErrUnexpectedEOF
 					}
+					return nil, err
 				}
 				out.Write(buf)
 				readSoFar += step
