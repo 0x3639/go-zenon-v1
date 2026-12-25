@@ -31,17 +31,17 @@ func (r *accountOverrideKVReader) Get(key []byte) ([]byte, io.Closer, error) {
 }
 
 func (r *accountOverrideKVReader) NewIter(lower, upper []byte) (storage.KVIterator, error) {
-	if len(lower) > 0 && len(upper) > 0 && bytes.Compare(lower, upper) >= 0 {
+	if upper != nil && (len(upper) == 0 || (lower != nil && bytes.Compare(lower, upper) >= 0)) {
 		return emptyIterator{}, nil
 	}
 	addrEnd := storage.PrefixUpperBound(r.addrPrefix[:])
 	// Disjoint from [addrPrefix, addrEnd): delegate directly to parent.
-	if (len(upper) > 0 && bytes.Compare(upper, r.addrPrefix[:]) <= 0) ||
+	if (upper != nil && bytes.Compare(upper, r.addrPrefix[:]) <= 0) ||
 		(len(addrEnd) > 0 && len(lower) > 0 && bytes.Compare(lower, addrEnd) >= 0) {
 		return r.parent.NewIter(lower, upper)
 	}
 	// Fast path: range contained entirely within [addrPrefix, addrEnd).
-	if bytes.HasPrefix(lower, r.addrPrefix[:]) && len(upper) > 0 && len(addrEnd) > 0 && bytes.Compare(upper, addrEnd) <= 0 {
+	if bytes.HasPrefix(lower, r.addrPrefix[:]) && upper != nil && len(addrEnd) > 0 && bytes.Compare(upper, addrEnd) <= 0 {
 		return r.newAccountIter(lower, upper, addrEnd)
 	}
 
@@ -73,7 +73,7 @@ func (r *accountOverrideKVReader) NewIter(lower, upper []byte) (storage.KVIterat
 		midLower = lower
 	}
 	midUpper := addrEnd
-	if len(upper) > 0 && (len(addrEnd) == 0 || bytes.Compare(upper, addrEnd) < 0) {
+	if upper != nil && (len(addrEnd) == 0 || bytes.Compare(upper, addrEnd) < 0) {
 		midUpper = upper
 	}
 	midIt, err := r.newAccountIter(midLower, midUpper, addrEnd)
@@ -87,7 +87,7 @@ func (r *accountOverrideKVReader) NewIter(lower, upper []byte) (storage.KVIterat
 		upper: append([]byte(nil), midUpper...),
 	})
 
-	if len(addrEnd) > 0 && (len(upper) == 0 || bytes.Compare(upper, addrEnd) > 0) {
+	if len(addrEnd) > 0 && (upper == nil || bytes.Compare(upper, addrEnd) > 0) {
 		afterIt, err := r.parent.NewIter(addrEnd, upper)
 		if err != nil {
 			closeSegs()
@@ -107,11 +107,14 @@ func (r *accountOverrideKVReader) NewIter(lower, upper []byte) (storage.KVIterat
 }
 
 func (r *accountOverrideKVReader) newAccountIter(lower, upper, addrEnd []byte) (storage.KVIterator, error) {
+	if upper != nil && (len(upper) == 0 || (lower != nil && bytes.Compare(lower, upper) >= 0)) {
+		return emptyIterator{}, nil
+	}
 	relLower := lower[len(r.addrPrefix):]
 	var relUpper []byte
-	if len(upper) >= len(r.addrPrefix) && bytes.HasPrefix(upper, r.addrPrefix[:]) {
+	if upper != nil && len(upper) >= len(r.addrPrefix) && bytes.HasPrefix(upper, r.addrPrefix[:]) {
 		relUpper = upper[len(r.addrPrefix):]
-	} else if len(upper) > 0 && (len(addrEnd) == 0 || bytes.Compare(upper, addrEnd) < 0) {
+	} else if upper != nil && (len(addrEnd) == 0 || bytes.Compare(upper, addrEnd) < 0) {
 		// Unreachable for valid bounds >= addrPrefix, defensive empty bound.
 		return emptyIterator{}, nil
 	}
@@ -197,7 +200,7 @@ func (c *concatKVIterator) Prev() bool {
 func (c *concatKVIterator) SeekGE(key []byte) bool {
 	start := len(c.segs)
 	for i := range c.segs {
-		if len(c.segs[i].upper) == 0 || bytes.Compare(key, c.segs[i].upper) < 0 {
+		if c.segs[i].upper == nil || bytes.Compare(key, c.segs[i].upper) < 0 {
 			start = i
 			break
 		}
@@ -228,7 +231,7 @@ func (c *concatKVIterator) SeekLT(key []byte) bool {
 	}
 	for i := start; i >= 0; i-- {
 		var ok bool
-		if i == start && (len(c.segs[i].upper) == 0 || bytes.Compare(key, c.segs[i].upper) <= 0) {
+		if i == start && (c.segs[i].upper == nil || bytes.Compare(key, c.segs[i].upper) <= 0) {
 			ok = c.segs[i].it.SeekLT(key)
 		} else {
 			ok = c.segs[i].it.Last()
@@ -307,7 +310,7 @@ func (it *accountOverridePrefixIter) inBounds() bool {
 	if len(it.lower) > 0 && bytes.Compare(k, it.lower) < 0 {
 		return false
 	}
-	if len(it.upper) > 0 && bytes.Compare(k, it.upper) >= 0 {
+	if it.upper != nil && bytes.Compare(k, it.upper) >= 0 {
 		return false
 	}
 	return true
@@ -324,7 +327,7 @@ func (it *accountOverridePrefixIter) First() bool {
 			it.inner.Next()
 			continue
 		}
-		if len(it.upper) > 0 && bytes.Compare(k, it.upper) >= 0 {
+		if it.upper != nil && bytes.Compare(k, it.upper) >= 0 {
 			it.valid = false
 			return false
 		}
@@ -342,7 +345,7 @@ func (it *accountOverridePrefixIter) Last() bool {
 	}
 	for it.inner.Valid() {
 		k := it.currentFullKey()
-		if len(it.upper) > 0 && bytes.Compare(k, it.upper) >= 0 {
+		if it.upper != nil && bytes.Compare(k, it.upper) >= 0 {
 			it.inner.Prev()
 			continue
 		}
@@ -382,7 +385,7 @@ func (it *accountOverridePrefixIter) Prev() bool {
 }
 
 func (it *accountOverridePrefixIter) SeekGE(key []byte) bool {
-	if len(it.upper) > 0 && bytes.Compare(key, it.upper) >= 0 {
+	if it.upper != nil && bytes.Compare(key, it.upper) >= 0 {
 		it.valid = false
 		return false
 	}
@@ -409,7 +412,7 @@ func (it *accountOverridePrefixIter) SeekLT(key []byte) bool {
 		it.valid = false
 		return false
 	}
-	if len(it.upper) > 0 && bytes.Compare(key, it.upper) > 0 {
+	if it.upper != nil && bytes.Compare(key, it.upper) > 0 {
 		key = it.upper
 	}
 	if !bytes.HasPrefix(key, it.prefix) {
