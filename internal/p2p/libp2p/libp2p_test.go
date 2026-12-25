@@ -1588,28 +1588,9 @@ func TestLibp2pMaintainRetriesDelayedHintDespiteInboundOccupancy(t *testing.T) {
 
 	clk := common.NewMockClock(time.Unix(1_700_600_000, 0).UTC())
 
-	// Hold the delayed peer's endpoint with a listener that drops every connection, so the
-	// hint is known before the peer runs and dials to it fail fast.
-	holder, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	holderClosed := false
-	defer func() {
-		if !holderClosed {
-			_ = holder.Close()
-		}
-	}()
-	go func() {
-		for {
-			c, err := holder.Accept()
-			if err != nil {
-				return
-			}
-			_ = c.Close()
-		}
-	}()
-	delayedListen := holder.Addr().String()
+	// Hold the delayed peer's endpoint, so the hint is known before the peer runs
+	// and dials to it fail fast.
+	delayedListen, _, releaseEndpoint := heldLoopbackEndpoint(t)
 	keyDelayed := mustKey(t)
 	pidDelayed, err := PeerIDFromNodeID(keyDelayed.NodeID())
 	if err != nil {
@@ -1656,8 +1637,7 @@ func TestLibp2pMaintainRetriesDelayedHintDespiteInboundOccupancy(t *testing.T) {
 	}
 
 	// 3. The delayed cutover peer comes up on its endpoint and the backoff elapses.
-	holderClosed = true
-	_ = holder.Close()
+	releaseEndpoint()
 	startTestServer(ctx, t, ServerConfig{Key: keyDelayed, Name: "delayed", ListenAddr: delayedListen, DisableDHT: true})
 	clk.Advance(10 * time.Second) // past RandomDialBackoff(1) <= 6.5s
 	srvB.maintainPeersOnce(ctx)

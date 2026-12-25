@@ -21,9 +21,11 @@ import (
 // PeerDB seed queue (LUP-174, #38) and with connection-direction gating
 // (LUP-176, #40).
 
-// heldLoopbackEndpoint listens on a loopback port and drops every connection,
-// so dials to the endpoint fail fast. release frees the port for a server that
-// binds it later. It returns the endpoint as host:port and as a multiaddr.
+// heldLoopbackEndpoint listens on a loopback port and rejects every connection
+// with an invalid multistream header, so dials fail fast with a protocol
+// mismatch rather than EOF/ECONNRESET (avoiding simultaneous-open retries on
+// the same loopback 4-tuple). release frees the port for a server that binds
+// it later. It returns the endpoint as host:port and as a multiaddr.
 func heldLoopbackEndpoint(t *testing.T) (listenAddr, multiaddr string, release func()) {
 	t.Helper()
 	holder, err := net.Listen("tcp", "127.0.0.1:0")
@@ -36,7 +38,16 @@ func heldLoopbackEndpoint(t *testing.T) (listenAddr, multiaddr string, release f
 			if err != nil {
 				return
 			}
-			_ = c.Close()
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_ = conn.SetDeadline(time.Now().Add(200 * time.Millisecond))
+				_, _ = conn.Write([]byte("\x07/bogus\n"))
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+					var sink [64]byte
+					_, _ = tc.Read(sink[:])
+				}
+			}(c)
 		}
 	}()
 	release = func() { _ = holder.Close() }
@@ -132,7 +143,14 @@ func TestLibp2pDialHintKeptWhenDialRidesInboundConn(t *testing.T) {
 
 	// 4. Control: once C's connection is gone, the kept hint is dialled for
 	//    real. That verifies the endpoint, PeerDB records it and the hint goes.
+	//    Close both ends directly: with SO_REUSEPORT + go-libp2p's SO_LINGER(0)
+	//    on a recycled loopback 4-tuple (B previously dialed heldLoopbackEndpoint
+	//    on C's port), macOS XNU can drop C's RST and leave B's half-open socket
+	//    ESTABLISHED until StreamReadTimeout.
 	if err := srvC.Host().Network().ClosePeer(srvB.PeerID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := srvB.Host().Network().ClosePeer(pidC); err != nil {
 		t.Fatal(err)
 	}
 	waitUntilWithin(t, "C's inbound connection to close", 5*time.Second, func() bool {

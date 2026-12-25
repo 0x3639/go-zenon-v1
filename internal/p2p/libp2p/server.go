@@ -19,11 +19,13 @@ import (
 	golibp2p "github.com/libp2p/go-libp2p"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
 	lp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/event"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	lp2pproto "github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/core/sec"
+	"github.com/libp2p/go-libp2p/p2p/host/eventbus"
 	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/libp2p/go-libp2p/p2p/net/connmgr"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
@@ -542,8 +544,11 @@ func (s *Libp2pServer) Start(ctx context.Context) error {
 	s.tg = common.NewTaskGroup(ctx)
 	s.mu.Unlock()
 
-	h.SetStreamHandler(EthStreamProtocolID, s.handleInboundStream)
+	// Register TieBreakProtocolID before EthStreamProtocolID so go-libp2p
+	// Identify can never snapshot EthStreamProtocolID without TieBreakProtocolID
+	// during host startup.
 	h.SetStreamHandler(TieBreakProtocolID, func(st network.Stream) { _ = st.Reset() })
+	h.SetStreamHandler(EthStreamProtocolID, s.handleInboundStream)
 
 	if kdht != nil {
 		s.tg.Go(func(bctx context.Context) {
@@ -1360,6 +1365,10 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 		s.recordPeerDialFailure(ai.ID)
 		return err
 	}
+	// Learn whether the peer has the tie-breaker before opening the stream:
+	// NewStream adds EthStreamProtocolID to the Peerstore itself, and after that a
+	// v1 peer with a stale Identify snapshot looks like a legacy one.
+	s.waitIdentifyForPeer(dialCtx, ai.ID)
 	// If the peer connected inbound while Connect ran, skip opening a duplicate
 	// stream and do not penalize a healthy peer as a dial failure. When an
 	// inbound handshake is already in flight, yield unless both sides support
@@ -1368,22 +1377,9 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 	_, alreadyConnected = s.peers[expectedNodeID]
 	_, inboundHandshaking := s.inFlightHandshakes[ai.ID]
 	s.mu.RUnlock()
-	if alreadyConnected {
+	if alreadyConnected ||
+		(inboundHandshaking && (!s.peerHasTieBreaker(ai.ID) || !s.outboundWinsSimultaneousDial(expectedNodeID))) {
 		return nil
-	}
-	if inboundHandshaking {
-		tieBreak := s.peerHasTieBreaker(ai.ID)
-		if !tieBreak {
-			s.waitIdentifyForPeer(dialCtx, ai.ID)
-			tieBreak = s.peerHasTieBreaker(ai.ID)
-		}
-		s.mu.RLock()
-		_, alreadyConnected = s.peers[expectedNodeID]
-		_, inboundHandshaking = s.inFlightHandshakes[ai.ID]
-		s.mu.RUnlock()
-		if alreadyConnected || (inboundHandshaking && (!tieBreak || !s.outboundWinsSimultaneousDial(expectedNodeID))) {
-			return nil
-		}
 	}
 	stream, err := h.NewStream(dialCtx, ai.ID, EthStreamProtocolID)
 	if err != nil {
@@ -1541,38 +1537,31 @@ func (s *Libp2pServer) peerHasTieBreaker(pid peer.ID) bool {
 	return err == nil && len(ps) > 0
 }
 
-// waitIdentifyForTieBreaker waits briefly for go-libp2p Identify to finish on
-// conn so Peerstore protocol metadata is populated before deciding whether a
-// colliding stream may use the NodeID tie-breaker. Bounded by
-// identifyTieBreakWait and ctx/server shutdown, and never called under s.mu.
-func (s *Libp2pServer) waitIdentifyForTieBreaker(ctx context.Context, conn network.Conn, pid peer.ID) {
+func peerIdentifyProtocolsReady(h host.Host, pid peer.ID) bool {
+	ps, err := h.Peerstore().SupportsProtocols(pid, TieBreakProtocolID, EthStreamProtocolID)
+	return err == nil && len(ps) > 0
+}
+
+func (s *Libp2pServer) serverContext() context.Context {
+	s.mu.RLock()
+	tg := s.tg
+	s.mu.RUnlock()
+	if tg != nil {
+		return tg.Context()
+	}
+	return context.Background()
+}
+
+// waitIdentifyForTieBreaker waits briefly for go-libp2p Identify (and any
+// immediate post-startup IdentifyPush) to populate Peerstore protocol metadata
+// on conn before deciding whether a colliding stream may use the NodeID
+// tie-breaker. Bounded by identifyTieBreakWait and server shutdown, and never
+// called under s.mu.
+func (s *Libp2pServer) waitIdentifyForTieBreaker(conn network.Conn, pid peer.ID) {
 	if conn == nil || conn.IsClosed() || s.peerHasTieBreaker(pid) {
 		return
 	}
-	s.mu.RLock()
-	h := s.host
-	tg := s.tg
-	s.mu.RUnlock()
-	if h == nil {
-		return
-	}
-	idHost, ok := h.(interface{ IDService() identify.IDService })
-	if !ok || idHost.IDService() == nil {
-		return
-	}
-	if ctx == nil && tg != nil {
-		ctx = tg.Context()
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	timer := time.NewTimer(identifyTieBreakWait)
-	defer timer.Stop()
-	select {
-	case <-idHost.IDService().IdentifyWait(conn):
-	case <-timer.C:
-	case <-ctx.Done():
-	}
+	s.waitIdentifyConns(s.serverContext(), pid, []network.Conn{conn})
 }
 
 func (s *Libp2pServer) waitIdentifyForPeer(ctx context.Context, pid peer.ID) {
@@ -1581,7 +1570,22 @@ func (s *Libp2pServer) waitIdentifyForPeer(ctx context.Context, pid peer.ID) {
 	}
 	s.mu.RLock()
 	h := s.host
-	tg := s.tg
+	s.mu.RUnlock()
+	if h == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = s.serverContext()
+	}
+	s.waitIdentifyConns(ctx, pid, h.Network().ConnsToPeer(pid))
+}
+
+func (s *Libp2pServer) waitIdentifyConns(ctx context.Context, pid peer.ID, conns []network.Conn) {
+	if s.peerHasTieBreaker(pid) {
+		return
+	}
+	s.mu.RLock()
+	h := s.host
 	s.mu.RUnlock()
 	if h == nil {
 		return
@@ -1590,16 +1594,32 @@ func (s *Libp2pServer) waitIdentifyForPeer(ctx context.Context, pid peer.ID) {
 	if !ok || idHost.IDService() == nil {
 		return
 	}
-	if ctx == nil && tg != nil {
-		ctx = tg.Context()
+	hasOpenConn := false
+	for _, c := range conns {
+		if c != nil && !c.IsClosed() {
+			hasOpenConn = true
+			break
+		}
+	}
+	if !hasOpenConn {
+		return
 	}
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = s.serverContext()
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, identifyTieBreakWait)
 	defer cancel()
-	for _, c := range h.Network().ConnsToPeer(pid) {
-		if c.IsClosed() {
+
+	// Subscribe before waiting on IdentifyWait so an immediate post-startup
+	// IdentifyPush (sent after the remote's identify loop processes its
+	// SetStreamHandler calls) cannot be missed in the window after IdentifyWait.
+	sub, subErr := h.EventBus().Subscribe(new(event.EvtPeerProtocolsUpdated), eventbus.BufSize(64))
+	if subErr == nil {
+		defer sub.Close()
+	}
+
+	for _, c := range conns {
+		if c == nil || c.IsClosed() {
 			continue
 		}
 		select {
@@ -1608,6 +1628,29 @@ func (s *Libp2pServer) waitIdentifyForPeer(ctx context.Context, pid peer.ID) {
 			return
 		}
 		if s.peerHasTieBreaker(pid) {
+			return
+		}
+	}
+	if subErr != nil {
+		return
+	}
+	if peerIdentifyProtocolsReady(h, pid) {
+		return
+	}
+	for {
+		select {
+		case raw, ok := <-sub.Out():
+			if !ok {
+				return
+			}
+			evt, ok := raw.(event.EvtPeerProtocolsUpdated)
+			if !ok || evt.Peer != pid {
+				continue
+			}
+			if peerIdentifyProtocolsReady(h, pid) {
+				return
+			}
+		case <-waitCtx.Done():
 			return
 		}
 	}
@@ -1650,7 +1693,7 @@ func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
 			(s.peers[expectedNodeID] != nil && s.canInboundSupersedeLocked(s.peers[expectedNodeID], expectedNodeID, now))
 		if tieBreakCouldAllow && !tieBreak && !identified {
 			s.mu.Unlock()
-			s.waitIdentifyForTieBreaker(nil, stream.Conn(), remotePeerID)
+			s.waitIdentifyForTieBreaker(stream.Conn(), remotePeerID)
 			identified = true
 			continue
 		}
@@ -1830,7 +1873,7 @@ func (s *Libp2pServer) setupStream(
 			_, connected := s.peers[expectedNodeID]
 			if (inboundHandshaking || connected) && !outTieBreak && !identified {
 				s.mu.Unlock()
-				s.waitIdentifyForTieBreaker(nil, stream.Conn(), remotePeerID)
+				s.waitIdentifyForTieBreaker(stream.Conn(), remotePeerID)
 				identified = true
 				continue
 			}
@@ -1972,7 +2015,7 @@ func (s *Libp2pServer) setupStream(
 		}
 		s.mu.RUnlock()
 		if couldSupersede {
-			s.waitIdentifyForTieBreaker(nil, stream.Conn(), remotePeerID)
+			s.waitIdentifyForTieBreaker(stream.Conn(), remotePeerID)
 		}
 	}
 	tieBreak := s.peerHasTieBreaker(remotePeerID)
