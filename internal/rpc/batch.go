@@ -244,8 +244,16 @@ var errHandlerCrashed = errors.New("method handler crashed")
 // that call alone, as upstream go-zenon's callback.call does: the panic is
 // logged with the method name and stack, and the call fails with
 // errHandlerCrashed. Every other call of the same batch still runs and keeps
-// its own reply, over HTTP and WS alike.
+// its own reply, over HTTP and WS alike. If ctx is already done (e.g. an HTTP
+// body arrived after RequestTimeout), the handler is not invoked (LUP-65).
 func (d *Dispatcher) invokeHandler(ctx context.Context, method string, fn HandlerFunc, params json.RawMessage) (result any, err error) {
+	if ctx != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			logRecoveredPanic(d.panicLogger(), "RPC method crashed", r, "method", method)
@@ -523,6 +531,13 @@ func (d *Dispatcher) splitBatch(raw []byte) (items []json.RawMessage, errResp []
 	return items, nil
 }
 
+// deadlineExceededRunner answers remaining calls in a batch with
+// context.DeadlineExceeded without invoking their handlers once the batch's
+// per-request deadline has expired (LUP-65).
+func deadlineExceededRunner(context.Context, string, HandlerFunc, json.RawMessage) (any, error) {
+	return nil, context.DeadlineExceeded
+}
+
 func (d *Dispatcher) executeBatchRaw(ctx context.Context, raw []byte, run callRunner) ([]byte, bool) {
 	// Spec/08 §3.1: batch call count must be in [1..maxBatch] (-32600 otherwise).
 	// raw has already passed extractFirstJSONValue, so a malformed batch was
@@ -541,7 +556,13 @@ func (d *Dispatcher) executeBatchRaw(ctx context.Context, raw []byte, run callRu
 
 	for _, item := range rawItems {
 		if ctx != nil && ctx.Err() != nil {
-			break
+			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				break // client disconnected or server shutting down
+			}
+			// Per-request deadline expired while the client is still connected:
+			// stop executing handlers, but answer every remaining call ID so
+			// batch clients never hang waiting for missing IDs (LUP-65).
+			run = deadlineExceededRunner
 		}
 		itemTrimmed := bytes.TrimSpace(item)
 		if len(itemTrimmed) == 0 || itemTrimmed[0] != '{' {

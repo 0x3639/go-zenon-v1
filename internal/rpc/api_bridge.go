@@ -779,10 +779,10 @@ func (api *bridgeAPI) getAllUnwrapTokenRequestsByToAddress(ctx context.Context, 
 	if toAddr, parseErr := types.ParseAddress(toAddrStr); parseErr == nil {
 		candidate = containsBytes(toAddr[:])
 	}
-	match := func(r *bridge.UnwrapTokenRequest) bool {
-		return r.ToAddress.String() == toAddrStr
+	matchToAddr := func(addr types.Address) bool {
+		return addr.String() == toAddrStr
 	}
-	page, count, err := scanUnwrapRequestPage(ctx, api.b, ms, vctx, candidate, match, pIdx, pSize)
+	page, count, err := scanUnwrapRequestPage(ctx, api.b, ms, vctx, candidate, matchToAddr, pIdx, pSize)
 	if err != nil {
 		return nil, err
 	}
