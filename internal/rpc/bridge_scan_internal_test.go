@@ -1,13 +1,20 @@
 package rpc
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"math"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/types"
+	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/bridge"
 )
 
 // TestLUP194PageWindowMatchesPaginateSlice checks that selecting the list
@@ -286,5 +293,154 @@ func TestLUP194SelectSortedPageUnstableScanFails(t *testing.T) {
 	}
 	if calls > 3 {
 		t.Fatalf("walked %d passes over a stream that vanished after the first", calls)
+	}
+}
+
+func TestLUP65ABIHeaderExtractorsMatchFullUnpack(t *testing.T) {
+	// WrapRequest: empty/non-empty signatures, extreme heights, dirty high uint64 padding.
+	for _, tc := range []struct {
+		name   string
+		sig    string
+		height uint64
+		dirty  bool
+	}{
+		{"unsigned_zero_height", "", 0, false},
+		{"unsigned_max_height", "", math.MaxUint64, false},
+		{"signed_normal", "deadbeef", 12345, false},
+		{"unsigned_dirty_height_padding", "", 42, true},
+	} {
+		t.Run("wrap_"+tc.name, func(t *testing.T) {
+			raw, err := bridge.ABI().PackVariable("wrapRequest",
+				uint32(2), uint32(1), "0x"+strings.Repeat("ab", 20), types.ZnnTokenStandard,
+				"0x"+strings.Repeat("11", 20), common.FromUint64(100), common.FromUint64(1), tc.sig, tc.height,
+			)
+			if err != nil {
+				t.Fatalf("pack wrapRequest: %v", err)
+			}
+			if tc.dirty {
+				// Quirk 3: dirty high padding bytes on uint64 are ignored by UnpackVariable.
+				raw[8*abiWordSize] = 0xff
+			}
+			dec, err := bridge.DecodeWrapTokenRequest(types.ZeroHash, raw)
+			if err != nil {
+				t.Fatalf("DecodeWrapTokenRequest: %v", err)
+			}
+			h, sigEmpty, ok := extractWrapUnsignedHeader(raw)
+			if !ok {
+				t.Fatalf("extractWrapUnsignedHeader returned ok=false")
+			}
+			if h != dec.CreationMomentumHeight || sigEmpty != (dec.Signature == "") {
+				t.Fatalf("extracted=(%d, %v), decoded=(%d, %v)", h, sigEmpty, dec.CreationMomentumHeight, dec.Signature == "")
+			}
+		})
+	}
+
+	// UnwrapRequest: normal, extreme heights, dirty high padding on uint64/uint32/address.
+	var addr types.Address
+	for i := range addr {
+		addr[i] = byte(i + 1)
+	}
+	for _, tc := range []struct {
+		name    string
+		height  uint64
+		tokAddr string
+		dirty   bool
+	}{
+		{"normal", 99, "0x" + strings.Repeat("22", 20), false},
+		{"max_height_empty_tok", math.MaxUint64, "", false},
+		{"dirty_padding", 777, "0xabcd", true},
+	} {
+		t.Run("unwrap_"+tc.name, func(t *testing.T) {
+			raw, err := bridge.ABI().PackVariable("unwrapRequest",
+				tc.height, uint32(2), uint32(7), addr, tc.tokAddr,
+				types.ZnnTokenStandard, common.FromUint64(500), "sig", uint8(0), uint8(0),
+			)
+			if err != nil {
+				t.Fatalf("pack unwrapRequest: %v", err)
+			}
+			if tc.dirty {
+				raw[0] = 0xaa               // dirty uint64 padding
+				raw[1*abiWordSize] = 0xbb   // dirty uint32 networkClass padding
+				raw[2*abiWordSize] = 0xcc   // dirty uint32 chainId padding
+				raw[3*abiWordSize+5] = 0xdd // dirty address padding
+			}
+			dec, err := bridge.DecodeUnwrapTokenRequest(types.ZeroHash, 3, raw)
+			if err != nil {
+				t.Fatalf("DecodeUnwrapTokenRequest: %v", err)
+			}
+			h, okH := extractUnwrapHeight(raw)
+			if !okH || h != dec.RegistrationMomentumHeight {
+				t.Fatalf("extractUnwrapHeight = (%d, %v), want (%d, true)", h, okH, dec.RegistrationMomentumHeight)
+			}
+			nc, cid, gotAddr, tokBytes, okF := extractUnwrapFilterFields(raw)
+			if !okF {
+				t.Fatalf("extractUnwrapFilterFields returned ok=false")
+			}
+			if nc != dec.NetworkClass || cid != dec.ChainId || gotAddr != dec.ToAddress || string(tokBytes) != dec.TokenAddress {
+				t.Fatalf("extracted=(%d, %d, %s, %q), decoded=(%d, %d, %s, %q)",
+					nc, cid, gotAddr, tokBytes, dec.NetworkClass, dec.ChainId, dec.ToAddress, dec.TokenAddress)
+			}
+		})
+	}
+
+	// Malformed inputs must fail cleanly (ok=false, never panic) for every case.
+	commonBad := [][]byte{
+		nil,
+		{},
+		make([]byte, 32),
+		make([]byte, wrapRequestHeadBytes-1),
+		bytes.Repeat([]byte{0xff}, unwrapRequestHeadBytes),
+	}
+	for i, bad := range commonBad {
+		if _, _, ok := extractWrapUnsignedHeader(bad); ok {
+			t.Fatalf("commonBad[%d] unexpectedly accepted by extractWrapUnsignedHeader", i)
+		}
+		if _, _, _, _, ok := extractUnwrapFilterFields(bad); ok {
+			t.Fatalf("commonBad[%d] unexpectedly accepted by extractUnwrapFilterFields", i)
+		}
+		if len(bad) < unwrapRequestHeadBytes {
+			if _, ok := extractUnwrapHeight(bad); ok {
+				t.Fatalf("commonBad[%d] (len=%d) unexpectedly accepted by extractUnwrapHeight", i, len(bad))
+			}
+		}
+	}
+
+	// Boundary-exact offset and length-overflow cases for wrapRequest (word 7)
+	// and unwrapRequest (word 4), including offsets landing in the last 31 bytes.
+	makeOffsetCase := func(totalLen, wordIdx int, off, strLen uint64) []byte {
+		buf := make([]byte, totalLen)
+		binary.BigEndian.PutUint64(buf[wordIdx*abiWordSize+24:(wordIdx+1)*abiWordSize], off)
+		if off+abiWordSize <= uint64(len(buf)) {
+			binary.BigEndian.PutUint64(buf[off+24:off+abiWordSize], strLen)
+		}
+		return buf
+	}
+	for _, tc := range []struct {
+		name string
+		buf  []byte
+	}{
+		{"offset_in_last_31_bytes", makeOffsetCase(wrapRequestHeadBytes+64, 7, uint64(wrapRequestHeadBytes+33), 0)},
+		{"offset_at_last_byte", makeOffsetCase(wrapRequestHeadBytes+64, 7, uint64(wrapRequestHeadBytes+63), 0)},
+		{"offset_at_len", makeOffsetCase(wrapRequestHeadBytes+64, 7, uint64(wrapRequestHeadBytes+64), 0)},
+		{"length_past_end", makeOffsetCase(wrapRequestHeadBytes+64, 7, uint64(wrapRequestHeadBytes), 33)},
+		{"length_overflow", makeOffsetCase(wrapRequestHeadBytes+64, 7, uint64(wrapRequestHeadBytes), math.MaxUint64)},
+	} {
+		if _, _, ok := extractWrapUnsignedHeader(tc.buf); ok {
+			t.Fatalf("wrap %s unexpectedly accepted", tc.name)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		buf  []byte
+	}{
+		{"offset_in_last_31_bytes", makeOffsetCase(unwrapRequestHeadBytes+64, 4, uint64(unwrapRequestHeadBytes+33), 0)},
+		{"offset_at_last_byte", makeOffsetCase(unwrapRequestHeadBytes+64, 4, uint64(unwrapRequestHeadBytes+63), 0)},
+		{"offset_at_len", makeOffsetCase(unwrapRequestHeadBytes+64, 4, uint64(unwrapRequestHeadBytes+64), 0)},
+		{"length_past_end", makeOffsetCase(unwrapRequestHeadBytes+64, 4, uint64(unwrapRequestHeadBytes), 33)},
+		{"length_overflow", makeOffsetCase(unwrapRequestHeadBytes+64, 4, uint64(unwrapRequestHeadBytes), math.MaxUint64)},
+	} {
+		if _, _, _, _, ok := extractUnwrapFilterFields(tc.buf); ok {
+			t.Fatalf("unwrap %s unexpectedly accepted", tc.name)
+		}
 	}
 }
