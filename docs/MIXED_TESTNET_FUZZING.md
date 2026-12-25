@@ -105,8 +105,8 @@ done
    - **Regression Test:** `TestNodeNomStoreCrashDurabilityUnderSIGKILL` in `internal/node/crash_durability_test.go` commits 3 small momentums (~3 KiB), kills the child subprocess with `SIGKILL` without calling `Stop()`, reopens the DB, and verifies zero lost momentums and exact `ChainCache` alignment.
 
 2. **Live-Tip RPC Parity Fixes (`internal/rpc/`):**
-   - `embedded.swap.getAssets` (`internal/rpc/api_embedded_ext.go`): now applies `swap.ApplyDecay(curEpoch, ...)` matching `getAssetsByKeyIdHash` and `go-zenon`.
-   - `embedded.accelerator.getAll` & `getProjectById` (`internal/rpc/api_embedded_ext.go`): returns `phases` as `[]rpcPhaseWithVotes` (`{"phase": ..., "votes": ...}`) and sorts `getAll` by `LastUpdateTimestamp` DESC with `ID` ASC tie-breaker.
+   - `embedded.swap.getAssets` (`internal/rpc/api_swap.go`): now applies `swap.ApplyDecay(curEpoch, ...)` matching `getAssetsByKeyIdHash` and `go-zenon`.
+   - `embedded.accelerator.getAll` & `getProjectById` (`internal/rpc/api_accelerator.go`): returns `phases` as `[]rpcPhaseWithVotes` (`{"phase": ..., "votes": ...}`) and sorts `getAll` by `LastUpdateTimestamp` DESC with `ID` ASC tie-breaker.
    - `ledger.getAccountInfoByAddress` (`internal/rpc/api_ledger.go`): omits `types.ZeroTokenStandard` from `balanceInfoMap` while retaining real zero-balance ZTS entries.
    - **Regression Test:** `TestLiveTipRPCParityFixes` in `internal/rpc/phase7_regression_test.go`.
 
