@@ -48,6 +48,7 @@ var (
 	ErrNodeAlreadyRunning             = errors.New("node: already running")
 	ErrNodeStopped                    = errors.New("node: stopped")
 	ErrMissingGenesis                 = errors.New("node: genesis config or GenesisFile required for fresh data directory")
+	ErrMissingGenesisSporkAddress     = errors.New("node: persisted genesis spork address metadata is missing or invalid")
 	ErrGenesisMismatch                = errors.New("node: supplied genesis config does not match persisted height-1 genesis")
 	ErrAlphanetPlasmaProfileForbidden = errors.New("node: non-default PlasmaProfile is forbidden on Alphanet mainnet")
 	ErrPlasmaProfileMismatch          = errors.New("node: PlasmaProfile does not match persisted store metadata")
@@ -848,6 +849,10 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 		return n.opts.Params, nil
 	}
 	pCfg := common.AlphanetParams().Config()
+	var (
+		sporkBound   bool
+		genesisSpork types.Address
+	)
 	if genCfg != nil {
 		if genCfg.ChainIdentifier != 0 {
 			pCfg.ChainIdentifier = genCfg.ChainIdentifier
@@ -855,13 +860,27 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 		if genCfg.GenesisTimestampSec > 0 {
 			pCfg.GenesisTimestampSec = genCfg.GenesisTimestampSec
 		}
-		sporkAddr := genesis.EffectiveSporkAddress(genCfg)
-		pCfg.SporkAddress = sporkAddr
+		genesisSpork = genesis.EffectiveSporkAddress(genCfg)
+		pCfg.SporkAddress = genesisSpork
+		sporkBound = true
 	} else if n.nomStore != nil && n.nomStore.Height() >= 1 {
 		// Restore persisted genesis metadata when reopening an existing DB without GenesisFile.
-		if rawSpork, err := n.nomStore.GetMetadata([]byte(genesis.GenesisSporkAddressMetaKey)); err == nil && len(rawSpork) == types.AddressSize {
-			copy(pCfg.SporkAddress[:], rawSpork)
+		// Fail closed if the persisted spork-address binding is missing, unreadable,
+		// or malformed rather than silently falling back to Alphanet's default authority.
+		rawSpork, sporkErr := n.nomStore.GetMetadata([]byte(genesis.GenesisSporkAddressMetaKey))
+		if sporkErr != nil {
+			if errors.Is(sporkErr, storage.ErrNotFound) {
+				return nil, fmt.Errorf("%w: key %q not found on height-%d store (restart once with the original GenesisFile to verify and re-bind)", ErrMissingGenesisSporkAddress, genesis.GenesisSporkAddressMetaKey, n.nomStore.Height())
+			}
+			return nil, fmt.Errorf("node: read persisted genesis spork address: %w", sporkErr)
 		}
+		if len(rawSpork) != types.AddressSize {
+			return nil, fmt.Errorf("%w: key %q has invalid length %d (want %d; restore from backup or resync)", ErrMissingGenesisSporkAddress, genesis.GenesisSporkAddressMetaKey, len(rawSpork), types.AddressSize)
+		}
+		copy(genesisSpork[:], rawSpork)
+		pCfg.SporkAddress = genesisSpork
+		sporkBound = true
+
 		view := n.nomStore.AcquireView()
 		if view != nil {
 			ms := chain.NewMomentumStoreReader(view, nil, nil, nil)
@@ -913,7 +932,14 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 			)
 		}
 	}
-	return common.NewProtocolParams(pCfg)
+	params, err := common.NewProtocolParams(pCfg)
+	if err != nil {
+		return nil, err
+	}
+	if sporkBound {
+		params = params.WithGenesis(pCfg.GenesisTimestampSec, genesisSpork)
+	}
+	return params, nil
 }
 
 func checkGenesisConfigUnimplementedSporks(genCfg *genesis.GenesisConfig, params *common.ProtocolParams) error {
@@ -968,9 +994,6 @@ func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig, params *common
 		// disagrees with persisted height-1 genesis hash, ChainIdentifier,
 		// GenesisTimestampSec, or bound SporkAddress.
 		if genCfg != nil {
-			if err := genesis.BindGenesisSporkAddress(n.nomStore, genesis.EffectiveSporkAddress(genCfg)); err != nil {
-				return err
-			}
 			if err := genesis.CheckGenesis(genCfg); err != nil {
 				return fmt.Errorf("%w: check genesis: %v", ErrGenesisMismatch, err)
 			}
@@ -994,6 +1017,9 @@ func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig, params *common
 					persistedHash = m1.Hash
 				}
 				return fmt.Errorf("%w: supplied=%s persisted=%s", ErrGenesisMismatch, res.GenesisHash, persistedHash)
+			}
+			if err := genesis.BindGenesisSporkAddress(n.nomStore, genesis.EffectiveSporkAddress(genCfg)); err != nil {
+				return err
 			}
 		}
 		// Fail closed on existing-DB reopen (even at height == 1) if genesis
@@ -1031,11 +1057,14 @@ func (n *Node) initGenesisIfNeeded(genCfg *genesis.GenesisConfig, params *common
 			return fmt.Errorf("node: persist plasma profile: %w", err)
 		}
 	}
-	if err := n.nomStore.Add(1, res.GenesisHash, res.MomentumPatch); err != nil {
-		return fmt.Errorf("node: commit genesis height 1: %w", err)
-	}
+	// Persist genesis spork-address binding BEFORE committing genesis height 1
+	// so a crash between commits can never leave Height() == 1 on disk without
+	// "genesis-spork-address" metadata (mirrors N-L1 for plasmaProfileMetaKey).
 	if err := genesis.BindGenesisSporkAddress(n.nomStore, genesis.EffectiveSporkAddress(genCfg)); err != nil {
 		return fmt.Errorf("node: bind genesis spork address: %w", err)
+	}
+	if err := n.nomStore.Add(1, res.GenesisHash, res.MomentumPatch); err != nil {
+		return fmt.Errorf("node: commit genesis height 1: %w", err)
 	}
 	return nil
 }
