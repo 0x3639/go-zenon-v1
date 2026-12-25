@@ -2312,12 +2312,10 @@ func TestAccountOverrideKVReaderEmptyUpperBound(t *testing.T) {
 	_ = wb.Close()
 
 	baseMS := NewMomentumStoreReader(eng, nil, nil, nil)
+	ovParentMS := NewMomentumStoreOverlay(storage.NewFlatOverlay(eng, nil, nil), nil, nil)
 	acctOv := storage.NewFlatOverlay(baseMS.GetAccountStore(addrB).KVReader(), nil, nil)
 	acctOv.Put([]byte{0x01}, []byte("B1-overlay"))
 	acctOv.Put([]byte{0x02}, []byte("B2-overlay"))
-
-	ovMS := baseMS.WithAccountOverlay(addrB, acctOv)
-	kv := ovMS.KVReader()
 
 	emptyRanges := []struct {
 		name  string
@@ -2333,36 +2331,50 @@ func TestAccountOverrideKVReaderEmptyUpperBound(t *testing.T) {
 		{name: "inverted_bounds_mid", lower: fullKey(addrB, 0x02), upper: fullKey(addrB, 0x01)},
 		{name: "inverted_bounds_cross", lower: fullKey(addrC, 0x01), upper: fullKey(addrA, 0x01)},
 	}
-	for _, tc := range emptyRanges {
-		t.Run(tc.name, func(t *testing.T) {
-			it, err := kv.NewIter(tc.lower, tc.upper)
-			if err != nil {
-				t.Fatalf("NewIter(%v, %v): %v", tc.lower, tc.upper, err)
-			}
-			defer it.Close()
-			if it.First() {
-				t.Fatalf("First() = true (key=%x, val=%q), want false for empty range", it.Key(), it.Value())
-			}
-			if it.Last() {
-				t.Fatalf("Last() = true (key=%x, val=%q), want false for empty range", it.Key(), it.Value())
-			}
-			if it.SeekGE(nil) {
-				t.Fatalf("SeekGE(nil) = true, want false for empty range")
-			}
-			if it.SeekGE(fullKey(addrA, 0x01)) {
-				t.Fatalf("SeekGE(A1) = true, want false for empty range")
-			}
-			if it.SeekLT([]byte{0xff}) {
-				t.Fatalf("SeekLT(0xff) = true, want false for empty range")
-			}
-			if it.Valid() {
-				t.Fatalf("Valid() = true, want false")
-			}
-			if err := it.Error(); err != nil {
-				t.Fatalf("Error() = %v, want nil", err)
+	for _, parentCase := range []struct {
+		name   string
+		parent *MomentumStore
+	}{
+		{name: "mem_parent", parent: baseMS},
+		{name: "flat_overlay_parent", parent: ovParentMS},
+	} {
+		t.Run(parentCase.name, func(t *testing.T) {
+			kv := parentCase.parent.WithAccountOverlay(addrB, acctOv).KVReader()
+			for _, tc := range emptyRanges {
+				t.Run(tc.name, func(t *testing.T) {
+					it, err := kv.NewIter(tc.lower, tc.upper)
+					if err != nil {
+						t.Fatalf("NewIter(%v, %v): %v", tc.lower, tc.upper, err)
+					}
+					defer it.Close()
+					if it.First() {
+						t.Fatalf("First() = true (key=%x, val=%q), want false for empty range", it.Key(), it.Value())
+					}
+					if it.Last() {
+						t.Fatalf("Last() = true (key=%x, val=%q), want false for empty range", it.Key(), it.Value())
+					}
+					if it.SeekGE(nil) {
+						t.Fatalf("SeekGE(nil) = true, want false for empty range")
+					}
+					if it.SeekGE(fullKey(addrA, 0x01)) {
+						t.Fatalf("SeekGE(A1) = true, want false for empty range")
+					}
+					if it.SeekLT([]byte{0xff}) {
+						t.Fatalf("SeekLT(0xff) = true, want false for empty range")
+					}
+					if it.Valid() {
+						t.Fatalf("Valid() = true, want false")
+					}
+					if err := it.Error(); err != nil {
+						t.Fatalf("Error() = %v, want nil", err)
+					}
+				})
 			}
 		})
 	}
+
+	ovMS := baseMS.WithAccountOverlay(addrB, acctOv)
+	kv := ovMS.KVReader()
 
 	// Verify nil upper remains unbounded for both nil and []byte{} lower bounds,
 	// including the empty key []byte{} and overlaid addrB entries.

@@ -84,7 +84,7 @@ func (r *accountOverrideKVReader) NewIter(lower, upper []byte) (storage.KVIterat
 	segs = append(segs, concatIterSegment{
 		it:    midIt,
 		lower: append([]byte(nil), midLower...),
-		upper: append([]byte(nil), midUpper...),
+		upper: bytes.Clone(midUpper),
 	})
 
 	if len(addrEnd) > 0 && (upper == nil || bytes.Compare(upper, addrEnd) > 0) {
@@ -96,7 +96,7 @@ func (r *accountOverrideKVReader) NewIter(lower, upper []byte) (storage.KVIterat
 		segs = append(segs, concatIterSegment{
 			it:    afterIt,
 			lower: append([]byte(nil), addrEnd...),
-			upper: append([]byte(nil), upper...),
+			upper: bytes.Clone(upper),
 		})
 	}
 
@@ -126,7 +126,7 @@ func (r *accountOverrideKVReader) newAccountIter(lower, upper, addrEnd []byte) (
 		inner:  inner,
 		prefix: r.addrPrefix[:],
 		lower:  append([]byte(nil), lower...),
-		upper:  append([]byte(nil), upper...),
+		upper:  bytes.Clone(upper),
 	}, nil
 }
 
