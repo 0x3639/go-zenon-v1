@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -842,9 +843,15 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 	if err != nil {
 		return nil, err
 	}
+	if genCfg != nil && genCfg.GenesisTimestampSec < 0 {
+		return nil, fmt.Errorf("%w: GenesisTimestampSec %d must be >= 0", common.ErrInvalidProtocolParams, genCfg.GenesisTimestampSec)
+	}
 	if n.opts.Params != nil {
 		if prof != pow.PlasmaProfileDefault {
 			return nil, fmt.Errorf("%w: PlasmaProfile %q", ErrPlasmaProfileConflict, n.cfg.PlasmaProfile)
+		}
+		if err := n.opts.Params.Config().Validate(); err != nil {
+			return nil, err
 		}
 		return n.opts.Params, nil
 	}
@@ -884,15 +891,19 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 		view := n.nomStore.AcquireView()
 		if view != nil {
 			ms := chain.NewMomentumStoreReader(view, nil, nil, nil)
-			if m1, err := ms.ByHeight(1); err == nil && m1 != nil {
+			m1, m1Err := ms.ByHeight(1)
+			view.Release()
+			if m1Err == nil && m1 != nil {
 				if m1.ChainIdentifier != 0 {
 					pCfg.ChainIdentifier = m1.ChainIdentifier
+				}
+				if m1.TimestampUnix > math.MaxInt64 {
+					return nil, fmt.Errorf("%w: persisted genesis timestamp %d exceeds int64 max", common.ErrInvalidProtocolParams, m1.TimestampUnix)
 				}
 				if m1.TimestampUnix > 0 {
 					pCfg.GenesisTimestampSec = int64(m1.TimestampUnix)
 				}
 			}
-			view.Release()
 		}
 	}
 	isAlphanet := pCfg.ChainIdentifier == common.AlphanetParams().ChainIdentifier()
