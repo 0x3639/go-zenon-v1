@@ -486,10 +486,13 @@ func TestDownloaderEarlySessionExitPreservesCommittedSyncProgress(t *testing.T) 
 		Clock:      env.clock,
 	})
 
-	origin := &mockSyncPeer{
+	// Advertise headHeight 10 (> committed height 5) via partialSilentPeer so
+	// curH < targetH holds even if drainImportResults drains the completed chunk
+	// before ctx.Err() is checked, guaranteeing ErrSyncCancelled deterministically.
+	origin := &partialSilentPeer{
 		id:           makeNodeID(7401),
-		headHash:     validBatch[3].Momentum.Hash,
-		headHeight:   5,
+		headHash:     types.Hash{0xfc},
+		headHeight:   10,
 		hashesByNum:  hashesByNum,
 		blocksByHash: blocksByHash,
 		dl:           dl,
@@ -603,10 +606,13 @@ func TestDownloaderPreverifiedImportRecordsSyncProgress(t *testing.T) {
 		Clock:      env.clock,
 	})
 
-	origin := &mockSyncPeer{
+	// Advertise headHeight 10 (> committed height 5) via partialSilentPeer so
+	// curH < targetH holds even if drainImportResults drains the completed chunk
+	// before ctx.Err() is checked, guaranteeing ErrSyncCancelled deterministically.
+	origin := &partialSilentPeer{
 		id:           makeNodeID(7451),
-		headHash:     validBatch[3].Momentum.Hash,
-		headHeight:   5,
+		headHash:     types.Hash{0xfb},
+		headHeight:   10,
 		hashesByNum:  hashesByNum,
 		blocksByHash: blocksByHash,
 		dl:           dl,
