@@ -744,7 +744,7 @@ func TestReorgDepthBoundsStrictLongestChainAndFinalityWatermark(t *testing.T) {
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New: %v", err)
@@ -758,7 +758,7 @@ func TestReorgDepthBoundsStrictLongestChainAndFinalityWatermark(t *testing.T) {
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)
@@ -868,7 +868,7 @@ func TestReorgFailedMidBatchRestoresCanonicalAndAccountPoolBitForBit(t *testing.
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)
@@ -1073,7 +1073,7 @@ func TestDownloaderWindowedSyncOriginDropAndReadyToProduce60sStall(t *testing.T)
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)
@@ -1319,7 +1319,7 @@ func TestProtocolManagerLoopbackAndZeroLeak(t *testing.T) {
 		Params:       envA.params,
 		Clock:        envA.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager A: %v", err)
@@ -1334,7 +1334,7 @@ func TestProtocolManagerLoopbackAndZeroLeak(t *testing.T) {
 		Params:       envB.params,
 		Clock:        envB.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager B: %v", err)
@@ -1433,7 +1433,7 @@ func TestProtocolManagerStatusMismatchTimeoutBudgetDisconnectAndBroadcast(t *tes
 		Clock:         env.clock,
 		StatusTimeout: 120 * time.Millisecond,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -1635,7 +1635,7 @@ func TestProtocolManagerLiveDivergedSideChainReorgAndUnsolicitedGuards(t *testin
 		Params:       envA.params,
 		Clock:        envA.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager A: %v", err)
@@ -1650,7 +1650,7 @@ func TestProtocolManagerLiveDivergedSideChainReorgAndUnsolicitedGuards(t *testin
 		Params:       envB.params,
 		Clock:        envB.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager B: %v", err)
@@ -1786,7 +1786,7 @@ func TestReorgUnlockBeforeCallbackAndZeroSpuriousCallbacksOnFailedReorg(t *testi
 			cbMu.Unlock()
 		},
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New: %v", err)
@@ -1801,7 +1801,7 @@ func TestReorgUnlockBeforeCallbackAndZeroSpuriousCallbacksOnFailedReorg(t *testi
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)
@@ -2049,7 +2049,7 @@ func TestAdmitAccountBlockContractReceiveRulesAndContentSelector(t *testing.T) {
 		Params:       params,
 		Clock:        clk,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -2373,7 +2373,7 @@ func TestDownloaderUnverifiedFakeHashFanoutProtectionAndVerifiedParallelism(t *t
 			Params:       env.params,
 			Clock:        env.clock,
 
-			InsecureSkipSealVerificationForTesting: true,
+			SealVerifier: nopSealVerifier{},
 		})
 		if err != nil {
 			t.Fatalf("NewReorgManager: %v", err)
@@ -2464,7 +2464,7 @@ func TestProtocolManagerPersistentRequestBudgetAndQuarantineOnReconnect(t *testi
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -2776,7 +2776,7 @@ func TestProtocolOnFatalErrorPropagation(t *testing.T) {
 			pmFatalCh <- err
 		},
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -2865,7 +2865,7 @@ func TestDownloaderOversizedNewestFirstTailTruncation(t *testing.T) {
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)
@@ -2925,4 +2925,14 @@ func TestDownloaderOversizedNewestFirstTailTruncation(t *testing.T) {
 	if env.mp.Height() != 5 || env.mp.Hash() != chain6[3].Momentum.Hash {
 		t.Fatalf("synced frontier = (h=%d, %s), want (h=5, %s)", env.mp.Height(), env.mp.Hash(), chain6[3].Momentum.Hash)
 	}
+}
+
+// nopSealVerifier is a test-only engine.SealVerifier that accepts any producer
+// seal for synthetic fixtures not produced by an elected pillar, while still
+// enforcing momentum hash and Ed25519 signature verification in MomentumVM.
+type nopSealVerifier struct{}
+
+func (nopSealVerifier) VerifySeal(_ *chain.MomentumStore, _ *nom.Momentum) error { return nil }
+func (nopSealVerifier) MaxReorgDepth(frontier, finalized uint64) uint64 {
+	return engine.EffectiveMaxReorgDepth(frontier, finalized)
 }

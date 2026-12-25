@@ -78,20 +78,11 @@ type Config struct {
 	// MomentumVM is required for deterministic state transition execution.
 	MomentumVM *supervisor.MomentumVM
 	// SealVerifier is REQUIRED: Stage 4 passes it to MomentumVM.ApplyMomentum,
-	// which only then runs verifier.VerifyMomentumTransaction (momentum hash,
-	// Ed25519 signature, and producer / consensus seal, i.e. DPoS producer
-	// election for LegacyDposV1). New rejects a nil or typed-nil SealVerifier
-	// with engine.ErrSealVerifierRequired unless
-	// InsecureSkipSealVerificationForTesting is set.
+	// which runs verifier.VerifyMomentumTransaction (momentum hash, Ed25519
+	// signature, and producer / consensus seal, i.e. DPoS producer election for
+	// LegacyDposV1). New unconditionally rejects a nil or typed-nil
+	// SealVerifier with engine.ErrSealVerifierRequired.
 	SealVerifier engine.SealVerifier
-	// InsecureSkipSealVerificationForTesting permits a nil SealVerifier, in
-	// which case Stage 4 imports momentums WITHOUT authenticating them: the
-	// momentum hash, Ed25519 signature and producer election are all left
-	// unchecked. It exists solely for tests whose fixtures are not produced by
-	// an elected producer. Production code MUST NOT set it. Setting it
-	// together with a non-nil SealVerifier is rejected with
-	// engine.ErrSealVerifierConflict.
-	InsecureSkipSealVerificationForTesting bool
 	// Params overrides MomentumVM.Supervisor().Params() when non-nil.
 	Params *common.ProtocolParams
 	// Clock supplies local wall-clock time for verifier.VerifyMomentum.
@@ -220,7 +211,7 @@ func isValidStageRoot(blk *nom.AccountBlock) bool {
 
 // isValidDepth1Descendant reports whether desc is a valid leaf depth-1
 // ContractSend descendant of an embedded ContractReceive root (matching
-// internal/vm/verifier/account_block.go:1238-1274).
+// internal/vm/verifier/account_block.go:638-674).
 func isValidDepth1Descendant(root, desc *nom.AccountBlock) bool {
 	return desc != nil &&
 		desc.BlockType == nom.BlockTypeContractSend &&
@@ -908,14 +899,13 @@ type streamResponse struct {
 
 // New constructs a 4-stage sync Pipeline.
 //
-// It fails closed with engine.ErrSealVerifierRequired when cfg.SealVerifier is
-// nil or typed-nil and cfg.InsecureSkipSealVerificationForTesting is false,
-// and with engine.ErrSealVerifierConflict when both are set.
+// It unconditionally fails closed with engine.ErrSealVerifierRequired when
+// cfg.SealVerifier is nil or typed-nil.
 func New(cfg Config) (*Pipeline, error) {
 	if cfg.MomentumPool == nil || cfg.MomentumVM == nil {
 		return nil, ErrNilPipelineConfig
 	}
-	sealVerifier, err := engine.ResolveSealVerifier(cfg.SealVerifier, cfg.InsecureSkipSealVerificationForTesting)
+	sealVerifier, err := engine.RequireSealVerifier(cfg.SealVerifier)
 	if err != nil {
 		return nil, fmt.Errorf("pipeline: %w", err)
 	}
@@ -967,18 +957,10 @@ func New(cfg Config) (*Pipeline, error) {
 	}, nil
 }
 
-// SealVerificationEnabled reports whether Stage 4 authenticates momentum
-// producer / consensus seals. It is false only for pipelines constructed with
-// Config.InsecureSkipSealVerificationForTesting.
-func (p *Pipeline) SealVerificationEnabled() bool {
-	return p.sealVerifier != nil
-}
-
-// SealVerifier returns the verifier Stage 4 passes to
-// MomentumVM.ApplyMomentum, or an untyped nil for pipelines constructed with
-// Config.InsecureSkipSealVerificationForTesting. protocol.NewReorgManager uses
-// it to require that the ReorgManager and the Pipeline it imports through
-// enforce the same seal verification policy.
+// SealVerifier returns the non-nil verifier Stage 4 passes to
+// MomentumVM.ApplyMomentum. protocol.NewReorgManager uses it to require that
+// the ReorgManager and the Pipeline it imports through enforce the same seal
+// verification policy.
 func (p *Pipeline) SealVerifier() engine.SealVerifier {
 	return p.sealVerifier
 }

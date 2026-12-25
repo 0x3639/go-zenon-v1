@@ -7,6 +7,7 @@ import (
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/consensus/engine"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
@@ -133,13 +134,13 @@ func TestCheapGossipPreCheckRejectsUnderpricedBeforeApplyBlock(t *testing.T) {
 	})
 	mvm := supervisor.NewMomentumVM(sup)
 	pm, err := NewProtocolManager(ManagerConfig{
-		MomentumPool:                           mp,
-		NomStore:                               vs,
-		AccountPool:                            ap,
-		Supervisor:                             sup,
-		MomentumVM:                             mvm,
-		Params:                                 params,
-		InsecureSkipSealVerificationForTesting: true,
+		MomentumPool: mp,
+		NomStore:     vs,
+		AccountPool:  ap,
+		Supervisor:   sup,
+		MomentumVM:   mvm,
+		Params:       params,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -291,13 +292,13 @@ func TestPreverifyGossipTxBatchPreScreensSpamDedupsByHashAndRespectsSem(t *testi
 	})
 	mvm := supervisor.NewMomentumVM(sup)
 	pm, err := NewProtocolManager(ManagerConfig{
-		MomentumPool:                           mp,
-		NomStore:                               vs,
-		AccountPool:                            ap,
-		Supervisor:                             sup,
-		MomentumVM:                             mvm,
-		Params:                                 params,
-		InsecureSkipSealVerificationForTesting: true,
+		MomentumPool: mp,
+		NomStore:     vs,
+		AccountPool:  ap,
+		Supervisor:   sup,
+		MomentumVM:   mvm,
+		Params:       params,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)
@@ -374,4 +375,14 @@ func TestPreverifyGossipTxBatchPreScreensSpamDedupsByHashAndRespectsSem(t *testi
 	if len(pm.gossipPreverifySem) != 0 {
 		t.Fatalf("semaphore leaked slots after preverify: len=%d, want 0", len(pm.gossipPreverifySem))
 	}
+}
+
+// nopSealVerifier is a test-only engine.SealVerifier that accepts any producer
+// seal for synthetic fixtures not produced by an elected pillar, while still
+// enforcing momentum hash and Ed25519 signature verification in MomentumVM.
+type nopSealVerifier struct{}
+
+func (nopSealVerifier) VerifySeal(_ *chain.MomentumStore, _ *nom.Momentum) error { return nil }
+func (nopSealVerifier) MaxReorgDepth(frontier, finalized uint64) uint64 {
+	return engine.EffectiveMaxReorgDepth(frontier, finalized)
 }

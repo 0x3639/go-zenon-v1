@@ -68,7 +68,7 @@ func newDPLivenessPM(t *testing.T, env *protoTestEnv) *protocol.ProtocolManager 
 		Clock:        env.clock,
 		MinPeers:     1,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewProtocolManager: %v", err)

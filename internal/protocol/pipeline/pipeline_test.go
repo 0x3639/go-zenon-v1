@@ -334,7 +334,7 @@ func TestPipelineMatchesSerialBitForBit(t *testing.T) {
 		Params:       serialNode.params,
 		Clock:        serialNode.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New serial: %v", err)
@@ -355,7 +355,7 @@ func TestPipelineMatchesSerialBitForBit(t *testing.T) {
 			committedByCallback = append(committedByCallback, m.Height)
 		},
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New fast: %v", err)
@@ -677,7 +677,7 @@ func TestPipelineUnknownSporkFailClosedHalt(t *testing.T) {
 		Params:       n1.params,
 		Clock:        n1.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	pCoalesced, _ := pipeline.New(pipeline.Config{
 		MomentumPool: n2.mp,
@@ -688,7 +688,7 @@ func TestPipelineUnknownSporkFailClosedHalt(t *testing.T) {
 		Clock:        n2.clock,
 		MaxBatchSize: 256,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 
 	nowUnix := uint64(n1.clock.Now().Unix())
@@ -728,7 +728,7 @@ func TestPipelineStreamingAndContextCancelZeroLeak(t *testing.T) {
 		PreverifyWorkers: 4,
 		PrefetchWorkers:  4,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New: %v", err)
@@ -790,7 +790,7 @@ func TestStage3PrefetchNeverMutatesHotStateCacheAcrossConcurrentCommitAndPop(t *
 		PreverifyWorkers: 2,
 		PrefetchWorkers:  4,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New: %v", err)
@@ -935,7 +935,7 @@ func TestPipelineCoalescedListenerUnlockBeforeCallbackAndConcurrentHistory(t *te
 					cbMu.Unlock()
 				},
 
-				InsecureSkipSealVerificationForTesting: true,
+				SealVerifier: nopSealVerifier{},
 			}
 			if mode.useNomStore {
 				cfg.NomStore = node.nomStore
@@ -1031,7 +1031,7 @@ func TestPipelineAtomicChunkRollsBackAcrossSporkBoundary(t *testing.T) {
 			onCommittedCount++
 		},
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New: %v", err)
@@ -1225,7 +1225,7 @@ func TestPipelineFailedSporkBoundaryFlushKeepsOriginalError(t *testing.T) {
 				PreverifyWorkers: 2,
 				PrefetchWorkers:  4,
 
-				InsecureSkipSealVerificationForTesting: true,
+				SealVerifier: nopSealVerifier{},
 			})
 			if err != nil {
 				t.Fatalf("pipeline.New: %v", err)
@@ -1733,7 +1733,7 @@ func BenchmarkPipelineParallelVsSerial(b *testing.B) {
 				Params:       node.params,
 				Clock:        node.clock,
 
-				InsecureSkipSealVerificationForTesting: true,
+				SealVerifier: nopSealVerifier{},
 			})
 			nowUnix := uint64(node.clock.Now().Unix())
 			b.StartTimer()
@@ -1762,7 +1762,7 @@ func BenchmarkPipelineParallelVsSerial(b *testing.B) {
 				PreverifyWorkers: runtime.GOMAXPROCS(0),
 				PrefetchWorkers:  8,
 
-				InsecureSkipSealVerificationForTesting: true,
+				SealVerifier: nopSealVerifier{},
 			})
 			nowUnix := uint64(node.clock.Now().Unix())
 			b.StartTimer()

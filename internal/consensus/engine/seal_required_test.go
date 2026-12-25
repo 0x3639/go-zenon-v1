@@ -58,29 +58,32 @@ func TestIsNilSealVerifier(t *testing.T) {
 	}
 }
 
-func TestResolveSealVerifier(t *testing.T) {
+func TestRequireSealVerifier(t *testing.T) {
 	var typedNil *ptrSeal
+	var typedNilFunc funcSeal
+	var typedNilMap mapSeal
+	var typedNilSwitcher *ConsensusSwitcher
 	usable := &ptrSeal{}
 
-	if got, err := ResolveSealVerifier(nil, false); !errors.Is(err, ErrSealVerifierRequired) || got != nil {
-		t.Fatalf("nil, no opt-out: got (%v, %v), want (nil, ErrSealVerifierRequired)", got, err)
+	for _, tc := range []struct {
+		name string
+		v    SealVerifier
+	}{
+		{"nil", nil},
+		{"typed-nil pointer", typedNil},
+		{"typed-nil func", typedNilFunc},
+		{"typed-nil map", typedNilMap},
+		{"typed-nil *ConsensusSwitcher", typedNilSwitcher},
+	} {
+		if got, err := RequireSealVerifier(tc.v); !errors.Is(err, ErrSealVerifierRequired) || got != nil {
+			t.Fatalf("%s: got (%v, %v), want (nil, ErrSealVerifierRequired)", tc.name, got, err)
+		}
 	}
-	if got, err := ResolveSealVerifier(typedNil, false); !errors.Is(err, ErrSealVerifierRequired) || got != nil {
-		t.Fatalf("typed-nil, no opt-out: got (%v, %v), want (nil, ErrSealVerifierRequired)", got, err)
+	if got, err := RequireSealVerifier(usable); err != nil || got != SealVerifier(usable) {
+		t.Fatalf("usable pointer: got (%v, %v), want (%v, nil)", got, err, usable)
 	}
-	if got, err := ResolveSealVerifier(usable, true); !errors.Is(err, ErrSealVerifierConflict) || got != nil {
-		t.Fatalf("verifier + opt-out: got (%v, %v), want (nil, ErrSealVerifierConflict)", got, err)
-	}
-	if got, err := ResolveSealVerifier(nil, true); err != nil || got != nil {
-		t.Fatalf("nil, opt-out: got (%v, %v), want (nil, nil)", got, err)
-	}
-	// A typed-nil verifier with the opt-out must come back as an UNTYPED nil
-	// so downstream `!= nil` guards skip it instead of calling its methods.
-	if got, err := ResolveSealVerifier(typedNil, true); err != nil || got != nil {
-		t.Fatalf("typed-nil, opt-out: got (%#v, %v), want untyped (nil, nil)", got, err)
-	}
-	if got, err := ResolveSealVerifier(usable, false); err != nil || got != SealVerifier(usable) {
-		t.Fatalf("verifier, no opt-out: got (%v, %v), want (%v, nil)", got, err, usable)
+	if got, err := RequireSealVerifier(valueSeal{}); err != nil || got != SealVerifier(valueSeal{}) {
+		t.Fatalf("usable value: got (%v, %v), want (valueSeal{}, nil)", got, err)
 	}
 }
 

@@ -94,7 +94,7 @@ func newProtoPipelineAndReorg(t *testing.T, env *protoTestEnv) *protocol.ReorgMa
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("pipeline.New: %v", err)
@@ -108,7 +108,7 @@ func newProtoPipelineAndReorg(t *testing.T, env *protoTestEnv) *protocol.ReorgMa
 		Params:       env.params,
 		Clock:        env.clock,
 
-		InsecureSkipSealVerificationForTesting: true,
+		SealVerifier: nopSealVerifier{},
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)

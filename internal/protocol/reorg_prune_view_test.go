@@ -428,6 +428,10 @@ func newReorgPruneFixture(t *testing.T, opts reorgPruneOptions) *reorgPruneFixtu
 	}
 	f.carolStale = carol.tx
 
+	seal := opts.seal
+	if seal == nil {
+		seal = nopSealVerifier{}
+	}
 	var pipe *pipeline.Pipeline
 	if opts.usePipeline {
 		pipe, err = pipeline.New(pipeline.Config{
@@ -437,9 +441,7 @@ func newReorgPruneFixture(t *testing.T, opts reorgPruneOptions) *reorgPruneFixtu
 			MomentumVM:   env.mvm,
 			Params:       env.params,
 			Clock:        env.clock,
-			SealVerifier: opts.seal,
-
-			InsecureSkipSealVerificationForTesting: opts.seal == nil,
+			SealVerifier: seal,
 		})
 		if err != nil {
 			t.Fatalf("pipeline.New: %v", err)
@@ -450,12 +452,10 @@ func newReorgPruneFixture(t *testing.T, opts reorgPruneOptions) *reorgPruneFixtu
 		NomStore:     env.nomStore,
 		AccountPool:  env.ap,
 		MomentumVM:   env.mvm,
-		SealVerifier: opts.seal,
+		SealVerifier: seal,
 		Pipeline:     pipe,
 		Params:       env.params,
 		Clock:        env.clock,
-
-		InsecureSkipSealVerificationForTesting: opts.seal == nil,
 	})
 	if err != nil {
 		t.Fatalf("NewReorgManager: %v", err)

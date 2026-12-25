@@ -1362,7 +1362,7 @@ func TestLUP61_Stage4ErrorPrecedenceParityWithInvalidDescendants(t *testing.T) {
 
 	// Build a ContractReceive whose depth-1 descendant stays a valid ContractSend
 	// for TokenContract, except it carries a depth-2 nested chain (violating
-	// account_block.go:1270 ErrABDescendantMustBeZero under active rules).
+	// account_block.go:670 ErrABDescendantMustBeZero under active rules).
 	makeDepth2UnderContractSendRoot := func() *nom.AccountBlock {
 		cr := validCR.Copy()
 		d0 := cr.DescendantBlocks[0].Copy()

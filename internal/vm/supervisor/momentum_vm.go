@@ -28,9 +28,8 @@ type ApplyMomentumOptions struct {
 	// correct only for callers that build or re-execute momentums they already
 	// trust (Pillar candidate synthesis with BuildChangesHash, ReorgManager
 	// canonical restore). Every import of peer-supplied momentums goes through
-	// pipeline.New / protocol.NewReorgManager, which refuse a nil SealVerifier
-	// unless explicitly opted out for tests
-	// (InsecureSkipSealVerificationForTesting).
+	// pipeline.New / protocol.NewReorgManager, which unconditionally refuse a
+	// nil or typed-nil SealVerifier.
 	SealVerifier engine.SealVerifier
 	// StoreLoader resolves historical canonical MomentumStores when ChainCache is nil.
 	StoreLoader verifier.MomentumStoreLoader
