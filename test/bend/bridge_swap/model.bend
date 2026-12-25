@@ -480,7 +480,7 @@ def redeem_unrevoked_ok(revoked: Bool) -> Bool:
 def redeem_mark_redeemed() -> Bool:
   True{}
 
-# Bridge.Redeem token-pair matching and Redeemable gate (bridge/methods_bridge.go:543-556):
+# Bridge.Redeem token-pair matching and Redeemable gate (bridge/methods.go:541-559):
 # requires exact (TokenStandard, TokenAddress) pair match AND pair.Redeemable == true.
 def bridge_redeem_pair_match(req_zts: Nat, req_addr: Nat, pair_zts: Nat, pair_addr: Nat) -> Bool:
   Bool.and(Nat.is_eq(req_zts, pair_zts), Nat.is_eq(req_addr, pair_addr))

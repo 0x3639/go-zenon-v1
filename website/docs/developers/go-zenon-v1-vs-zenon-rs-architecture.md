@@ -44,7 +44,7 @@ In short, `go-zenon-v1` beats `zenon-rs` for **six architectural reasons**:
 | Subsystem | `zenon-rs` Current Implementation (Bottleneck) | `go-zenon-v1` Implementation (Fast Path) | Estimated Speedup Contribution |
 |---|---|---|---|
 | **Sync Pipeline** | `crates/zenon-protocol/src/downloader/mod.rs:1342` (`spawn_blocking` -> `chain_bridge.rs:760` `insert_momentums` serial `for` loop) | `internal/protocol/pipeline/pipeline.go` (4 concurrent stages: Fetch `4×512` → `NumCPU` Pre-Verify → 8× Prefetch → 256-momentum Stage 4 commit) | **2.0× – 3.0×** |
-| **LSM Commit Granularity** | `crates/zenon-common/src/db/versioned_db.rs:895-941` (`add` writes `PATCH`, `ROLLBACK`, `FRONTIER` per single momentum + disk `rollback_patch` + disk `get_frontier_identifier`) | `internal/storage/versioned.go` (`BatchCommitter` coalesces 256 heights in RAM, computes rollback patches against in-RAM staged map, 1 atomic `SyncWrites: true` Pebble batch) | **1.8× – 2.5×** |
+| **LSM Commit Granularity** | `crates/zenon-common/src/db/versioned_db.rs:895-941` (`add` writes `PATCH`, `ROLLBACK`, `FRONTIER` per single momentum + disk `rollback_patch` + disk `get_frontier_identifier`) | `internal/storage/batch_committer.go` (`BatchCommitter` coalesces 256 heights in RAM, computes rollback patches against in-RAM staged map, 1 atomic `SyncWrites: true` Pebble batch) | **1.8× – 2.5×** |
 | **Overlay & Tombstones** | `crates/zenon-common/src/db/versioned_db.rs:853` (`MergedDb` 3-deep stack + `SkipDeletedDb` + `memdb.rs:16` `RwLock<BTreeMap<Vec<u8>, Vec<u8>>>`) | `internal/storage/overlay.go` (`FlatOverlay` contiguous byte arena + `[]UndoEntry` pooled via `sync.Pool`, lock-free) + native `Batch.Delete` (`FullDelete: true`) | **1.4× – 1.8×** |
 | **Hot State Caching** | No cross-momentum hot state cache; every read traverses `MergedDb` -> `fjall` block cache | `internal/storage/hotcache.go` (`HotStateCache`, 256-shard 128 MiB cache for frontiers, balances, ZNN weights, active fusions, rewound on `Pop()`) | **1.2× – 1.5×** |
 | **ChainCache Updates** | `crates/zenon-chain/src/cache/storage/db.rs:242-264` (per-momentum `rollback_patch` + per-momentum `ldb.write_batch` + duplicate unchanged plasma writes) | `internal/chain/cache/cache.go` (`AddCoalescedBatch` 256-height chunks, `lastPlasma` RAM dedup map, inline baseline-preserving account prunes) | **1.3× – 1.6×** |
@@ -93,7 +93,7 @@ Execute the **8 stages below strictly in order**, one PR/commit per stage. **Do 
 - `crates/zenon-chain/src/cache/storage/db.rs:242-264` repeats the exact same per-momentum `rollback_patch` + `ldb.write_batch` cycle on the `cache` DB!
 
 **Refactor target:**
-1. Add `pub struct BatchCommitter<'a>` to `crates/zenon-common/src/db/versioned_db.rs` mirroring `go-zenon-v1`'s `internal/storage/versioned.go:BatchCommitter`:
+1. Add `pub struct BatchCommitter<'a>` to `crates/zenon-common/src/db/versioned_db.rs` mirroring `go-zenon-v1`'s `internal/storage/batch_committer.go:BatchCommitter`:
    - Captures a single MVCC `base_snapshot: FjallSnapshot` at batch start (`base_height`, `base_hash`).
    - Maintains an in-RAM `staged: HashMap<Vec<u8>, Option<Vec<u8>>>` (or flat arena map) tracking the latest frontier value across heights `base_height + 1 ..= base_height + k` (`k <= 256`).
    - `stage(height, hash, patch, commit_bytes)`:
@@ -109,7 +109,7 @@ Execute the **8 stages below strictly in order**, one PR/commit per stage. **Do 
    - Folds baseline-preserving account prunes directly into the same coalesced batch.
    - Commits all 256 heights to `cache` in **ONE `fjall` batch**.
 
-**Reference in `go-zenon-v1`:** `internal/storage/versioned.go` (`NewBatchCommitter`, `StageOwned`, `Commit`), `internal/chain/cache/cache.go` (`AddCoalescedBatch`), `internal/chain/momentum_pool.go` (`CommitCoalescedBatch`).
+**Reference in `go-zenon-v1`:** `internal/storage/batch_committer.go` (`NewBatchCommitter`, `StageOwned`, `Commit`), `internal/chain/cache/cache.go` (`AddCoalescedBatch`), `internal/chain/momentum_pool.go` (`CommitCoalescedBatch`).
 
 ---
 
@@ -145,7 +145,7 @@ Execute the **8 stages below strictly in order**, one PR/commit per stage. **Do 
    - Updated strictly under the canonical chain writer guard (`InsertGuard`) at batch commit time, and deterministically invalidated/rewound from `rb_patch` on `VersionedDb::pop()` **before** publishing the new `FrontierView`.
 2. Publish `Arc<FrontierView>` via `arc_swap::ArcSwap` (lock-free atomic load for concurrent RPC/prefetch/P2P readers without taking `self.changes.lock()`).
 
-**Reference in `go-zenon-v1`:** `internal/storage/hotcache.go`, `internal/storage/versioned.go` (`AcquireView`, `FrontierView`).
+**Reference in `go-zenon-v1`:** `internal/storage/hotcache.go`, `internal/storage/versioned.go` (`AcquireView`), `internal/storage/frontier_view.go` (`FrontierView`).
 
 ---
 
@@ -213,7 +213,7 @@ flowchart LR
 2. **Eliminate Defensive Clones:** Pass `Arc<DetailedMomentum>` (or owned `DetailedMomentum` unwrapped via `Arc::try_unwrap`) through Stages 1–4 without deep-copying `account_blocks` on every momentum.
 3. **Stack-Only Hashing:** Rewrite `AccountBlock::compute_hash()` and `Momentum::compute_hash()` to write into stack arrays (`let mut preimage = [0u8; 306];` / `[0u8; 176];`) and hash in one call with **0 heap allocations**.
 
-**Reference in `go-zenon-v1`:** `internal/nom/account_block.go:124-165` (`ComputeHash` 0 allocs/op), `internal/nom/momentum.go:132-175`, `internal/chain/account_pool.go`.
+**Reference in `go-zenon-v1`:** `internal/nom/account_block.go:118-159` (`ComputeHash` 0 allocs/op), `internal/nom/momentum.go:132-167`, `internal/chain/account_pool.go`.
 
 ---
 
