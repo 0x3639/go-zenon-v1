@@ -1365,6 +1365,10 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 		s.recordPeerDialFailure(ai.ID)
 		return err
 	}
+	// Learn whether the peer has the tie-breaker before opening the stream:
+	// NewStream adds EthStreamProtocolID to the Peerstore itself, and after that a
+	// v1 peer with a stale Identify snapshot looks like a legacy one.
+	s.waitIdentifyForPeer(dialCtx, ai.ID)
 	// If the peer connected inbound while Connect ran, skip opening a duplicate
 	// stream and do not penalize a healthy peer as a dial failure. When an
 	// inbound handshake is already in flight, yield unless both sides support
@@ -1373,22 +1377,9 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 	_, alreadyConnected = s.peers[expectedNodeID]
 	_, inboundHandshaking := s.inFlightHandshakes[ai.ID]
 	s.mu.RUnlock()
-	if alreadyConnected {
+	if alreadyConnected ||
+		(inboundHandshaking && (!s.peerHasTieBreaker(ai.ID) || !s.outboundWinsSimultaneousDial(expectedNodeID))) {
 		return nil
-	}
-	if inboundHandshaking {
-		tieBreak := s.peerHasTieBreaker(ai.ID)
-		if !tieBreak {
-			s.waitIdentifyForPeer(dialCtx, ai.ID)
-			tieBreak = s.peerHasTieBreaker(ai.ID)
-		}
-		s.mu.RLock()
-		_, alreadyConnected = s.peers[expectedNodeID]
-		_, inboundHandshaking = s.inFlightHandshakes[ai.ID]
-		s.mu.RUnlock()
-		if alreadyConnected || (inboundHandshaking && (!tieBreak || !s.outboundWinsSimultaneousDial(expectedNodeID))) {
-			return nil
-		}
 	}
 	stream, err := h.NewStream(dialCtx, ai.ID, EthStreamProtocolID)
 	if err != nil {
@@ -1636,7 +1627,7 @@ func (s *Libp2pServer) waitIdentifyConns(ctx context.Context, pid peer.ID, conns
 		case <-waitCtx.Done():
 			return
 		}
-		if peerIdentifyProtocolsReady(h, pid) {
+		if s.peerHasTieBreaker(pid) {
 			return
 		}
 	}

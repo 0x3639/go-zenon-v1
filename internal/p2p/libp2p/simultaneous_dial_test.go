@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"syscall"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	lp2pproto "github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/core/sec"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/libp2p/go-libp2p/p2p/protocol/identify"
@@ -1707,6 +1709,7 @@ func TestWaitIdentifyWaitsForDelayedTieBreakPushAndFastPathsLegacyPeer(t *testin
 		// Start waitIdentifyForTieBreaker, then register TieBreakProtocolID on
 		// remoteHost so it emits IdentifyPush while waitIdentifyForTieBreaker
 		// is waiting.
+		start := time.Now()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -1721,6 +1724,9 @@ func TestWaitIdentifyWaitsForDelayedTieBreakPushAndFastPathsLegacyPeer(t *testin
 		case <-done:
 		case <-time.After(2 * time.Second):
 			t.Fatal("waitIdentifyForTieBreaker did not return after IdentifyPush")
+		}
+		if elapsed := time.Since(start); elapsed >= identifyTieBreakWait {
+			t.Fatalf("waitIdentifyForTieBreaker took %v (>= %v timeout), expected event-driven wake-up on IdentifyPush", elapsed, identifyTieBreakWait)
 		}
 		if !srv.peerHasTieBreaker(remoteHost.ID()) {
 			t.Fatal("waitIdentifyForTieBreaker returned without observing delayed TieBreakProtocolID IdentifyPush")
@@ -1766,6 +1772,7 @@ func TestWaitIdentifyWaitsForDelayedTieBreakPushAndFastPathsLegacyPeer(t *testin
 			t.Fatal("timed out waiting for initial IdentifyWait")
 		}
 
+		start := time.Now()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -1780,6 +1787,9 @@ func TestWaitIdentifyWaitsForDelayedTieBreakPushAndFastPathsLegacyPeer(t *testin
 		case <-done:
 		case <-time.After(2 * time.Second):
 			t.Fatal("waitIdentifyForPeer did not return after IdentifyPush")
+		}
+		if elapsed := time.Since(start); elapsed >= identifyTieBreakWait {
+			t.Fatalf("waitIdentifyForPeer took %v (>= %v timeout), expected event-driven wake-up on IdentifyPush", elapsed, identifyTieBreakWait)
 		}
 		if !srv.peerHasTieBreaker(remoteHost.ID()) {
 			t.Fatal("waitIdentifyForPeer returned without observing delayed TieBreakProtocolID IdentifyPush")
@@ -1830,4 +1840,97 @@ func TestWaitIdentifyWaitsForDelayedTieBreakPushAndFastPathsLegacyPeer(t *testin
 			t.Fatal("legacyHost should not report TieBreakProtocolID")
 		}
 	})
+}
+
+// NewStream adds EthStreamProtocolID to the Peerstore itself, so a dial has to
+// wait for the marker before it opens the stream.
+func TestDialWaitsForDelayedTieBreakMarkerBeforeOpeningStream(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := startTestServer(ctx, t, ServerConfig{Key: mustKey(t), Name: "dialer", DisableDHT: true, DialLoopInterval: time.Hour})
+	remote := newLegacyRawSecp256k1Host(t, mustKey(t))
+	markerKnown := make(chan bool, 1)
+	// Accept the eth protocol without advertising it, like a peer whose startup
+	// snapshot is stale.
+	isEth := func(p lp2pproto.ID) bool { return p == EthStreamProtocolID }
+	remote.Mux().AddHandlerWithFunc("/test/unadvertised-eth", isEth, func(_ lp2pproto.ID, rwc io.ReadWriteCloser) error {
+		select {
+		case markerKnown <- srv.peerHasTieBreaker(remote.ID()):
+		default:
+		}
+		return rwc.Close()
+	})
+
+	go func() { _ = srv.AddPeer(fmt.Sprintf("%s/p2p/%s", remote.Addrs()[0], remote.ID())) }()
+	waitUntilWithin(t, "dial to connect", 3*time.Second, func() bool {
+		return len(remote.Network().ConnsToPeer(srv.PeerID())) > 0
+	})
+	time.Sleep(100 * time.Millisecond)
+	remote.SetStreamHandler(TieBreakProtocolID, func(st network.Stream) { _ = st.Reset() })
+
+	select {
+	case known := <-markerKnown:
+		if !known {
+			t.Fatal("stream opened before the delayed TieBreakProtocolID arrived")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no stream was opened")
+	}
+}
+
+// Without the marker two current nodes take each other for legacy peers, and
+// simultaneous dials between them can lose both sessions again.
+func TestTieBreakMarkerIsAdvertised(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := startTestServer(ctx, t, ServerConfig{Key: mustKey(t), Name: "marker", DisableDHT: true, DialLoopInterval: time.Hour})
+	if !slices.Contains(srv.Host().Mux().Protocols(), TieBreakProtocolID) {
+		t.Fatalf("%s is not registered, so identify does not advertise it", TieBreakProtocolID)
+	}
+}
+
+// A legacy peer keeps the stream it opened first, so our own dial must stand
+// down while that handshake is in flight.
+func TestOutboundYieldsToLegacyInboundHandshake(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := startTestServer(ctx, t, ServerConfig{Key: mustKey(t), Name: "v1", DisableDHT: true, DialLoopInterval: time.Hour})
+
+	legacyKey := mustKey(t)
+	legacy := newLegacyRawSecp256k1Host(t, legacyKey)
+	handshake := make(chan struct{}, 1)
+	legacy.SetStreamHandler(EthStreamProtocolID, func(st network.Stream) {
+		if n, _ := st.Read(make([]byte, 1)); n > 0 {
+			handshake <- struct{}{}
+		}
+	})
+	if err := srv.Host().Connect(ctx, peer.AddrInfo{ID: legacy.ID(), Addrs: legacy.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := srv.Host().NewStream(ctx, legacy.ID(), EthStreamProtocolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	srv.inFlightHandshakes[legacy.ID()] = struct{}{}
+	srv.mu.Unlock()
+
+	done := make(chan setupOutcome, 1)
+	go func() {
+		done <- srv.setupStream(stream, legacy.ID(), legacyKey.NodeID(), stream.Conn().RemoteMultiaddr(), "", true, false, nil)
+	}()
+	select {
+	case got := <-done:
+		if got != setupAlreadyConnected {
+			t.Fatalf("setupStream = %v, want setupAlreadyConnected", got)
+		}
+	case <-handshake:
+		t.Fatal("sent a handshake while the legacy peer's own handshake was in flight")
+	case <-time.After(5 * time.Second):
+		t.Fatal("setupStream did not return")
+	}
 }
