@@ -2284,3 +2284,110 @@ func TestMomentumStoreWithAccountOverlayCrossPrefixIter(t *testing.T) {
 		t.Fatalf("SeekLT(B1) = (valid=%v, val=%q), want A1", it.Valid(), string(it.Value()))
 	}
 }
+
+func TestAccountStoreAndMailboxNewIterEmptyUpperBound(t *testing.T) {
+	addr := testUserAddr(0x42)
+
+	assertEmptyIter := func(t *testing.T, it storage.KVIterator, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("NewIter: %v", err)
+		}
+		defer it.Close()
+		if it.First() {
+			t.Fatalf("First() = true (key=%x, val=%q), want false", it.Key(), it.Value())
+		}
+		if it.Last() {
+			t.Fatalf("Last() = true (key=%x, val=%q), want false", it.Key(), it.Value())
+		}
+		if it.SeekGE(nil) || it.SeekLT([]byte{0xff}) {
+			t.Fatalf("Seek on empty range returned true")
+		}
+		if err := it.Error(); err != nil {
+			t.Fatalf("Error() = %v, want nil", err)
+		}
+	}
+
+	for _, prefix := range [][]byte{nil, []byte("acct:")} {
+		pName := "empty_prefix"
+		if len(prefix) > 0 {
+			pName = "prefixed"
+		}
+		t.Run("AccountStore_"+pName, func(t *testing.T) {
+			eng := storage.NewMemEngine()
+			defer eng.Close()
+			wb := eng.NewBatch()
+			_ = wb.Set(storage.AppendPrefixedKey(nil, prefix, []byte{0x04, 0x01}), []byte("v1"))
+			_ = wb.Set(storage.AppendPrefixedKey(nil, prefix, []byte{0x04, 0x02}), []byte("v2"))
+			if err := wb.Commit(false); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			_ = wb.Close()
+
+			roStore := &AccountStore{address: addr, reader: eng}
+			roStore.setPrefix(prefix)
+			ov := storage.NewFlatOverlay(eng, nil, nil)
+			ov.Put(storage.AppendPrefixedKey(nil, prefix, []byte{0x04, 0x03}), []byte("v3"))
+			rwStore := NewAccountStorePrefixedOverlay(addr, ov, prefix)
+
+			for _, s := range []*AccountStore{roStore, rwStore} {
+				for _, tc := range []struct{ lower, upper []byte }{
+					{nil, []byte{}},
+					{[]byte{}, []byte{}},
+					{[]byte{0x04}, []byte{}},
+					{[]byte{0x04, 0x02}, []byte{0x04, 0x02}},
+					{[]byte{0x04, 0x02}, []byte{0x04, 0x01}},
+				} {
+					it, err := s.newIter(tc.lower, tc.upper, nil)
+					assertEmptyIter(t, it, err)
+				}
+				// Unbounded nil upper still returns keys.
+				it, err := s.newIter(nil, nil, nil)
+				if err != nil {
+					t.Fatalf("unbounded newIter: %v", err)
+				}
+				if !it.First() {
+					t.Fatalf("unbounded newIter returned empty")
+				}
+				_ = it.Close()
+			}
+		})
+
+		t.Run("AccountMailbox_"+pName, func(t *testing.T) {
+			eng := storage.NewMemEngine()
+			defer eng.Close()
+			wb := eng.NewBatch()
+			_ = wb.Set(storage.AppendPrefixedKey(nil, prefix, []byte{0x05, 0x01}), []byte("m1"))
+			if err := wb.Commit(false); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			_ = wb.Close()
+
+			roMB := &AccountMailbox{address: addr, reader: eng}
+			roMB.setPrefix(prefix)
+			ov := storage.NewFlatOverlay(eng, nil, nil)
+			ov.Put(storage.AppendPrefixedKey(nil, prefix, []byte{0x05, 0x02}), []byte("m2"))
+			rwMB := NewAccountMailboxOverlay(addr, ov, prefix)
+
+			for _, mb := range []*AccountMailbox{roMB, rwMB} {
+				for _, tc := range []struct{ lower, upper []byte }{
+					{nil, []byte{}},
+					{[]byte{}, []byte{}},
+					{[]byte{0x05}, []byte{}},
+					{[]byte{0x05, 0x02}, []byte{0x05, 0x01}},
+				} {
+					it, err := mb.newIter(tc.lower, tc.upper)
+					assertEmptyIter(t, it, err)
+				}
+				it, err := mb.newIter(nil, nil)
+				if err != nil {
+					t.Fatalf("unbounded mailbox newIter: %v", err)
+				}
+				if !it.First() {
+					t.Fatalf("unbounded mailbox newIter returned empty")
+				}
+				_ = it.Close()
+			}
+		})
+	}
+}

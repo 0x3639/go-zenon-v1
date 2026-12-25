@@ -2174,6 +2174,106 @@ func TestFlatOverlaySetHotEpochCheckAndPoolClear(t *testing.T) {
 	pool.Put(ovReused)
 }
 
+func TestFlatOverlayNewIterEmptyUpperBound(t *testing.T) {
+	t.Parallel()
+
+	for _, keyPrefix := range [][]byte{nil, []byte{}, []byte("p:")} {
+		name := "empty_prefix"
+		if keyPrefix == nil {
+			name = "nil_prefix"
+		} else if len(keyPrefix) > 0 {
+			name = "nonempty_prefix"
+		}
+		t.Run(name, func(t *testing.T) {
+			eng := NewMemEngine()
+			defer eng.Close()
+
+			wb := eng.NewBatch()
+			_ = wb.Set(AppendPrefixedKey(nil, keyPrefix, []byte{}), []byte("empty-base"))
+			_ = wb.Set(AppendPrefixedKey(nil, keyPrefix, []byte("a")), []byte("a-base"))
+			_ = wb.Set(AppendPrefixedKey(nil, keyPrefix, []byte("b")), []byte("b-base"))
+			_ = wb.Set(AppendPrefixedKey(nil, keyPrefix, []byte("c")), []byte("c-base"))
+			if err := wb.Commit(false); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			_ = wb.Close()
+
+			ov := NewFlatOverlay(eng, nil, keyPrefix)
+			ov.Put([]byte("a"), []byte("a-overlay"))
+			ov.Delete([]byte("b"))
+			ov.Put([]byte("d"), []byte("d-overlay"))
+
+			emptyCases := []struct {
+				name  string
+				lower []byte
+				upper []byte
+			}{
+				{name: "nil_lower_empty_upper", lower: nil, upper: []byte{}},
+				{name: "empty_lower_empty_upper", lower: []byte{}, upper: []byte{}},
+				{name: "nonempty_lower_empty_upper", lower: []byte("a"), upper: []byte{}},
+				{name: "equal_bounds", lower: []byte("a"), upper: []byte("a")},
+				{name: "inverted_bounds", lower: []byte("c"), upper: []byte("a")},
+			}
+			for _, tc := range emptyCases {
+				t.Run(tc.name, func(t *testing.T) {
+					it, err := ov.NewIter(tc.lower, tc.upper)
+					if err != nil {
+						t.Fatalf("NewIter(%v, %v): %v", tc.lower, tc.upper, err)
+					}
+					defer it.Close()
+					if it.First() {
+						t.Fatalf("First() = true (key=%q, val=%q), want false", it.Key(), it.Value())
+					}
+					if it.Last() {
+						t.Fatalf("Last() = true (key=%q, val=%q), want false", it.Key(), it.Value())
+					}
+					if it.Next() {
+						t.Fatalf("Next() = true, want false")
+					}
+					if it.Prev() {
+						t.Fatalf("Prev() = true, want false")
+					}
+					if it.SeekGE(nil) {
+						t.Fatalf("SeekGE(nil) = true, want false")
+					}
+					if it.SeekGE([]byte("a")) {
+						t.Fatalf("SeekGE(a) = true, want false")
+					}
+					if it.SeekLT([]byte("z")) {
+						t.Fatalf("SeekLT(z) = true, want false")
+					}
+					if it.Valid() {
+						t.Fatalf("Valid() = true, want false")
+					}
+					if err := it.Error(); err != nil {
+						t.Fatalf("Error() = %v, want nil", err)
+					}
+				})
+			}
+
+			// Verify nil upper remains unbounded and reflects staged overwrites/deletes.
+			for _, lower := range [][]byte{nil, {}} {
+				it, err := ov.NewIter(lower, nil)
+				if err != nil {
+					t.Fatalf("NewIter(%v, nil): %v", lower, err)
+				}
+				var got []string
+				for ok := it.First(); ok; ok = it.Next() {
+					got = append(got, fmt.Sprintf("%s=%s", it.Key(), it.Value()))
+				}
+				if err := it.Error(); err != nil {
+					t.Fatalf("it.Error: %v", err)
+				}
+				_ = it.Close()
+				want := "[=empty-base a=a-overlay c=c-base d=d-overlay]"
+				if fmt.Sprint(got) != want {
+					t.Fatalf("unbounded iter (lower=%v) = %v, want %s", lower, got, want)
+				}
+			}
+		})
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Benchmarks
 // -----------------------------------------------------------------------------
