@@ -1764,3 +1764,146 @@ func TestNodeStopDrainsActiveHTTPRequestsBeforeClosingStorage(t *testing.T) {
 		t.Fatalf("expected all subsystems cleared after Stop()")
 	}
 }
+
+func TestNodeRejectsNegativeGenesisTimestampSec(t *testing.T) {
+	baseNodeCfg := func(dir string) *Config {
+		emptyPS := ""
+		cfg := DefaultConfig()
+		cfg.DataPath = dir
+		cfg.WalletPath = filepath.Join(dir, "wallet")
+		cfg.LogLevel = "error"
+		cfg.RPC.EnableHTTP = false
+		cfg.RPC.EnableWS = false
+		cfg.Net.PeerstoreDir = &emptyPS
+		return cfg
+	}
+
+	p1 := NewDeterministicKeyPair(0x61)
+	sporkKP := NewDeterministicKeyPair(0x62)
+
+	t.Run("fresh_genesis_negative_timestamp", func(t *testing.T) {
+		dir := t.TempDir()
+		genCfg, err := BuildTestGenesis(777, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+		if err != nil {
+			t.Fatalf("BuildTestGenesis: %v", err)
+		}
+		genCfg.GenesisTimestampSec = -60
+
+		n, err := New(baseNodeCfg(dir), Options{
+			GenesisConfig:       genCfg,
+			SharedCacheBytes:    4 << 20,
+			PebbleMemTableBytes: 2 << 20,
+			DisableP2P:          true,
+			DisableDiscovery:    true,
+			DisableAutoSlotLoop: true,
+			LogWriter:           io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		err = n.Start(context.Background())
+		if !errors.Is(err, common.ErrInvalidProtocolParams) {
+			if err == nil {
+				_ = n.Stop()
+			}
+			t.Fatalf("Start with negative GenesisTimestampSec err = %v, want ErrInvalidProtocolParams", err)
+		}
+	})
+
+	t.Run("fresh_genesis_negative_timestamp_with_explicit_params", func(t *testing.T) {
+		dir := t.TempDir()
+		genCfg, err := BuildTestGenesis(777, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+		if err != nil {
+			t.Fatalf("BuildTestGenesis: %v", err)
+		}
+		genCfg.GenesisTimestampSec = -1
+		params := common.AlphanetParams().WithGenesis(1_700_000_000, sporkKP.Address)
+
+		n, err := New(baseNodeCfg(dir), Options{
+			GenesisConfig:       genCfg,
+			Params:              params,
+			SharedCacheBytes:    4 << 20,
+			PebbleMemTableBytes: 2 << 20,
+			DisableP2P:          true,
+			DisableDiscovery:    true,
+			DisableAutoSlotLoop: true,
+			LogWriter:           io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		err = n.Start(context.Background())
+		if !errors.Is(err, common.ErrInvalidProtocolParams) {
+			if err == nil {
+				_ = n.Stop()
+			}
+			t.Fatalf("Start with negative GenesisTimestampSec and explicit Params err = %v, want ErrInvalidProtocolParams", err)
+		}
+	})
+
+	t.Run("reopen_persisted_wrapped_negative_timestamp", func(t *testing.T) {
+		dir := t.TempDir()
+		genCfg, err := BuildTestGenesis(777, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+		if err != nil {
+			t.Fatalf("BuildTestGenesis: %v", err)
+		}
+		genCfg.GenesisTimestampSec = -60
+		genRes, err := genesis.BuildGenesis(genCfg)
+		if err != nil {
+			t.Fatalf("BuildGenesis: %v", err)
+		}
+
+		// Seed height-1 genesis directly as if written before negative timestamps were rejected.
+		sc := pebble.NewSharedCache(4 << 20)
+		pCfg := pebble.DefaultConfig(sc)
+		pCfg.MemTableSize = 2 << 20
+		nomDB, err := pebble.Open(filepath.Join(dir, "nom"), pCfg)
+		if err != nil {
+			sc.Unref()
+			t.Fatalf("pebble.Open nom: %v", err)
+		}
+		vOpts := storage.DefaultVersionedOptions()
+		vOpts.FullDelete = true
+		vOpts.StoreForwardPatches = true
+		vs, err := storage.NewVersionedStore(nomDB.AsKVEngine(), vOpts)
+		if err != nil {
+			_ = nomDB.Close()
+			sc.Unref()
+			t.Fatalf("NewVersionedStore: %v", err)
+		}
+		if err := vs.Add(1, genRes.GenesisHash, genRes.MomentumPatch); err != nil {
+			_ = vs.Close()
+			_ = nomDB.Close()
+			sc.Unref()
+			t.Fatalf("vs.Add(1): %v", err)
+		}
+		if err := genesis.BindGenesisSporkAddress(vs, genesis.EffectiveSporkAddress(genCfg)); err != nil {
+			_ = vs.Close()
+			_ = nomDB.Close()
+			sc.Unref()
+			t.Fatalf("BindGenesisSporkAddress: %v", err)
+		}
+		_ = vs.Close()
+		_ = nomDB.Close()
+		sc.Unref()
+
+		n, err := New(baseNodeCfg(dir), Options{
+			SharedCacheBytes:    4 << 20,
+			PebbleMemTableBytes: 2 << 20,
+			DisableP2P:          true,
+			DisableDiscovery:    true,
+			DisableAutoSlotLoop: true,
+			LogWriter:           io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("New reopen: %v", err)
+		}
+		err = n.Start(context.Background())
+		if !errors.Is(err, common.ErrInvalidProtocolParams) {
+			if err == nil {
+				_ = n.Stop()
+			}
+			t.Fatalf("reopen persisted wrapped negative timestamp err = %v, want ErrInvalidProtocolParams", err)
+		}
+	})
+}

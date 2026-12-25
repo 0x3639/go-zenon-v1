@@ -440,6 +440,9 @@ func (c ProtocolParamsConfig) Validate() error {
 	if c.ChainIdentifier == 0 {
 		return ErrInvalidProtocolParams
 	}
+	if c.GenesisTimestampSec < 0 {
+		return fmt.Errorf("%w: GenesisTimestampSec %d must be >= 0", ErrInvalidProtocolParams, c.GenesisTimestampSec)
+	}
 	if c.BlockTimeSec == 0 || c.NodeCount == 0 || c.RandCount > c.NodeCount {
 		return ErrInvalidProtocolParams
 	}

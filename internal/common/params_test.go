@@ -380,6 +380,44 @@ func TestProtocolParamsImmutabilityAndValidation(t *testing.T) {
 	}
 }
 
+func TestProtocolParamsGenesisTimestampSecBounds(t *testing.T) {
+	t.Parallel()
+
+	base := AlphanetParams()
+	if got := base.GenesisTimestampSec(); got != 0 {
+		t.Fatalf("Alphanet unbound GenesisTimestampSec = %d, want 0", got)
+	}
+
+	for _, v := range []int64{-1, -60, math.MinInt64} {
+		cfg := base.Config()
+		cfg.GenesisTimestampSec = v
+		if err := cfg.Validate(); !errors.Is(err, ErrInvalidProtocolParams) {
+			t.Fatalf("Validate() with GenesisTimestampSec=%d err = %v, want ErrInvalidProtocolParams", v, err)
+		}
+		if p, err := NewProtocolParams(cfg); !errors.Is(err, ErrInvalidProtocolParams) || p != nil {
+			t.Fatalf("NewProtocolParams() with GenesisTimestampSec=%d = (%v, %v), want (nil, ErrInvalidProtocolParams)", v, p, err)
+		}
+		if p, err := base.With(func(c *ProtocolParamsConfig) { c.GenesisTimestampSec = v }); !errors.Is(err, ErrInvalidProtocolParams) || p != nil {
+			t.Fatalf("With() GenesisTimestampSec=%d = (%v, %v), want (nil, ErrInvalidProtocolParams)", v, p, err)
+		}
+	}
+
+	for _, v := range []int64{0, 1, 1_637_755_200, math.MaxInt64} {
+		cfg := base.Config()
+		cfg.GenesisTimestampSec = v
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() with GenesisTimestampSec=%d err = %v, want nil", v, err)
+		}
+		p, err := base.With(func(c *ProtocolParamsConfig) { c.GenesisTimestampSec = v })
+		if err != nil {
+			t.Fatalf("With() GenesisTimestampSec=%d err = %v, want nil", v, err)
+		}
+		if got := p.GenesisTimestampSec(); got != v {
+			t.Fatalf("GenesisTimestampSec() = %d, want %d", got, v)
+		}
+	}
+}
+
 // TestProtocolParamsMaxFutureTimestampSecBounds covers LUP-146 (#14): the
 // momentum verifier computes uint64(MaxFutureTimestampSec), so a negative value
 // becomes a huge unsigned allowance (1<<63 for math.MinInt64, 1<<64-1 for -1)
