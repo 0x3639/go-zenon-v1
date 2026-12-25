@@ -527,6 +527,9 @@ func wsReadMessageWithLimit(conn io.Writer, br *bufio.Reader, maxSize uint64) ([
 	for {
 		var h [2]byte
 		if _, err := io.ReadFull(br, h[:]); err != nil {
+			if inFragment && errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
 			return nil, err
 		}
 		fin := (h[0] & 0x80) != 0
@@ -544,12 +547,18 @@ func wsReadMessageWithLimit(conn io.Writer, br *bufio.Reader, maxSize uint64) ([
 		if length == 126 {
 			var b [2]byte
 			if _, err := io.ReadFull(br, b[:]); err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil, io.ErrUnexpectedEOF
+				}
 				return nil, err
 			}
 			length = uint64(binary.BigEndian.Uint16(b[:]))
 		} else if length == 127 {
 			var b [8]byte
 			if _, err := io.ReadFull(br, b[:]); err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil, io.ErrUnexpectedEOF
+				}
 				return nil, err
 			}
 			// RFC 6455 §5.2: the most significant bit of a 64-bit length MUST be 0.

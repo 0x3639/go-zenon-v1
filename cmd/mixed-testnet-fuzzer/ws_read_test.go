@@ -158,7 +158,11 @@ func TestWSReadMessageRejectsMSBAndOversizedFrames(t *testing.T) {
 	})
 
 	t.Run("close_frame_returns_eof", func(t *testing.T) {
-		raw := buildRawWSFrame(true, 0, 0x8, nil, []byte{0x03, 0xe8})
+		// Append a valid text frame after close so ignoring close frames fails the test.
+		raw := append(
+			buildRawWSFrame(true, 0, 0x8, nil, []byte{0x03, 0xe8}),
+			buildRawWSFrame(true, 0, 0x1, nil, []byte("after-close"))...,
+		)
 		_, err := wsReadMessage(io.Discard, bufio.NewReader(bytes.NewReader(raw)))
 		if !errors.Is(err, io.EOF) {
 			t.Fatalf("close frame err = %v, want io.EOF", err)
@@ -221,6 +225,23 @@ func TestWSReadMessageRejectsMSBAndOversizedFrames(t *testing.T) {
 		rawBoundary := append(buildRawWSHeader64(true, 0x2, wsReadChunkBytes*2), make([]byte, wsReadChunkBytes)...)
 		if _, err := wsReadMessage(io.Discard, bufio.NewReader(bytes.NewReader(rawBoundary))); !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("truncation at chunk boundary err = %v, want io.ErrUnexpectedEOF", err)
+		}
+		// Control frame with declared payload length 5 and 0 payload bytes
+		if _, err := wsReadMessage(io.Discard, bufio.NewReader(bytes.NewReader([]byte{0x89, 5}))); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncated ping payload err = %v, want io.ErrUnexpectedEOF", err)
+		}
+		// Stream ending right after 126/127 length markers or mid-fragment
+		for _, tc := range []struct {
+			name string
+			raw  []byte
+		}{
+			{"after_len126_marker", []byte{0x81, 126}},
+			{"after_len127_marker", []byte{0x81, 127}},
+			{"mid_fragment_eof", buildRawWSFrame(false, 0, 0x1, nil, []byte("part1"))},
+		} {
+			if _, err := wsReadMessage(io.Discard, bufio.NewReader(bytes.NewReader(tc.raw))); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("%s err = %v, want io.ErrUnexpectedEOF", tc.name, err)
+			}
 		}
 	})
 
