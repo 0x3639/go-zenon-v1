@@ -35,10 +35,11 @@ const (
 	DefaultWSHost   = "127.0.0.1"
 	DefaultWSPort   = 35998
 
-	HTTPReadTimeout  = 30 * time.Second
-	HTTPWriteTimeout = 30 * time.Second
-	HTTPIdleTimeout  = 120 * time.Second
-	ShutdownTimeout  = 5 * time.Second
+	HTTPReadTimeout       = 30 * time.Second
+	HTTPWriteTimeout      = 30 * time.Second
+	HTTPIdleTimeout       = 120 * time.Second
+	DefaultRequestTimeout = 25 * time.Second
+	ShutdownTimeout       = 5 * time.Second
 
 	MaxHTTPBodySize                  = 5 * 1024 * 1024  // 5 MiB -> HTTP 413
 	DefaultMaxConcurrentHTTPRequests = 256              // -> HTTP 503 + -32005
@@ -307,6 +308,11 @@ type Config struct {
 	MaxBatchResponseBytes    int
 	WSPingInterval           time.Duration
 	WSFrameReadTimeout       time.Duration
+	// RequestTimeout bounds the execution of a single HTTP or WebSocket
+	// JSON-RPC payload (single call or batch) via context deadline
+	// (<= 0: DefaultRequestTimeout). On HTTP the budget starts at handler entry
+	// (including reading r.Body); on WebSocket it starts when the call runs.
+	RequestTimeout time.Duration
 	// Logger, when set, reports RPC panics the servers recover from.
 	Logger common.Logger
 	// PublishReorgWaitBudget is the single end-to-end budget one
@@ -339,6 +345,7 @@ func DefaultConfig() Config {
 		MaxBatchCalls:            MaxBatchCalls,
 		MaxBatchResponseBytes:    MaxBatchResponseBytes,
 		WSPingInterval:           WSPingInterval,
+		RequestTimeout:           DefaultRequestTimeout,
 		PublishReorgWaitBudget:   DefaultPublishReorgWaitBudget,
 		MaxParkedPublishes:       DefaultMaxParkedPublishes,
 	}
@@ -382,6 +389,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.WSPingInterval <= 0 {
 		c.WSPingInterval = WSPingInterval
+	}
+	if c.RequestTimeout <= 0 {
+		c.RequestTimeout = DefaultRequestTimeout
 	}
 	if c.PublishReorgWaitBudget <= 0 {
 		c.PublishReorgWaitBudget = DefaultPublishReorgWaitBudget

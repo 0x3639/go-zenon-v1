@@ -652,14 +652,24 @@ func (c *wsConn) releaseCallSlots() {
 	c.releaseGlobalCallSlot()
 }
 
-// runCall executes one admitted call: it runs the handler(s) and hands the
-// reply to the writer through the call's response reservation, which never
-// blocks, so it returns as soon as the handler does however slowly the client
-// reads. The caller keeps the call's per-connection and server-wide slots until
-// runCall returns, which bounds live call goroutines across all connections by
-// MaxConcurrentWSRequests (LUP-205).
+func (c *wsConn) callTimeout() time.Duration {
+	if c.server != nil && c.server.cfg.RequestTimeout > 0 {
+		return c.server.cfg.RequestTimeout
+	}
+	return DefaultRequestTimeout
+}
+
+// runCall executes one admitted call: it runs the handler(s) under a bounded
+// per-request deadline and hands the reply to the writer through the call's
+// response reservation, which never blocks, so it returns as soon as the
+// handler does however slowly the client reads. The caller keeps the call's
+// per-connection and server-wide slots until runCall returns, which bounds live
+// call goroutines across all connections by MaxConcurrentWSRequests (LUP-205,
+// LUP-65).
 func (c *wsConn) runCall(ctx context.Context, payload []byte) {
-	if resp, hasResp := c.dispatchCall(ctx, payload); hasResp {
+	callCtx, cancel := context.WithTimeout(ctx, c.callTimeout())
+	defer cancel()
+	if resp, hasResp := c.dispatchCall(callCtx, payload); hasResp {
 		c.sendReserved(resp)
 	} else {
 		c.releaseResponseSlot()
