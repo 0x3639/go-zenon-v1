@@ -21,6 +21,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
+	"github.com/0x3639/go-zenon-v1/internal/rpc"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/wallet"
 )
@@ -502,16 +503,39 @@ func wsWriteFrame(w io.Writer, opcode byte, payload []byte) error {
 	return err
 }
 
+const (
+	wsMaxMessageSize    uint64 = rpc.MaxWSFrameSize // 15 MiB, matching internal/rpc
+	wsMaxControlPayload uint64 = 125                // RFC 6455 §5.5
+	wsReadChunkBytes    uint64 = 32 * 1024          // incremental read buffer cap
+)
+
+var (
+	errWSFrameTooBig   = errors.New("ws: frame or message exceeds max size")
+	errWSProtocolError = errors.New("ws: protocol violation")
+)
+
 func wsReadMessage(conn io.Writer, br *bufio.Reader) ([]byte, error) {
-	var out bytes.Buffer
+	return wsReadMessageWithLimit(conn, br, wsMaxMessageSize)
+}
+
+func wsReadMessageWithLimit(conn io.Writer, br *bufio.Reader, maxSize uint64) ([]byte, error) {
+	var (
+		out        bytes.Buffer
+		inFragment bool
+		chunk      []byte
+	)
 	for {
 		var h [2]byte
 		if _, err := io.ReadFull(br, h[:]); err != nil {
 			return nil, err
 		}
 		fin := (h[0] & 0x80) != 0
+		rsv := h[0] & 0x70
 		opcode := h[0] & 0x0F
 		masked := (h[1] & 0x80) != 0
+		if rsv != 0 {
+			return nil, fmt.Errorf("%w: non-zero RSV bits 0x%x", errWSProtocolError, rsv)
+		}
 		length := uint64(h[1] & 0x7F)
 		if length == 126 {
 			var b [2]byte
@@ -524,37 +548,100 @@ func wsReadMessage(conn io.Writer, br *bufio.Reader) ([]byte, error) {
 			if _, err := io.ReadFull(br, b[:]); err != nil {
 				return nil, err
 			}
+			// RFC 6455 §5.2: the most significant bit of a 64-bit length MUST be 0.
+			if b[0]&0x80 != 0 {
+				return nil, fmt.Errorf("%w: 64-bit payload length MSB set", errWSProtocolError)
+			}
 			length = binary.BigEndian.Uint64(b[:])
 		}
+
+		isControl := opcode >= 0x8
+		if isControl {
+			switch opcode {
+			case 0x8, 0x9, 0xA:
+			default:
+				return nil, fmt.Errorf("%w: unsupported control opcode 0x%x", errWSProtocolError, opcode)
+			}
+			if !fin || length > wsMaxControlPayload {
+				return nil, fmt.Errorf("%w: invalid control frame (opcode=0x%x fin=%v len=%d)", errWSProtocolError, opcode, fin, length)
+			}
+		} else {
+			switch opcode {
+			case 0x1, 0x2:
+				if inFragment {
+					return nil, fmt.Errorf("%w: unexpected data frame opcode 0x%x during fragmented message", errWSProtocolError, opcode)
+				}
+			case 0x0:
+				if !inFragment {
+					return nil, fmt.Errorf("%w: unexpected continuation frame without initial data frame", errWSProtocolError)
+				}
+			default:
+				return nil, fmt.Errorf("%w: unsupported data opcode 0x%x", errWSProtocolError, opcode)
+			}
+			if length > maxSize || length > maxSize-uint64(out.Len()) {
+				return nil, fmt.Errorf("%w: payload length %d (accumulated %d, limit %d)", errWSFrameTooBig, length, out.Len(), maxSize)
+			}
+		}
+
 		var mask [4]byte
 		if masked {
 			if _, err := io.ReadFull(br, mask[:]); err != nil {
 				return nil, err
 			}
 		}
-		buf := make([]byte, length)
-		if length > 0 {
-			if _, err := io.ReadFull(br, buf); err != nil {
-				return nil, err
-			}
-			if masked {
-				for i := range buf {
-					buf[i] ^= mask[i&3]
+
+		if isControl {
+			var ctrl [wsMaxControlPayload]byte
+			buf := ctrl[:length]
+			if length > 0 {
+				if _, err := io.ReadFull(br, buf); err != nil {
+					return nil, err
+				}
+				if masked {
+					for i := range buf {
+						buf[i] ^= mask[i&3]
+					}
 				}
 			}
+			switch opcode {
+			case 0x9: // ping
+				if conn != nil {
+					_ = wsWriteFrame(conn, 0xA, buf)
+				}
+			case 0xA: // pong
+			case 0x8: // close
+				return nil, io.EOF
+			}
+			continue
 		}
-		switch opcode {
-		case 0x9: // ping
-			_ = wsWriteFrame(conn, 0xA, buf)
-		case 0xA: // pong
-		case 0x8: // close
-			return nil, io.EOF
-		case 0x0, 0x1, 0x2:
-			out.Write(buf)
-			if fin {
-				return out.Bytes(), nil
+
+		// Read data payloads incrementally so a malformed or truncated wire header
+		// never pre-allocates up to maxSize before the bytes arrive.
+		if length > 0 {
+			wantChunk := int(min(length, wsReadChunkBytes))
+			if len(chunk) < wantChunk {
+				chunk = make([]byte, wantChunk)
+			}
+			var readSoFar uint64
+			for readSoFar < length {
+				step := min(length-readSoFar, uint64(len(chunk)))
+				buf := chunk[:step]
+				if _, err := io.ReadFull(br, buf); err != nil {
+					return nil, err
+				}
+				if masked {
+					for i := range buf {
+						buf[i] ^= mask[(readSoFar+uint64(i))&3]
+					}
+				}
+				out.Write(buf)
+				readSoFar += step
 			}
 		}
+		if fin {
+			return out.Bytes(), nil
+		}
+		inFragment = true
 	}
 }
 
