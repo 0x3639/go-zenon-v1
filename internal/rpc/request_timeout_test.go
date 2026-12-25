@@ -1,11 +1,13 @@
 package rpc_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -578,5 +580,76 @@ func TestLUP65DeepPageFinalDecodeLoopStopsOnCancellation(t *testing.T) {
 				t.Fatalf("%s: decoded %d entries after cancelling on final decode #1, want %d", tc.name, got, tc.pass1Decodes+1)
 			}
 		})
+	}
+}
+
+// TestLUP65HTTPRequestDeadlineAnchoredAtHandlerEntry verifies over real TCP
+// that RequestTimeout begins at serveHTTP entry (before reading r.Body): a
+// client that stalls mid-body past RequestTimeout must not get a fresh budget
+// once the body finishes arriving — zero batch handlers run and every ID gets
+// -32000 "context deadline exceeded".
+func TestLUP65HTTPRequestDeadlineAnchoredAtHandlerEntry(t *testing.T) {
+	const timeout = 120 * time.Millisecond
+
+	disp := rpc.NewDispatcher(rpc.MaxBatchCalls, rpc.MaxBatchResponseBytes)
+	var called atomic.Int32
+	disp.RegisterMethod("test.ok", func(_ context.Context, _ json.RawMessage) (any, error) {
+		called.Add(1)
+		return "ok", nil
+	})
+
+	cfg := rpc.DefaultConfig()
+	cfg.HTTPPort = 0
+	cfg.RequestTimeout = timeout
+	httpSrv := rpc.NewHTTPServer(cfg, disp)
+	if err := httpSrv.Start(context.Background()); err != nil {
+		t.Fatalf("HTTP Start: %v", err)
+	}
+	defer httpSrv.Stop()
+
+	body := `[{"jsonrpc":"2.0","id":1,"method":"test.ok","params":[]},{"jsonrpc":"2.0","id":2,"method":"test.ok","params":[]},{"jsonrpc":"2.0","id":3,"method":"test.ok","params":[]}]`
+	conn, err := net.DialTimeout("tcp", httpSrv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", httpSrv.Addr(), err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	header := fmt.Sprintf("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(body))
+	if _, err := conn.Write([]byte(header + body[:10])); err != nil {
+		t.Fatalf("write headers + partial body: %v", err)
+	}
+	// Sleep past RequestTimeout while the server is blocked in io.ReadAll(r.Body).
+	time.Sleep(timeout + 60*time.Millisecond)
+	if _, err := conn.Write([]byte(body[10:])); err != nil {
+		t.Fatalf("write remaining body: %v", err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	respBody, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", resp.StatusCode, respBody)
+	}
+	if got := called.Load(); got != 0 {
+		t.Fatalf("handlers executed = %d after slow body exceeded RequestTimeout, want 0", got)
+	}
+	var batchResp []struct {
+		ID    int           `json:"id"`
+		Error *rpc.RPCError `json:"error"`
+	}
+	if err := json.Unmarshal(respBody, &batchResp); err != nil || len(batchResp) != 3 {
+		t.Fatalf("respBody = %s (%v), want 3 deadline errors", respBody, err)
+	}
+	for i, item := range batchResp {
+		if item.ID != i+1 || item.Error == nil || item.Error.Code != rpc.ErrCodeDefault || item.Error.Message != context.DeadlineExceeded.Error() {
+			t.Fatalf("batchResp[%d] = %+v, want id=%d -32000 %q", i, item, i+1, context.DeadlineExceeded.Error())
+		}
 	}
 }

@@ -309,8 +309,9 @@ type Config struct {
 	WSPingInterval           time.Duration
 	WSFrameReadTimeout       time.Duration
 	// RequestTimeout bounds the execution of a single HTTP or WebSocket
-	// JSON-RPC payload (single call or batch) via context.WithTimeout
-	// (<= 0: DefaultRequestTimeout).
+	// JSON-RPC payload (single call or batch) via context deadline
+	// (<= 0: DefaultRequestTimeout). On HTTP the budget starts at handler entry
+	// (including reading r.Body); on WebSocket it starts when the call runs.
 	RequestTimeout time.Duration
 	// Logger, when set, reports RPC panics the servers recover from.
 	Logger common.Logger
