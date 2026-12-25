@@ -244,8 +244,16 @@ var errHandlerCrashed = errors.New("method handler crashed")
 // that call alone, as upstream go-zenon's callback.call does: the panic is
 // logged with the method name and stack, and the call fails with
 // errHandlerCrashed. Every other call of the same batch still runs and keeps
-// its own reply, over HTTP and WS alike.
+// its own reply, over HTTP and WS alike. If ctx is already done (e.g. an HTTP
+// body arrived after RequestTimeout), the handler is not invoked (LUP-65).
 func (d *Dispatcher) invokeHandler(ctx context.Context, method string, fn HandlerFunc, params json.RawMessage) (result any, err error) {
+	if ctx != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			logRecoveredPanic(d.panicLogger(), "RPC method crashed", r, "method", method)
