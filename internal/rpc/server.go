@@ -124,10 +124,24 @@ func (l *rpcLifecycle) wait() {
 // server's shutdown context is canceled, with zero goroutine overhead on the
 // happy path.
 func (l *rpcLifecycle) deriveContext(reqCtx context.Context) (context.Context, func()) {
+	return l.deriveContextWithTimeout(reqCtx, 0)
+}
+
+// deriveContextWithTimeout derives a handler context canceled when reqCtx is
+// canceled, the server shuts down, or timeout elapses (when timeout > 0).
+func (l *rpcLifecycle) deriveContextWithTimeout(reqCtx context.Context, timeout time.Duration) (context.Context, func()) {
 	if reqCtx == nil {
 		reqCtx = context.Background()
 	}
-	ctx, cancel := context.WithCancel(reqCtx)
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(reqCtx, timeout)
+	} else {
+		ctx, cancel = context.WithCancel(reqCtx)
+	}
 	stopAfter := context.AfterFunc(l.ctx, cancel)
 	return ctx, func() {
 		stopAfter()
@@ -354,9 +368,9 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 9. Execute JSON-RPC 2.0 single or batch request under a context derived
-	//    from BOTH r.Context() and server shutdownCtx (P7-24).
-	callCtx, cancelCall := s.lc.deriveContext(r.Context())
+	// 9. Execute JSON-RPC 2.0 single or batch request under a bounded per-request
+	//    deadline derived from BOTH r.Context() and server shutdownCtx (P7-24, LUP-65).
+	callCtx, cancelCall := s.lc.deriveContextWithTimeout(r.Context(), s.cfg.RequestTimeout)
 	defer cancelCall()
 	respBytes, hasResp := s.dispatcher.HandlePayload(callCtx, body)
 	if !hasResp {
