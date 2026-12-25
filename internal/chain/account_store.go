@@ -260,6 +260,9 @@ func (s *AccountStore) del(relKey []byte) error {
 }
 
 func (s *AccountStore) newIter(relLower, relUpper []byte, extraStrip []byte) (storage.KVIterator, error) {
+	if relUpper != nil && (len(relUpper) == 0 || (relLower != nil && bytes.Compare(relLower, relUpper) >= 0)) {
+		return emptyIterator{}, nil
+	}
 	strip := storage.AppendPrefixedKey(nil, s.prefix, extraStrip)
 	physLower := storage.AppendPrefixedKey(nil, s.prefix, relLower)
 	var physUpper []byte
