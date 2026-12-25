@@ -870,12 +870,12 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 		rawSpork, sporkErr := n.nomStore.GetMetadata([]byte(genesis.GenesisSporkAddressMetaKey))
 		if sporkErr != nil {
 			if errors.Is(sporkErr, storage.ErrNotFound) {
-				return nil, fmt.Errorf("%w: key %q not found on height-%d store", ErrMissingGenesisSporkAddress, genesis.GenesisSporkAddressMetaKey, n.nomStore.Height())
+				return nil, fmt.Errorf("%w: key %q not found on height-%d store (restart once with the original GenesisFile to verify and re-bind)", ErrMissingGenesisSporkAddress, genesis.GenesisSporkAddressMetaKey, n.nomStore.Height())
 			}
 			return nil, fmt.Errorf("node: read persisted genesis spork address: %w", sporkErr)
 		}
 		if len(rawSpork) != types.AddressSize {
-			return nil, fmt.Errorf("%w: key %q has invalid length %d (want %d)", ErrMissingGenesisSporkAddress, genesis.GenesisSporkAddressMetaKey, len(rawSpork), types.AddressSize)
+			return nil, fmt.Errorf("%w: key %q has invalid length %d (want %d; restore from backup or resync)", ErrMissingGenesisSporkAddress, genesis.GenesisSporkAddressMetaKey, len(rawSpork), types.AddressSize)
 		}
 		copy(genesisSpork[:], rawSpork)
 		pCfg.SporkAddress = genesisSpork

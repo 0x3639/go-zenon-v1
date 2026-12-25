@@ -1901,29 +1901,38 @@ func TestInitGenesisBindsSporkAddressBeforeHeightOneCommit(t *testing.T) {
 		if vs.Height() != 0 {
 			t.Fatalf("Height() = %d after failed height-1 commit, want 0", vs.Height())
 		}
+		_ = vs.Close()
 
-		// Retrying with a different spork address fails closed with ErrSporkAddressMismatch.
+		// Reopen a fresh VersionedStore over the same engine (simulating a true restart).
 		eng.mu.Lock()
 		eng.failAfterSpork = false
 		eng.mu.Unlock()
+		vsReopen, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+		if err != nil {
+			t.Fatalf("reopen NewVersionedStore: %v", err)
+		}
+		defer vsReopen.Close()
+		nReopen := &Node{cfg: DefaultConfig(), nomStore: vsReopen}
+
+		// Retrying with a different spork address fails closed with ErrSporkAddressMismatch.
 		wrongSporkGen, err := BuildTestGenesis(777, 1_700_000_000, []*wallet.KeyPair{p1}, otherSporkKP, nil, nil)
 		if err != nil {
 			t.Fatalf("BuildTestGenesis wrongSporkGen: %v", err)
 		}
-		wrongParams, err := n.resolveParams(wrongSporkGen)
+		wrongParams, err := nReopen.resolveParams(wrongSporkGen)
 		if err != nil {
 			t.Fatalf("resolveParams wrongSporkGen: %v", err)
 		}
-		if err := n.initGenesisIfNeeded(wrongSporkGen, wrongParams); !errors.Is(err, genesis.ErrSporkAddressMismatch) {
+		if err := nReopen.initGenesisIfNeeded(wrongSporkGen, wrongParams); !errors.Is(err, genesis.ErrSporkAddressMismatch) {
 			t.Fatalf("retry with different spork err = %v, want ErrSporkAddressMismatch", err)
 		}
 
 		// Retrying with the original genesis succeeds idempotently.
-		if err := n.initGenesisIfNeeded(genCfg, params); err != nil {
+		if err := nReopen.initGenesisIfNeeded(genCfg, params); err != nil {
 			t.Fatalf("idempotent retry initGenesisIfNeeded: %v", err)
 		}
-		if vs.Height() != 1 {
-			t.Fatalf("Height() = %d after recovery, want 1", vs.Height())
+		if vsReopen.Height() != 1 {
+			t.Fatalf("Height() = %d after recovery, want 1", vsReopen.Height())
 		}
 	})
 }
