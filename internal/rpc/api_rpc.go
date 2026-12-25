@@ -39,12 +39,19 @@ func registerAllAPIs(d *Dispatcher, b *Backend, subs *SubscriptionManager, enabl
 	registerEmbeddedExtAPIs(d, b, enabled)
 }
 
+type rpcAPI struct {
+	d *Dispatcher
+}
+
 func registerRPCAPI(d *Dispatcher) {
 	d.RegisterModule("rpc")
-	d.RegisterMethod("rpc.modules", func(_ context.Context, raw json.RawMessage) (any, error) {
-		if _, err := decodeParams(raw, 0, 0); err != nil {
-			return nil, err
-		}
-		return d.Modules(), nil
-	})
+	api := &rpcAPI{d: d}
+	d.RegisterMethod("rpc.modules", api.modules)
+}
+
+func (api *rpcAPI) modules(_ context.Context, raw json.RawMessage) (any, error) {
+	if _, err := decodeParams(raw, 0, 0); err != nil {
+		return nil, err
+	}
+	return api.d.Modules(), nil
 }
