@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -1904,6 +1905,80 @@ func TestNodeRejectsNegativeGenesisTimestampSec(t *testing.T) {
 				_ = n.Stop()
 			}
 			t.Fatalf("reopen persisted wrapped negative timestamp err = %v, want ErrInvalidProtocolParams", err)
+		}
+	})
+
+	t.Run("explicit_params_with_negative_genesis_timestamp_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		genCfg, err := BuildTestGenesis(777, 1_700_000_000, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+		if err != nil {
+			t.Fatalf("BuildTestGenesis: %v", err)
+		}
+		badParams := common.AlphanetParams().WithGenesis(-60, sporkKP.Address)
+		n, err := New(baseNodeCfg(dir), Options{
+			GenesisConfig:       genCfg,
+			Params:              badParams,
+			SharedCacheBytes:    4 << 20,
+			PebbleMemTableBytes: 2 << 20,
+			DisableP2P:          true,
+			DisableDiscovery:    true,
+			DisableAutoSlotLoop: true,
+			LogWriter:           io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		err = n.Start(context.Background())
+		if !errors.Is(err, common.ErrInvalidProtocolParams) {
+			if err == nil {
+				_ = n.Stop()
+			}
+			t.Fatalf("Start with negative Options.Params GenesisTimestampSec err = %v, want ErrInvalidProtocolParams", err)
+		}
+	})
+
+	t.Run("reopen_persisted_max_int64_timestamp_accepted", func(t *testing.T) {
+		dir := t.TempDir()
+		genCfg, err := BuildTestGenesis(777, math.MaxInt64, []*wallet.KeyPair{p1}, sporkKP, nil, nil)
+		if err != nil {
+			t.Fatalf("BuildTestGenesis: %v", err)
+		}
+		n1, err := New(baseNodeCfg(dir), Options{
+			GenesisConfig:       genCfg,
+			SharedCacheBytes:    4 << 20,
+			PebbleMemTableBytes: 2 << 20,
+			DisableP2P:          true,
+			DisableDiscovery:    true,
+			DisableAutoSlotLoop: true,
+			LogWriter:           io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("New n1: %v", err)
+		}
+		if err := n1.Start(context.Background()); err != nil {
+			t.Fatalf("Start n1 (MaxInt64): %v", err)
+		}
+		if err := n1.Stop(); err != nil {
+			t.Fatalf("Stop n1: %v", err)
+		}
+
+		n2, err := New(baseNodeCfg(dir), Options{
+			SharedCacheBytes:    4 << 20,
+			PebbleMemTableBytes: 2 << 20,
+			DisableP2P:          true,
+			DisableDiscovery:    true,
+			DisableAutoSlotLoop: true,
+			LogWriter:           io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("New n2: %v", err)
+		}
+		if err := n2.Start(context.Background()); err != nil {
+			t.Fatalf("Start n2 reopen (MaxInt64): %v", err)
+		}
+		defer n2.Stop()
+		if got := n2.Params().GenesisTimestampSec(); got != math.MaxInt64 {
+			t.Fatalf("reopened GenesisTimestampSec = %d, want math.MaxInt64", got)
 		}
 	})
 }

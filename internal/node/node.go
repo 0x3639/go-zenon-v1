@@ -849,6 +849,9 @@ func (n *Node) resolveParams(genCfg *genesis.GenesisConfig) (*common.ProtocolPar
 		if prof != pow.PlasmaProfileDefault {
 			return nil, fmt.Errorf("%w: PlasmaProfile %q", ErrPlasmaProfileConflict, n.cfg.PlasmaProfile)
 		}
+		if err := n.opts.Params.Config().Validate(); err != nil {
+			return nil, err
+		}
 		return n.opts.Params, nil
 	}
 	pCfg := common.AlphanetParams().Config()
