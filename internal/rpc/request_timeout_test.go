@@ -583,6 +583,19 @@ func TestLUP65DeepPageFinalDecodeLoopStopsOnCancellation(t *testing.T) {
 	}
 }
 
+type notifyFirstReadBody struct {
+	io.ReadCloser
+	started  chan struct{}
+	notified atomic.Bool
+}
+
+func (b *notifyFirstReadBody) Read(p []byte) (int, error) {
+	if b.notified.CompareAndSwap(false, true) {
+		close(b.started)
+	}
+	return b.ReadCloser.Read(p)
+}
+
 // TestLUP65HTTPRequestDeadlineAnchoredAtHandlerEntry verifies over real TCP
 // that RequestTimeout begins at serveHTTP entry (before reading r.Body): a
 // client that stalls mid-body past RequestTimeout must not get a fresh budget
@@ -599,28 +612,41 @@ func TestLUP65HTTPRequestDeadlineAnchoredAtHandlerEntry(t *testing.T) {
 	})
 
 	cfg := rpc.DefaultConfig()
-	cfg.HTTPPort = 0
 	cfg.RequestTimeout = timeout
 	httpSrv := rpc.NewHTTPServer(cfg, disp)
-	if err := httpSrv.Start(context.Background()); err != nil {
-		t.Fatalf("HTTP Start: %v", err)
-	}
 	defer httpSrv.Stop()
 
 	sendSlowBody := func(t *testing.T, body string) (int, []byte) {
 		t.Helper()
-		conn, err := net.DialTimeout("tcp", httpSrv.Addr(), 2*time.Second)
+		bodyReadStarted := make(chan struct{})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = &notifyFirstReadBody{
+				ReadCloser: r.Body,
+				started:    bodyReadStarted,
+			}
+			httpSrv.Handler().ServeHTTP(w, r)
+		}))
+		defer ts.Close()
+
+		conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), 2*time.Second)
 		if err != nil {
-			t.Fatalf("dial %s: %v", httpSrv.Addr(), err)
+			t.Fatalf("dial %s: %v", ts.Listener.Addr().String(), err)
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 		header := fmt.Sprintf("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(body))
 		if _, err := conn.Write([]byte(header + body[:10])); err != nil {
 			t.Fatalf("write headers + partial body: %v", err)
 		}
-		// Sleep past RequestTimeout while the server is blocked in io.ReadAll(r.Body).
+		// Wait until serveHTTP has anchored reqDeadline at handler entry and
+		// entered io.ReadAll(r.Body), then keep the remaining body pending
+		// past RequestTimeout.
+		select {
+		case <-bodyReadStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for server to enter serveHTTP body read")
+		}
 		time.Sleep(timeout + 60*time.Millisecond)
 		if _, err := conn.Write([]byte(body[10:])); err != nil {
 			t.Fatalf("write remaining body: %v", err)
