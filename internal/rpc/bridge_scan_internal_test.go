@@ -383,30 +383,64 @@ func TestLUP65ABIHeaderExtractorsMatchFullUnpack(t *testing.T) {
 		})
 	}
 
-	// Malformed inputs must fail cleanly (ok=false, never panic).
-	badInputs := [][]byte{
+	// Malformed inputs must fail cleanly (ok=false, never panic) for every case.
+	commonBad := [][]byte{
 		nil,
 		{},
 		make([]byte, 32),
 		make([]byte, wrapRequestHeadBytes-1),
 		bytes.Repeat([]byte{0xff}, unwrapRequestHeadBytes),
 	}
-	// Overflow length word pointing past end of slice.
-	overLen := make([]byte, unwrapRequestHeadBytes+64)
-	binary.BigEndian.PutUint64(overLen[4*abiWordSize+24:5*abiWordSize], uint64(unwrapRequestHeadBytes))
-	binary.BigEndian.PutUint64(overLen[unwrapRequestHeadBytes+24:unwrapRequestHeadBytes+32], 1024)
-	badInputs = append(badInputs, overLen)
-	overWrap := make([]byte, wrapRequestHeadBytes+64)
-	binary.BigEndian.PutUint64(overWrap[7*abiWordSize+24:8*abiWordSize], uint64(wrapRequestHeadBytes))
-	binary.BigEndian.PutUint64(overWrap[wrapRequestHeadBytes+24:wrapRequestHeadBytes+32], 1024)
-	badInputs = append(badInputs, overWrap)
-
-	for i, bad := range badInputs {
-		if _, _, ok := extractWrapUnsignedHeader(bad); ok && len(bad) == wrapRequestHeadBytes+64 {
-			t.Fatalf("badInputs[%d] unexpectedly accepted by extractWrapUnsignedHeader", i)
+	for i, bad := range commonBad {
+		if _, _, ok := extractWrapUnsignedHeader(bad); ok {
+			t.Fatalf("commonBad[%d] unexpectedly accepted by extractWrapUnsignedHeader", i)
 		}
-		if _, _, _, _, ok := extractUnwrapFilterFields(bad); ok && len(bad) == unwrapRequestHeadBytes+64 {
-			t.Fatalf("badInputs[%d] unexpectedly accepted by extractUnwrapFilterFields", i)
+		if _, _, _, _, ok := extractUnwrapFilterFields(bad); ok {
+			t.Fatalf("commonBad[%d] unexpectedly accepted by extractUnwrapFilterFields", i)
+		}
+		if len(bad) < unwrapRequestHeadBytes {
+			if _, ok := extractUnwrapHeight(bad); ok {
+				t.Fatalf("commonBad[%d] (len=%d) unexpectedly accepted by extractUnwrapHeight", i, len(bad))
+			}
+		}
+	}
+
+	// Boundary-exact offset and length-overflow cases for wrapRequest (word 7)
+	// and unwrapRequest (word 4), including offsets landing in the last 31 bytes.
+	makeOffsetCase := func(totalLen, wordIdx int, off, strLen uint64) []byte {
+		buf := make([]byte, totalLen)
+		binary.BigEndian.PutUint64(buf[wordIdx*abiWordSize+24:(wordIdx+1)*abiWordSize], off)
+		if off+abiWordSize <= uint64(len(buf)) {
+			binary.BigEndian.PutUint64(buf[off+24:off+abiWordSize], strLen)
+		}
+		return buf
+	}
+	for _, tc := range []struct {
+		name string
+		buf  []byte
+	}{
+		{"offset_in_last_31_bytes", makeOffsetCase(wrapRequestHeadBytes+64, 7, uint64(wrapRequestHeadBytes+33), 0)},
+		{"offset_at_last_byte", makeOffsetCase(wrapRequestHeadBytes+64, 7, uint64(wrapRequestHeadBytes+63), 0)},
+		{"offset_at_len", makeOffsetCase(wrapRequestHeadBytes+64, 7, uint64(wrapRequestHeadBytes+64), 0)},
+		{"length_past_end", makeOffsetCase(wrapRequestHeadBytes+64, 7, uint64(wrapRequestHeadBytes), 33)},
+		{"length_overflow", makeOffsetCase(wrapRequestHeadBytes+64, 7, uint64(wrapRequestHeadBytes), math.MaxUint64)},
+	} {
+		if _, _, ok := extractWrapUnsignedHeader(tc.buf); ok {
+			t.Fatalf("wrap %s unexpectedly accepted", tc.name)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		buf  []byte
+	}{
+		{"offset_in_last_31_bytes", makeOffsetCase(unwrapRequestHeadBytes+64, 4, uint64(unwrapRequestHeadBytes+33), 0)},
+		{"offset_at_last_byte", makeOffsetCase(unwrapRequestHeadBytes+64, 4, uint64(unwrapRequestHeadBytes+63), 0)},
+		{"offset_at_len", makeOffsetCase(unwrapRequestHeadBytes+64, 4, uint64(unwrapRequestHeadBytes+64), 0)},
+		{"length_past_end", makeOffsetCase(unwrapRequestHeadBytes+64, 4, uint64(unwrapRequestHeadBytes), 33)},
+		{"length_overflow", makeOffsetCase(unwrapRequestHeadBytes+64, 4, uint64(unwrapRequestHeadBytes), math.MaxUint64)},
+	} {
+		if _, _, _, _, ok := extractUnwrapFilterFields(tc.buf); ok {
+			t.Fatalf("unwrap %s unexpectedly accepted", tc.name)
 		}
 	}
 }

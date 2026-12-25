@@ -124,12 +124,12 @@ func (l *rpcLifecycle) wait() {
 // server's shutdown context is canceled, with zero goroutine overhead on the
 // happy path.
 func (l *rpcLifecycle) deriveContext(reqCtx context.Context) (context.Context, func()) {
-	return l.deriveContextWithTimeout(reqCtx, 0)
+	return l.deriveContextWithDeadline(reqCtx, time.Time{})
 }
 
-// deriveContextWithTimeout derives a handler context canceled when reqCtx is
-// canceled, the server shuts down, or timeout elapses (when timeout > 0).
-func (l *rpcLifecycle) deriveContextWithTimeout(reqCtx context.Context, timeout time.Duration) (context.Context, func()) {
+// deriveContextWithDeadline derives a handler context canceled when reqCtx is
+// canceled, the server shuts down, or deadline elapses (when !deadline.IsZero()).
+func (l *rpcLifecycle) deriveContextWithDeadline(reqCtx context.Context, deadline time.Time) (context.Context, func()) {
 	if reqCtx == nil {
 		reqCtx = context.Background()
 	}
@@ -137,8 +137,8 @@ func (l *rpcLifecycle) deriveContextWithTimeout(reqCtx context.Context, timeout 
 		ctx    context.Context
 		cancel context.CancelFunc
 	)
-	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(reqCtx, timeout)
+	if !deadline.IsZero() {
+		ctx, cancel = context.WithDeadline(reqCtx, deadline)
 	} else {
 		ctx, cancel = context.WithCancel(reqCtx)
 	}
@@ -298,6 +298,13 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.lc.leave()
 
+	// Anchor the per-request deadline at handler entry (before reading r.Body)
+	// so slow bodies consume the same budget as http.Server.WriteTimeout (LUP-65).
+	var reqDeadline time.Time
+	if s.cfg.RequestTimeout > 0 {
+		reqDeadline = time.Now().Add(s.cfg.RequestTimeout)
+	}
+
 	// 1. Virtual Host check (spec/08 §3.1: empty Host, "*", or literal IP always pass;
 	//    explicit empty HTTPVirtualHosts []string{} rejects non-IP hostnames, P7-18).
 	if !s.isAllowedVhost(r.Host) {
@@ -370,7 +377,7 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 9. Execute JSON-RPC 2.0 single or batch request under a bounded per-request
 	//    deadline derived from BOTH r.Context() and server shutdownCtx (P7-24, LUP-65).
-	callCtx, cancelCall := s.lc.deriveContextWithTimeout(r.Context(), s.cfg.RequestTimeout)
+	callCtx, cancelCall := s.lc.deriveContextWithDeadline(r.Context(), reqDeadline)
 	defer cancelCall()
 	respBytes, hasResp := s.dispatcher.HandlePayload(callCtx, body)
 	if !hasResp {

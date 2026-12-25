@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/rpc"
+	"github.com/0x3639/go-zenon-v1/internal/storage"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/bridge"
 )
@@ -177,9 +179,10 @@ func TestLUP65HTTPRequestTimeoutEnforcedSingleAndBatch(t *testing.T) {
 		t.Fatalf("HTTP single error = %+v, want -32000 %q", env.Error, context.DeadlineExceeded.Error())
 	}
 
-	// 2. Batch of 50 calls stops promptly once RequestTimeout expires instead of
-	//    running all 50 sequentially.
-	items := make([]string, 50)
+	// 2. Batch of 50 calls stops executing handlers once RequestTimeout expires
+	//    AND still answers every remaining ID with context deadline exceeded.
+	const batchCount = 50
+	items := make([]string, batchCount)
 	for i := range items {
 		items[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test.batchStep","params":[]}`, i+1)
 	}
@@ -194,21 +197,59 @@ func TestLUP65HTTPRequestTimeoutEnforcedSingleAndBatch(t *testing.T) {
 	if brec.Code != http.StatusOK {
 		t.Fatalf("HTTP batch status = %d, want 200", brec.Code)
 	}
-	if got := batchSteps.Load(); got == 0 || got >= 50 {
-		t.Fatalf("HTTP batch executed %d/50 steps, want early stop on RequestTimeout", got)
+	if got := batchSteps.Load(); got == 0 || got >= batchCount {
+		t.Fatalf("HTTP batch executed %d/%d steps, want early stop on RequestTimeout", got, batchCount)
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("HTTP batch took %v, expected ~%v", elapsed, timeout)
 	}
 	var batchResp []struct {
+		ID     int           `json:"id"`
+		Result string        `json:"result"`
+		Error  *rpc.RPCError `json:"error"`
+	}
+	if err := json.Unmarshal(brec.Body.Bytes(), &batchResp); err != nil {
+		t.Fatalf("HTTP batch unmarshal %s: %v", brec.Body.String(), err)
+	}
+	if len(batchResp) != batchCount {
+		t.Fatalf("HTTP batch answered %d/%d ids, want every id answered", len(batchResp), batchCount)
+	}
+	deadlineErrs := 0
+	for i, item := range batchResp {
+		if item.ID != i+1 {
+			t.Fatalf("HTTP batch[%d].ID = %d, want %d", i, item.ID, i+1)
+		}
+		if item.Error != nil {
+			if item.Error.Code != rpc.ErrCodeDefault || item.Error.Message != context.DeadlineExceeded.Error() {
+				t.Fatalf("HTTP batch[%d].Error = %+v, want -32000 %q", i, item.Error, context.DeadlineExceeded.Error())
+			}
+			deadlineErrs++
+		}
+	}
+	if deadlineErrs == 0 {
+		t.Fatalf("HTTP batch had 0 deadline errors across %d responses", len(batchResp))
+	}
+
+	// 3. Notifications followed by a call with an ID: even if the notifications
+	//    exhaust RequestTimeout, the trailing call still receives its error reply.
+	notifBatch := `[{"jsonrpc":"2.0","method":"test.slow","params":[]},{"jsonrpc":"2.0","method":"test.batchStep","params":[]},{"jsonrpc":"2.0","id":77,"method":"test.batchStep","params":[]}]`
+	nreq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(notifBatch))
+	nreq.Host = "localhost"
+	nreq.Header.Set("Content-Type", "application/json")
+	nrec := httptest.NewRecorder()
+	httpSrv.Handler().ServeHTTP(nrec, nreq)
+	if nrec.Code != http.StatusOK {
+		t.Fatalf("HTTP notif-then-call status = %d, want 200", nrec.Code)
+	}
+	var notifResp []struct {
+		ID    int           `json:"id"`
 		Error *rpc.RPCError `json:"error"`
 	}
-	if err := json.Unmarshal(brec.Body.Bytes(), &batchResp); err != nil || len(batchResp) == 0 {
-		t.Fatalf("HTTP batch body = %s (%v), want non-empty JSON array", brec.Body.String(), err)
+	if err := json.Unmarshal(nrec.Body.Bytes(), &notifResp); err != nil || len(notifResp) != 1 {
+		t.Fatalf("HTTP notif-then-call body = %s (%v), want 1 response for id 77", nrec.Body.String(), err)
 	}
-	last := batchResp[len(batchResp)-1]
-	if last.Error == nil || last.Error.Message != context.DeadlineExceeded.Error() {
-		t.Fatalf("HTTP batch last item = %+v, want %q", last, context.DeadlineExceeded.Error())
+	if notifResp[0].ID != 77 || notifResp[0].Error == nil || notifResp[0].Error.Message != context.DeadlineExceeded.Error() {
+		t.Fatalf("HTTP notif-then-call[0] = %+v, want id=77 deadline error", notifResp[0])
 	}
 }
 
@@ -276,8 +317,10 @@ func TestLUP65WSRequestTimeoutEnforcedSingleAndBatch(t *testing.T) {
 		t.Fatalf("WS slow error = %+v, want -32000 %q", env.Error, context.DeadlineExceeded.Error())
 	}
 
-	// 2. WS batch stops early once RequestTimeout expires.
-	items := make([]string, 50)
+	// 2. WS batch stops executing handlers once RequestTimeout expires AND still
+	//    answers every single ID so WebSocket batch clients never hang.
+	const batchCount = 50
+	items := make([]string, batchCount)
 	for i := range items {
 		items[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test.batchStep","params":[]}`, i+1)
 	}
@@ -288,20 +331,56 @@ func TestLUP65WSRequestTimeoutEnforcedSingleAndBatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read batch resp: %v", err)
 	}
-	if got := batchSteps.Load(); got == 0 || got >= 50 {
-		t.Fatalf("WS batch executed %d/50 steps, want early stop on RequestTimeout", got)
+	if got := batchSteps.Load(); got == 0 || got >= batchCount {
+		t.Fatalf("WS batch executed %d/%d steps, want early stop on RequestTimeout", got, batchCount)
 	}
 	var batchResp []struct {
+		ID    int           `json:"id"`
 		Error *rpc.RPCError `json:"error"`
 	}
-	if err := json.Unmarshal(bresp, &batchResp); err != nil || len(batchResp) == 0 {
-		t.Fatalf("WS batch resp = %s (%v), want non-empty JSON array", bresp, err)
+	if err := json.Unmarshal(bresp, &batchResp); err != nil {
+		t.Fatalf("WS batch unmarshal %s: %v", bresp, err)
 	}
-	if last := batchResp[len(batchResp)-1]; last.Error == nil || last.Error.Message != context.DeadlineExceeded.Error() {
-		t.Fatalf("WS batch last item = %+v, want %q", last, context.DeadlineExceeded.Error())
+	if len(batchResp) != batchCount {
+		t.Fatalf("WS batch answered %d/%d ids, want every id answered", len(batchResp), batchCount)
+	}
+	wsDeadlineErrs := 0
+	for i, item := range batchResp {
+		if item.ID != i+1 {
+			t.Fatalf("WS batch[%d].ID = %d, want %d", i, item.ID, i+1)
+		}
+		if item.Error != nil {
+			if item.Error.Code != rpc.ErrCodeDefault || item.Error.Message != context.DeadlineExceeded.Error() {
+				t.Fatalf("WS batch[%d].Error = %+v, want -32000 %q", i, item.Error, context.DeadlineExceeded.Error())
+			}
+			wsDeadlineErrs++
+		}
+	}
+	if wsDeadlineErrs == 0 {
+		t.Fatalf("WS batch had 0 deadline errors across %d responses", len(batchResp))
 	}
 
-	// 3. Connection remains healthy for subsequent fast calls.
+	// 3. WS notifications followed by a call with an ID still gets its reply.
+	notifBatch := `[{"jsonrpc":"2.0","method":"test.slow","params":[]},{"jsonrpc":"2.0","method":"test.batchStep","params":[]},{"jsonrpc":"2.0","id":88,"method":"test.batchStep","params":[]}]`
+	if err := cli.writeMaskedFrame(0x1, true, []byte(notifBatch)); err != nil {
+		t.Fatalf("write notif batch: %v", err)
+	}
+	_, nresp, err := cli.readServerFrame(3 * time.Second)
+	if err != nil {
+		t.Fatalf("read notif batch resp: %v", err)
+	}
+	var wsNotifResp []struct {
+		ID    int           `json:"id"`
+		Error *rpc.RPCError `json:"error"`
+	}
+	if err := json.Unmarshal(nresp, &wsNotifResp); err != nil || len(wsNotifResp) != 1 {
+		t.Fatalf("WS notif-then-call resp = %s (%v), want 1 response for id 88", nresp, err)
+	}
+	if wsNotifResp[0].ID != 88 || wsNotifResp[0].Error == nil || wsNotifResp[0].Error.Message != context.DeadlineExceeded.Error() {
+		t.Fatalf("WS notif-then-call[0] = %+v, want id=88 deadline error", wsNotifResp[0])
+	}
+
+	// 4. Connection remains healthy for subsequent fast calls.
 	if err := cli.writeMaskedFrame(0x1, true, []byte(`{"jsonrpc":"2.0","id":99,"method":"test.fast","params":[]}`)); err != nil {
 		t.Fatalf("write fast: %v", err)
 	}
@@ -376,5 +455,128 @@ func TestLUP65BridgeScanHonorsServerRequestTimeoutOverHTTPAndWS(t *testing.T) {
 	}
 	if wEnv.Error.Code != rpc.ErrCodeDefault || wEnv.Error.Message != context.DeadlineExceeded.Error() {
 		t.Fatalf("WS bridge scan error = %+v, want -32000 %q", wEnv.Error, context.DeadlineExceeded.Error())
+	}
+}
+
+// TestLUP65DeepUnwrapMatchToAddrRejectsCandidateFalsePositives verifies that on
+// multi-pass deep unwrap scans filtered by toAddress, an entry belonging to a
+// DIFFERENT recipient whose signature contains the target address's raw bytes
+// (passing the candidate prefilter) is still rejected by matchToAddr on passes 2+.
+func TestLUP65DeepUnwrapMatchToAddrRejectsCandidateFalsePositives(t *testing.T) {
+	t.Cleanup(rpc.SetBridgeListWindowCapForTest(0))
+	rpc.SetBridgeListWindowCapForTest(2)
+
+	targetAddr := makeKey(120).addr
+	otherAddr := makeKey(121).addr
+
+	p := storage.NewPatch()
+	activePairRaw, err := bridge.ABI().PackVariable("tokenPair",
+		types.ZnnTokenStandard, "0x"+strings.Repeat("22", 20),
+		true, true, true, common.FromUint64(1), uint32(0), uint32(10), "{}",
+	)
+	if err != nil {
+		t.Fatalf("pack tokenPair: %v", err)
+	}
+	netRaw, err := bridge.ABI().PackVariable("networkInfo", uint32(2), uint32(1), "net-2-1", "0xbridge", "{}", [][]byte{activePairRaw})
+	if err != nil {
+		t.Fatalf("pack networkInfo: %v", err)
+	}
+	nk := bridge.NetworkInfoKey(2, 1)
+	p.Put(contractStorageKey(types.BridgeContract, nk[:]), netRaw)
+
+	// 8 real matches for targetAddr at heights 100..107.
+	for i := 0; i < 8; i++ {
+		tx := types.NewHash([]byte("lup65-real"), []byte{byte(i)})
+		raw, err := bridge.ABI().PackVariable("unwrapRequest",
+			uint64(100+i), uint32(2), uint32(1), targetAddr, "0x"+strings.Repeat("22", 20),
+			types.ZnnTokenStandard, common.FromUint64(uint64(100+i)), "sig", uint8(0), uint8(0),
+		)
+		if err != nil {
+			t.Fatalf("pack real unwrap %d: %v", i, err)
+		}
+		k := bridge.UnwrapRequestKey(tx, 0)
+		p.Put(contractStorageKey(types.BridgeContract, k[:]), raw)
+	}
+	// 4 false-positive entries addressed to otherAddr whose signature embeds
+	// targetAddr[:] raw bytes at heights interleaved in the deep window.
+	for i := 0; i < 4; i++ {
+		tx := types.NewHash([]byte("lup65-decoy"), []byte{byte(i)})
+		raw, err := bridge.ABI().PackVariable("unwrapRequest",
+			uint64(102+i), uint32(2), uint32(1), otherAddr, "0x"+strings.Repeat("22", 20),
+			types.ZnnTokenStandard, common.FromUint64(uint64(900+i)), string(targetAddr[:]), uint8(0), uint8(0),
+		)
+		if err != nil {
+			t.Fatalf("pack decoy unwrap %d: %v", i, err)
+		}
+		k := bridge.UnwrapRequestKey(tx, 0)
+		p.Put(contractStorageKey(types.BridgeContract, k[:]), raw)
+	}
+
+	env := newRPCTestEnv(t, nil, p)
+	defer env.close()
+	d := rpc.NewServer(rpc.DefaultConfig(), env.backend).Dispatcher()
+	ms, rel := env.mp.GetFrontierMomentumStore()
+	defer rel()
+	vctx, err := rpc.NewBridgeVmContextForTest(ms, env.params)
+	if err != nil {
+		t.Fatalf("vctx: %v", err)
+	}
+
+	// Walk every deep page (wcap=2, pageSize=2 -> pages 0..3 exercise multi-pass).
+	for pIdx := uint32(0); pIdx < 4; pIdx++ {
+		c := lup194UnwrapByTo(targetAddr.String(), pIdx, 2)
+		got, rpcErr := callRPC(t, d, c.method, c.params)
+		if rpcErr != nil {
+			t.Fatalf("page %d: %v", pIdx, rpcErr)
+		}
+		legacy, err := c.legacy(vctx)
+		if err != nil {
+			t.Fatalf("page %d legacy: %v", pIdx, err)
+		}
+		want, _ := json.Marshal(legacy)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("page %d diverges from legacy:\n got: %s\nwant: %s", pIdx, got, want)
+		}
+	}
+}
+
+// TestLUP65DeepPageFinalDecodeLoopStopsOnCancellation verifies that cancelling
+// ctx during the first of multiple final-pass page decodes aborts before
+// decoding the remaining page entries (covering the pre-decode listCtxErr check).
+func TestLUP65DeepPageFinalDecodeLoopStopsOnCancellation(t *testing.T) {
+	e := newLUP194Env(t)
+	t.Cleanup(rpc.SetBridgeListWindowCapForTest(0))
+	rpc.SetBridgeListWindowCapForTest(2)
+
+	for _, tc := range []struct {
+		name         string
+		call         lup194Call
+		pass1Decodes int64
+	}{
+		{"unsigned_wrap", lup194WrapUnsigned(5, 2), int64(len(e.fix.wraps))},
+		{"unwrap_all", lup194UnwrapAll(7, 3), int64(len(e.fix.unwraps))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var decodes atomic.Int64
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			restore := rpc.SetBridgeListDecodeHook(func(byte, types.Hash) {
+				// Cancel during the 1st final-pass page decode (right after pass 1).
+				if decodes.Add(1) == tc.pass1Decodes+1 {
+					cancel()
+				}
+			})
+			defer restore()
+
+			res, rpcErr := lup194Dispatch(t, e.d, ctx, tc.call.method, tc.call.params)
+			if rpcErr == nil || rpcErr.Code != rpc.ErrCodeDefault || rpcErr.Message != context.Canceled.Error() {
+				t.Fatalf("%s: got (%s, %v), want %q", tc.name, res, rpcErr, context.Canceled)
+			}
+			// Must stop right after the 1st final-pass decode and NOT decode entry 2+.
+			if got := decodes.Load(); got != tc.pass1Decodes+1 {
+				t.Fatalf("%s: decoded %d entries after cancelling on final decode #1, want %d", tc.name, got, tc.pass1Decodes+1)
+			}
+		})
 	}
 }
