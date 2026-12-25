@@ -684,9 +684,10 @@ func TestReorgDeferredCooldownRecheckedUnderL1AfterPreL1Scan(t *testing.T) {
 
 // Finding (L1 recheck, interleaving 1, overlapping batches): the Downloader
 // passes its pre-L1 scan for ext, then the Fetcher wins L1, commits ext[:k] and
-// defers ext[k]. Under L1 the Downloader's ext[0] is now canonical, so it takes
-// the side-chain path: the canonical lead is trimmed and the cooled-down
-// ext[k] defers the rest with zero cryptographic checks and zero store churn.
+// defers ext[k]. Under L1 the Downloader's ext[:k] is now canonical: the
+// canonical lead is trimmed and the suffix routes to applyFastPathLocked, where
+// the cooled-down ext[k] defers immediately with zero imports, zero
+// cryptographic checks, and zero store churn.
 func TestReorgDeferredCooldownConcurrentImporterCommitsPrefixThenDefers(t *testing.T) {
 	const (
 		baseHeight = 4
@@ -729,8 +730,11 @@ func TestReorgDeferredCooldownConcurrentImporterCommitsPrefixThenDefers(t *testi
 			release()
 
 			requireDeferred(t, res.err, cooled, 27*time.Second)
-			if res.outcome != (protocol.ReorgOutcome{}) {
-				t.Fatalf("outcome = %+v, want zero", res.outcome)
+			wantHead := ext[k-1].Momentum
+			if res.outcome.Imported != 0 || res.outcome.Reorged || res.outcome.RolledBack != 0 ||
+				res.outcome.NewHeight != wantHead.Height || res.outcome.NewHash != wantHead.Hash {
+				t.Fatalf("outcome = %+v, want Imported=0 at settled frontier (%d,%s)",
+					res.outcome, wantHead.Height, wantHead.Hash)
 			}
 			if !stable {
 				t.Fatalf("deferred downloader import mutated the nom store (rollback/restore/import)")

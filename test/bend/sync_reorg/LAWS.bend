@@ -80,7 +80,10 @@ law reorg_import_iff_spec:
             == Nat.add(fork_h, List.length(&2, M.SideBlock, side)) : Nat}
          & {M.schain_finalized(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer))) == fin : Nat}))
 
-# Law 4: A failing side-chain batch atomically restores BOTH canonical chain and AccountPool mempool
+# Law 4: A failing side-chain batch atomically restores BOTH canonical chain and
+# AccountPool mempool when its valid prefix does not strictly surpass frontier,
+# and commits the winning prefix (preserving finalized height and returning
+# ReorgErrSideInvalid) when its valid prefix strictly surpasses frontier.
 law reorg_failed_side_batch_restores_canonical_and_mempool:
   for +ch: List<&2, Nat>
   for +mp: List<&2, Nat>
@@ -92,8 +95,16 @@ law reorg_failed_side_batch_restores_canonical_and_mempool:
   for h_depth: {Nat.is_le(Nat.sub(List.length(&2, Nat, ch), fork_h), M.effective_reorg_cap(List.length(&2, Nat, ch), fin)) == True{} : Bool}
   for h_long: {Nat.is_lt(List.length(&2, Nat, ch), Nat.add(fork_h, List.length(&2, M.SideBlock, side))) == True{} : Bool}
   for h_bad: {M.side_batch_all_valid(side) == False{} : Bool}
-  {M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)
-   == M.RRes{M.ReorgErrSideInvalid{origin_peer}, M.SChain{ch, mp, fin}} : M.ReorgRes}
+  ({Nat.is_le(Nat.add(fork_h, M.side_valid_prefix_len(side)), List.length(&2, Nat, ch)) == True{} : Bool}
+   -> {M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)
+       == M.RRes{M.ReorgErrSideInvalid{origin_peer}, M.SChain{ch, mp, fin}} : M.ReorgRes})
+  & ({Nat.is_lt(List.length(&2, Nat, ch), Nat.add(fork_h, M.side_valid_prefix_len(side))) == True{} : Bool}
+     -> ({M.rres_status(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer))
+          == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+         & {M.schain_height(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+            == Nat.add(fork_h, M.side_valid_prefix_len(side)) : Nat}
+         & {M.schain_finalized(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+            == fin : Nat}))
 
 # =============================================================================
 # Group 3: Peer Quarantine & Session Penalty Attribution (5)

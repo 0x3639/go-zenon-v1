@@ -116,9 +116,10 @@ type MomentumPool struct {
 
 	finalityHook atomic.Pointer[func(uint64) uint64]
 
-	insertMu sync.Mutex // L1: external pipeline lock (AcquireInsert / ReleaseInsert)
-	opMu     sync.Mutex // internal mutation serializer (safe with or without AcquireInsert)
-	closed   atomic.Bool
+	insertMu        sync.Mutex  // L1: external pipeline lock (AcquireInsert / ReleaseInsert)
+	opMu            sync.Mutex  // internal mutation serializer (safe with or without AcquireInsert)
+	tentativeImport atomic.Bool // defers finality watermark advancement during speculative reorgs (lock-free on panic/abort)
+	closed          atomic.Bool
 
 	// accountPoolNeedsPrune tracks whether a rollback/reorg or pre-populated
 	// AccountPool requires one recency-prune pass on the next commit even when
@@ -426,15 +427,45 @@ func (mp *MomentumPool) SetFinalityHook(fn func(frontierHeight uint64) uint64) {
 		return
 	}
 	mp.finalityHook.Store(&fn)
-	if h := mp.nomStore.Height(); h > 0 {
-		if fin := fn(h); fin > 0 {
-			mp.nomStore.SetFinalizedHeight(fin)
-		}
+	mp.opMu.Lock()
+	if !mp.tentativeImport.Load() && !mp.closed.Load() {
+		mp.advanceFinalityLocked(mp.nomStore.Height())
 	}
+	mp.opMu.Unlock()
+}
+
+// BeginTentativeImport defers finality watermark advancement across speculative
+// side-chain commits until the matching EndTentativeImport settles the reorg.
+// Callers MUST hold L1 AcquireInsert().
+func (mp *MomentumPool) BeginTentativeImport() {
+	if mp == nil {
+		return
+	}
+	mp.tentativeImport.Store(true)
+}
+
+// EndTentativeImport closes the tentative import window opened by
+// BeginTentativeImport. When commit is true, advances the finality watermark
+// against the settled canonical frontier height. When commit is false, clears
+// the flag lock-free without touching opMu so panic recovery never deadlocks
+// if a commit panicked while holding opMu. Callers MUST hold L1 AcquireInsert().
+func (mp *MomentumPool) EndTentativeImport(commit bool) {
+	if mp == nil {
+		return
+	}
+	mp.tentativeImport.Store(false)
+	if !commit {
+		return
+	}
+	mp.opMu.Lock()
+	if !mp.tentativeImport.Load() && !mp.closed.Load() {
+		mp.advanceFinalityLocked(mp.nomStore.Height())
+	}
+	mp.opMu.Unlock()
 }
 
 func (mp *MomentumPool) advanceFinalityLocked(frontierHeight uint64) {
-	if frontierHeight == 0 {
+	if frontierHeight == 0 || mp.tentativeImport.Load() {
 		return
 	}
 	if p := mp.finalityHook.Load(); p != nil && *p != nil {

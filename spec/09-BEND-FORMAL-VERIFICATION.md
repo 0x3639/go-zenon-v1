@@ -116,7 +116,7 @@ Formally proves both Legacy DPoS v1 elections/points **and** `go-zenon-v1`'s $O(
 Formally proves parallel pre-verification equivalence, reorg safety, and peer penalty attribution *(while operational DoS/network policy rules — `RequestBudget`, `PeerDB` two-tier eviction, and broadcast fanout — are verified in Go tests under `internal/protocol/` and `internal/p2p/libp2p/` and Go `-overlay` faults)*:
 - **Core Laws (`LAWS.bend`)**:
   1. `parallel_preverify_matches_serial`, `parallel_error_precedence_context_before_crypto`: Proves Stage-2 parallel worker verdicts + Stage-4 sequential state verification match serial verification with identical error precedence.
-  2. `reorg_import_iff_spec`, `reorg_failed_side_batch_restores_canonical_and_mempool`: Complete iff spec of 30-block / finality-watermark / strict `>` longest-chain reorg plus atomic canonical + `AccountPool` rollback restoration.
+  2. `reorg_import_iff_spec`, `reorg_failed_side_batch_restores_canonical_and_mempool`: Complete iff spec of 30-block / finality-watermark / strict `>` longest-chain reorg, atomic canonical + `AccountPool` rollback restoration when a failing side-chain's valid prefix does not surpass the old frontier, and winning-prefix commitment when it strictly surpasses the old frontier.
   3. `peer_penalty_attribution_spec`: Exact origin-peer quarantine, session-origin drop, and idempotence.
 
 ---

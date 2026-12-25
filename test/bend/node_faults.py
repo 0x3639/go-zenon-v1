@@ -868,10 +868,10 @@ NODE_FAULTS: Dict[str, List[NodeFault]] = {
                     "\tif batchTail.Height < ourHeight {",
                 ),
                 (
-                    "\t\timported, failedIdx, insNotify, importErr := rm.importContiguousLocked(ctx, sideChain, nowUnix, true)\n"
-                    "\t\tif importErr != nil || rm.mp.Height() <= ourHeight {",
-                    "\t\timported, failedIdx, insNotify, importErr := rm.importContiguousLocked(ctx, sideChain, nowUnix, true)\n"
-                    "\t\tif importErr != nil || rm.mp.Height() < ourHeight {",
+                    "\t\tif rm.mp.Height() <= ourHeight {\n"
+                    "\t\t\tif importErr == nil {",
+                    "\t\tif rm.mp.Height() < ourHeight {\n"
+                    "\t\t\tif importErr == nil {",
                 ),
             ),
             go_pkg="./test/bend/...",

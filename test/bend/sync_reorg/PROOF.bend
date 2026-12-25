@@ -438,6 +438,24 @@ def Laws.parallel_error_precedence_context_before_crypto(h_ok, s_ok, p_ok, st_ok
 # Section 2: Laws 3-4 (30-Block Reorg, FinalityWatermark & Atomic Rollback)
 # =============================================================================
 
+law reorg_finish_fail_not_ok:
+  for b: Bool
+  for +orig_ch: List<&2, Nat>
+  for +orig_mp: List<&2, Nat>
+  for +cur_ch: List<&2, Nat>
+  for +cur_mp: List<&2, Nat>
+  for +fin: Nat
+  for +origin_peer: Nat
+  {M.rstatus_ok(M.rres_status(M.reorg_finish_fail(b, orig_ch, orig_mp, cur_ch, cur_mp, fin, origin_peer)))
+   == False{} : Bool}
+
+def reorg_finish_fail_not_ok(b, orig_ch, orig_mp, cur_ch, cur_mp, fin, origin_peer):
+  match b:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
 law apply_side_ok_iff:
   for +side: List<&2, M.SideBlock>
   for +cur_ch: List<&2, Nat>
@@ -456,7 +474,9 @@ def apply_side_ok_iff(side, cur_ch, cur_mp, orig_ch, orig_mp, fin, origin_peer):
     case M.SBlk{bid, valid, tx_c} <> rest:
       match valid:
         case False{}:
-          {==}
+          reorg_finish_fail_not_ok(
+            Nat.is_lt(List.length(&2, Nat, orig_ch), List.length(&2, Nat, cur_ch)),
+            orig_ch, orig_mp, cur_ch, cur_mp, fin, origin_peer)
         case True{}:
           apply_side_ok_iff(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c), orig_ch, orig_mp, fin, origin_peer)
 
@@ -590,10 +610,13 @@ def apply_side_ok_props(side, cur_ch, cur_mp, orig_ch, orig_mp, fin, origin_peer
     case M.SBlk{bid, valid, tx_c} <> +rest:
       match valid:
         case False{}:
+          +fail_res = M.reorg_finish_fail(
+            Nat.is_lt(List.length(&2, Nat, orig_ch), List.length(&2, Nat, cur_ch)),
+            orig_ch, orig_mp, cur_ch, cur_mp, fin, origin_peer)
           Arith.absurd(
-            {M.ReorgErrSideInvalid{origin_peer} == M.ReorgOk{} : M.ReorgStatus}
-            & {M.schain_height(M.SChain{orig_ch, orig_mp, fin}) == Nat.add(List.length(&2, Nat, cur_ch), 1n+List.length(&2, M.SideBlock, rest)) : Nat}
-            & {fin == fin : Nat},
+            {M.rres_status(fail_res) == M.ReorgOk{} : M.ReorgStatus}
+            & {M.schain_height(M.rres_chain(fail_res)) == Nat.add(List.length(&2, Nat, cur_ch), 1n+List.length(&2, M.SideBlock, rest)) : Nat}
+            & {M.schain_finalized(M.rres_chain(fail_res)) == fin : Nat},
             Arith.bool_false_ne_true(h_good))
         case True{}:
           ih = apply_side_ok_props(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c), orig_ch, orig_mp, fin, origin_peer, h_good)
@@ -791,21 +814,140 @@ law apply_side_fail_restores:
   for +fin: Nat
   for +origin_peer: Nat
   for h_bad: {M.side_batch_all_valid(side) == False{} : Bool}
+  for h_short: {Nat.is_le(Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(side)), List.length(&2, Nat, orig_ch)) == True{} : Bool}
   {M.reorg_finish_apply(M.apply_side_batch(side, cur_ch, cur_mp), orig_ch, orig_mp, fin, origin_peer)
    == M.RRes{M.ReorgErrSideInvalid{origin_peer}, M.SChain{orig_ch, orig_mp, fin}} : M.ReorgRes}
 
-def apply_side_fail_restores(side, cur_ch, cur_mp, orig_ch, orig_mp, fin, origin_peer, h_bad):
+def apply_side_fail_restores(side, cur_ch, cur_mp, orig_ch, orig_mp, fin, origin_peer, h_bad, h_short):
   match side:
     case Nil{}:
       Arith.absurd(
         {M.RRes{M.ReorgOk{}, M.SChain{cur_ch, cur_mp, fin}} == M.RRes{M.ReorgErrSideInvalid{origin_peer}, M.SChain{orig_ch, orig_mp, fin}} : M.ReorgRes},
         Arith.bool_true_ne_false(h_bad))
-    case M.SBlk{bid, valid, tx_c} <> rest:
+    case M.SBlk{bid, valid, tx_c} <> +rest:
       match valid:
         case False{}:
-          {==}
+          h_le = Equal.trans(Bool,
+            Nat.is_le(List.length(&2, Nat, cur_ch), List.length(&2, Nat, orig_ch)),
+            Nat.is_le(Nat.add(List.length(&2, Nat, cur_ch), 0n), List.length(&2, Nat, orig_ch)),
+            True{},
+            Equal.sym(Bool,
+              Nat.is_le(Nat.add(List.length(&2, Nat, cur_ch), 0n), List.length(&2, Nat, orig_ch)),
+              Nat.is_le(List.length(&2, Nat, cur_ch), List.length(&2, Nat, orig_ch)),
+              cong(Nat, Bool, Nat.add(List.length(&2, Nat, cur_ch), 0n), List.length(&2, Nat, cur_ch), x => Nat.is_le(x, List.length(&2, Nat, orig_ch)), Arith.add_zero_r(List.length(&2, Nat, cur_ch)))),
+            h_short)
+          h_not_lt = nat_le_not_lt_bool(List.length(&2, Nat, cur_ch), List.length(&2, Nat, orig_ch), h_le)
+          cong(Bool, M.ReorgRes,
+            Nat.is_lt(List.length(&2, Nat, orig_ch), List.length(&2, Nat, cur_ch)),
+            False{},
+            b => M.reorg_finish_fail(b, orig_ch, orig_mp, cur_ch, cur_mp, fin, origin_peer),
+            h_not_lt)
         case True{}:
-          apply_side_fail_restores(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c), orig_ch, orig_mp, fin, origin_peer, h_bad)
+          h_short_next = Equal.trans(Bool,
+            Nat.is_le(1n+Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest)), List.length(&2, Nat, orig_ch)),
+            Nat.is_le(Nat.add(List.length(&2, Nat, cur_ch), 1n+M.side_valid_prefix_len(rest)), List.length(&2, Nat, orig_ch)),
+            True{},
+            Equal.sym(Bool,
+              Nat.is_le(Nat.add(List.length(&2, Nat, cur_ch), 1n+M.side_valid_prefix_len(rest)), List.length(&2, Nat, orig_ch)),
+              Nat.is_le(1n+Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest)), List.length(&2, Nat, orig_ch)),
+              cong(Nat, Bool,
+                Nat.add(List.length(&2, Nat, cur_ch), 1n+M.side_valid_prefix_len(rest)),
+                1n+Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest)),
+                x => Nat.is_le(x, List.length(&2, Nat, orig_ch)),
+                Arith.add_succ_r(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest)))),
+            h_short)
+          apply_side_fail_restores(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c), orig_ch, orig_mp, fin, origin_peer, h_bad, h_short_next)
+
+law apply_side_fail_wins:
+  for +side: List<&2, M.SideBlock>
+  for +cur_ch: List<&2, Nat>
+  for +cur_mp: List<&2, Nat>
+  for +orig_ch: List<&2, Nat>
+  for +orig_mp: List<&2, Nat>
+  for +fin: Nat
+  for +origin_peer: Nat
+  for h_bad: {M.side_batch_all_valid(side) == False{} : Bool}
+  for h_win: {Nat.is_lt(List.length(&2, Nat, orig_ch), Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(side))) == True{} : Bool}
+  {M.rres_status(M.reorg_finish_apply(M.apply_side_batch(side, cur_ch, cur_mp), orig_ch, orig_mp, fin, origin_peer))
+   == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+  & {M.schain_height(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(side, cur_ch, cur_mp), orig_ch, orig_mp, fin, origin_peer)))
+     == Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(side)) : Nat}
+  & {M.schain_finalized(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(side, cur_ch, cur_mp), orig_ch, orig_mp, fin, origin_peer)))
+     == fin : Nat}
+
+def apply_side_fail_wins(side, cur_ch, cur_mp, orig_ch, orig_mp, fin, origin_peer, h_bad, h_win):
+  match side:
+    case Nil{}:
+      Arith.absurd(
+        {M.ReorgOk{} == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+        & {List.length(&2, Nat, cur_ch) == Nat.add(List.length(&2, Nat, cur_ch), 0n) : Nat}
+        & {fin == fin : Nat},
+        Arith.bool_true_ne_false(h_bad))
+    case M.SBlk{bid, valid, tx_c} <> +rest:
+      match valid:
+        case False{}:
+          h_lt = Equal.trans(Bool,
+            Nat.is_lt(List.length(&2, Nat, orig_ch), List.length(&2, Nat, cur_ch)),
+            Nat.is_lt(List.length(&2, Nat, orig_ch), Nat.add(List.length(&2, Nat, cur_ch), 0n)),
+            True{},
+            Equal.sym(Bool,
+              Nat.is_lt(List.length(&2, Nat, orig_ch), Nat.add(List.length(&2, Nat, cur_ch), 0n)),
+              Nat.is_lt(List.length(&2, Nat, orig_ch), List.length(&2, Nat, cur_ch)),
+              cong(Nat, Bool, Nat.add(List.length(&2, Nat, cur_ch), 0n), List.length(&2, Nat, cur_ch), x => Nat.is_lt(List.length(&2, Nat, orig_ch), x), Arith.add_zero_r(List.length(&2, Nat, cur_ch)))),
+            h_win)
+          e_res = cong(Bool, M.ReorgRes,
+            Nat.is_lt(List.length(&2, Nat, orig_ch), List.length(&2, Nat, cur_ch)),
+            True{},
+            b => M.reorg_finish_fail(b, orig_ch, orig_mp, cur_ch, cur_mp, fin, origin_peer),
+            h_lt)
+          %Equal.sym(M.ReorgRes,
+            M.reorg_finish_fail(Nat.is_lt(List.length(&2, Nat, orig_ch), List.length(&2, Nat, cur_ch)), orig_ch, orig_mp, cur_ch, cur_mp, fin, origin_peer),
+            M.RRes{M.ReorgErrSideInvalid{origin_peer}, M.SChain{cur_ch, cur_mp, fin}},
+            e_res) : {M.rres_status(_) == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+                     & {M.schain_height(M.rres_chain(_)) == Nat.add(List.length(&2, Nat, cur_ch), 0n) : Nat}
+                     & {M.schain_finalized(M.rres_chain(_)) == fin : Nat}
+          ({==},
+           (Equal.sym(Nat, Nat.add(List.length(&2, Nat, cur_ch), 0n), List.length(&2, Nat, cur_ch), Arith.add_zero_r(List.length(&2, Nat, cur_ch))),
+            {==}))
+        case True{}:
+          h_win_next = Equal.trans(Bool,
+            Nat.is_lt(List.length(&2, Nat, orig_ch), 1n+Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest))),
+            Nat.is_lt(List.length(&2, Nat, orig_ch), Nat.add(List.length(&2, Nat, cur_ch), 1n+M.side_valid_prefix_len(rest))),
+            True{},
+            Equal.sym(Bool,
+              Nat.is_lt(List.length(&2, Nat, orig_ch), Nat.add(List.length(&2, Nat, cur_ch), 1n+M.side_valid_prefix_len(rest))),
+              Nat.is_lt(List.length(&2, Nat, orig_ch), 1n+Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest))),
+              cong(Nat, Bool,
+                Nat.add(List.length(&2, Nat, cur_ch), 1n+M.side_valid_prefix_len(rest)),
+                1n+Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest)),
+                x => Nat.is_lt(List.length(&2, Nat, orig_ch), x),
+                Arith.add_succ_r(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest)))),
+            h_win)
+          ih = apply_side_fail_wins(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c), orig_ch, orig_mp, fin, origin_peer, h_bad, h_win_next)
+          pair_elim(
+            {M.rres_status(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer)) == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus},
+            {M.schain_height(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer))) == 1n+Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest)) : Nat}
+            & {M.schain_finalized(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer))) == fin : Nat},
+            {M.rres_status(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer)) == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+            & {M.schain_height(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer))) == Nat.add(List.length(&2, Nat, cur_ch), 1n+M.side_valid_prefix_len(rest)) : Nat}
+            & {M.schain_finalized(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer))) == fin : Nat},
+            ih,
+            p_st => rest_p => pair_elim(
+              {M.schain_height(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer))) == 1n+Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest)) : Nat},
+              {M.schain_finalized(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer))) == fin : Nat},
+              {M.rres_status(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer)) == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+              & {M.schain_height(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer))) == Nat.add(List.length(&2, Nat, cur_ch), 1n+M.side_valid_prefix_len(rest)) : Nat}
+              & {M.schain_finalized(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer))) == fin : Nat},
+              rest_p,
+              p_h => p_fin =>
+                (p_st,
+                 (Equal.trans(Nat,
+                    M.schain_height(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(rest, bid <> cur_ch, M.nat_list_remove(cur_mp, tx_c)), orig_ch, orig_mp, fin, origin_peer))),
+                    1n+Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest)),
+                    Nat.add(List.length(&2, Nat, cur_ch), 1n+M.side_valid_prefix_len(rest)),
+                    p_h,
+                    Equal.sym(Nat, Nat.add(List.length(&2, Nat, cur_ch), 1n+M.side_valid_prefix_len(rest)), 1n+Nat.add(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest)), Arith.add_succ_r(List.length(&2, Nat, cur_ch), M.side_valid_prefix_len(rest)))),
+                  p_fin))))
 
 # Law 4
 def Laws.reorg_failed_side_batch_restores_canonical_and_mempool(ch, mp, fin, fork_h, side, origin_peer, h_fork, h_depth, h_long, h_bad):
@@ -813,28 +955,144 @@ def Laws.reorg_failed_side_batch_restores_canonical_and_mempool(ch, mp, fin, for
   +depth = Nat.sub(frontier, fork_h)
   +cap = M.effective_reorg_cap(frontier, fin)
   +tail_h = Nat.add(fork_h, List.length(&2, M.SideBlock, side))
-  h_ok_t = Arith.bool_and_intro(Nat.is_le(fork_h, frontier), Nat.is_le(depth, cap), h_fork, h_depth)
-  e1 = cong(Bool, M.ReorgRes,
-    Bool.and(Nat.is_le(fork_h, frontier), Nat.is_le(depth, cap)),
-    True{},
-    b => M.reorg_check_depth(b, ch, mp, fin, frontier, fork_h, depth, side, origin_peer),
-    h_ok_t)
-  e2 = cong(Bool, M.ReorgRes,
-    Nat.is_lt(frontier, tail_h),
-    True{},
-    b => M.reorg_check_longer(b, ch, mp, fin, depth, side, origin_peer),
-    h_long)
-  e3 = apply_side_fail_restores(side, M.nat_list_drop(depth, ch), mp, ch, mp, fin, origin_peer, h_bad)
-  Equal.trans(M.ReorgRes,
-    M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer),
-    M.reorg_finish_apply(M.apply_side_batch(side, M.nat_list_drop(depth, ch), mp), ch, mp, fin, origin_peer),
-    M.RRes{M.ReorgErrSideInvalid{origin_peer}, M.SChain{ch, mp, fin}},
-    Equal.trans(M.ReorgRes,
-      M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer),
-      M.reorg_check_longer(Nat.is_lt(frontier, tail_h), ch, mp, fin, depth, side, origin_peer),
-      M.reorg_finish_apply(M.apply_side_batch(side, M.nat_list_drop(depth, ch), mp), ch, mp, fin, origin_peer),
-      e1, e2),
-    e3)
+  +pref_h = Nat.add(fork_h, M.side_valid_prefix_len(side))
+  +base_ch = M.nat_list_drop(depth, ch)
+  dup_k(Bool, Nat.is_le(fork_h, frontier), True{},
+    ({Nat.is_le(pref_h, frontier) == True{} : Bool}
+     -> {M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)
+         == M.RRes{M.ReorgErrSideInvalid{origin_peer}, M.SChain{ch, mp, fin}} : M.ReorgRes})
+    & ({Nat.is_lt(frontier, pref_h) == True{} : Bool}
+       -> ({M.rres_status(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer))
+            == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+           & {M.schain_height(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+              == pref_h : Nat}
+           & {M.schain_finalized(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+              == fin : Nat})),
+    h_fork,
+    hf1 => hf2 =>
+      h_ok_t = Arith.bool_and_intro(Nat.is_le(fork_h, frontier), Nat.is_le(depth, cap), hf1, h_depth)
+      e1 = cong(Bool, M.ReorgRes,
+        Bool.and(Nat.is_le(fork_h, frontier), Nat.is_le(depth, cap)),
+        True{},
+        b => M.reorg_check_depth(b, ch, mp, fin, frontier, fork_h, depth, side, origin_peer),
+        h_ok_t)
+      e2 = cong(Bool, M.ReorgRes,
+        Nat.is_lt(frontier, tail_h),
+        True{},
+        b => M.reorg_check_longer(b, ch, mp, fin, depth, side, origin_peer),
+        h_long)
+      e_res = Equal.trans(M.ReorgRes,
+        M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer),
+        M.reorg_check_longer(Nat.is_lt(frontier, tail_h), ch, mp, fin, depth, side, origin_peer),
+        M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer),
+        e1, e2)
+      e_base_len = Equal.trans(Nat,
+        List.length(&2, Nat, base_ch),
+        Nat.sub(frontier, depth),
+        fork_h,
+        len_drop(depth, ch),
+        nat_sub_sub_le(frontier, fork_h, hf2))
+      dup_k(M.ReorgRes,
+        M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer),
+        M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer),
+        ({Nat.is_le(pref_h, frontier) == True{} : Bool}
+         -> {M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)
+             == M.RRes{M.ReorgErrSideInvalid{origin_peer}, M.SChain{ch, mp, fin}} : M.ReorgRes})
+        & ({Nat.is_lt(frontier, pref_h) == True{} : Bool}
+           -> ({M.rres_status(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer))
+                == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+               & {M.schain_height(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+                  == pref_h : Nat}
+               & {M.schain_finalized(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+                  == fin : Nat})),
+        e_res,
+        er1 => er2 =>
+          dup_k(Nat, List.length(&2, Nat, base_ch), fork_h,
+            ({Nat.is_le(pref_h, frontier) == True{} : Bool}
+             -> {M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)
+                 == M.RRes{M.ReorgErrSideInvalid{origin_peer}, M.SChain{ch, mp, fin}} : M.ReorgRes})
+            & ({Nat.is_lt(frontier, pref_h) == True{} : Bool}
+               -> ({M.rres_status(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer))
+                    == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+                   & {M.schain_height(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+                      == pref_h : Nat}
+                   & {M.schain_finalized(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+                      == fin : Nat})),
+            e_base_len,
+            eb1 => eb2 =>
+              dup_k(Bool, M.side_batch_all_valid(side), False{},
+                ({Nat.is_le(pref_h, frontier) == True{} : Bool}
+                 -> {M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)
+                     == M.RRes{M.ReorgErrSideInvalid{origin_peer}, M.SChain{ch, mp, fin}} : M.ReorgRes})
+                & ({Nat.is_lt(frontier, pref_h) == True{} : Bool}
+                   -> ({M.rres_status(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer))
+                        == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+                       & {M.schain_height(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+                          == pref_h : Nat}
+                       & {M.schain_finalized(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+                          == fin : Nat})),
+                h_bad,
+                hb1 => hb2 =>
+                  (h_short =>
+                    h_short_base = Equal.trans(Bool,
+                      Nat.is_le(Nat.add(List.length(&2, Nat, base_ch), M.side_valid_prefix_len(side)), frontier),
+                      Nat.is_le(pref_h, frontier),
+                      True{},
+                      cong(Nat, Bool, List.length(&2, Nat, base_ch), fork_h, x => Nat.is_le(Nat.add(x, M.side_valid_prefix_len(side)), frontier), eb1),
+                      h_short)
+                    Equal.trans(M.ReorgRes,
+                      M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer),
+                      M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer),
+                      M.RRes{M.ReorgErrSideInvalid{origin_peer}, M.SChain{ch, mp, fin}},
+                      er1,
+                      apply_side_fail_restores(side, base_ch, mp, ch, mp, fin, origin_peer, hb1, h_short_base)),
+                   h_win =>
+                    dup_k(Nat, List.length(&2, Nat, base_ch), fork_h,
+                      {M.rres_status(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer))
+                       == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+                      & {M.schain_height(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+                         == pref_h : Nat}
+                      & {M.schain_finalized(M.rres_chain(M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer)))
+                         == fin : Nat},
+                      eb2,
+                      eb2a => eb2b =>
+                        h_win_base = Equal.trans(Bool,
+                          Nat.is_lt(frontier, Nat.add(List.length(&2, Nat, base_ch), M.side_valid_prefix_len(side))),
+                          Nat.is_lt(frontier, pref_h),
+                          True{},
+                          cong(Nat, Bool, List.length(&2, Nat, base_ch), fork_h, x => Nat.is_lt(frontier, Nat.add(x, M.side_valid_prefix_len(side))), eb2a),
+                          h_win)
+                        props = apply_side_fail_wins(side, base_ch, mp, ch, mp, fin, origin_peer, hb2, h_win_base)
+                        %Equal.sym(M.ReorgRes,
+                          M.reorg_import(M.SChain{ch, mp, fin}, fork_h, side, origin_peer),
+                          M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer),
+                          er2) : {M.rres_status(_) == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+                                 & {M.schain_height(M.rres_chain(_)) == pref_h : Nat}
+                                 & {M.schain_finalized(M.rres_chain(_)) == fin : Nat}
+                        pair_elim(
+                          {M.rres_status(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer)) == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus},
+                          {M.schain_height(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer))) == Nat.add(List.length(&2, Nat, base_ch), M.side_valid_prefix_len(side)) : Nat}
+                          & {M.schain_finalized(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer))) == fin : Nat},
+                          {M.rres_status(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer)) == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+                          & {M.schain_height(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer))) == pref_h : Nat}
+                          & {M.schain_finalized(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer))) == fin : Nat},
+                          props,
+                          p_st => rest_p => pair_elim(
+                            {M.schain_height(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer))) == Nat.add(List.length(&2, Nat, base_ch), M.side_valid_prefix_len(side)) : Nat},
+                            {M.schain_finalized(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer))) == fin : Nat},
+                            {M.rres_status(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer)) == M.ReorgErrSideInvalid{origin_peer} : M.ReorgStatus}
+                            & {M.schain_height(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer))) == pref_h : Nat}
+                            & {M.schain_finalized(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer))) == fin : Nat},
+                            rest_p,
+                            p_h => p_fin =>
+                              (p_st,
+                               (Equal.trans(Nat,
+                                  M.schain_height(M.rres_chain(M.reorg_finish_apply(M.apply_side_batch(side, base_ch, mp), ch, mp, fin, origin_peer))),
+                                  Nat.add(List.length(&2, Nat, base_ch), M.side_valid_prefix_len(side)),
+                                  pref_h,
+                                  p_h,
+                                  cong(Nat, Nat, List.length(&2, Nat, base_ch), fork_h, x => Nat.add(x, M.side_valid_prefix_len(side)), eb2b)),
+                                p_fin))))))))))
 
 # =============================================================================
 # Section 3: Law 5 (Peer Quarantine & Session Penalty Attribution)
