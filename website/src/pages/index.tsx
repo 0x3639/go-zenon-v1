@@ -15,7 +15,7 @@ const CARDS: DocCard[] = [
   {
     index: '01 · SETUP',
     title: 'Quick Start & Node Operations',
-    desc: 'Build pure-Go znnd, libznn C-ABI, devnet-keygen, and genesishash from source. Sync Alphanet or configure a Pillar validator.',
+    desc: 'Build pure-Go znnd, libznn C-ABI, devnet-keygen, genesishash, and plasma-setvars from source. Sync Alphanet or configure a Pillar validator.',
     to: '/docs/getting-started/installation',
     cta: 'Install & run →',
   },
@@ -36,14 +36,14 @@ const CARDS: DocCard[] = [
   {
     index: '04 · API',
     title: 'JSON-RPC, WebSocket & Contracts',
-    desc: 'Complete HTTP (35997) and WebSocket (35998) API reference across 15 namespaces, 78 methods, and all 12 embedded NoM contracts.',
+    desc: 'Complete HTTP (35997) and WebSocket (35998) API reference across 15 namespaces, 82 methods, and all 12 embedded NoM contracts.',
     to: '/docs/reference/json-rpc-api',
     cta: 'Browse API →',
   },
   {
     index: '05 · PROOFS',
     title: 'Bend 2.0.40 + Lean 4.34.0 Proofs',
-    desc: '11 formal suites: 163 universal laws, 1,707 proofs/lemmas, 196 witnessed mutants, and 48 compile-time Go -overlay fault checks.',
+    desc: '11 formal suites: 163 universal laws, 1,709 proofs/lemmas, 196 witnessed mutants, and 48 compile-time Go -overlay fault checks.',
     to: '/docs/verification/bend-formal-verification',
     cta: 'Explore proofs →',
   },
@@ -238,7 +238,7 @@ export default function Home(): ReactNode {
                   <code>-overlay</code> faults
                 </td>
                 <td className={styles.mono}>
-                  163 laws · 1,707 proofs · 196 mutants · 48 faults
+                  163 laws · 1,709 proofs · 196 mutants · 48 faults
                 </td>
                 <td>
                   <span className="znn-chip znn-chip-ok">ALL PROOFS CHECK</span>

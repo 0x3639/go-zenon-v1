@@ -6,7 +6,7 @@ This document defines the complete engineering methodology, **8 Build Phases (`P
 
 ## 1. Clean-Room "Chinese Wall" Protocol
 
-To guarantee `go-zenon-v1` is a 100% clean-room implementation (free of GPL-3.0 code derivation and legacy structural debt):
+To guarantee `go-zenon-v1` is a 100% clean-room implementation (licensed under the root MIT `LICENSE`, verified byte-identical to `znnd license`, and free of GPL-3.0 code derivation and legacy structural debt):
 
 1. **Strict Context Isolation**:
    - **Specification & Black-Box Vector Team (Completed / External)**: Produces only this specification (`spec/01..10` + `OWNERSHIP.tsv`) and language-neutral black-box JSON/hex conformance test vectors (e.g., RPC request/response fixtures, RLP/Protobuf byte hex strings, mainnet momentum hashes, and Bend `.bend` mathematical laws).
@@ -27,7 +27,7 @@ To guarantee `go-zenon-v1` is a 100% clean-room implementation (free of GPL-3.0 
 | **5. Prevent agents from stepping on each other (`git` & IOPS discipline)** | Never run `git stash`, `git reset --hard`, `git checkout -- .`, or uncoordinated repo-wide `go test ./...` inside shared checkouts. Parallelize across **at most 4 isolated git worktrees** aligned with independent DAG branches (`crypto`, `storage`, `codec`, `p2p`), provision high-IOPS NVMe storage, and run `rg` / targeted package tests only. |
 | **6. Turn compiler, `-race`, Bend, and vector failures into deterministic work queues** | After each phase's initial implementation: capture `go build`, `golangci-lint`, `go test -race`, `test/bend/run.sh PHASE=k`, and conformance vector diffs into per-file work items; dispatch `1 Implementer + 2 Reviewers + 1 Fixer` per item. |
 | **7. Isolate heavy stress/network tests in cgroups/containers** | Run multi-peer sync, socket-exhaustion, and 3-validator chaos tests inside Docker / Linux cgroup memory & PID caps so runaway tests never OOM or exhaust host ephemeral ports. |
-| **8. Post-merge 24/7 continuous fuzzing + multi-round security review before v1.0** | Run 24/7 `go test -fuzz` on all 9 untrusted wire/crypto/ABI surfaces (auto-filing reproducer + fix PRs) and complete multiple dedicated adversarial security audit rounds before cutting `v1.0.0`. |
+| **8. Post-merge 24/7 continuous fuzzing + multi-round security review before v1.0** | Run 24/7 `go test -fuzz` on all 12 `test/fuzz` untrusted wire/crypto/ABI/contract/RPC surfaces (auto-filing reproducer + fix PRs) and complete multiple dedicated adversarial security audit rounds before cutting `v1.0.0`. |
 
 ---
 
@@ -47,7 +47,7 @@ In Bun's rewrite, almost all 19 regressions came from code that looked syntactic
    - RLP: **nested 2-element list** `[Address[20], [Hash[32], Height]]`!
    - JSON: flat object `{"address": ..., "hash": ..., "height": ...}`.
 9. **Fork Tie-Breaker Polarity**: `AccountPool` uncommitted fork replacement prefers **smaller `Hash`** (`<`), whereas Pillar `ContentSelector` cross-account emission prefers **larger `Hash`** (`>`).
-10. **BIP-340 Raw 32-Byte Digest**: Pass the 32-byte `SHA3-256` PTLC message **directly** into `BIP0340/challenge` without an extra `SHA-256` pre-hash, and accept high-$S$ signatures in `secp256k1.RecoverPubkey`.
+10. **BIP-340 Raw 32-Byte Digest & Spork-Gated Challenge Reduction**: Pass the 32-byte `SHA3-256` PTLC message **directly** into `BIP0340/challenge` without an extra `SHA-256` pre-hash, reject challenge hashes $\ge n$ pre-`DynamicPlasmaSpork` (`VerifyBIP340`) vs. reduce $\bmod n$ post-`DynamicPlasmaSpork` (`VerifyBIP340Strict`), and accept high-$S$ signatures in `secp256k1.RecoverPubkey`.
 
 ---
 
@@ -64,7 +64,7 @@ flowchart TD
     P4["Phase 4 (WP 4.1–4.3): Verifier, VM Supervisor & 6 Core Embedded Contracts\nBend Gate: ledger (17) + rewards (29) = 46 laws"]
     P5["Phase 5 (WP 5.1–5.3): 6 Extended Contracts (Accelerator, Swap, HTLC, PTLC, Bridge, Liquidity)\nBend Gate: escrow (18) + bridge_swap (16) = 34 laws"]
     P6["Phase 6 (WP 6.1–6.3): DevP2P, libp2p, Switcher & 4-Stage Parallel Sync Pipeline\nBend Gate: sync_reorg (5 laws, 9 mutants)"]
-    P7["Phase 7 (WP 7.1–7.3): Pillar Producer, 78 JSON-RPCs, CLI/libznn & Mainnet Replay\nBend Gate: selector_rpc (4 laws) + All 163 Laws / 196 Mutants"]
+    P7["Phase 7 (WP 7.1–7.3): Pillar Producer, 82 JSON-RPCs, CLI/libznn & Mainnet Replay\nBend Gate: selector_rpc (4 laws) + All 163 Laws / 196 Mutants"]
 
     P0 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7
 ```
@@ -77,7 +77,7 @@ flowchart TD
 - **`WP-0.1` (`internal/common`, `internal/types`)**:
   - Implement `Uint256` (`[4]uint64` limbs, `ToBytes32`, `ToMinimalBytes`, `TruncDiv`, `FloorDiv`), `ErrorWCode`, mockable `Clock`, structured `TaskGroup`, lock-free ring-buffered logger (`64 KiB` buffered writer), immutable `*ProtocolParams`, and `Hash`, `Address`, `ZTS`, `HashHeight`, `AccountHeader` (`60B` vs `40B`), `SporkId` + all 12 embedded contract constants.
 - **`WP-0.2` (`internal/crypto`, `internal/wallet`)**:
-  - Hand-roll value-type Keccak-$f[1600]$ (`SHA3-256` `0x06` & `Keccak-256` `0x01`), `RIPEMD-160`, safe `VerifyEd25519` + `edwards25519` `Point.SetBytes` & `[8]P != O` torsion check, `secp256k1` (`Compress`, `Decompress`, high-$S$-accepting `RecoverPubkey`, `ScalarBaseMult`), `BIP-340 Schnorr` (`lift_x`, raw-32B challenge), `Bech32`/`Bech32m` (`pad=true`), plus `BIP-39`, `SLIP-0010` (`m/44'/73404'/i'`), and `golang.org/x/crypto/argon2.IDKey` + `AES-256-GCM` (`aad="zenon"`) wallet keyfiles.
+  - Hand-roll stdlib-only `internal/crypto` primitives: value-type Keccak-$f[1600]$ (`SHA3-256` `0x06` & `Keccak-256` `0x01`), `RIPEMD-160`, safe `VerifyEd25519` + `edwards25519` `Point.SetBytes` & `[8]P != O` torsion check, `secp256k1` (`Compress`, `Decompress`, high-$S$-accepting `RecoverPubkey`, `ScalarBaseMult`, CI-verified against `dcrec/secp256k1/v4` in `test/cryptodiff`), `BIP-340 Schnorr` (`lift_x`, raw-32B challenge), `Bech32`/`Bech32m` (`pad=true`), `BIP-39` (zeroizable `[]byte` `PBKDF2SHA512`), and `SLIP-0010` (`m/44'/73404'/i'`), plus `internal/wallet` (`golang.org/x/crypto/argon2.IDKey` + immediate `debug.FreeOSMemory()` + `AES-256-GCM` `aad="zenon"` keyfiles; 6 direct dependencies total in `go.mod`).
 - **`WP-0.3` (`internal/codec`, `internal/nom`)**:
   - Hand-roll iterative stack-safe Protobuf v3 (`AccountBlockProto` skipping tag `16`, `MomentumProto`, `ConsensusPointProto` with `fixed32` tags `2,3`, `ElectionDataProto`), iterative RLP (`AccountHeader` nested `[Addr, [Hash, Height]]`, `Nonce` `[[8B]]`, `Momentum` optional 11..13 trim, depth `10,000`), case-folding JSON (`MaxAmountDigits = 77`), and Zenon ABI (all 6 quirks + Issue #269 aliasing guard), plus `AccountBlock.ComputeHash` (`306B` fixed preimage streamed directly into stack `SHA3-256` with `0` heap allocs!) and `Momentum.ComputeHash` (`160B` v1 / `176B` v2).
 - **Phase 0 Exit Gate & Bend Suite (`test/bend/arith_abi/` — 15 Laws, 12 Mutants, 4 Go Faults)**:
@@ -90,8 +90,8 @@ flowchart TD
 *Goal: Permanently eliminate LevelDB's single-threaded compaction/write bottleneck and `mergedDB` probe amplification.*
 
 - **`WP-1.1` (`internal/storage/pebble`)**:
-  - Configure `cockroachdb/pebble/v2` with shared `512 MiB` sharded block cache, `MaxConcurrentCompactions` (`2..8` threads), `64 MiB × 4` memtables, 10-bit split-block Bloom filters (`L0..L6`) with pinned index/filter blocks, `RLIMIT_NOFILE` raise (`2048` FDs), and lock-free refcounted `atomic.Pointer[FrontierView]` MVCC snapshots.
-- **`WP-1.2` (`internal/storage/overlay`, `internal/storage/versioned`)**:
+  - Configure `cockroachdb/pebble/v2` with sharded `SharedCache` (`160 MiB` `Node` default across 5 DBs / `512 MiB` standalone default), `CompactionConcurrencyRange` (`2..8` threads), `32 MiB × 3` (`nom`, `SyncWrites: true`) & `4 MiB × 2` (aux) memtables in `Node` (`64 MiB × 4` standalone), 10-bit split-block Bloom filters (`L0..L6`) cached in block cache, `RLIMIT_NOFILE` raise (`2,048` FDs), and lock-free refcounted `atomic.Pointer[FrontierView]` MVCC snapshots.
+- **`WP-1.2` (`internal/storage`)**:
   - Implement `Patch` (`0x01` Put / `0x00` Delete LEB128 `Dump()` & `PatchHash`), `FlatOverlay` (`[128]byte` stack key assembly, per-tx byte arena, `Save()`/`Reset()`/`Done()` append-only `[]UndoEntry` log), write-through `HotStateCache` (zero-disk-read `RollbackPatch` generation!), and `VersionedStore` (`0x55` frontier with **native `Batch.Delete`**, `0x66` forward patch, `0x77` inverse rollback patch, `0x6d` metadata, and coalesced multi-momentum `BatchCommitter`).
 - **`WP-1.3` (`internal/chain/cache`)**:
   - Implement `ChainCache` (`rollbackCacheSize = 100`, `[0x03,0x00]` beneficiary QSR, `[0x03,0x01]` `chainPlasma`, `[0x04,0x00]` sporks, empty-slice zero-balance marker on `Delete`, `pruneAccountCache` preserving `<= ackHeight` baseline, and startup `Init()` backfill + single post-backfill `Compact()`).
@@ -109,7 +109,7 @@ flowchart TD
 - **`WP-2.2` (`internal/chain`)**:
   - Implement `MomentumStore` (including in-memory `[]uint64` timestamp index for 0-IO `GetMomentumBeforeTime` and atomic `SporkBitmask` for $O(1)$ `IsSporkActive`), `AccountStore`, `AccountMailbox` & embedded FIFO sequencer, `AcknowledgementRequirement` (Issue #227), `AccountPool` (depth `500`, smaller-hash fork tie-break, zero-alloc `StableAccountView` read misses, `ForceAdd` unequal-byte replay, `SnapshotUncommitted`/`RestoreUncommitted`), and `MomentumPool` (`GotAllActiveSporksImplemented` fail-closed `Pop`).
 - **`WP-2.3` (`internal/genesis`, `cmd/genesishash`)**:
-  - Implement `GenesisConfig` parser, `CheckGenesis` conservation checks, deterministic height-1 `Momentum` builder, `"genesis-spork-address"` metadata binding, and `cmd/genesishash` CLI; verify embedded Alphanet genesis produces exact hash **`9e204601d1b7b1427fe12bc82622e610d8a6ad43c40abf020eb66e538bb8eeb0`**.
+  - Implement `GenesisConfig` parser, `CheckGenesis` conservation checks (and non-negative `GenesisTimestampSec` validation), deterministic height-1 `Momentum` builder, pre-height-1 `"genesis-spork-address"` metadata binding (verified fail-closed on DB reopen), and `cmd/genesishash` CLI; verify embedded Alphanet genesis produces exact hash **`9e204601d1b7b1427fe12bc82622e610d8a6ad43c40abf020eb66e538bb8eeb0`**.
 - **Phase 2 Exit Gate & Bend Suites (`plasma` [24 Laws, 35 Mutants] + `pool_recency` [8 Laws, 12 Mutants])**:
   - `RULES="plasma pool_recency" test/bend/run.sh` passes Steps 1–6 (32 laws, 47 witnessed mutants, 7 Go `-overlay` faults).
 
@@ -120,7 +120,7 @@ flowchart TD
 
 - **`WP-3.1` (`internal/consensus/gorand`, `internal/consensus/election`)**:
   - Implement `GoRandV1` with all 607 `RNG_COOKED` constants, `SortPDByWeight`, `genProofTime`, and `SelectProducers` (`[0x0a] || proofHash` in `consensus` DB).
-- **`WP-3.2` (`internal/chain/delegation_index`, `internal/consensus/points`)**:
+- **`WP-3.2` (`internal/chain` `delegation_index.go`, `internal/consensus/points`)**:
   - Implement incremental write-through `DelegationIndex` ($O(1)$ updates on ZNN balance / `Delegate` / `Undelegate` / `Register` / `Revoke` + reorg undo), `PeriodPoints` (`[0x00] || be_u64(tick)`), and `CompoundPoints` (`[0x01] || be_u64(epoch)`, backwards `LeftAppend`, `TruncDiv` weight average, unfinished cache guard).
 - **`WP-3.3` (`internal/consensus/engine` — Narwhal & Tusk Seam)**:
   - Define `ConsensusEngine`, `MempoolDisseminator`, `OrderingFinalizer`, `FinalityWatermark`, and `ConsensusSwitcher` (activating `LegacyDposV1` today and wiring the spork-gated `NarwhalTuskEngine` cutover + `SubDag -> DetailedMomentum` synthesizer contract from `spec/02` §5 & `spec/04` §2.5).
@@ -130,12 +130,12 @@ flowchart TD
 ---
 
 ### Phase 4 — Verifier, VM Execution Engine & 6 Core Embedded Contracts (`L6`)
-*Goal: Exact 148 sentinel errors, ordered verifier checks, VM rollback/refund lifecycle, and core economic contracts.*
+*Goal: Exact 159 sentinel errors, ordered verifier checks, VM rollback/refund lifecycle, and core economic contracts.*
 
 - **`WP-4.1` (`internal/vm/verifier`)**:
   - Implement all 74 `ErrAB*`/`ErrM*` verdicts (preserving the historical `ChainIdentifier` name swap & PR #350 `ErrMSignatureInvalid`), `EmbeddedRefundRecoveryHeight` binary search, and ordered `AccountBlock`, `AccountBlockTransaction` (`14,567,887` gate), `MomentumStatic`, `Momentum`, and `MomentumTransaction` verifiers.
-- **`WP-4.2` (`internal/vm/context`, `internal/vm/supervisor`, `ABICommon`)**:
-  - Implement `AccountVmContext` over `FlatOverlay`, `sporkVariantKey` 5-bit implication ladder, `enoughPlasma`, `applySend` (`CheckNoTrailingBytes`, canonical `block.Data` repack + post-exec hash check, `checkSporkGatedSendRules`), `generateEmbeddedReceive`, `rollbackEmbedded` (`EmbeddedRefundSpork`), `finalizeEmbedded`, `AutoReceiveMismatchError`, and shared `ABICommon` (`0x80..0x88`).
+- **`WP-4.2` (`internal/vm/vmerr`, `internal/vm/abi_common`, `internal/vm/supervisor`)**:
+  - Implement `AccountVmContext` over `FlatOverlay`, `sporkVariantKey` 5-bit implication ladder, `enoughPlasma`, `applySend` (`CheckNoTrailingBytes`, canonical `block.Data` repack + post-exec hash check, all 6 `checkSporkGatedSendRules`), `generateEmbeddedReceive` (historical `targetMA` store anchor + centralized fatal `vmerr.InternalError` storage/corrupt-variable fault wrapping), `rollbackEmbedded` (`EmbeddedRefundSpork`), `finalizeEmbedded`, `AutoReceiveMismatchError`, and shared `ABICommon` (`0x80..0x88`).
 - **`WP-4.3` (`internal/vm/contracts/{plasma,pillar,token,sentinel,stake,spork}`)**:
   - Implement all 6 core embedded contracts (`spec/06`), paying strict attention to `le_u64` (`0x84`, `Pillar` `0x05`) vs `be_u64` (`Pillar` `0x06`), Sentinel strict `> 90%` (`77,761s`), `EpochRewardTermsSpork`, and `CreateSpork` (`ErrForbiddenParam`) vs `ActivateSpork` (`ErrUnpackError`).
 - **Phase 4 Exit Gate & Bend Suites (`ledger` [17 Laws, 24 Mutants] + `rewards` [29 Laws, 32 Mutants])**:
@@ -161,27 +161,27 @@ flowchart TD
 *Goal: Wire-compatible Legacy DevP2P + Modern libp2p networking and 5×–10× multi-core sync throughput.*
 
 - **`WP-6.1` (`internal/p2p/legacy`, `internal/p2p/libp2p`, `internal/p2p/switcher`)**:
-  - Implement Discovery v4 UDP (PR #353 `enode://` validation, bond gate, `nodeDB`), pre-EIP-8 RLPx TCP (`ECIES_AES128_SHA256`, Keccak-256 KDF + SHA3-256 running frame MACs, `0x0c` `DiscSubprotocolError`), Modern libp2p (`/znn/eth/1`, `/znn/kad/1.0.0`, `/16` & `/48` origin caps, two-tier `peerDB`), and atomic `Libp2pSpork` live switcher.
+  - Implement Discovery v4 UDP (PR #353 `enode://` validation, endpoint-strict `(NodeID, IP, UDP)` bond gate, `nodeDB`), pre-EIP-8 RLPx TCP (`ECIES_AES128_SHA256`, Keccak-256 KDF + SHA3-256 running frame MACs, `0x0c` `DiscSubprotocolError`), Modern libp2p (`/znn/eth/1`, `/znn/eth/1/tiebreak` `500ms` Identify wait + `5s` antisymmetric `NodeID` tie-breaker, `/znn/kad/1.0.0`, `/16` & `/48` origin caps, two-tier `peerDB`), and atomic `Libp2pSpork` live switcher.
 - **`WP-6.2` (`internal/protocol`: Subprotocol, Budgets, Gossip, Downloader, Fetcher, Quarantine)**:
-  - Implement `"eth"/61` (`0x10..0x18`, Genesis height-1 empty-content wire rule on `BlocksMsg`), `requestBudget`, `broadcastQueue`, multi-peer windowed header/block `Downloader`, `Fetcher`, `peerQuarantine` (`1h`), `rejectedCandidates`, `embeddedReceiveCache` (`360`-gap `30s` cooldown), and 30-block strict `>` longest-chain reorg manager.
+  - Implement `"eth"/61` (`0x10..0x18`, Genesis height-1 empty-content wire rule on `BlocksMsg`), mandatory `SealVerifier`, `requestBudget`, `broadcastQueue` + post-DP `txBroadcaster` & scaled `txRebroadcaster`, multi-peer windowed header/block `Downloader`, `Fetcher`, `peerQuarantine` (`1h`), `rejectedCandidates`, `embeddedReceiveCache` (`360`-gap `30s` cooldown), and 30-block strict `>` longest-chain reorg manager (with tentative finality & winning-prefix retention).
 - **`WP-6.3` (`internal/protocol/pipeline` — 4-Stage Multi-Threaded Sync Engine)**:
-  - Wire Stage 1 (pipelined 4×512 header window + concurrent block fetchers) $\to$ Stage 2 (`NumCPU()` worker pool pre-verifying RLP/Protobuf, `ComputeHash`, Ed25519 sigs, PoW nonces) $\to$ Stage 3 (4–8 concurrent `*pebble.Snapshot` state prefetchers warming `HotStateCache`) $\to$ Stage 4 (deterministic batch execution over `FlatOverlay` + coalesced 256-momentum Pebble group commit).
+  - Wire Stage 1 (pipelined 4×512 header window + concurrent block fetchers) $\to$ Stage 2 (`NumCPU()` worker pool pre-verifying RLP/Protobuf, `ComputeHash`, Ed25519 sigs, PoW nonces, `<= 64` depth-1 `ContractSend` descendants per `ContractReceive` root) $\to$ Stage 3 (4–8 concurrent `*pebble.Snapshot` state prefetchers populating an immutable batch-scoped `ReadAheadCache`) $\to$ Stage 4 (deterministic batch execution over `FlatOverlay` + coalesced 256-momentum Pebble group commit).
 - **Phase 6 Exit Gate & Bend Suite (`test/bend/sync_reorg/` — 5 Laws, 9 Mutants, 4 Go Faults)**:
   - `RULES=sync_reorg test/bend/run.sh` passes Steps 1–6 (proving parallel pre-verification equivalence, 30-block reorg & rollback restoration, and peer penalty attribution).
 
 ---
 
-### Phase 7 — Pillar Producer, 78 JSON-RPCs, CLI/FFI, Continuous Fuzzing & Mainnet Replay (`L8`–`L9`)
+### Phase 7 — Pillar Producer, 82 JSON-RPCs, CLI/FFI, Continuous Fuzzing & Mainnet Replay (`L8`–`L9`)
 *Goal: Full production validator daemon (`znnd`), `libznn`, 100% RPC compatibility, and verified 5×–10× mainnet sync.*
 
 - **`WP-7.1` (`internal/pillar`)**:
   - Implement slot supervisor (`EndTime - 250ms` deadline, `StartTime + 3s` commit lateness cutoff: late builds are dropped uncommitted, committed momentums are always broadcast), `ContentSelector` (atomic contract batches, max-heap K-way user merge with larger-hash tie-break, `skippedAddresses` contiguity), round-robin auto-receive generator, and Dynamic Plasma auto-updater (`2x` fusion headroom + underpriced replacement).
 - **`WP-7.2` (`internal/rpc`)**:
-  - Implement HTTP (`35997`, `256` concurrency cap, `5 MiB` body, vhosts, CORS, gzip) & WebSocket (`35998`, `15 MiB` frame, `64` subs/conn, `4096` global) JSON-RPC 2.0 server (`1000` batch cap, `25 MB` batch response cap) and all 15 namespaces / 78 methods (`spec/08` §3, matching every PascalCase/camelCase/`null`/`omitempty` rule).
-- **`WP-7.3` (`internal/node`, `cmd/{znnd,devnet-keygen,libznn}` & Final Verification)**:
-  - Wire `Node` lifecycle (`.lock` `flock`, `MockNode` deterministic test harness), `znnd` CLI flags, `devnet-keygen`, and `libznn` C-ABI (`RunNode`, `RunNodeWithConfig`, `StopNode`).
+  - Implement HTTP (`35997`, `256` concurrency cap, `5 MiB` body, `25s` `DefaultRequestTimeout`, vhosts, CORS, gzip) & WebSocket (`35998`, `15 MiB` frame, `256` global `MaxConcurrentWSRequests`, `64` calls & `256` queued replies/conn, `64` subs/conn, `4096` global) JSON-RPC 2.0 server (`1000` batch cap, `25 MB` batch response cap) and all 15 namespaces / 82 methods (`spec/08` §3, matching every PascalCase/camelCase/`null`/`omitempty` rule and context-bounded single-decode bridge scans).
+- **`WP-7.3` (`internal/node`, `cmd/{znnd,devnet-keygen,genesishash,plasma-setvars,mixed-testnet-fuzzer,libznn}` & Final Verification)**:
+  - Wire `Node` lifecycle (`.lock` `flock`, offline `znnd rollback`, `znnd license`, `--plasma-profile`, `MockNode` deterministic test harness), `devnet-keygen`, `genesishash`, `plasma-setvars`, `mixed-testnet-fuzzer`, and `libznn` C-ABI (`RunNode`, `RunNodeWithConfig`, `StopNode`).
 - **Phase 7 Final Release Gates**:
-  1. **All 11 Bend 2.0.40 Suites (`163` Laws, `196` Witnessed Mutants, `48` Go `-overlay` Faults, `DEPTH=4` Exhaustive)**: `test/bend/run.sh` passes 100% including Lean 4.34.0 `--verdict`.
-  2. **24/7 Fuzzing Campaign (`go test -fuzz`)**: Zero panics/mismatches across RLP, Protobuf, JSON, Zenon ABI, `enode://`/multiaddr, Discovery v4, RLPx, `secp256k1`/BIP-340/Ed25519, and Verifier.
+  1. **All 11 Bend 2.0.40 Suites (`163` Laws, `1,709` Proofs/Lemmas, `196` Witnessed Mutants, `48` Go `-overlay` Faults, `DEPTH=4` Exhaustive)**: `test/bend/run.sh` passes 100% including Lean 4.34.0 `--verdict`.
+  2. **24/7 Fuzzing Campaign (`go test -fuzz`, 12 `test/fuzz` Targets)**: Zero panics/mismatches across RLP, Protobuf, JSON, Zenon ABI, `enode://`/multiaddr, Discovery v4, RLPx, `secp256k1`/BIP-340/Ed25519, Verifier, all 12 Embedded Contracts × 32 spork masks, `"eth"/61` + libp2p frames, and live HTTP JSON-RPC dispatch.
   3. **3-Implementation Mixed-Validator Chaos Testnet**: 3-Pillar + observer network mixing `go-zenon/dev`, `zenon-rs`, and `go-zenon-v1` across live `DynamicPlasmaSpork`, `EmbeddedRefundSpork`, `EpochRewardTermsSpork`, and `Libp2pSpork` activations with **0 consensus divergences**.
   4. **Full Alphanet Mainnet Sync Benchmark (`h = 1` $\to$ tip)**: **0 hash/`ChangesHash` mismatches** at **`3,000–6,000+` momentums/sec** (`5×–10×` faster than `go-zenon/dev`, `2.5×–5×` faster than `zenon-rs`), flat RSS, and zero L0 compaction stalls.
