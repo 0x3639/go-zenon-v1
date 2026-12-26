@@ -1,7 +1,7 @@
 ---
 id: installation
 title: Installation
-description: Build znnd, libznn C-ABI shared library, devnet-keygen, genesishash, and mixed-testnet-fuzzer from source with Go 1.26+, or download pre-built release binaries.
+description: Build znnd, libznn C-ABI shared library, devnet-keygen, genesishash, plasma-setvars, and mixed-testnet-fuzzer from source with Go 1.26+, or download pre-built release binaries.
 sidebar_position: 1
 ---
 
@@ -26,6 +26,7 @@ CGO_ENABLED=0 go build -trimpath -o ./bin/znnd ./cmd/znnd
 # Helper utilities & adversarial fuzzer
 go build -trimpath -o ./bin/devnet-keygen ./cmd/devnet-keygen
 go build -trimpath -o ./bin/genesishash ./cmd/genesishash
+go build -trimpath -o ./bin/plasma-setvars ./cmd/plasma-setvars
 go build -trimpath -o ./bin/mixed-testnet-fuzzer ./cmd/mixed-testnet-fuzzer
 ```
 

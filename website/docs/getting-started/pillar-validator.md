@@ -7,7 +7,7 @@ sidebar_position: 3
 
 # Running a Pillar Validator
 
-A `go-zenon-v1` node becomes an active Pillar momentum producer when a valid `"Producer"` block is configured in `config.json` and the node is synced to the canonical frontier with at least `MinConnectedPeers` connected peers.
+A `go-zenon-v1` node becomes an active Pillar momentum producer when a valid `"Producer"` block is configured in `config.json`, at least `MinPeers` peers are connected (`stats.syncInfo` is not `NotEnoughPeers`), and `Downloader.ReadyToProduce()` is satisfied (`SyncDone`, or `60s` `ProducerStallWindow` with zero active downloader import chunks).
 
 :::caution Production Security & Key Safety
 Keep encrypted producer keyfiles backed up offline, lock `config.json` to `0600` (`chmod 600 config.json`), and never expose HTTP/WS RPC to public interfaces without a reverse proxy and strict `HTTPVirtualHosts` / `HTTPCors` rules.

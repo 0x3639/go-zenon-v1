@@ -79,8 +79,9 @@ curl -s http://127.0.0.1:35997 \
   -d '{"jsonrpc":"2.0","id":3,"method":"stats.networkInfo","params":[]}'
 ```
 
-## Live Profiling & Graceful Shutdown
+## Live Profiling, Offline Rollback & Graceful Shutdown
 
 - Pass `--pprof` (default `127.0.0.1:6060`) to inspect goroutines, heap profiles, or CPU flamegraphs without recompiling.
-- Send a single `SIGINT` or `SIGTERM` for ordered reverse-topological shutdown (`Pillar → RPC (5s drain) → Protocol/P2P → Consensus → Wallet → Chain/Pebble → SharedCache → RingLogger → DataPath lock`).
+- When `znnd` is stopped, rewind the canonical `nom` database offline to any earlier height down to genesis (`1`) with `znnd rollback` (for example `znnd rollback --data ~/.znn-v1 --height 100000 --dry-run`); see [Offline Rollback (`znnd rollback`)](../reference/cli-and-config#offline-rollback-znnd-rollback).
+- Send a single `SIGINT` or `SIGTERM` for ordered reverse-topological shutdown (`Pillar → RPC (1s listener grace + full in-flight handler drain) → Protocol/P2P → Consensus → Wallet → Chain/Pebble → SharedCache → RingLogger → DataPath lock`).
 - Sending a second `SIGINT`/`SIGTERM` forces immediate exit (`os.Exit(1)`). Because canonical `nom` commits run with `SyncWrites: true`, committed momentums remain intact across forced exits and `SIGKILL`.
