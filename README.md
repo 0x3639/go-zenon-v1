@@ -1,5 +1,7 @@
 # `go-zenon-v1`
 
+> **This repository has moved to [`zenon-network/go-zenon`](https://github.com/zenon-network/go-zenon).** `go-zenon-v1` is developed there now, on the `main` and `dev` branches, with its full commit history. Please open issues and pull requests there (pull requests go to `dev`). This repository gets no further updates, so follow [the README there](https://github.com/zenon-network/go-zenon#readme) and [the current docs](https://zenon-network.github.io/go-zenon/) instead of the instructions below.
+
 [![Test](https://github.com/zenon-network/go-zenon-v1/actions/workflows/test.yml/badge.svg)](https://github.com/zenon-network/go-zenon-v1/actions/workflows/test.yml)
 [![Bend laws](https://github.com/zenon-network/go-zenon-v1/actions/workflows/bend.yml/badge.svg)](https://github.com/zenon-network/go-zenon-v1/actions/workflows/bend.yml)
 [![Docs](https://github.com/zenon-network/go-zenon-v1/actions/workflows/docs.yml/badge.svg)](https://github.com/zenon-network/go-zenon-v1/actions/workflows/docs.yml)
